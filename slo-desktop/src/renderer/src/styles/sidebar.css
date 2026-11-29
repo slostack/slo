@@ -1,0 +1,102 @@
+/* ===========================================================================
+ * Sidebar: Local ▸ project ▸ session tree (113.a.2.1 §7.2), with the
+ * 113.a.2.3 and 113.a.2.4 controls: row actions, the hidden list, the footer
+ * and the resizer. Design classes come from desktop-app-design.html section 3a.
+ * ========================================================================= */
+.sidebar {
+  position: relative; min-width: 0; display: flex; flex-direction: column;
+  background: var(--app-sidebar-bg); border-right: 1px solid var(--app-rule);
+}
+/* 56px drag strip. New session sits at the right, clear of the macOS hidden-inset window controls on the left. */
+.side-top { height: 56px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 12px; }
+.side-top .btn { height: 26px; }
+.slo-brand { display: inline-flex; align-items: center; gap: 8px; min-width: 0; -webkit-app-region: no-drag; app-region: no-drag; }
+.slo-brand__mark { width: 27px; height: 27px; flex: none; }
+.slo-brand__wordmark { color: var(--slo-fg-bright); font: 700 21px/.9 var(--slo-font-display); letter-spacing: -.08em; }
+.side-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 6px 14px; }
+
+.node { margin-top: 2px; border-radius: 8px; }
+.node__head {
+  height: 32px; display: flex; align-items: center; gap: 7px; padding: 0 6px; border-radius: 7px; user-select: none;
+  list-style: none;
+}
+.node__head::-webkit-details-marker { display: none; }
+.node__head:hover { background: var(--app-hover); }
+.node__name { min-width: 0; font-weight: 640; color: var(--slo-fg-bright); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.node__head .count { margin-left: auto; font: 11px var(--slo-font-mono); color: var(--app-text-dim); }
+
+/* Disclosure marker for every collapsible row */
+.node > summary::before,
+.project > summary::before,
+.tools > summary::before,
+.tool > summary::before,
+.thinking > summary::before {
+  content: "▸"; flex: none; width: 10px; font-size: 10px; color: var(--app-text-dim);
+  transition: transform .14s ease;
+}
+details[open] > summary::before { transform: rotate(90deg); }
+summary { list-style: none; }
+summary::-webkit-details-marker { display: none; }
+
+.project__head {
+  height: 28px; display: flex; align-items: center; gap: 6px; padding: 0 8px 0 18px; border-radius: 6px;
+  color: var(--app-text-muted); user-select: none; list-style: none;
+}
+.project__head::-webkit-details-marker { display: none; }
+.project__head:hover { background: var(--app-hover); }
+.project__name { min-width: 0; font: 12px var(--slo-font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.sessions { list-style: none; margin: 0 0 4px; padding: 0; }
+.session-row { position: relative; }
+.session {
+  position: relative; width: 100%; height: 30px; display: flex; align-items: center; gap: 9px;
+  padding: 0 8px 0 33px; border: 0; border-radius: 6px; background: none; color: var(--slo-fg); text-align: left;
+}
+.session:hover { background: var(--app-hover); }
+.session[aria-current="true"] { background: var(--app-sel-bg); color: var(--app-sel-text); }
+.session[aria-current="true"]::before {
+  content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 2.5px; border-radius: 2px; background: var(--app-sel-marker);
+}
+.session__title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.session__state { flex: none; font: 11px var(--slo-font-mono); color: var(--app-text-dim); }
+.session[data-status="working"] .session__state { color: var(--slo-warning); }
+.session-row[data-availability="stopped"] .session__title { color: var(--app-text-muted); }
+
+/* Row actions appear on hover or keyboard focus. On a stopped row they cover the state word. */
+.row-actions { position: absolute; top: 4px; right: 6px; display: none; gap: 1px; }
+.session-row:hover .row-actions,
+.session-row:focus-within .row-actions { display: inline-flex; }
+.session-row[data-availability="stopped"]:hover .session__state,
+.session-row[data-availability="stopped"]:focus-within .session__state { visibility: hidden; }
+.mini-btn {
+  width: 22px; height: 22px; display: inline-grid; place-items: center; padding: 0; border: 0; border-radius: 5px;
+  background: none; color: var(--app-text-dim); font-size: 15px; line-height: 1;
+}
+.mini-btn:hover { background: var(--app-hover-strong); color: var(--slo-fg); }
+
+/* Hidden sessions (113.a.2.3 §6.4): dimmed rows, each with Restore */
+.side-label {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 28px; padding: 0 8px 0 14px;
+  font: 11px var(--slo-font-mono); color: var(--app-text-dim); user-select: none;
+}
+.side-hidden { margin-top: 10px; padding-top: 4px; border-top: 1px solid var(--app-rule-soft); }
+.session-row.is-dimmed {
+  display: flex; align-items: center; gap: 9px; height: 30px; padding: 0 6px 0 33px; color: var(--app-text-dim);
+}
+.session-row.is-dimmed .session__title { color: var(--app-text-dim); }
+.restore-btn { height: 24px; padding: 0 8px; font-size: 11.5px; }
+
+.side-empty { margin: 6px 8px 10px 33px; font-size: 12px; line-height: 1.5; color: var(--app-text-dim); }
+.side-empty code { color: var(--app-inline-code); font-size: 11.5px; }
+.side-error { margin: 4px 8px 8px 33px; font-size: 12px; color: var(--slo-error); overflow-wrap: anywhere; }
+
+/* Footer: Show hidden toggle (113.a.2.3 §6.4) */
+.side-foot { flex: none; display: flex; align-items: center; gap: 4px; padding: 8px; border-top: 1px solid var(--app-rule); }
+.side-foot .btn { height: 28px; }
+.side-foot .btn.is-on { color: var(--slo-fg-bright); background: var(--app-hover-strong); }
+
+/* Width drag handle (113.a.2.3 §6.4). The app grid reads --sidebar-w, set on the document root. */
+.resizer { position: absolute; top: 0; right: -3px; width: 6px; height: 100%; cursor: col-resize; z-index: 5; touch-action: none; }
+.resizer::after { content: ""; position: absolute; left: 2.5px; top: 0; bottom: 0; width: 1px; background: transparent; transition: background .15s; }
+.resizer:hover::after,
+.resizer.is-dragging::after { background: var(--app-sel-marker); }

@@ -44,6 +44,7 @@ async def test_resume_does_not_restore_initial_reasoning(tmp_path: Path) -> None
     from src.agents.slo_agent.orchestrator.relaunch import WorkflowRelauncher
     from src.agents.slo_agent.preferences.service import UserPreferencesStore
     from src.cli.typer_dispatch import TyperDispatch
+    from src.cli.session_config import InteractiveSessionConfig
     from tests.agents.slo_agent.orchestrator.test_launch_tool import _build_tool, _FakeSpawn
 
     spawn = _FakeSpawn()
@@ -60,7 +61,7 @@ async def test_resume_does_not_restore_initial_reasoning(tmp_path: Path) -> None
     assert argv[argv.index("--notify-session") + 1] == handle.owner_session_id
     assert argv[argv.index("--cwd") + 1] == str(tmp_path)
     UserPreferencesStore.upsert(reasoning_level="low")
-    config = TyperDispatch._build_session_config(workdir=tmp_path, model="gpt-5.4")
+    config = InteractiveSessionConfig.build(workdir=tmp_path, model="gpt-5.4")
     assert TyperDispatch._apply_reasoning_override(config=config, reasoning=None).reasoning_level == "low"
 
 

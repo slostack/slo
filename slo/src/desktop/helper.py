@@ -1,0 +1,754 @@
+"""``slo desktop-helper``: a JSON-lines router between Electron main and Slo's stores (113.a.2.1 §6.4).
+
+stdin carries one request object per line. stdout carries only frames: one response per
+request and one event per follow update. Anything a library prints goes to stderr, because
+``FrameWriter.for_process_stdout`` moves the real stdout to a private descriptor first.
+
+The helper holds no business rules. LiveSessionFinder, SessionHistoryReader and
+DesktopPromptSender own them; this module parses, routes, bounds and reports errors.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Coroutine
+from contextlib import aclosing
+from typing import Any, Optional, TypeVar
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ValidationError
+
+from config.logger import log_error
+from src.channels.dao import SessionSettingsChangeDAO
+from src.channels.gateway import ChannelGateway
+from src.desktop.auth.dao import SignInUpdateDAO
+from src.desktop.auth.service import DesktopAuthenticationService
+from src.desktop.history.dao import HistoryFollowUpdateDAO
+from src.desktop.history.reader import SessionHistoryReader
+from src.desktop.prompts.dao import PromptReceiptDAO
+from src.desktop.prompts.sender import DesktopPromptSender
+from src.desktop.protocol import (
+    DESKTOP_PROTOCOL_VERSION,
+    MAX_FRAME_BYTES,
+    MAX_SUBSCRIPTIONS,
+    CancelProviderSignInPayloadDAO,
+    DesktopErrorDAO,
+    DesktopEventFrameDAO,
+    DesktopRequestDAO,
+    DesktopRequestError,
+    DesktopResponseDAO,
+    FollowSessionHistoryPayloadDAO,
+    FollowStartedDAO,
+    GetPromptReceiptPayloadDAO,
+    GetSessionSettingsPayloadDAO,
+    GetSettingsReceiptPayloadDAO,
+    ReadSessionHistoryPayloadDAO,
+    RequestSessionSettingsPayloadDAO,
+    SendPromptPayloadDAO,
+    SessionListDAO,
+    StartProviderSignInPayloadDAO,
+    StopFollowingPayloadDAO,
+    SubmitAuthorizationResponsePayloadDAO,
+)
+from src.desktop.sessions.finder import LiveSessionFinder
+from src.desktop.settings.catalog import DesktopModelCatalog
+from src.desktop.settings.dao import SessionSettingsViewDAO, SettingsReceiptDAO
+from src.desktop.settings.sender import DesktopSettingsSender
+from src.utils.json_line_stdio import FrameLineReader, FrameWriter, JsonLineTooLargeError, connect_stdin
+
+__all__ = ["DesktopHelper", "FrameWriter", "connect_stdin"]
+
+REPLY_SWEEP_INTERVAL_SECONDS: float = 2.0
+"""How often the helper accepts the replies that runs wrote for the desktop user (113.a.2.2 §5.5)."""
+
+PayloadT = TypeVar("PayloadT", bound=BaseModel)
+
+
+class _FollowSubscriptions:
+    """Owns the follow tasks of one helper: their capacity, stopping and shutdown."""
+
+    def __init__(self) -> None:
+        """Start with no subscriptions."""
+        self._tasks: dict[UUID, asyncio.Task[None]] = {}
+
+    def has_capacity(self) -> bool:
+        """Return whether another subscription may start.
+
+        Returns:
+            bool: True while fewer than MAX_SUBSCRIPTIONS tasks are running.
+        """
+        return len(self._tasks) < MAX_SUBSCRIPTIONS
+
+    def start(self, *, subscription_id: UUID, run: Coroutine[Any, Any, None]) -> None:
+        """Run one follow as a task keyed by its subscription id.
+
+        Args:
+            subscription_id (UUID): Id carried by every event of the subscription.
+            run (Coroutine[Any, Any, None]): The follow body to run as a task.
+        """
+        task: asyncio.Task[None] = asyncio.create_task(run)
+        self._tasks[subscription_id] = task
+        task.add_done_callback(lambda _: self._tasks.pop(subscription_id, None))
+
+    def stop(self, *, subscription_id: UUID) -> None:
+        """Cancel one subscription; an unknown id is a no-op.
+
+        Args:
+            subscription_id (UUID): Subscription to cancel.
+        """
+        task: Optional[asyncio.Task[None]] = self._tasks.pop(subscription_id, None)
+        if task is not None:
+            task.cancel()
+
+    async def cancel_all(self) -> None:
+        """Cancel every subscription and wait until each has finished."""
+        tasks: list[asyncio.Task[None]] = list(self._tasks.values())
+        self._tasks.clear()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+class DesktopHelper:
+    """Routes each request line to the collaborator that owns its operation.
+
+    WHAT: Parses the envelope, checks the protocol version, dispatches by operation with a
+        ``match`` statement, and writes exactly one response per request line. Follow
+        subscriptions write their events on their own tasks.
+    WHO: Started by ``slo desktop-helper`` (src/cli/desktop_commands.py) with the Electron
+        main process on the other end of the pipes.
+    WHEN: From process start until stdin closes. Then every follow is cancelled, the reply
+        sweep stops, the prompt sender closes its user, the gateway is closed and serve returns 0.
+    """
+
+    def __init__(
+        self,
+        *,
+        finder: LiveSessionFinder,
+        reader: SessionHistoryReader,
+        gateway: ChannelGateway,
+        prompts: DesktopPromptSender,
+        settings: DesktopSettingsSender,
+        models: DesktopModelCatalog,
+        authentication: DesktopAuthenticationService,
+    ) -> None:
+        """Compose the helper from its collaborators.
+
+        Args:
+            finder (LiveSessionFinder): Serves list_sessions.
+            reader (SessionHistoryReader): Serves read and follow of history.
+            gateway (ChannelGateway): Closed when the helper stops.
+            prompts (DesktopPromptSender): Serves send_prompt and get_prompt_receipt, runs the
+                reply sweep, and is closed when the helper stops.
+            settings (DesktopSettingsSender): Serves get_session_settings, request_session_settings
+                and get_settings_receipt.
+            models (DesktopModelCatalog): Serves list_models.
+            authentication (DesktopAuthenticationService): Serves the provider sign-in operations,
+                and cancels its running attempt when the helper stops.
+        """
+        self._finder: LiveSessionFinder = finder
+        self._reader: SessionHistoryReader = reader
+        self._gateway: ChannelGateway = gateway
+        self._prompts: DesktopPromptSender = prompts
+        self._settings: DesktopSettingsSender = settings
+        self._models: DesktopModelCatalog = models
+        self._authentication: DesktopAuthenticationService = authentication
+        self._subscriptions: _FollowSubscriptions = _FollowSubscriptions()
+        # Tasks that cancel an attempt whose event could not be written. Held so they are not collected early.
+        self._sign_in_teardowns: set[asyncio.Task[None]] = set()
+
+    async def serve(self, *, reader: asyncio.StreamReader, writer: FrameWriter) -> int:
+        """Answer request lines until stdin closes, accepting replies in the background meanwhile.
+
+        Args:
+            reader (asyncio.StreamReader): Stream connected to stdin.
+            writer (FrameWriter): Writer on the reserved stdout descriptor.
+
+        Returns:
+            int: 0 when stdin closes; the helper's exit code.
+        """
+        lines: FrameLineReader = FrameLineReader(reader=reader, max_line_bytes=MAX_FRAME_BYTES)
+        reply_sweep: asyncio.Task[None] = asyncio.create_task(self._sweep_replies_until_cancelled())
+        try:
+            while True:
+                line: Optional[bytes] = await self._next_line_or_report(lines=lines, writer=writer)
+                if line is None:
+                    return 0
+                response: DesktopResponseDAO = await self._respond(line=line, writer=writer)
+                await self._send_response(response=response, writer=writer)
+        finally:
+            await self._subscriptions.cancel_all()
+            await self._authentication.close()
+            await _cancel_and_join(task=reply_sweep)
+            await self._prompts.close()
+            await self._gateway.close()
+
+    async def _next_line_or_report(self, *, lines: FrameLineReader, writer: FrameWriter) -> Optional[bytes]:
+        """Return the next line, answering oversized lines with an error and reading on.
+
+        Args:
+            lines (FrameLineReader): Line splitter over stdin.
+            writer (FrameWriter): Writer for the error response.
+
+        Returns:
+            Optional[bytes]: The next line, or None at end of input.
+        """
+        while True:
+            try:
+                return await lines.next_line()
+            except JsonLineTooLargeError:
+                await writer.write(frame=_error_response(request_id=None, error=_frame_too_large().error))
+
+    async def _respond(self, *, line: bytes, writer: FrameWriter) -> DesktopResponseDAO:
+        """Build the response for one request line. Never raises.
+
+        Args:
+            line (bytes): One request line without its newline.
+            writer (FrameWriter): Writer that follow subscriptions started by this request use.
+
+        Returns:
+            DesktopResponseDAO: The response to write for this line.
+        """
+        envelope: Optional[dict[str, Any]] = _parse_envelope(line=line)
+        if envelope is None:
+            return _error_response(
+                request_id=None,
+                error=DesktopErrorDAO(code="invalid_request", message="The request is not a JSON object."),
+            )
+        request_id: Optional[UUID] = _readable_request_id(envelope=envelope)
+        try:
+            request: DesktopRequestDAO = DesktopRequestDAO.model_validate(envelope)
+        except ValidationError:
+            return _error_response(
+                request_id=request_id,
+                error=DesktopErrorDAO(code="invalid_request", message="The request envelope is invalid."),
+            )
+        if request.protocol_version != DESKTOP_PROTOCOL_VERSION:
+            return _error_response(
+                request_id=request_id,
+                error=DesktopErrorDAO(
+                    code="unsupported_version", message="The protocol version is not supported."
+                ),
+            )
+        try:
+            payload: dict[str, Any] = await self._dispatch(request=request, writer=writer)
+        except DesktopRequestError as error:
+            return _error_response(request_id=request_id, error=error.error)
+        except Exception as error:  # noqa: BLE001 — every failure becomes one generic internal_error response
+            log_error(msg="desktop helper request failed", e=error)
+            return _error_response(
+                request_id=request_id,
+                error=DesktopErrorDAO(
+                    code="internal_error", message="The helper could not complete the request."
+                ),
+            )
+        return DesktopResponseDAO(request_id=request_id, outcome="ok", payload=payload)
+
+    async def _dispatch(self, *, request: DesktopRequestDAO, writer: FrameWriter) -> dict[str, Any]:
+        """Route one valid request to its operation.
+
+        To add an operation, add one case here and inject its collaborator in the constructor.
+
+        Args:
+            request (DesktopRequestDAO): A request with a supported protocol version.
+            writer (FrameWriter): Writer that follow subscriptions use.
+
+        Returns:
+            dict[str, Any]: The operation's response payload.
+
+        Raises:
+            DesktopRequestError: ``unknown_operation`` for operations this helper does not serve yet.
+        """
+        match request.operation:
+            case "list_sessions":
+                return await self._list_sessions()
+            case "read_session_history":
+                return await self._read_session_history(
+                    payload=_payload_of(model=ReadSessionHistoryPayloadDAO, request=request)
+                )
+            case "follow_session_history":
+                return await self._follow_session_history(
+                    payload=_payload_of(model=FollowSessionHistoryPayloadDAO, request=request),
+                    writer=writer,
+                )
+            case "stop_following":
+                return self._stop_following(
+                    payload=_payload_of(model=StopFollowingPayloadDAO, request=request)
+                )
+            case "send_prompt":
+                return await self._send_prompt(
+                    payload=_payload_of(model=SendPromptPayloadDAO, request=request)
+                )
+            case "get_prompt_receipt":
+                return await self._get_prompt_receipt(
+                    payload=_payload_of(model=GetPromptReceiptPayloadDAO, request=request)
+                )
+            case "list_models":
+                return self._models.list_models().model_dump(mode="json")
+            case "get_session_settings":
+                return await self._get_session_settings(
+                    payload=_payload_of(model=GetSessionSettingsPayloadDAO, request=request)
+                )
+            case "request_session_settings":
+                return await self._request_session_settings(
+                    payload=_payload_of(model=RequestSessionSettingsPayloadDAO, request=request)
+                )
+            case "get_settings_receipt":
+                return await self._get_settings_receipt(
+                    payload=_payload_of(model=GetSettingsReceiptPayloadDAO, request=request)
+                )
+            case "list_provider_authentications":
+                return self._authentication.list_providers().model_dump(mode="json")
+            case "start_provider_sign_in":
+                return await self._start_provider_sign_in(
+                    payload=_payload_of(model=StartProviderSignInPayloadDAO, request=request),
+                    writer=writer,
+                )
+            case "submit_authorization_response":
+                return await self._submit_authorization_response(
+                    payload=_payload_of(model=SubmitAuthorizationResponsePayloadDAO, request=request)
+                )
+            case "cancel_provider_sign_in":
+                return await self._cancel_provider_sign_in(
+                    payload=_payload_of(model=CancelProviderSignInPayloadDAO, request=request)
+                )
+            case _:
+                raise DesktopRequestError(
+                    code="unknown_operation", message="This helper does not serve that operation."
+                )
+
+    async def _list_sessions(self) -> dict[str, Any]:
+        """Serve list_sessions with every local session and its state.
+
+        Returns:
+            dict[str, Any]: ``{ sessions: [...] }`` with snake_case summary bodies.
+        """
+        sessions = await self._finder.list_sessions()
+        return SessionListDAO(sessions=[session.model_dump(mode="json") for session in sessions]).model_dump(
+            mode="json"
+        )
+
+    async def _read_session_history(self, *, payload: ReadSessionHistoryPayloadDAO) -> dict[str, Any]:
+        """Serve read_session_history with one page.
+
+        Args:
+            payload (ReadSessionHistoryPayloadDAO): Session and cursor.
+
+        Returns:
+            dict[str, Any]: HistoryPageDAO as JSON.
+        """
+        page = await self._reader.read_page(
+            session_id=payload.session_id, after_sequence=payload.after_sequence
+        )
+        return page.model_dump(mode="json")
+
+    async def _follow_session_history(
+        self,
+        *,
+        payload: FollowSessionHistoryPayloadDAO,
+        writer: FrameWriter,
+    ) -> dict[str, Any]:
+        """Start one follow subscription after checking the session and the subscription limit.
+
+        Args:
+            payload (FollowSessionHistoryPayloadDAO): Session and cursor.
+            writer (FrameWriter): Writer for the subscription's event frames.
+
+        Returns:
+            dict[str, Any]: ``{ subscription_id }``.
+
+        Raises:
+            DesktopRequestError: ``too_many_subscriptions`` when MAX_SUBSCRIPTIONS are running.
+        """
+        await self._reader.ensure_readable(session_id=payload.session_id)
+        if not self._subscriptions.has_capacity():
+            raise DesktopRequestError(
+                code="too_many_subscriptions", message="Too many history follows are open. Close one first."
+            )
+        subscription_id: UUID = uuid4()
+        self._subscriptions.start(
+            subscription_id=subscription_id,
+            run=self._publish_follow(subscription_id=subscription_id, payload=payload, writer=writer),
+        )
+        return FollowStartedDAO(subscription_id=subscription_id).model_dump(mode="json")
+
+    async def _publish_follow(
+        self,
+        *,
+        subscription_id: UUID,
+        payload: FollowSessionHistoryPayloadDAO,
+        writer: FrameWriter,
+    ) -> None:
+        """Forward every follow update as an event frame until the follow ends.
+
+        WHAT: Iterates the reader's follow and writes one event frame per update. An event
+            too large to send becomes one follow_failed event instead.
+        WHO: Started as a task by _follow_session_history, one per subscription.
+        WHEN: Runs until the reader yields follow_failed, stop_following cancels it, or stdin
+            closes and serve cancels every subscription. Its generator is closed on exit.
+
+        Args:
+            subscription_id (UUID): Id carried by every event frame.
+            payload (FollowSessionHistoryPayloadDAO): Session and cursor.
+            writer (FrameWriter): Shared writer for this helper's frames.
+        """
+        try:
+            async with aclosing(
+                self._reader.follow(
+                    session_id=payload.session_id,
+                    after_sequence=payload.after_sequence,
+                    revision=payload.revision,
+                )
+            ) as updates:
+                async for update in updates:
+                    await self._send_event(subscription_id=subscription_id, update=update, writer=writer)
+        except DesktopRequestError as error:
+            failure: HistoryFollowUpdateDAO = HistoryFollowUpdateDAO.failed(error=error.error)
+            await self._send_event(subscription_id=subscription_id, update=failure, writer=writer)
+        except Exception as error:  # noqa: BLE001 — a failed write must not leak out of the subscription task
+            log_error(msg="desktop history follow could not deliver a frame", e=error)
+
+    async def _send_event(
+        self,
+        *,
+        subscription_id: UUID,
+        update: HistoryFollowUpdateDAO,
+        writer: FrameWriter,
+    ) -> None:
+        """Write one follow update as an event frame.
+
+        Args:
+            subscription_id (UUID): Subscription the event belongs to.
+            update (HistoryFollowUpdateDAO): The update to deliver.
+            writer (FrameWriter): Shared writer.
+        """
+        frame: DesktopEventFrameDAO = DesktopEventFrameDAO(
+            subscription_id=subscription_id,
+            event=update.kind,
+            payload=update.model_dump(mode="json"),
+        )
+        await _write_frame(writer=writer, frame=frame)
+
+    def _stop_following(self, *, payload: StopFollowingPayloadDAO) -> dict[str, Any]:
+        """Cancel one follow subscription.
+
+        Args:
+            payload (StopFollowingPayloadDAO): Subscription to cancel.
+
+        Returns:
+            dict[str, Any]: An empty payload; an unknown id is a no-op.
+        """
+        self._subscriptions.stop(subscription_id=payload.subscription_id)
+        return {}
+
+    async def _send_prompt(self, *, payload: SendPromptPayloadDAO) -> dict[str, Any]:
+        """Serve send_prompt by queuing the prompt through the prompt sender.
+
+        Args:
+            payload (SendPromptPayloadDAO): Session, client message id and text.
+
+        Returns:
+            dict[str, Any]: The PromptReceiptDAO as JSON.
+        """
+        receipt: PromptReceiptDAO = await self._prompts.send_prompt(
+            session_id=payload.session_id,
+            client_message_id=payload.client_message_id,
+            text=payload.text,
+        )
+        return receipt.model_dump(mode="json")
+
+    async def _get_prompt_receipt(self, *, payload: GetPromptReceiptPayloadDAO) -> dict[str, Any]:
+        """Serve get_prompt_receipt by reading one prompt's receipt through the prompt sender.
+
+        Args:
+            payload (GetPromptReceiptPayloadDAO): Id of the prompt.
+
+        Returns:
+            dict[str, Any]: The PromptReceiptDAO as JSON.
+        """
+        receipt: PromptReceiptDAO = await self._prompts.get_prompt_receipt(
+            client_message_id=payload.client_message_id
+        )
+        return receipt.model_dump(mode="json")
+
+    async def _get_session_settings(self, *, payload: GetSessionSettingsPayloadDAO) -> dict[str, Any]:
+        """Serve get_session_settings through the settings sender.
+
+        Args:
+            payload (GetSessionSettingsPayloadDAO): Session id.
+
+        Returns:
+            dict[str, Any]: The SessionSettingsViewDAO as JSON.
+        """
+        view: SessionSettingsViewDAO = await self._settings.get_session_settings(
+            session_id=payload.session_id
+        )
+        return view.model_dump(mode="json")
+
+    async def _request_session_settings(self, *, payload: RequestSessionSettingsPayloadDAO) -> dict[str, Any]:
+        """Serve request_session_settings by queuing the change through the settings sender.
+
+        Args:
+            payload (RequestSessionSettingsPayloadDAO): Session, client request id and the change.
+
+        Returns:
+            dict[str, Any]: The SettingsReceiptDAO as JSON.
+
+        Raises:
+            DesktopRequestError: ``invalid_request`` when the payload names neither a model nor a level.
+        """
+        try:
+            change: SessionSettingsChangeDAO = SessionSettingsChangeDAO(
+                model_name=payload.model_name, reasoning_level=payload.reasoning_level
+            )
+        except ValidationError as error:
+            raise DesktopRequestError(
+                code="invalid_request", message="A settings request needs a model, a reasoning level or both."
+            ) from error
+        receipt: SettingsReceiptDAO = await self._settings.request_settings(
+            session_id=payload.session_id, client_request_id=payload.client_request_id, change=change
+        )
+        return receipt.model_dump(mode="json")
+
+    async def _get_settings_receipt(self, *, payload: GetSettingsReceiptPayloadDAO) -> dict[str, Any]:
+        """Serve get_settings_receipt through the settings sender.
+
+        Args:
+            payload (GetSettingsReceiptPayloadDAO): Id of the settings request.
+
+        Returns:
+            dict[str, Any]: The SettingsReceiptDAO as JSON.
+        """
+        receipt: SettingsReceiptDAO = await self._settings.get_settings_receipt(
+            client_request_id=payload.client_request_id
+        )
+        return receipt.model_dump(mode="json")
+
+    async def _start_provider_sign_in(
+        self,
+        *,
+        payload: StartProviderSignInPayloadDAO,
+        writer: FrameWriter,
+    ) -> dict[str, Any]:
+        """Start one sign-in attempt. It answers at once; its updates follow as authentication_update events.
+
+        Args:
+            payload (StartProviderSignInPayloadDAO): Attempt id, provider, method and, for api_key, the key.
+            writer (FrameWriter): Writer for the attempt's event frames.
+
+        Returns:
+            dict[str, Any]: An empty payload.
+
+        Raises:
+            DesktopRequestError: sign_in_in_progress or sign_in_method_unsupported, from the service.
+        """
+        await self._authentication.start(
+            attempt_id=payload.attempt_id,
+            provider=payload.provider,
+            method=payload.method,
+            api_key=payload.api_key,
+            publish=lambda update: self._send_sign_in_event(update=update, writer=writer),
+        )
+        return {}
+
+    async def _submit_authorization_response(
+        self,
+        *,
+        payload: SubmitAuthorizationResponsePayloadDAO,
+    ) -> dict[str, Any]:
+        """Hand a pasted browser response to the running attempt.
+
+        Args:
+            payload (SubmitAuthorizationResponsePayloadDAO): Attempt id and the pasted response.
+
+        Returns:
+            dict[str, Any]: An empty payload.
+
+        Raises:
+            DesktopRequestError: sign_in_not_found or authorization_response_already_submitted.
+        """
+        await self._authentication.submit_authorization_response(
+            attempt_id=payload.attempt_id,
+            authorization_response=payload.authorization_response,
+        )
+        return {}
+
+    async def _cancel_provider_sign_in(self, *, payload: CancelProviderSignInPayloadDAO) -> dict[str, Any]:
+        """Cancel the running attempt when the id names it.
+
+        Args:
+            payload (CancelProviderSignInPayloadDAO): Attempt id to cancel.
+
+        Returns:
+            dict[str, Any]: An empty payload; an unknown id is a no-op.
+        """
+        await self._authentication.cancel(attempt_id=payload.attempt_id)
+        return {}
+
+    async def _send_sign_in_event(self, *, update: SignInUpdateDAO, writer: FrameWriter) -> None:
+        """Write one sign-in update as an authentication_update event frame.
+
+        WHAT: Wraps the update in the event envelope, with the attempt id as the subscription id, which the
+            desktop checks against the payload.
+        WHO: The attempt's publisher task, through the publish callable that _start_provider_sign_in passes.
+        WHEN: Once per update, in the order the attempt produced them.
+
+        A failed write also cancels the attempt. Its publisher then ends, but its run task keeps waiting, and
+        a browser attempt keeps its callback port bound until the deadline. The cancel runs as its own task
+        because the attempt's cancel awaits this publisher, and the publisher cannot await its own end.
+
+        Args:
+            update (SignInUpdateDAO): The update to deliver.
+            writer (FrameWriter): Shared writer for this helper's frames.
+
+        Raises:
+            DesktopRequestError: frame_too_large when the frame is over the limit.
+            OSError: When stdout cannot be written.
+        """
+        frame: DesktopEventFrameDAO = DesktopEventFrameDAO(
+            subscription_id=update.attempt_id,
+            event="authentication_update",
+            payload=update.model_dump(mode="json"),
+        )
+        try:
+            await _write_frame(writer=writer, frame=frame)
+        except Exception:  # noqa: BLE001 — the publisher logs the type; the attempt must end here
+            teardown: asyncio.Task[None] = asyncio.create_task(
+                self._authentication.cancel(attempt_id=update.attempt_id)
+            )
+            self._sign_in_teardowns.add(teardown)
+            teardown.add_done_callback(self._sign_in_teardowns.discard)
+            raise
+
+    async def _sweep_replies_until_cancelled(self) -> None:
+        """Accept pending replies to the desktop user every REPLY_SWEEP_INTERVAL_SECONDS.
+
+        WHAT: Calls the prompt sender's accept_pending_replies on each tick. A failure is logged
+            to stderr and never stops the sweep; the next tick retries it.
+        WHO: Started as a task by serve() and cancelled by serve() when stdin closes.
+        WHEN: From helper start until serve's finally cancels it, before the prompt sender closes.
+        """
+        while True:
+            try:
+                await self._prompts.accept_pending_replies()
+            except Exception as error:  # noqa: BLE001 — a failed sweep is retried on the next tick
+                log_error(msg="desktop reply sweep failed", e=error)
+            await asyncio.sleep(REPLY_SWEEP_INTERVAL_SECONDS)
+
+    async def _send_response(self, *, response: DesktopResponseDAO, writer: FrameWriter) -> None:
+        """Write a response, replacing it with frame_too_large when it cannot be sent.
+
+        Args:
+            response (DesktopResponseDAO): The response for one request line.
+            writer (FrameWriter): Writer for the response frame.
+        """
+        try:
+            await _write_frame(writer=writer, frame=response)
+        except DesktopRequestError as error:
+            await writer.write(frame=_error_response(request_id=response.request_id, error=error.error))
+
+
+async def _cancel_and_join(*, task: asyncio.Task[None]) -> None:
+    """Cancel one background task and wait until it has finished.
+
+    Args:
+        task (asyncio.Task[None]): The task to stop; its cancellation error is swallowed.
+    """
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+def _frame_too_large() -> DesktopRequestError:
+    """Build the error raised for a request line over the frame limit.
+
+    Returns:
+        DesktopRequestError: ``frame_too_large`` with a UI-safe message.
+    """
+    return DesktopRequestError(code="frame_too_large", message="The request is larger than the 2 MiB limit.")
+
+
+async def _write_frame(*, writer: FrameWriter, frame: BaseModel) -> None:
+    """Write one outgoing frame, reporting an oversized frame as the helper's own error.
+
+    The stdio writer knows only the byte limit. The desktop protocol owns the error code,
+    so the conversion happens here, at the one boundary where frames leave the helper.
+
+    Args:
+        writer (FrameWriter): Shared writer for this helper's frames.
+        frame (BaseModel): The response or event frame to write.
+
+    Raises:
+        DesktopRequestError: ``frame_too_large`` when the frame is over the limit; nothing is written.
+    """
+    try:
+        await writer.write(frame=frame)
+    except JsonLineTooLargeError as error:
+        raise DesktopRequestError(
+            code="frame_too_large", message="The helper's answer is too large to send."
+        ) from error
+
+
+def _error_response(*, request_id: Optional[UUID], error: DesktopErrorDAO) -> DesktopResponseDAO:
+    """Build an error response for a request id that may be unreadable.
+
+    Args:
+        request_id (Optional[UUID]): The request's id, or None when it could not be read.
+        error (DesktopErrorDAO): Stable code and UI-safe message.
+
+    Returns:
+        DesktopResponseDAO: An error response.
+    """
+    return DesktopResponseDAO(request_id=request_id, outcome="error", error=error)
+
+
+def _parse_envelope(*, line: bytes) -> Optional[dict[str, Any]]:
+    """Decode one request line into a JSON object.
+
+    Args:
+        line (bytes): Request line without its newline.
+
+    Returns:
+        Optional[dict[str, Any]]: The decoded object, or None for invalid JSON or a non-object.
+    """
+    try:
+        decoded: Any = json.loads(line)
+    except ValueError:
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
+def _readable_request_id(*, envelope: dict[str, Any]) -> Optional[UUID]:
+    """Return the request id of an envelope when it is a UUID, even if the rest is invalid.
+
+    Args:
+        envelope (dict[str, Any]): Decoded request object.
+
+    Returns:
+        Optional[UUID]: The request id, or None.
+    """
+    try:
+        return UUID(str(envelope.get("request_id")))
+    except ValueError:
+        return None
+
+
+def _payload_of(*, model: type[PayloadT], request: DesktopRequestDAO) -> PayloadT:
+    """Validate an operation payload against its DAO.
+
+    Args:
+        model (type[PayloadT]): The operation's payload DAO.
+        request (DesktopRequestDAO): The request carrying the payload.
+
+    Returns:
+        PayloadT: The validated payload.
+
+    Raises:
+        DesktopRequestError: ``invalid_request`` when the payload does not match.
+    """
+    try:
+        return model.model_validate(request.payload)
+    except ValidationError as error:
+        raise DesktopRequestError(
+            code="invalid_request", message="The request payload is invalid."
+        ) from error

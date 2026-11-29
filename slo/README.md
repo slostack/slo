@@ -2375,19 +2375,19 @@ communicate via custom `Message` subclasses:
 The screen has one handler per message, each one decision long. The
 OAuth-task lifecycle (spawn, cancel-on-back, persist-on-success) is
 owned by `_begin_oauth`, `_on_oauth_done`, `_cancel_oauth_if_running`.
-Errors land in a class-level lookup table:
+Errors are mapped in one shared place, `src/auth/oauth_failure.py`, which the
+desktop sign-in service reads too:
 
 ```python
-_ERROR_MESSAGES: dict[type[BaseException], Callable[[BaseException], str]] = {
-    OAuthTimeoutError: lambda e: "Sign-in timed out. Use Back to retry.",
-    OAuthStateError:   lambda e: "Sign-in failed: state mismatch. Use Back to retry.",
-    OAuthTokenError:   lambda e: f"Sign-in failed: {e}",
-}
+failure: OAuthFailureDAO = OAuthFailureDAO.from_error(error=exc)
+status.set_error(message=failure.message)
 ```
 
-The `_render_oauth_error` method does one dict lookup — no isinstance
-chain — and writes the message into the OAuth status widget's error
-region.
+`OAuthFailureDAO.from_error` returns a stable `code` and fixed copy. It checks
+`OAuthTimeoutError` by its `kind`, matches every other error by exact type, and
+maps anything else to `sign_in_failed`. The copy never carries exception text.
+`_render_oauth_error` logs only the exception type, and only for
+`sign_in_failed`.
 
 ### 6.4 OAuth — PKCE in 5 Minutes
 

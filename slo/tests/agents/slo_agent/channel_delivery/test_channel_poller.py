@@ -33,6 +33,7 @@ from src.agents.slo_agent.channel_delivery.turn_runner import TurnOutcomeDAO, Tu
 from src.agents.slo_agent.history.dao import SessionHistoryEventDAO
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.sessions.service import SloAgentSession
+from src.agents.slo_agent.sessions.topic_namer import SessionTopicNamer
 from src.channels.dao import ChannelDAO, ChannelMessageDAO, NewMessageDAO, ParticipantDAO
 from src.channels.gateway import ChannelGateway
 from src.channels.repository import ChannelRepository
@@ -190,6 +191,7 @@ def _build_poller(
     interval: float = 0.02,
     display: Optional[ChannelDisplaySink] = None,
     auto_run: bool = True,
+    topic_namer: Optional[SessionTopicNamer] = None,
 ) -> ChannelPoller:
     """Build a poller with its channel boundary inbox and reply writer."""
     from src.agents.slo_agent.channel_delivery.boundary_inbox import ChannelBoundaryInbox
@@ -207,6 +209,7 @@ def _build_poller(
         interval=interval,
         display=display,
         auto_run=auto_run,
+        topic_namer=topic_namer,
     )
 
 
@@ -1433,3 +1436,82 @@ class AbortsFirstRunTurnRunner:
             return TurnOutcomeDAO(status="completed", final_text="after resume")
         await self._release.wait()
         return TurnOutcomeDAO(status="aborted")
+
+
+class CountingTopicNamer(SessionTopicNamer):
+    """Real namer that counts ``schedule`` calls and ``close`` calls instead of asking a model."""
+
+    def __init__(self, *, session: SloAgentSession) -> None:
+        """Bind the session and start both counters at zero."""
+        super().__init__(session=session)
+        self.scheduled: int = 0
+        self.closed: int = 0
+
+    def schedule(self) -> None:
+        """Count one scheduling request."""
+        self.scheduled += 1
+
+    async def close(self) -> None:
+        """Count one close, then close as the real namer does."""
+        self.closed += 1
+        await super().close()
+
+
+class TestPollerTopicNaming:
+    """113.a.2.7 §5/§7: naming follows a completed run, never blocks it, and ends with ``stop``."""
+
+    async def test_completed_run_schedules_topic_naming_and_stop_closes_it(self, tmp_path: Path) -> None:
+        gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
+        session_id: UUID = uuid4()
+        channel, user, agent = await _register_tui_participants(gateway=gateway, session_id=session_id)
+        runner: RecordingTurnRunner = RecordingTurnRunner()
+        session: SloAgentSession = _build_session(
+            tmp_path=tmp_path, session_id=str(session_id), responses=[AIMessage(content="unused")]
+        )
+        namer: CountingTopicNamer = CountingTopicNamer(session=session)
+        poller: ChannelPoller = _build_poller(
+            gateway=gateway, session=session, runner=runner, topic_namer=namer
+        )
+        await poller.start()
+        try:
+            await gateway.send(
+                new=NewMessageDAO(
+                    sender_id=user.id, recipient_id=agent.id, message_contents="hi", channel_id=channel.id
+                )
+            )
+            await _wait_until(predicate=lambda: namer.scheduled == 1)
+        finally:
+            await poller.stop(reason="test_done")
+            await gateway.close()
+
+        assert namer.scheduled == 1
+        assert namer.closed == 1
+
+    async def test_aborted_run_does_not_schedule_topic_naming(self, tmp_path: Path) -> None:
+        gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
+        session_id: UUID = uuid4()
+        channel, user, agent = await _register_tui_participants(gateway=gateway, session_id=session_id)
+        release: asyncio.Event = asyncio.Event()
+        runner: AbortsFirstRunTurnRunner = AbortsFirstRunTurnRunner(release=release)
+        session: SloAgentSession = _build_session(
+            tmp_path=tmp_path, session_id=str(session_id), responses=[AIMessage(content="unused")]
+        )
+        namer: CountingTopicNamer = CountingTopicNamer(session=session)
+        poller: ChannelPoller = _build_poller(
+            gateway=gateway, session=session, runner=runner, topic_namer=namer
+        )
+        await poller.start()
+        try:
+            await gateway.send(
+                new=NewMessageDAO(
+                    sender_id=user.id, recipient_id=agent.id, message_contents="hi", channel_id=channel.id
+                )
+            )
+            await _wait_until(predicate=lambda: len(runner.ran) == 1)
+            release.set()
+            await _wait_until(predicate=lambda: poller.paused is not None)
+        finally:
+            await poller.stop(reason="test_done")
+            await gateway.close()
+
+        assert namer.scheduled == 0

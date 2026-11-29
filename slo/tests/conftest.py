@@ -265,6 +265,18 @@ def _enable_test_local_plugins(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _disable_topic_naming_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep generated session topics off unless a test turns them on.
+
+    WHAT: Sets ``SLO_TOPIC_NAMING=off``; naming costs one extra model call after
+        the first answer, which would consume scripted provider responses.
+    WHO: Every test; topic tests call ``monkeypatch.setenv("SLO_TOPIC_NAMING", "on")``.
+    WHEN: Restored by pytest's monkeypatch teardown.
+    """
+    monkeypatch.setenv("SLO_TOPIC_NAMING", "off")
+
+
+@pytest.fixture(autouse=True)
 def _never_spawn_real_terminals(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stub ``VisualizerLauncher._default_spawn`` for every test.
 

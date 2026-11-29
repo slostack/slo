@@ -88,6 +88,8 @@ _SKIP_KINDS: frozenset[str] = frozenset(
         "route_switched",
         "assistant_delta",
         "slash_command",
+        "slash_command_started",
+        "session_settings_changed",
         "orchestrator_started",
         "sub_agent_spawned",
         "sub_agent_completed",
@@ -542,11 +544,43 @@ class Compacter:
         Returns:
             str: The LLM's summary text.
         """
-        system_prompt: str = _SYSTEM_PROMPT_TEMPLATE.format(model_name=model_name)
+        return await cls.complete_once(
+            llm=llm,
+            system_prompt=_SYSTEM_PROMPT_TEMPLATE.format(model_name=model_name),
+            user_text=compaction_input,
+            max_output_tokens=cls._summary_output_token_limit(
+                model_name=model_name,
+                snapshot=snapshot,
+            ),
+        )
 
+    @classmethod
+    async def complete_once(
+        cls,
+        *,
+        llm: BaseChatModel,
+        system_prompt: str,
+        user_text: str,
+        max_output_tokens: int,
+    ) -> str:
+        """Run one tool-free completion through the shared request shaping.
+
+        This is Slo's single one-shot completion seam: compaction summaries and
+        session topic names both use it, so the ChatGPT-backend and ``ModelPool``
+        request adaptation lives in one place.
+
+        Args:
+            llm (BaseChatModel): Bound LangChain chat model to invoke.
+            system_prompt (str): Instruction for the model.
+            user_text (str): The single human message.
+            max_output_tokens (int): Output cap; dropped on the ChatGPT backend.
+
+        Returns:
+            str: The model's text.
+        """
         messages: list[BaseMessage] = [
             SystemMessage(content=system_prompt),
-            HumanMessage(content=compaction_input),
+            HumanMessage(content=user_text),
         ]
 
         # ``max_tokens`` is a per-call model kwarg (forwarded by ``ainvoke``
@@ -554,12 +588,7 @@ class Compacter:
         # given the raw request so its per-member adapter can shape the
         # selected lane; every direct model goes through the shared adapter,
         # which strips the cap only on the ChatGPT backend.
-        request_kwargs: dict[str, object] = {
-            "max_tokens": cls._summary_output_token_limit(
-                model_name=model_name,
-                snapshot=snapshot,
-            )
-        }
+        request_kwargs: dict[str, object] = {"max_tokens": max_output_tokens}
         if _is_pool_bound(llm=llm):
             request_kwargs["_slo_compaction_summary"] = True
             response = await llm.ainvoke(input=messages, **request_kwargs)  # type: ignore[arg-type]

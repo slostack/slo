@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ChatView, type ChatViewState } from '../src/renderer/src/chat/chatView'
-import type { AssistantChatTurn, ChatEntry, PendingPromptState } from '../src/renderer/src/chat/chatTranscript'
+import type { AssistantChatTurn, ChatEntry, CommandResultChatEntry, PendingPromptState, SettingsLineChatEntry } from '../src/renderer/src/chat/chatTranscript'
 import type { SidebarSession } from '../src/shared/contract'
 import { buildSidebarSession } from './fixtures/scriptedDesktopBridge'
 
@@ -180,12 +180,29 @@ describe('ChatView open state of blocks (113.a.2.1 §7.2)', () => {
 
     expect(thinkingOpenStates(view)).toEqual([false, false])
   })
+
+  it('WHEN the same session id is open on another node THEN it counts as a new session and does not inherit the open state', () => {
+    const sessionOnRemoteNode: SidebarSession = buildSidebarSession({
+      sessionId: SESSION_A.sessionId,
+      label: 'A on devbox',
+      availability: 'stopped',
+      nodeId: '0b7e6c52-9f1a-4d4e-8c2b-3a5f6e7d8c90'
+    })
+    const view: ChatView = new ChatView()
+    const entries: ChatEntry[] = twoTurnsWithSameBlockId()
+    view.render({ session: SESSION_A, entries, notice: null })
+    openThinkingAt({ view, index: 0 })
+
+    view.render({ session: sessionOnRemoteNode, entries, notice: null })
+
+    expect(thinkingOpenStates(view)).toEqual([false, false])
+  })
 })
 
 /** 113.a.2.6 §6.2: a command result is sanitized Markdown, quiet when completed, an error when not. */
 describe('ChatView command results (113.a.2.6 §6.2)', () => {
   function resultEntry({ text, status }: { readonly text: string; readonly status: 'completed' | 'refused' | 'failed' }): ChatEntry {
-    return { kind: 'command-result', key: 'command-result:1', text, status }
+    return { kind: 'command-result', key: 'command-result:1', text, status, commandLine: '/cwd', channelMessageId: null, startedAt: null }
   }
 
   it('renders the result as Markdown in a quiet notice', () => {
@@ -221,5 +238,234 @@ describe('ChatView command results (113.a.2.6 §6.2)', () => {
     renderEntries({ view, entries: [{ kind: 'cleared', key: 'cleared:1' }] })
 
     expect(view.element.querySelector('.chat-cleared')?.textContent).toContain('Cleared')
+  })
+})
+
+/** 113.a.2.7 §3: a running command shows a spinner and the seconds since its start, ticking each second. */
+describe('ChatView running command (113.a.2.7 §3)', () => {
+  const STARTED_AT: string = '2026-11-28T10:00:00Z'
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  function runningEntry(): ChatEntry {
+    return {
+      kind: 'command-result',
+      key: 'command-result:1',
+      text: '',
+      status: 'running',
+      commandLine: '/compact now',
+      channelMessageId: 'msg-1',
+      startedAt: STARTED_AT
+    }
+  }
+
+  function runningText(view: ChatView): string | null {
+    return view.element.querySelector('.command-result.is-running')?.textContent ?? null
+  }
+
+  it('shows a spinner, the command name and the elapsed seconds since the start', () => {
+    vi.useFakeTimers({ now: Date.parse(STARTED_AT) + 12_000 })
+    const view: ChatView = new ChatView()
+
+    renderEntries({ view, entries: [runningEntry()] })
+
+    expect(runningText(view)).toBe('Running /compact · 12s')
+    expect(view.element.querySelector('.command-result.is-running .st--working')).not.toBeNull()
+  })
+
+  it('shows a command without a record as unfinished, not running, once its session stopped', () => {
+    vi.useFakeTimers({ now: Date.parse(STARTED_AT) + 12_000 })
+    const view: ChatView = new ChatView()
+    const stoppedSession: SidebarSession = buildSidebarSession({
+      sessionId: '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f32',
+      label: 'Stopped',
+      availability: 'stopped'
+    })
+
+    view.render({ session: stoppedSession, entries: [runningEntry()], notice: null })
+
+    expect(view.element.querySelector('.command-result.is-running')).toBeNull()
+    expect(view.element.querySelector('.command-result[data-status="unfinished"]')?.textContent).toBe('/compact did not finish')
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('ticks the elapsed seconds each second without a new render', () => {
+    vi.useFakeTimers({ now: Date.parse(STARTED_AT) + 12_000 })
+    const view: ChatView = new ChatView()
+    renderEntries({ view, entries: [runningEntry()] })
+
+    vi.advanceTimersByTime(3_000)
+
+    expect(runningText(view)).toBe('Running /compact · 15s')
+  })
+
+  it('never shows a negative elapsed time when the clock is behind the start', () => {
+    vi.useFakeTimers({ now: Date.parse(STARTED_AT) - 5_000 })
+    const view: ChatView = new ChatView()
+
+    renderEntries({ view, entries: [runningEntry()] })
+
+    expect(runningText(view)).toBe('Running /compact · 0s')
+  })
+
+  it('stops ticking once no running command is shown, and shows the result', () => {
+    vi.useFakeTimers({ now: Date.parse(STARTED_AT) + 1_000 })
+    const view: ChatView = new ChatView()
+    renderEntries({ view, entries: [runningEntry()] })
+    expect(vi.getTimerCount()).toBe(1)
+
+    const finished: ChatEntry = { ...(runningEntry() as CommandResultChatEntry), status: 'completed', text: 'Compacted', startedAt: null }
+    renderEntries({ view, entries: [finished] })
+
+    expect(vi.getTimerCount()).toBe(0)
+    expect(view.element.querySelector('.command-result.is-running')).toBeNull()
+    expect(view.element.querySelector('.command-result')?.textContent).toContain('Compacted')
+  })
+
+  it('starts only one timer however often it renders', () => {
+    vi.useFakeTimers({ now: Date.parse(STARTED_AT) })
+    const view: ChatView = new ChatView()
+
+    renderEntries({ view, entries: [runningEntry()] })
+    renderEntries({ view, entries: [runningEntry()] })
+
+    expect(vi.getTimerCount()).toBe(1)
+  })
+})
+
+/** 113.a.2.7 §4: one centred divider with only the changed parts. */
+describe('ChatView settings line (113.a.2.7 §4)', () => {
+  function settingsLine(input: Partial<SettingsLineChatEntry>): ChatEntry {
+    return {
+      kind: 'settings-line',
+      key: 'settings-line:1',
+      previousModelName: null,
+      previousReasoningLevel: null,
+      modelName: null,
+      reasoningLevel: null,
+      ...input
+    }
+  }
+
+  function lineText(entry: ChatEntry): string | null {
+    const view: ChatView = new ChatView()
+    renderEntries({ view, entries: [entry] })
+    return view.element.querySelector('.chat-settings-line')?.textContent ?? null
+  }
+
+  it('shows both parts when both changed', () => {
+    expect(
+      lineText(
+        settingsLine({ previousModelName: 'gpt-5.6-terra', modelName: 'gpt-6-luna', previousReasoningLevel: 'medium', reasoningLevel: 'xhigh' })
+      )
+    ).toBe('Model gpt-5.6-terra → gpt-6-luna · Reasoning medium → xhigh')
+  })
+
+  it('leaves out the reasoning part when only the model changed', () => {
+    expect(
+      lineText(
+        settingsLine({ previousModelName: 'a', modelName: 'b', previousReasoningLevel: 'high', reasoningLevel: 'high' })
+      )
+    ).toBe('Model a → b')
+  })
+
+  it('leaves out the model part when only the reasoning changed', () => {
+    expect(
+      lineText(
+        settingsLine({ previousModelName: 'a', modelName: 'a', previousReasoningLevel: 'low', reasoningLevel: 'max' })
+      )
+    ).toBe('Reasoning low → max')
+  })
+
+  it('shows only the new value when the previous one is unknown', () => {
+    expect(lineText(settingsLine({ modelName: 'b', reasoningLevel: 'high' }))).toBe('Model b · Reasoning high')
+  })
+
+  it('marks the changed values in bold and the line as a separator', () => {
+    const view: ChatView = new ChatView()
+    renderEntries({ view, entries: [settingsLine({ previousModelName: 'a', modelName: 'b' })] })
+
+    const line: Element = view.element.querySelector('.chat-settings-line')!
+    expect(line.getAttribute('role')).toBe('separator')
+    expect(line.querySelector('strong')?.textContent).toBe('a → b')
+  })
+
+  it('shows a plain line when nothing changed', () => {
+    expect(lineText(settingsLine({ previousModelName: 'a', modelName: 'a' }))).toBe('Settings changed')
+  })
+})
+
+/** 113.a.2.7 §6: the header carries the label, the full id as a chip, and a Copy button. */
+describe('ChatView header session id (113.a.2.7 §6)', () => {
+  const SESSION: SidebarSession = buildSidebarSession({
+    sessionId: '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f31',
+    label: 'Desktop table rendering fix',
+    availability: 'live'
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  function copyButton(view: ChatView): HTMLButtonElement {
+    return view.element.querySelector<HTMLButtonElement>('.chat-head button[data-action="copy-session-id"]')!
+  }
+
+  function renderSession(view: ChatView): void {
+    view.render({ session: SESSION, entries: [], notice: null })
+  }
+
+  it('shows the label and the full id in a monospace chip', () => {
+    const view: ChatView = new ChatView({ copyText: async () => undefined })
+
+    renderSession(view)
+
+    expect(view.element.querySelector('.chat-head h1')?.textContent).toBe('Desktop table rendering fix')
+    expect(view.element.querySelector('.chat-head .id-chip')?.textContent).toBe(SESSION.sessionId)
+    expect(copyButton(view).textContent).toBe('Copy')
+  })
+
+  it('copies the full id and shows Copied for 1.5 seconds, also across re-renders', async () => {
+    vi.useFakeTimers()
+    const copied: string[] = []
+    const view: ChatView = new ChatView({ copyText: async ({ text }) => void copied.push(text) })
+    renderSession(view)
+
+    copyButton(view).click()
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(copied).toEqual([SESSION.sessionId])
+    expect(copyButton(view).textContent).toBe('Copied')
+    renderSession(view)
+    expect(copyButton(view).textContent).toBe('Copied')
+    await vi.advanceTimersByTimeAsync(1_499)
+    expect(copyButton(view).textContent).toBe('Copied')
+    await vi.advanceTimersByTimeAsync(1)
+    expect(copyButton(view).textContent).toBe('Copy')
+  })
+
+  it('shows Copy failed when the bridge cannot copy', async () => {
+    vi.useFakeTimers()
+    const view: ChatView = new ChatView({
+      copyText: async () => {
+        throw new Error('denied')
+      }
+    })
+    renderSession(view)
+
+    copyButton(view).click()
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(copyButton(view).textContent).toBe('Copy failed')
+  })
+
+  it('shows no id chip when no session is open', () => {
+    const view: ChatView = new ChatView({ copyText: async () => undefined })
+
+    view.render({ session: null, entries: [], notice: null })
+
+    expect(view.element.querySelector('.id-chip')).toBeNull()
   })
 })

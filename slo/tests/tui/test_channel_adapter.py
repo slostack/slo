@@ -382,9 +382,13 @@ class TestAbortPausesAndQueueResumeContinues:
                 assert any(_ABORT_HOLD_NOTICE == content for content, _ in _transcript_lines(app=app))
 
                 release_first_run.set()
-                first_row: ChannelMessageDAO = (
-                    await gateway.repository.list_conversation_messages(agent_session_id=agent_id)
-                )[0]
+                # The log also holds the owner's ``configured`` settings record
+                # (113.a.2.5), so the first prompt is selected by type and text.
+                first_row: ChannelMessageDAO = next(
+                    row
+                    for row in await gateway.repository.list_conversation_messages(agent_session_id=agent_id)
+                    if row.message_type == "prompt" and row.message_contents == "first"
+                )
 
                 async def _first_run_finished_and_held_row_pending() -> bool:
                     conversation: list[ChannelMessageDAO] = (
@@ -1256,5 +1260,46 @@ class TestObserverFailureNeverRepeatsADisplayedRow:
                     assert sorted(observer.calls) == sorted([note.id, note.id, notice.id, notice.id])
                 finally:
                     await delivered.stop_channel_delivery(reason="test_done")
+        finally:
+            await gateway.close()
+
+
+class TestDesktopCommandsReachATuiOwnedSession:
+    async def test_a_desktop_slash_command_row_is_answered_by_the_tui_owned_delivery(
+        self, tmp_path: Path
+    ) -> None:
+        """113.a.2.6 A10: a ``/help`` row from the desktop is run as a command by the TUI's poller."""
+        session: SloAgentSession = _build_session(tmp_path=tmp_path, responses=[AIMessage(content="unused")])
+        gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
+        app: SloTUI = SloTUI(session=session, channel_gateway=gateway)
+        try:
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                poller = session.channel_poller
+                assert poller is not None
+                desktop_user: ParticipantDAO = await gateway.register_user(
+                    channel_id=(await gateway.register_channel(kind="desktop", name="desktop@test")).id,
+                    name="operator (desktop)",
+                )
+                request: ChannelMessageDAO = await gateway.send(
+                    new=NewMessageDAO(
+                        sender_id=desktop_user.id,
+                        recipient_id=poller.participant_id,
+                        message_contents="/help",
+                    )
+                )
+
+                async def _answered() -> bool:
+                    replies: list[ChannelMessageDAO] = await gateway.list_pending_inbound_messages(
+                        recipient_id=desktop_user.id
+                    )
+                    return any(row.in_reply_to_id == request.id for row in replies)
+
+                await _wait_until_db(predicate=_answered)
+                assert session.history_store is not None
+                events = await session.history_store.load_events(session_id=session.session_id)
+                commands = [event for event in events if event.kind == "slash_command"]
+                assert [event.payload.content for event in commands] == ["/help"]
+                assert [event for event in events if event.kind == "user_message"] == []
         finally:
             await gateway.close()

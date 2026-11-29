@@ -6,7 +6,7 @@ import pytest
 
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.preferences.service import UserPreferencesStore
-from src.cli.typer_dispatch import TyperDispatch
+from src.cli.session_config import InteractiveSessionConfig
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -24,7 +24,7 @@ async def test_saved_bridge_route_resumes_like_any_route(
     before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
     metadata = await store.read_metadata(session_id="saved")
     assert metadata is not None
-    config = TyperDispatch._build_session_config(
+    config = InteractiveSessionConfig.build(
         workdir=tmp_path, resume_session_id="saved", resumed_model_name=metadata.model_name
     )
     assert config.model_name == route
@@ -39,7 +39,7 @@ def test_explicit_bridge_route_may_resume_an_existing_session(
     """Explicit bridge selection resumes any host conversation through shared history."""
     monkeypatch.setenv(name="SLO_PREFERENCES_FILE", value=str(tmp_path / "preferences.json"))
     monkeypatch.setenv(name="SLO_CLAUDE_BRIDGE_ENABLED", value="1" if enabled else "0")
-    config = TyperDispatch._build_session_config(
+    config = InteractiveSessionConfig.build(
         workdir=tmp_path, resume_session_id="saved", model="claude-bridge:claude-opus-4-8"
     )
     assert config.model_name == "claude-bridge:claude-opus-4-8"

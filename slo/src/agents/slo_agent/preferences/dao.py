@@ -4,7 +4,7 @@ Stores and loads ``~/.slo/global/preferences.json``.  The store is the
 only object permitted to read or write that file.  All writes are atomic
 (temp-file + rename) to guard against mid-write crashes.
 
-Resolution is consulted by ``TyperDispatch._build_session_config`` before
+Resolution is consulted by ``InteractiveSessionConfig.build`` before
 ``cfg("DEFAULT_MODEL_NAME")`` so saved preferences take precedence over
 environment defaults on every new session boot.
 """

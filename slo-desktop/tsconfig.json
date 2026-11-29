@@ -9,5 +9,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["electron.vite.config.ts", "src/**/*.ts"]
+  "include": ["electron.vite.config.ts", "vitest.config.ts", "src/**/*.ts", "tests/**/*.ts"]
 }

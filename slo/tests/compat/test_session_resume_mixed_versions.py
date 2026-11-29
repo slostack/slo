@@ -20,13 +20,13 @@ from src.auth.credential_dao import ProviderName
 from src.agents.slo_agent.agent import SloAgent
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.sessions.service import SloAgentSession
-from src.cli.typer_dispatch import TyperDispatch
+from src.cli.session_config import InteractiveSessionConfig
 from tests.compat.released_runner import run_released_slo
 from tests.compat.released_scripts import RELEASED_RESUME_SESSION, RELEASED_WRITE_SESSION
 
 
 @pytest.mark.parametrize(argnames="store_kind", argvalues=["tree", "flat"])
-async def test_build_session_config_when_released_slo_wrote_session_new_slo_continues_it(
+async def test_interactive_session_config_when_released_slo_wrote_session_new_slo_continues_it(
     released_slo_source: Path,
     isolated_slo_home: Path,
     store_kind: str,
@@ -48,7 +48,7 @@ async def test_build_session_config_when_released_slo_wrote_session_new_slo_cont
     assert workdir.resolve().is_relative_to(isolated_slo_home)
     workdir.mkdir()
     saved_metadata = await FilesystemSessionHistoryStore().read_metadata(session_id="released-session")
-    config = TyperDispatch._build_session_config(
+    config = InteractiveSessionConfig.build(
         workdir=workdir, resume_session_id="released-session", resumed_model_name=saved_metadata.model_name
     )
     assert config.model_name == "gpt-5.4"

@@ -1,6 +1,7 @@
 import type { SessionActivity, SidebarSession } from '../../../shared/contract'
 import { buildElement } from '../dom/buildElement'
 import { renderMarkdown } from '../markdown/renderMarkdown'
+import { sessionKeyOf } from '../nodes/sessionRef'
 import type {
   AnswerChatBlock,
   AssistantChatTurn,
@@ -10,6 +11,7 @@ import type {
   CommandResultChatEntry,
   PendingPromptState,
   PromptDelivery,
+  SettingsLineChatEntry,
   ThinkingChatBlock,
   ToolChatRow,
   ToolRowState
@@ -32,9 +34,12 @@ type BlockGroup =
   | { readonly kind: 'block'; readonly block: ChatBlock }
   | { readonly kind: 'tools'; readonly rows: ToolChatRow[] }
 
-/** Where a block sits: its session and its turn. Block keys repeat across turns and sessions, so open state is keyed by both. */
+/**
+ * Where a block sits: its session (by session key, so the same id on two nodes differs) and its turn.
+ * Block keys repeat across turns and sessions, so open state is keyed by both.
+ */
 interface OpenStateScope {
-  readonly sessionId: string | null
+  readonly sessionKey: string | null
   readonly turnKey: string
 }
 
@@ -42,6 +47,12 @@ const ANSWER_HTML_CACHE_LIMIT: number = 200
 const TAIL_TOLERANCE_PX: number = 48
 const COPIED_LABEL: string = 'Copied'
 const COPY_FAILED_LABEL: string = 'Copy failed'
+const COPY_LABEL: string = 'Copy'
+/** How long the session id button keeps showing its result (113.a.2.7 §6). */
+const COPY_FEEDBACK_MS: number = 1_500
+/** How often a running command's elapsed seconds are refreshed (113.a.2.7 §3). */
+const ELAPSED_TICK_MS: number = 1_000
+const SETTINGS_UNCHANGED_LABEL: string = 'Settings changed'
 const TOOL_GLYPH_CLASS: Record<ToolRowState, string> = {
   running: 'st--working',
   done: 'st--done',
@@ -74,6 +85,14 @@ const PROMPT_STATE_LABEL: Record<PendingPromptState, string> = {
   unknown: 'unknown'
 }
 
+export interface ChatViewOptions {
+  /** Puts text on the system clipboard (the bridge's `copyText`). Without it the session id button reports a failure. */
+  readonly copyText?: (input: { readonly text: string }) => Promise<void>
+}
+
+/** What the session id button shows after a click, until {@link COPY_FEEDBACK_MS} passes. */
+type CopyFeedback = typeof COPIED_LABEL | typeof COPY_FAILED_LABEL
+
 export class ChatView {
   readonly element: HTMLElement
   private readonly headerElement: HTMLElement
@@ -86,9 +105,16 @@ export class ChatView {
   /** Open state by `data-key`. Set from user toggles, so it survives rebuilds. */
   private readonly openStateByKey: Map<string, boolean> = new Map()
   private readonly answerHtmlBySource: Map<string, string> = new Map()
-  private renderedSessionId: string | null = null
+  /** The session key (113.a.2.9 §7.5) of the session last rendered: a session id on another node is another session. */
+  private renderedSessionKey: string | null = null
+  private renderedSession: SidebarSession | null = null
+  private readonly copyText: NonNullable<ChatViewOptions['copyText']>
+  private copyFeedback: CopyFeedback | null = null
+  private copyFeedbackTimerId: ReturnType<typeof setTimeout> | null = null
+  private elapsedTimerId: ReturnType<typeof setInterval> | null = null
 
-  constructor() {
+  constructor({ copyText = rejectCopy }: ChatViewOptions = {}) {
+    this.copyText = copyText
     this.headerElement = buildElement({ tagName: 'header', className: 'chat-head drag' })
     this.columnElement = buildElement({ tagName: 'div', className: 'col' })
     this.transcriptElement = buildElement({ tagName: 'div', className: 'transcript', children: [this.columnElement] })
@@ -110,15 +136,24 @@ export class ChatView {
   }
 
   render(state: ChatViewState): void {
-    const sessionId: string | null = state.session?.sessionId ?? null
-    const isNewSession: boolean = sessionId !== this.renderedSessionId
+    const sessionKey: string | null = state.session === null ? null : sessionKeyOf(state.session)
+    const isNewSession: boolean = sessionKey !== this.renderedSessionKey
     // Measure before the rebuild: replacing children changes scrollHeight.
     const shouldStickToTail: boolean = isNewSession || isNearBottom({ element: this.transcriptElement })
-    this.renderedSessionId = sessionId
+    this.renderedSessionKey = sessionKey
 
-    this.headerElement.replaceChildren(...buildHeaderNodes({ session: state.session }))
+    this.renderedSession = state.session
+    if (isNewSession) this.clearCopyFeedback()
+    this.renderHeader()
     this.columnElement.replaceChildren(...this.buildColumnNodes({ state }))
+    this.syncElapsedTicker()
     if (shouldStickToTail) this.transcriptElement.scrollTop = this.transcriptElement.scrollHeight
+  }
+
+  /** Stops the timers. The view is unusable for ticking afterwards, so call it when the window goes away. */
+  dispose(): void {
+    this.stopElapsedTicker()
+    this.clearCopyFeedback()
   }
 
   /** The element the prompt composer renders into. It is the same element for the life of the view. */
@@ -139,27 +174,49 @@ export class ChatView {
     } else if (state.entries.length === 0 && state.notice === null) {
       nodes.push(buildElement({ tagName: 'p', className: 'chat-empty', text: 'No messages yet.' }))
     }
-    const sessionId: string | null = state.session?.sessionId ?? null
-    for (const entry of state.entries) nodes.push(this.buildEntry({ entry, sessionId }))
+    const sessionKey: string | null = state.session === null ? null : sessionKeyOf(state.session)
+    const isSessionStopped: boolean = state.session?.availability === 'stopped'
+    for (const entry of state.entries) nodes.push(this.buildEntry({ entry, sessionKey, isSessionStopped }))
     return nodes
   }
 
-  private buildEntry({ entry, sessionId }: { readonly entry: ChatEntry; readonly sessionId: string | null }): HTMLElement {
+  private buildEntry({
+    entry,
+    sessionKey,
+    isSessionStopped
+  }: {
+    readonly entry: ChatEntry
+    readonly sessionKey: string | null
+    readonly isSessionStopped: boolean
+  }): HTMLElement {
     switch (entry.kind) {
       case 'user':
       case 'pending-user':
         return buildUserTurn({ text: entry.text, delivery: entry.delivery })
       case 'assistant':
-        return this.buildAssistantTurn({ turn: entry, sessionId })
+        return this.buildAssistantTurn({ turn: entry, sessionKey })
       case 'command-result':
-        return this.buildCommandResult({ entry })
+        return this.buildCommandResult({ entry, isSessionStopped })
+      case 'settings-line':
+        return buildSettingsLine({ entry })
       case 'cleared':
         return buildClearedDivider()
     }
   }
 
-  /** A command's result: sanitized Markdown in a quiet notice, in the error style when the command did not complete. */
-  private buildCommandResult({ entry }: { readonly entry: CommandResultChatEntry }): HTMLElement {
+  /**
+   * A command's result: sanitized Markdown in a quiet notice, in the error style when the command did not complete.
+   * A command with no record yet is running only while its session has an owner: nothing runs in a stopped session.
+   */
+  private buildCommandResult({
+    entry,
+    isSessionStopped
+  }: {
+    readonly entry: CommandResultChatEntry
+    readonly isSessionStopped: boolean
+  }): HTMLElement {
+    if (entry.status === 'running' && isSessionStopped) return buildUnfinishedCommand({ entry })
+    if (entry.status === 'running') return buildRunningCommand({ entry, nowMs: Date.now() })
     const isError: boolean = entry.status !== 'completed'
     const body: HTMLElement = buildElement({ tagName: 'div', className: 'md' })
     // Safe: renderMarkdown output is sanitized by DOMPurify and raw HTML in the source is escaped.
@@ -172,8 +229,8 @@ export class ChatView {
     })
   }
 
-  private buildAssistantTurn({ turn, sessionId }: { readonly turn: AssistantChatTurn; readonly sessionId: string | null }): HTMLElement {
-    const scope: OpenStateScope = { sessionId, turnKey: turn.key }
+  private buildAssistantTurn({ turn, sessionKey }: { readonly turn: AssistantChatTurn; readonly sessionKey: string | null }): HTMLElement {
+    const scope: OpenStateScope = { sessionKey, turnKey: turn.key }
     return buildElement({
       tagName: 'article',
       className: 'turn turn--slo',
@@ -295,9 +352,72 @@ export class ChatView {
     if (key !== undefined) this.openStateByKey.set(key, target.open)
   }
 
+  private renderHeader(): void {
+    this.headerElement.replaceChildren(...buildHeaderNodes({ session: this.renderedSession, copyLabel: this.copyFeedback ?? COPY_LABEL }))
+  }
+
+  /** Copies the full id of the open session and shows the outcome on the button for 1.5 s. */
+  private async copySessionId(): Promise<void> {
+    const sessionId: string | undefined = this.renderedSession?.sessionId
+    if (sessionId === undefined) return
+    try {
+      await this.copyText({ text: sessionId })
+      this.showCopyFeedback({ feedback: COPIED_LABEL })
+    } catch {
+      this.showCopyFeedback({ feedback: COPY_FAILED_LABEL })
+    }
+  }
+
+  private showCopyFeedback({ feedback }: { readonly feedback: CopyFeedback }): void {
+    this.clearCopyFeedback()
+    this.copyFeedback = feedback
+    this.copyFeedbackTimerId = setTimeout((): void => {
+      this.copyFeedback = null
+      this.copyFeedbackTimerId = null
+      this.renderHeader()
+    }, COPY_FEEDBACK_MS)
+    this.renderHeader()
+  }
+
+  private clearCopyFeedback(): void {
+    if (this.copyFeedbackTimerId !== null) clearTimeout(this.copyFeedbackTimerId)
+    this.copyFeedbackTimerId = null
+    this.copyFeedback = null
+  }
+
+  /** Runs the one-second tick while a running command is on screen, and only then. */
+  private syncElapsedTicker(): void {
+    const hasRunningCommand: boolean = this.columnElement.querySelector(RUNNING_LABEL_SELECTOR) !== null
+    if (!hasRunningCommand) {
+      this.stopElapsedTicker()
+      return
+    }
+    if (this.elapsedTimerId === null) this.elapsedTimerId = setInterval((): void => this.refreshElapsedLabels(), ELAPSED_TICK_MS)
+  }
+
+  private stopElapsedTicker(): void {
+    if (this.elapsedTimerId !== null) clearInterval(this.elapsedTimerId)
+    this.elapsedTimerId = null
+  }
+
+  private refreshElapsedLabels(): void {
+    const nowMs: number = Date.now()
+    for (const label of this.columnElement.querySelectorAll<HTMLElement>(RUNNING_LABEL_SELECTOR)) {
+      label.textContent = runningLabelText({
+        commandLine: label.dataset.commandLine ?? '',
+        startedAt: label.dataset.startedAt ?? null,
+        nowMs
+      })
+    }
+  }
+
   private handleClick({ event }: { readonly event: Event }): void {
     const target: EventTarget | null = event.target
     if (!(target instanceof Element)) return
+    if (target.closest('button[data-action="copy-session-id"]') !== null) {
+      void this.copySessionId()
+      return
+    }
     const copyButton: HTMLButtonElement | null = target.closest<HTMLButtonElement>('button[data-action="copy"]')
     if (copyButton === null) return
     void copyCodeBlock({ button: copyButton })
@@ -309,7 +429,7 @@ export class ChatView {
  * can collide with another turn's or another session's key.
  */
 function openStateKeyOf({ scope, blockKey }: { readonly scope: OpenStateScope; readonly blockKey: string }): string {
-  return JSON.stringify([scope.sessionId, scope.turnKey, blockKey])
+  return JSON.stringify([scope.sessionKey, scope.turnKey, blockKey])
 }
 
 /** A user bubble. A bubble with a delivery state shows that state under the text. */
@@ -376,7 +496,98 @@ const turnStatusNodesByState: Record<ChatTurnState, (input: { readonly failureMe
   aborted: (): Node[] => [buildElement({ tagName: 'p', className: 'turn-status', text: 'Run stopped' })]
 }
 
-function buildHeaderNodes({ session }: { readonly session: SidebarSession | null }): Node[] {
+const RUNNING_LABEL_SELECTOR: string = '.command-running__label'
+
+function rejectCopy(): Promise<void> {
+  return Promise.reject(new Error('Copying is not available.'))
+}
+
+/** The command name is the first word of the command line. */
+function commandNameOf({ commandLine }: { readonly commandLine: string }): string {
+  return commandLine.trim().split(/\s+/)[0] ?? ''
+}
+
+/** A start whose owner stopped (a crash, a kill) before it wrote the record: "/compact did not finish". No spinner, no tick. */
+function buildUnfinishedCommand({ entry }: { readonly entry: CommandResultChatEntry }): HTMLElement {
+  return buildElement({
+    tagName: 'article',
+    className: 'command-result is-error',
+    attributes: { 'aria-label': 'Command result', 'data-status': 'unfinished' },
+    text: `${commandNameOf({ commandLine: entry.commandLine })} did not finish`
+  })
+}
+
+/** "Running /compact · 12s". */
+function runningLabelText({
+  commandLine,
+  startedAt,
+  nowMs
+}: {
+  readonly commandLine: string
+  readonly startedAt: string | null
+  readonly nowMs: number
+}): string {
+  const startedMs: number = startedAt === null ? nowMs : Date.parse(startedAt)
+  const elapsedSeconds: number = Number.isNaN(startedMs) ? 0 : Math.max(0, Math.floor((nowMs - startedMs) / 1_000))
+  return `Running ${commandNameOf({ commandLine })} · ${elapsedSeconds}s`
+}
+
+/** A command that began and has no record yet: a spinner and the elapsed time (113.a.2.7 §3). */
+function buildRunningCommand({ entry, nowMs }: { readonly entry: CommandResultChatEntry; readonly nowMs: number }): HTMLElement {
+  const attributes: Record<string, string> = { 'data-command-line': entry.commandLine }
+  if (entry.startedAt !== null) attributes['data-started-at'] = entry.startedAt
+  return buildElement({
+    tagName: 'article',
+    className: 'command-result is-running',
+    attributes: { 'aria-label': 'Command running', 'data-status': 'running' },
+    children: [
+      buildElement({ tagName: 'span', className: 'st st--working', attributes: { 'aria-hidden': 'true' } }),
+      buildElement({
+        tagName: 'span',
+        className: 'command-running__label',
+        attributes,
+        text: runningLabelText({ commandLine: entry.commandLine, startedAt: entry.startedAt, nowMs })
+      })
+    ]
+  })
+}
+
+/** One centred divider with only the parts that changed: "Model a → b · Reasoning x → y". */
+function buildSettingsLine({ entry }: { readonly entry: SettingsLineChatEntry }): HTMLElement {
+  const parts: Node[][] = [
+    settingsPart({ name: 'Model', previous: entry.previousModelName, current: entry.modelName }),
+    settingsPart({ name: 'Reasoning', previous: entry.previousReasoningLevel, current: entry.reasoningLevel })
+  ].filter((part: Node[]): boolean => part.length > 0)
+  const children: (Node | string)[] = []
+  parts.forEach((part: Node[], index: number): void => {
+    if (index > 0) children.push(' · ')
+    children.push(...part)
+  })
+  if (children.length === 0) children.push(SETTINGS_UNCHANGED_LABEL)
+  return buildElement({
+    tagName: 'div',
+    className: 'chat-settings-line',
+    attributes: { role: 'separator' },
+    children: [buildElement({ tagName: 'span', className: 'chat-settings-line__text', children })]
+  })
+}
+
+/** Empty when the value did not change. A change from an unknown previous value shows the new value alone. */
+function settingsPart({
+  name,
+  previous,
+  current
+}: {
+  readonly name: string
+  readonly previous: string | null
+  readonly current: string | null
+}): Node[] {
+  if (current === null || previous === current) return []
+  const value: string = previous === null ? current : `${previous} → ${current}`
+  return [document.createTextNode(`${name} `), buildElement({ tagName: 'strong', text: value })]
+}
+
+function buildHeaderNodes({ session, copyLabel }: { readonly session: SidebarSession | null; readonly copyLabel: string }): Node[] {
   if (session === null) return [buildElement({ tagName: 'h1', text: 'Slo' })]
   return [
     buildElement({
@@ -403,7 +614,16 @@ function buildHeaderNodes({ session }: { readonly session: SidebarSession | null
           tagName: 'div',
           className: 'crumbs',
           attributes: { title: session.projectPath },
-          children: [buildElement({ tagName: 'span', text: session.projectPath })]
+          children: [
+            buildElement({ tagName: 'span', text: session.projectPath }),
+            buildElement({ tagName: 'code', className: 'id-chip', attributes: { title: 'Session id' }, text: session.sessionId }),
+            buildElement({
+              tagName: 'button',
+              className: 'id-copy',
+              attributes: { type: 'button', 'data-action': 'copy-session-id', 'aria-label': 'Copy session id' },
+              text: copyLabel
+            })
+          ]
         })
       ]
     })

@@ -91,6 +91,22 @@ class SessionHistoryStoreProtocol(Protocol):
         """
         ...
 
+    async def update_session_metadata(
+        self,
+        *,
+        session_id: str,
+        topic_name: Optional[str] = None,
+    ) -> None:
+        """Update optional ``session.json`` fields and bump ``updated_at``.
+
+        Only the fields passed (not ``None``) change.
+
+        Args:
+            session_id (str): The session to update.
+            topic_name (Optional[str]): Generated topic to persist (113.a.2.7).
+        """
+        ...
+
     async def append_event(
         self,
         *,

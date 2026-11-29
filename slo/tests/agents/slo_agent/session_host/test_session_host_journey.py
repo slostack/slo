@@ -28,7 +28,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk
 from pydantic import Field
 
@@ -873,6 +873,94 @@ class TestSessionHostJourney:
         assert "hello back" in assistant_texts
         assert "run_completed" in [event.kind for event in events]
         assert reply.message_contents == "hello back"
+
+    async def test_host_names_a_new_session_after_its_first_answer(
+        self,
+        tmp_path: Path,
+        frames: FrameSink,
+        lease_store: SessionOwnershipLeaseStore,
+        sender_gateway: ChannelGateway,
+        desktop_user: ParticipantDAO,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """113.a.2.7 A5: after the first completed run the host stores a topic in ``session.json``."""
+        monkeypatch.setenv("SLO_TOPIC_NAMING", "on")
+        project: Path = _project_dir(tmp_path=tmp_path)
+        model: FauxChatModel = FauxChatModel(
+            # The streamed run pops one completed response and one chunk script; the one-shot
+            # topic call then pops the next completed response.
+            responses=[AIMessage(content="hello back"), AIMessage(content="Greeting the assistant")],
+            chunk_scripts=[[AIMessageChunk(content="hello back")]],
+        )
+        host: SessionHost = _host(
+            workdir=project,
+            resume_session_id=None,
+            builder=FauxSessionBuilder(model=model),
+            frames=frames,
+            lease_store=lease_store,
+        )
+        ready: HostReadyFrameDAO = await host.start()
+        try:
+            request: ChannelMessageDAO = await _send_prompt(
+                gateway=sender_gateway,
+                sender=desktop_user,
+                recipient_session_id=ready.session_id,
+                text="hello",
+            )
+            await _wait_for_reply(gateway=sender_gateway, recipient_id=desktop_user.id, request=request)
+            store: FilesystemSessionHistoryStore = FilesystemSessionHistoryStore()
+            async with asyncio.timeout(WAIT_SECONDS):
+                while (await store.read_metadata(session_id=ready.session_id)).topic_name is None:
+                    await asyncio.sleep(0.02)
+        finally:
+            await host.shutdown(reason="shutdown_requested")
+
+        metadata = await FilesystemSessionHistoryStore().read_metadata(session_id=ready.session_id)
+        assert metadata.topic_name == "Greeting the assistant"
+        assert metadata.session_name is None
+
+    async def test_host_runs_a_desktop_slash_command_without_calling_the_model(
+        self,
+        tmp_path: Path,
+        frames: FrameSink,
+        lease_store: SessionOwnershipLeaseStore,
+        sender_gateway: ChannelGateway,
+        desktop_user: ParticipantDAO,
+    ) -> None:
+        """A1/A8: ``/compact`` and ``/nope`` from the desktop are records and replies; the model never sees them."""
+        model: RecordingChatModel = RecordingChatModel(responses=[AIMessage(content="never used")])
+        host: SessionHost = _host(
+            workdir=_project_dir(tmp_path=tmp_path),
+            resume_session_id=None,
+            builder=FauxSessionBuilder(model=model),
+            frames=frames,
+            lease_store=lease_store,
+        )
+        ready: HostReadyFrameDAO = await host.start()
+        try:
+            compact: ChannelMessageDAO = await _send_prompt(
+                gateway=sender_gateway, sender=desktop_user, recipient_session_id=ready.session_id, text="/compact"
+            )
+            compact_reply: ChannelMessageDAO = await _wait_for_reply(
+                gateway=sender_gateway, recipient_id=desktop_user.id, request=compact
+            )
+            unknown: ChannelMessageDAO = await _send_prompt(
+                gateway=sender_gateway, sender=desktop_user, recipient_session_id=ready.session_id, text="/nope"
+            )
+            unknown_reply: ChannelMessageDAO = await _wait_for_reply(
+                gateway=sender_gateway, recipient_id=desktop_user.id, request=unknown
+            )
+        finally:
+            await host.shutdown(reason="shutdown_requested")
+
+        records: list[SessionHistoryEventDAO] = [
+            event for event in await _history(session_id=ready.session_id) if event.kind == "slash_command"
+        ]
+        assert model.call_log.calls == []
+        assert [record.payload.content for record in records] == ["/compact", "/nope"]
+        assert [record.payload.metadata["command_status"] for record in records] == ["completed", "refused"]
+        assert compact_reply.message_contents == records[0].payload.message
+        assert unknown_reply.message_contents == "unknown command: /nope"
 
     async def test_resume_continues_history(
         self,

@@ -1,4 +1,4 @@
-import type { HistoryEventView, HistoryPage, PromptReceiptState } from '../../../shared/contract'
+import type { CommandStatus, HistoryEventView, HistoryPage, PromptReceiptState } from '../../../shared/contract'
 
 /**
  * The chat fold (113.a.2.1 §5.6). It turns ordered history events into user entries and
@@ -15,7 +15,46 @@ import type { HistoryEventView, HistoryPage, PromptReceiptState } from '../../..
  * the bubble in place, so one prompt never shows twice.
  */
 
-export type ChatEntry = UserChatEntry | PendingUserChatEntry | AssistantChatTurn
+export type ChatEntry =
+  | UserChatEntry
+  | PendingUserChatEntry
+  | AssistantChatTurn
+  | CommandResultChatEntry
+  | SettingsLineChatEntry
+  | ClearedChatEntry
+
+/** How a command entry stands: `running` from its start event until its record ends it (113.a.2.7 §3). */
+export type CommandEntryStatus = CommandStatus | 'running'
+
+/** The result of a slash command (113.a.2.6 §6.2). `text` is Markdown, shown sanitized. Empty while `running`. */
+export interface CommandResultChatEntry {
+  readonly kind: 'command-result'
+  readonly key: string
+  readonly text: string
+  readonly status: CommandEntryStatus
+  /** The command as typed, for the running label. */
+  readonly commandLine: string
+  /** Id of the prompt row that carried the command. The record finds its running entry by it. */
+  readonly channelMessageId: string | null
+  /** `recordedAt` of the start event, the origin of the elapsed time. Null once the entry did not start from a start event. */
+  readonly startedAt: string | null
+}
+
+/** The divider a model or reasoning change leaves (113.a.2.7 §4). A null value means history did not say. */
+export interface SettingsLineChatEntry {
+  readonly kind: 'settings-line'
+  readonly key: string
+  readonly previousModelName: string | null
+  readonly previousReasoningLevel: string | null
+  readonly modelName: string | null
+  readonly reasoningLevel: string | null
+}
+
+/** The divider `/clear` leaves where it hid the earlier entries (113.a.2.6 §6.1). */
+export interface ClearedChatEntry {
+  readonly kind: 'cleared'
+  readonly key: string
+}
 
 /** Where a desktop prompt stands. `failed` carries a message; every other state has none. */
 export type PendingPromptState = 'starting' | 'sending' | PromptReceiptState | 'failed' | 'unknown'
@@ -116,6 +155,15 @@ export class ChatTranscript {
   private lastAppliedSequenceValue: number = 0
   /** Prompts that history replaced while their outcome was open. Handed out once by the call that found them. */
   private readonly replacedOpenPromptIds: string[] = []
+  /** Entry keys `/clear` hid. A reload (`reset`) forgets them, so the whole history shows again. */
+  private readonly hiddenEntryKeys: Set<string> = new Set()
+  private clearCount: number = 0
+  /** Drafts that slash commands asked to put back, by the id of the command's prompt. */
+  private readonly restoreDraftByMessageId: Map<string, string> = new Map()
+  /** Drafts for commands this window sent, waiting for the app to put them in the composer. */
+  private readonly draftRestorations: string[] = []
+  /** Settings lines added since the last {@link takeSettingsLines}. */
+  private readonly newSettingsLines: SettingsLineChatEntry[] = []
 
   /** Highest sequence applied (or reported by a page). The follow cursor starts here. */
   get lastAppliedSequence(): number {
@@ -124,7 +172,30 @@ export class ChatTranscript {
 
   /** A snapshot of the current entries. Later events do not change a returned array. */
   entries(): readonly ChatEntry[] {
-    return [...this.entryList]
+    return this.entryList.filter((entry: ChatEntry): boolean => !this.hiddenEntryKeys.has(entry.key))
+  }
+
+  /**
+   * `/clear`: hides the entries shown so far and leaves a divider. View only: the stored history
+   * is untouched, later events show after the divider, and `reset` (a reload) shows everything again.
+   */
+  clearView(): void {
+    for (const entry of this.entryList) this.hiddenEntryKeys.add(entry.key)
+    this.clearCount += 1
+    this.entryList.push({ kind: 'cleared', key: `cleared:${this.clearCount}` })
+  }
+
+  /** Drafts that slash commands sent from this window asked to restore (for example `/queue edit 1`). Handed out once. */
+  takeDraftRestorations(): string[] {
+    return this.draftRestorations.splice(0)
+  }
+
+  /**
+   * Settings lines that live events brought since the last call, handed out once so the chips can end their
+   * pending state. Lines loaded by {@link applyPage} are never handed out.
+   */
+  takeSettingsLines(): SettingsLineChatEntry[] {
+    return this.newSettingsLines.splice(0)
   }
 
   reset(): void {
@@ -134,6 +205,11 @@ export class ChatTranscript {
     this.appliedEventIds.clear()
     this.lastAppliedSequenceValue = 0
     this.replacedOpenPromptIds.length = 0
+    this.hiddenEntryKeys.clear()
+    this.clearCount = 0
+    this.restoreDraftByMessageId.clear()
+    this.draftRestorations.length = 0
+    this.newSettingsLines.length = 0
   }
 
   /**
@@ -148,6 +224,9 @@ export class ChatTranscript {
     )
     this.reset()
     this.appendEvents(page.events)
+    // A page replays history. Its settings lines are not changes that just applied, and an old line
+    // that happens to match a pending request must not end that request's pending state.
+    this.newSettingsLines.length = 0
     this.lastAppliedSequenceValue = Math.max(this.lastAppliedSequenceValue, page.lastSequence)
     for (const pendingEntry of pendingEntries) this.restorePendingEntry({ pendingEntry })
     return this.takeReplacedOpenPromptIds()
@@ -256,6 +335,15 @@ export class ChatTranscript {
       case 'workflow_update':
         // Workflow progress is not part of the chat transcript.
         return
+      case 'slash_command_started':
+        this.appendCommandEntries({ event, status: 'running' })
+        return
+      case 'slash_command':
+        this.finishOrAppendCommand({ event })
+        return
+      case 'session_settings_changed':
+        this.appendSettingsLine({ event })
+        return
       default: {
         // Compile-time check: a new DesktopEventKind must be classified above.
         const unclassifiedKind: never = event.kind
@@ -263,6 +351,82 @@ export class ChatTranscript {
         return
       }
     }
+  }
+
+  /**
+   * A slash command shows as its command line (taking over a pending bubble), then its result right after it.
+   * A start event gives a `running` result that the command's record later finishes in place.
+   */
+  private appendCommandEntries({ event, status }: { readonly event: HistoryEventView; readonly status: CommandEntryStatus }): void {
+    if (event.restoreDraft !== null && event.channelMessageId !== null) {
+      this.restoreDraftByMessageId.set(event.channelMessageId, event.restoreDraft)
+    }
+    this.appendUserEntry({ event })
+    const commandKey: string = `user:${event.eventId}`
+    const resultEntry: CommandResultChatEntry = {
+      kind: 'command-result',
+      key: `command-result:${event.eventId}`,
+      text: status === 'running' ? '' : (event.resultText ?? ''),
+      status,
+      commandLine: event.text ?? '',
+      channelMessageId: event.channelMessageId,
+      startedAt: status === 'running' ? event.recordedAt : null
+    }
+    const commandIndex: number = this.entryList.findIndex((entry: ChatEntry): boolean => entry.key === commandKey)
+    this.entryList.splice(commandIndex + 1, 0, resultEntry)
+    this.moveTurnIndexesAfterInsertion({ insertedAt: commandIndex + 1 })
+    if (this.hiddenEntryKeys.has(commandKey)) this.hiddenEntryKeys.add(resultEntry.key)
+  }
+
+  /** The record of a command whose start is shown finishes that entry; any other record adds its own entries. */
+  private finishOrAppendCommand({ event }: { readonly event: HistoryEventView }): void {
+    const runningEntry: CommandResultChatEntry | undefined = this.findRunningCommand({ channelMessageId: event.channelMessageId })
+    if (runningEntry === undefined) {
+      this.appendCommandEntries({ event, status: event.commandStatus ?? 'completed' })
+      return
+    }
+    this.replaceEntry({
+      previous: runningEntry,
+      next: { ...runningEntry, status: event.commandStatus ?? 'completed', text: event.resultText ?? '' }
+    })
+    if (event.restoreDraft !== null && event.channelMessageId !== null) {
+      this.restoreDraftByMessageId.set(event.channelMessageId, event.restoreDraft)
+      // The start already replaced this window's pending bubble, which is when a draft is normally queued.
+      const promptEntry: PendingUserChatEntry | UserChatEntry | undefined = this.findPromptEntry({ clientMessageId: event.channelMessageId })
+      if (promptEntry !== undefined && promptEntry.delivery !== null) {
+        this.queueDraftRestoration({ clientMessageId: event.channelMessageId })
+      }
+    }
+  }
+
+  private findRunningCommand({ channelMessageId }: { readonly channelMessageId: string | null }): CommandResultChatEntry | undefined {
+    if (channelMessageId === null) return undefined
+    return this.entryList.find(
+      (entry: ChatEntry): entry is CommandResultChatEntry =>
+        entry.kind === 'command-result' && entry.status === 'running' && entry.channelMessageId === channelMessageId
+    )
+  }
+
+  private appendSettingsLine({ event }: { readonly event: HistoryEventView }): void {
+    const line: SettingsLineChatEntry = {
+      kind: 'settings-line',
+      key: `settings-line:${event.eventId}`,
+      previousModelName: event.previousModelName,
+      previousReasoningLevel: event.previousReasoningLevel,
+      modelName: event.modelName,
+      reasoningLevel: event.reasoningLevel
+    }
+    this.entryList.push(line)
+    this.newSettingsLines.push(line)
+  }
+
+  /** Queues the draft a command asked to restore, once, for the window that sent the command. */
+  private queueDraftRestoration({ clientMessageId }: { readonly clientMessageId: string | null }): void {
+    if (clientMessageId === null) return
+    const draft: string | undefined = this.restoreDraftByMessageId.get(clientMessageId)
+    if (draft === undefined) return
+    this.restoreDraftByMessageId.delete(clientMessageId)
+    this.draftRestorations.push(draft)
   }
 
   /** A `user_message` that answers a pending prompt takes its position and its delivery state. */
@@ -283,6 +447,7 @@ export class ChatTranscript {
     if (pendingEntry !== undefined) {
       this.replaceEntry({ previous: pendingEntry, next: userEntry })
       this.recordReplacedOpenPrompt({ clientMessageId: pendingEntry.clientMessageId, delivery: pendingEntry.delivery })
+      this.queueDraftRestoration({ clientMessageId: pendingEntry.clientMessageId })
       if (event.kind === 'user_message') this.placeTurnAfterQuestion({ turnId: event.turnId })
       return
     }
@@ -338,6 +503,7 @@ export class ChatTranscript {
     }
     this.replaceEntry({ previous: historyEntry, next: { ...historyEntry, delivery: pendingEntry.delivery } })
     this.recordReplacedOpenPrompt({ clientMessageId: pendingEntry.clientMessageId, delivery: pendingEntry.delivery })
+    this.queueDraftRestoration({ clientMessageId: pendingEntry.clientMessageId })
   }
 
   /** Keeps a replaced prompt whose outcome is still open, so the caller can ask the helper for its receipt. */
@@ -370,6 +536,7 @@ export class ChatTranscript {
   /** Swaps one entry for another in the same slot. Turn indexes stay valid because the list never shifts. */
   private replaceEntry({ previous, next }: { readonly previous: ChatEntry; readonly next: ChatEntry }): void {
     this.entryList[this.entryList.indexOf(previous)] = next
+    if (this.hiddenEntryKeys.has(previous.key)) this.hiddenEntryKeys.add(next.key)
   }
 
   /** Finds the event's turn, creating it as `open` the first time it is seen, then applies `update`. */
@@ -416,6 +583,9 @@ function unknownPromptIdOf({ entry }: { readonly entry: ChatEntry }): string | n
     case 'user':
       return entry.delivery?.state === 'unknown' ? entry.channelMessageId : null
     case 'assistant':
+    case 'command-result':
+    case 'settings-line':
+    case 'cleared':
       return null
   }
 }

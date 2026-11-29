@@ -27,6 +27,13 @@ function historyEvent(input: Pick<HistoryEventView, 'sequence' | 'kind'> & Parti
     toolOutput: null,
     errorMessage: null,
     channelMessageId: null,
+    resultText: null,
+    commandStatus: null,
+    restoreDraft: null,
+    previousModelName: null,
+    previousReasoningLevel: null,
+    modelName: null,
+    reasoningLevel: null,
     ...input
   }
 }
@@ -526,5 +533,325 @@ describe('ChatTranscript pending prompts (113.a.2.2 §5.6, A8)', () => {
     expect(transcript.entries()).toEqual([
       expect.objectContaining({ kind: 'user', text: 'Mine', channelMessageId: CLIENT_MESSAGE_ID, delivery: { state: 'answered', message: null } })
     ])
+  })
+})
+
+/** 113.a.2.6 §6.2: a slash_command event becomes a user entry and a command-result entry. */
+describe('ChatTranscript slash_command fold (113.a.2.6 §6.2)', () => {
+  function slashEvent(input: Partial<HistoryEventView> & Pick<HistoryEventView, 'sequence'>): HistoryEventView {
+    return historyEvent({
+      kind: 'slash_command',
+      turnId: 'turn-cmd',
+      text: '/cwd',
+      resultText: '/tmp/project',
+      commandStatus: 'completed',
+      channelMessageId: CLIENT_MESSAGE_ID,
+      ...input
+    })
+  }
+
+  it('shows the command line, then its result', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+
+    transcript.appendEvents([slashEvent({ sequence: 1 })])
+
+    expect(transcript.entries()).toEqual([
+      expect.objectContaining({ kind: 'user', text: '/cwd', channelMessageId: CLIENT_MESSAGE_ID }),
+      expect.objectContaining({ kind: 'command-result', text: '/tmp/project', status: 'completed' })
+    ])
+  })
+
+  it('replaces the pending bubble in place and puts the result right after it', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+    transcript.addPendingPrompt({ clientMessageId: CLIENT_MESSAGE_ID, text: '/cwd' })
+    transcript.addPendingPrompt({ clientMessageId: 'second', text: 'later prompt' })
+
+    transcript.appendEvents([slashEvent({ sequence: 1 })])
+
+    expect(transcript.entries()).toEqual([
+      expect.objectContaining({ kind: 'user', text: '/cwd', delivery: { state: 'sending', message: null } }),
+      expect.objectContaining({ kind: 'command-result', text: '/tmp/project' }),
+      expect.objectContaining({ kind: 'pending-user', clientMessageId: 'second' })
+    ])
+  })
+
+  it('keeps refused and failed status on the result', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+
+    transcript.appendEvents([
+      slashEvent({ sequence: 1, text: '/nope', resultText: 'Unknown command', commandStatus: 'refused', channelMessageId: 'a' }),
+      slashEvent({ sequence: 2, text: '/diff', resultText: 'boom', commandStatus: 'failed', channelMessageId: 'b' })
+    ])
+
+    const statuses = transcript.entries().flatMap((entry) => (entry.kind === 'command-result' ? [entry.status] : []))
+    expect(statuses).toEqual(['refused', 'failed'])
+  })
+
+  it('does not show a replayed command twice', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+
+    transcript.appendEvents([slashEvent({ sequence: 1 })])
+    transcript.appendEvents([slashEvent({ sequence: 1 })])
+
+    expect(transcript.entries()).toHaveLength(2)
+  })
+
+  it('hands out the restore draft once, only for a command this window sent', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+    transcript.addPendingPrompt({ clientMessageId: CLIENT_MESSAGE_ID, text: '/queue edit 1' })
+
+    transcript.appendEvents([
+      slashEvent({ sequence: 1, text: '/queue edit 1', restoreDraft: 'first prompt text' }),
+      slashEvent({ sequence: 2, text: '/queue edit 2', restoreDraft: 'sent elsewhere', channelMessageId: 'other-client' })
+    ])
+
+    expect(transcript.takeDraftRestorations()).toEqual(['first prompt text'])
+    expect(transcript.takeDraftRestorations()).toEqual([])
+  })
+
+  it('hands out the restore draft when a page reload finds the command for a pending prompt', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+    transcript.addPendingPrompt({ clientMessageId: CLIENT_MESSAGE_ID, text: '/queue edit 1' })
+
+    transcript.applyPage(
+      historyPage({ events: [slashEvent({ sequence: 1, text: '/queue edit 1', restoreDraft: 'first prompt text' })], lastSequence: 1 })
+    )
+
+    expect(transcript.takeDraftRestorations()).toEqual(['first prompt text'])
+  })
+
+  it('never makes a turn of its own', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+
+    transcript.appendEvents([slashEvent({ sequence: 1 })])
+
+    expect(transcript.entries().some((entry) => entry.kind === 'assistant')).toBe(false)
+  })
+})
+
+/** 113.a.2.6 §6.1: /clear hides what is shown and leaves a divider; history stays untouched. */
+describe('ChatTranscript clearView (113.a.2.6 §6.1)', () => {
+  it('hides the entries shown so far and leaves a divider', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+    transcript.appendEvents([historyEvent({ sequence: 1, kind: 'user_message', turnId: null, text: 'Old' })])
+
+    transcript.clearView()
+
+    expect(transcript.entries()).toEqual([expect.objectContaining({ kind: 'cleared' })])
+  })
+
+  it('shows later events after the divider, and keeps an open turn together', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+    transcript.appendEvents([
+      historyEvent({ sequence: 1, kind: 'user_message', turnId: 'turn-1', text: 'Old' }),
+      historyEvent({ sequence: 2, kind: 'assistant_delta', turnId: 'turn-1', deltaKind: 'text_delta', blockId: 'b', text: 'Hel' })
+    ])
+
+    transcript.clearView()
+    transcript.appendEvents([
+      historyEvent({ sequence: 3, kind: 'assistant_delta', turnId: 'turn-1', deltaKind: 'text_delta', blockId: 'b', text: 'lo' }),
+      historyEvent({ sequence: 4, kind: 'user_message', turnId: 'turn-2', text: 'New' })
+    ])
+
+    expect(transcript.entries().map((entry) => entry.kind)).toEqual(['cleared', 'user'])
+  })
+
+  it('keeps a pending prompt hidden after history replaces it', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+    transcript.addPendingPrompt({ clientMessageId: CLIENT_MESSAGE_ID, text: 'Mine' })
+
+    transcript.clearView()
+    transcript.appendEvents([
+      historyEvent({ sequence: 1, kind: 'user_message', turnId: null, text: 'Mine', channelMessageId: CLIENT_MESSAGE_ID })
+    ])
+
+    expect(transcript.entries().map((entry) => entry.kind)).toEqual(['cleared'])
+  })
+
+  it('shows everything again after a page reload', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+    const events: HistoryEventView[] = [historyEvent({ sequence: 1, kind: 'user_message', turnId: null, text: 'Old' })]
+    transcript.appendEvents(events)
+    transcript.clearView()
+
+    transcript.applyPage(historyPage({ events, lastSequence: 1 }))
+
+    expect(transcript.entries()).toEqual([expect.objectContaining({ kind: 'user', text: 'Old' })])
+  })
+})
+
+/** 113.a.2.7 §3: a command start shows a running entry that the later record updates in place. */
+describe('ChatTranscript command progress (113.a.2.7 §3)', () => {
+  const STARTED_AT: string = '2026-11-28T10:00:05Z'
+
+  function startedEvent(input: Partial<HistoryEventView> = {}): HistoryEventView {
+    return historyEvent({
+      sequence: 1,
+      kind: 'slash_command_started',
+      turnId: 'turn-cmd',
+      text: '/compact',
+      channelMessageId: 'msg-1',
+      recordedAt: STARTED_AT,
+      ...input
+    })
+  }
+
+  function recordEvent(input: Partial<HistoryEventView> = {}): HistoryEventView {
+    return historyEvent({
+      sequence: 2,
+      kind: 'slash_command',
+      turnId: 'turn-cmd-record',
+      text: '/compact',
+      channelMessageId: 'msg-1',
+      resultText: 'Compacted 40 messages',
+      commandStatus: 'completed',
+      ...input
+    })
+  }
+
+  it('shows the command line and a running result entry for a start', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+
+    transcript.appendEvents([startedEvent()])
+
+    expect(transcript.entries()).toMatchObject([
+      { kind: 'user', text: '/compact', channelMessageId: 'msg-1' },
+      { kind: 'command-result', status: 'running', commandLine: '/compact', startedAt: STARTED_AT, text: '' }
+    ])
+  })
+
+  it('replaces a pending bubble with the user entry, so the prompt never shows twice', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+    transcript.addPendingPrompt({ clientMessageId: 'msg-1', text: '/compact' })
+
+    transcript.appendEvents([startedEvent()])
+
+    expect(transcript.entries().map((entry: ChatEntry) => entry.kind)).toEqual(['user', 'command-result'])
+  })
+
+  it('updates the same entry in place when the record arrives, without a second command line', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+    transcript.appendEvents([startedEvent()])
+    const runningKey: string = transcript.entries()[1].key
+
+    transcript.appendEvents([recordEvent()])
+
+    const entries: readonly ChatEntry[] = transcript.entries()
+    expect(entries).toHaveLength(2)
+    expect(entries[1]).toMatchObject({
+      kind: 'command-result',
+      key: runningKey,
+      status: 'completed',
+      text: 'Compacted 40 messages'
+    })
+  })
+
+  it.each(['refused', 'failed'] as const)('ends a running entry with the %s status', (commandStatus) => {
+    const transcript: ChatTranscript = new ChatTranscript()
+    transcript.appendEvents([startedEvent(), recordEvent({ commandStatus, resultText: 'Not now' })])
+
+    expect(transcript.entries()[1]).toMatchObject({ status: commandStatus, text: 'Not now' })
+  })
+
+  it('keeps a record without a start as it was: command line and result', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+
+    transcript.appendEvents([recordEvent({ sequence: 1 })])
+
+    expect(transcript.entries()).toMatchObject([
+      { kind: 'user', text: '/compact' },
+      { kind: 'command-result', status: 'completed', text: 'Compacted 40 messages' }
+    ])
+  })
+
+  it('shows a running entry after a reload page that holds only the start', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+
+    transcript.applyPage(historyPage({ events: [startedEvent()], lastSequence: 1 }))
+
+    expect(transcript.entries()[1]).toMatchObject({ kind: 'command-result', status: 'running' })
+  })
+
+  it('still hands back a restore draft when the start replaced the pending bubble first', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+    transcript.addPendingPrompt({ clientMessageId: 'msg-1', text: '/queue edit 1' })
+    transcript.appendEvents([startedEvent({ text: '/queue edit 1' })])
+
+    transcript.appendEvents([recordEvent({ text: '/queue edit 1', restoreDraft: 'first prompt text' })])
+
+    expect(transcript.takeDraftRestorations()).toEqual(['first prompt text'])
+  })
+
+  it('keeps a hidden (cleared) entry hidden after its record updates it', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+    transcript.appendEvents([startedEvent()])
+    transcript.clearView()
+
+    transcript.appendEvents([recordEvent()])
+
+    expect(transcript.entries().map((entry: ChatEntry) => entry.kind)).toEqual(['cleared'])
+  })
+})
+
+/** 113.a.2.7 §4: a settings change leaves a line at its history position. */
+describe('ChatTranscript settings line (113.a.2.7 §4)', () => {
+  function settingsEvent(input: Partial<HistoryEventView> = {}): HistoryEventView {
+    return historyEvent({
+      sequence: 2,
+      kind: 'session_settings_changed',
+      turnId: 'turn-settings',
+      previousModelName: 'gpt-5.6-terra',
+      previousReasoningLevel: 'medium',
+      modelName: 'gpt-6-luna',
+      reasoningLevel: 'xhigh',
+      ...input
+    })
+  }
+
+  it('adds a settings-line entry between the turns around it', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+
+    transcript.appendEvents([
+      historyEvent({ sequence: 1, kind: 'user_message', turnId: 'turn-1', text: 'hi' }),
+      historyEvent({ sequence: 2, kind: 'run_completed', turnId: 'turn-1' }),
+      settingsEvent({ sequence: 3 }),
+      historyEvent({ sequence: 4, kind: 'user_message', turnId: 'turn-2', text: 'again' })
+    ])
+
+    expect(transcript.entries().map((entry: ChatEntry) => entry.kind)).toEqual(['user', 'assistant', 'settings-line', 'user'])
+    expect(transcript.entries()[2]).toMatchObject({
+      previousModelName: 'gpt-5.6-terra',
+      previousReasoningLevel: 'medium',
+      modelName: 'gpt-6-luna',
+      reasoningLevel: 'xhigh'
+    })
+  })
+
+  it('hands each new settings line out once, for the chips to end their pending state', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+    transcript.appendEvents([settingsEvent()])
+
+    expect(transcript.takeSettingsLines()).toHaveLength(1)
+    expect(transcript.takeSettingsLines()).toEqual([])
+  })
+
+  it('hands out no line that a page load brought: those are history, not a change that just applied', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+
+    transcript.applyPage(historyPage({ events: [settingsEvent()], lastSequence: 2 }))
+
+    expect(transcript.entries().map((entry: ChatEntry) => entry.kind)).toEqual(['settings-line'])
+    expect(transcript.takeSettingsLines()).toEqual([])
+  })
+
+  it('ignores a replayed settings event', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+    transcript.appendEvents([settingsEvent()])
+    transcript.takeSettingsLines()
+
+    transcript.appendEvents([settingsEvent()])
+
+    expect(transcript.entries()).toHaveLength(1)
+    expect(transcript.takeSettingsLines()).toEqual([])
   })
 })

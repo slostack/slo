@@ -350,6 +350,7 @@ class SessionHost:
             gateway=self._gateway,
             runner=HostTurnRunner(session=session),
             durable_inbox=True,
+            handle_slash_commands=True,
         )
 
     async def _stop_session_delivery(self, *, close_participant: bool) -> None:

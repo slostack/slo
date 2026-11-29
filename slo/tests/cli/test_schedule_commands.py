@@ -317,7 +317,9 @@ class TestScheduleExecuteChannelJourney:
         from src.channels.gateway import ChannelGateway
 
         lease_store = SessionOwnershipLeaseStore(history_root=slo_home / "sessions" / "history")
-        await lease_store.acquire(session_id=session_id, owner_id="tui-journey", ttl_seconds=300.0)
+        await lease_store.acquire(
+            session_id=session_id, owner_id="tui-journey", ttl_seconds=300.0, owner_kind="tui"
+        )
         gateway: ChannelGateway = await ChannelGateway.default()
         await gateway.register_agent(session_id=UUID(session_id), name="slo journey", durable_inbox=True)
         await gateway.close()

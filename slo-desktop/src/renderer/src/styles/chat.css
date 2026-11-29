@@ -27,6 +27,15 @@
   font: 11.5px var(--slo-font-mono); color: var(--app-text-dim); white-space: nowrap; overflow: hidden;
 }
 .crumbs > span { overflow: hidden; text-overflow: ellipsis; }
+.id-chip {
+  flex: none; padding: 1px 6px; border: 1px solid var(--app-rule-soft); border-radius: 4px; background: var(--slo-bg-2);
+  font: 11px var(--slo-font-mono); color: var(--app-text-muted); user-select: all;
+}
+.id-copy {
+  flex: none; height: 20px; padding: 0 8px; border: 1px solid var(--app-rule); border-radius: 5px; background: none;
+  font: 11px var(--slo-font-mono); color: var(--app-text-dim);
+}
+.id-copy:hover { background: var(--app-hover-strong); color: var(--slo-fg); }
 
 .transcript { flex: 1; min-height: 0; overflow-y: auto; }
 .col { max-width: 800px; margin: 0 auto; padding: 30px 32px 24px; }
@@ -57,6 +66,13 @@
 .command-result .md { font-size: 13px; line-height: 1.55; color: inherit; }
 .command-result .md > :last-child { margin-bottom: 0; }
 .command-result.is-error { border-left-color: var(--slo-error); background: var(--slo-error-wash); color: var(--slo-fg-bright); }
+.command-result.is-running { display: flex; align-items: center; gap: 9px; font: 12px var(--slo-font-mono); color: var(--app-text-dim); }
+.command-result.is-running .st { width: 11px; height: 11px; }
+.chat-settings-line {
+  display: flex; align-items: center; gap: 12px; margin: 0 0 30px; font: 11.5px var(--slo-font-mono); color: var(--app-text-dim);
+}
+.chat-settings-line::before, .chat-settings-line::after { content: ''; flex: 1; height: 1px; background: var(--app-rule-soft); }
+.chat-settings-line strong { color: var(--slo-fg-bright); font-weight: 600; }
 .chat-cleared {
   display: flex; align-items: center; gap: 12px; margin: 0 0 30px; font: 11px var(--slo-font-mono);
   color: var(--app-text-dim); text-transform: uppercase; letter-spacing: .08em;

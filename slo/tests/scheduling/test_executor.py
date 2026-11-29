@@ -158,7 +158,9 @@ async def _lease_store_with_active_owner(*, tmp_path: Path) -> SessionOwnershipL
         SessionOwnershipLeaseStore: Store with an unexpired ``owner.json`` lease.
     """
     store: SessionOwnershipLeaseStore = SessionOwnershipLeaseStore(history_root=tmp_path / "history")
-    await store.acquire(session_id=_TARGET_SESSION_ID, owner_id="tui-owner-test", ttl_seconds=300.0)
+    await store.acquire(
+        session_id=_TARGET_SESSION_ID, owner_id="tui-owner-test", ttl_seconds=300.0, owner_kind="tui"
+    )
     return store
 
 
@@ -361,7 +363,9 @@ class TestScheduleExecutor:
         lease_store: SessionOwnershipLeaseStore = SessionOwnershipLeaseStore(
             history_root=tmp_path / "history"
         )
-        await lease_store.acquire(session_id=_TARGET_SESSION_ID, owner_id="tui-crashed", ttl_seconds=-1.0)
+        await lease_store.acquire(
+            session_id=_TARGET_SESSION_ID, owner_id="tui-crashed", ttl_seconds=-1.0, owner_kind="tui"
+        )
         runner = _FakeRunner(
             result=ScheduleSubprocessResultDAO(status="completed", exit_code=0, summary="resumed"),
         )

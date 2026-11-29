@@ -98,9 +98,11 @@ from src.agents.slo_agent.sessions.identity import is_canonical_uuid_session_id
 from src.agents.slo_agent.agent import SloAgent
 from src.agents.slo_agent.boundary_inbox import BoundaryInbox, MemoryBoundaryInbox
 from src.agents.slo_agent.history.dao import (
+    HistoryEventKind,
     SessionHistoryEventDAO,
     SessionHistoryEventPayloadDAO,
     SessionHistoryMetadataDAO,
+    SlashCommandStatus,
 )
 from src.agents.slo_agent.workspace.dao import WorkspaceFolderDAO
 from src.agents.slo_agent.history.filesystem_store import (
@@ -171,9 +173,11 @@ from src.auth.provider_for_model import provider_for_model
 
 if TYPE_CHECKING:
     from src.bridges.claude.sdk.protocol import SloBridgeAdapterProtocol
+    from src.channels.dao import SessionSettingsDAO
     from src.channels.gateway import ChannelGateway
     from src.agents.slo_agent.channel_delivery.poller import ChannelDisplaySink, ChannelPoller
     from src.agents.slo_agent.channel_delivery.turn_runner import TurnRunner
+    from src.tui.editor_launcher import EditorLauncher
 
 from src.agents.slo_agent.history.transcript import ReplayEntryProjector
 
@@ -776,6 +780,12 @@ class SloAgentSession:
         # message ids whose workflow_update event is already persisted. Seeded
         # lazily from the event log on the first record call.
         self._workflow_message_ids_seen: Optional[set[str]] = None
+        # Idempotency cache for record_slash_command (113.a.2.6 §5): channel
+        # message ids whose slash_command event is already persisted.
+        self._slash_command_message_ids_seen: Optional[set[str]] = None
+        # Idempotency caches for the 113.a.2.7 display events, keyed by event kind: the
+        # channel message ids (starts) or request ids (settings lines) already persisted.
+        self._display_event_keys_seen: dict[str, set[str]] = {}
         self._channel_poller: Optional["ChannelPoller"] = None
         # The session's boundary inbox is the agent's own when an externally
         # built agent was injected; otherwise a fresh memory inbox the lazily
@@ -1755,6 +1765,9 @@ class SloAgentSession:
         auto_run: bool = True,
         durable_inbox: bool = False,
         participant_name: Optional[str] = None,
+        on_settings_changed: Optional[Callable[[], None]] = None,
+        handle_slash_commands: bool = False,
+        editor_launcher: Optional["EditorLauncher"] = None,
     ) -> "ChannelPoller":
         """Start the one channel poller for this session (108.1).
 
@@ -1776,6 +1789,14 @@ class SloAgentSession:
                 whose inbox outlives a closed process (108.3 §6).
             participant_name (Optional[str]): Agent participant display name;
                 ``None`` keeps ``slo <short id>`` (children pass their own).
+            on_settings_changed (Optional[Callable[[], None]]): Called after a
+                settings request changed this session's model or reasoning
+                level (the TUI refreshes its title bar; 113.a.2.5 §5.10).
+            handle_slash_commands (bool): ``True`` for an interactive owner (the TUI or the
+                session host): prompt rows that start with ``/`` run as slash commands and
+                are never sent to the model (113.a.2.6). Headless runs leave it off.
+            editor_launcher (Optional[EditorLauncher]): Launches ``/code`` targets; ``None``
+                uses the default launcher. Used only with ``handle_slash_commands``.
 
         Returns:
             ChannelPoller: The started poller.
@@ -1784,10 +1805,14 @@ class SloAgentSession:
             RuntimeError: Channel delivery is already running.
         """
         from src.agents.slo_agent.channel_delivery.boundary_inbox import ChannelBoundaryInbox
+        from src.agents.slo_agent.channel_delivery.command_runner import ChannelCommandRunner
         from src.agents.slo_agent.channel_delivery.note_display import ChannelNoteDisplay
         from src.agents.slo_agent.channel_delivery.poller import ChannelPoller
         from src.agents.slo_agent.channel_delivery.reply_writer import ReplyWriter
+        from src.agents.slo_agent.channel_delivery.settings_applier import SessionSettingsApplier
         from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_for_session
+        from src.agents.slo_agent.sessions.topic_namer import SessionTopicNamer, topic_naming_enabled
+        from src.tui.editor_launcher import EditorLauncher  # noqa: PLC0415
 
         if self._channel_poller is not None:
             raise RuntimeError("Channel delivery already started for this session.")
@@ -1801,6 +1826,12 @@ class SloAgentSession:
             operator_participant_id=operator_participant_id,
             note_display=note_display,
         )
+        settings_applier: SessionSettingsApplier = SessionSettingsApplier(
+            gateway=gateway,
+            session=self,
+            participant_id=participant_id,
+            on_settings_changed=on_settings_changed,
+        )
         poller: ChannelPoller = ChannelPoller(
             gateway=gateway,
             session=self,
@@ -1813,24 +1844,43 @@ class SloAgentSession:
             durable_inbox=durable_inbox,
             participant_name=participant_name,
             note_display=note_display,
+            settings_applier=settings_applier,
+            topic_namer=(
+                SessionTopicNamer(session=self)
+                if handle_slash_commands and topic_naming_enabled()
+                else None
+            ),
         )
+        if handle_slash_commands:
+            poller.attach_command_runner(
+                command_runner=ChannelCommandRunner(
+                    session=self,
+                    gateway=gateway,
+                    poller_controls=poller,
+                    editor_launcher=editor_launcher if editor_launcher is not None else EditorLauncher(),
+                    settings_applier=settings_applier,
+                )
+            )
         await poller.start()
         self._set_boundary_inbox(boundary_inbox)
         self._channel_poller = poller
         return poller
 
-    async def stop_channel_delivery(self, *, reason: str) -> None:
-        """Stop the channel poller and close the agent participant (108.1).
+    async def stop_channel_delivery(self, *, reason: str, close_participant: bool = True) -> None:
+        """Stop the channel poller and, by default, close the agent participant (108.1).
 
         Args:
             reason (str): Cancellation reason recorded on pending rows, e.g.
                 ``session_closed``.
+            close_participant (bool, optional): ``False`` stops delivery but leaves the agent
+                participant open. Use it when another owner now holds the session's queue:
+                closing the participant would cancel that owner's pending prompts. Defaults to True.
         """
         poller: Optional["ChannelPoller"] = self._channel_poller
         if poller is None:
             return
         self._channel_poller = None
-        await poller.stop(reason=reason)
+        await poller.stop(reason=reason, close_participant=close_participant)
         self._set_boundary_inbox(MemoryBoundaryInbox())
 
     def _set_boundary_inbox(self, inbox: BoundaryInbox) -> None:
@@ -1863,12 +1913,13 @@ class SloAgentSession:
         already in history was consumed by the crashed process and is accepted
         rather than re-run. A run leaves the id on its ``user_message`` event;
         a forced row taken at a boundary leaves it on its ``steering_message``
-        record (108.2 F4).
+        record (108.2 F4); a command row leaves it on its ``slash_command``
+        record (113.a.2.6).
 
         Returns:
-            set[str]: Every ``channel_message_id`` found on ``user_message``
-                and ``steering_message`` events; empty when history is
-                disabled or absent.
+            set[str]: Every ``channel_message_id`` found on ``user_message``,
+                ``steering_message`` and ``slash_command`` events; empty when
+                history is disabled or absent.
         """
         if not self._enable_history or self._history_store is None:
             return set()
@@ -1880,7 +1931,7 @@ class SloAgentSession:
         return {
             str(event.payload.metadata["channel_message_id"])
             for event in events
-            if event.kind in ("user_message", "steering_message")
+            if event.kind in ("user_message", "steering_message", "slash_command")
             and "channel_message_id" in event.payload.metadata
         }
 
@@ -2467,6 +2518,204 @@ class SloAgentSession:
         }
         return self._workflow_message_ids_seen
 
+    async def record_slash_command(
+        self,
+        *,
+        command_line: str,
+        result_text: str,
+        status: SlashCommandStatus,
+        channel_message_id: str,
+        restore_draft: Optional[str] = None,
+    ) -> bool:
+        """Persist one desktop slash command and its result (113.a.2.6 §5).
+
+        The event is appended with a fresh ``turn_id`` and no run envelope. It
+        is display-only: ``SessionHistoryProjector`` never turns it into model
+        context. Idempotent on ``channel_message_id``: a row re-delivered after
+        a crash writes nothing new.
+
+        Args:
+            command_line (str): The command exactly as the owner typed it.
+            result_text (str): Text shown as the command's result.
+            status (SlashCommandStatus): ``completed``, ``refused`` or ``failed``.
+            channel_message_id (str): Channel row id of the command — the idempotency key.
+            restore_draft (Optional[str]): Text the composer is refilled with; omitted from
+                the record when ``None``.
+
+        Returns:
+            bool: ``True`` when a new event was persisted, ``False`` on a duplicate
+                ``channel_message_id`` or when history is disabled.
+        """
+        if not self._enable_history or self._history_store is None:
+            return False
+        await self._ensure_history_session()
+        seen_message_ids: set[str] = await self._seen_slash_command_message_ids()
+        if channel_message_id in seen_message_ids:
+            return False
+        metadata: dict[str, Any] = {
+            "channel_message_id": channel_message_id,
+            "command_status": status,
+        }
+        if restore_draft is not None:
+            metadata["restore_draft"] = restore_draft
+        event: SessionHistoryEventDAO = SessionHistoryEventDAO(
+            session_id=self._session_id,
+            turn_id=str(uuid4()),
+            kind="slash_command",
+            payload=SessionHistoryEventPayloadDAO(
+                content=command_line,
+                message=result_text,
+                metadata=metadata,
+            ),
+        )
+        await self._history_store.append_event(event=event)
+        seen_message_ids.add(channel_message_id)
+        return True
+
+    async def record_slash_command_started(self, *, command_line: str, channel_message_id: str) -> bool:
+        """Persist that the owner began one session command (113.a.2.7 §3).
+
+        The event is appended with a fresh ``turn_id`` and no run envelope. It is
+        display-only (never model context) and is **not** a commit point: only the
+        ``slash_command`` record means the command is done. Idempotent on
+        ``channel_message_id``, so a crash re-run writes no second start.
+
+        Args:
+            command_line (str): The command exactly as the owner typed it.
+            channel_message_id (str): Channel row id of the command — the idempotency key.
+
+        Returns:
+            bool: ``True`` when a new event was persisted, ``False`` on a duplicate
+                ``channel_message_id`` or when history is disabled.
+        """
+        return await self._append_display_event_once(
+            kind="slash_command_started",
+            key_name="channel_message_id",
+            key=channel_message_id,
+            content=command_line,
+            metadata={"channel_message_id": channel_message_id},
+        )
+
+    async def record_settings_changed(
+        self, *, previous: SessionSettingsDAO, current: SessionSettingsDAO, request_id: str
+    ) -> bool:
+        """Persist that the owner switched model and/or reasoning level (113.a.2.7 §4).
+
+        The event is appended with a fresh ``turn_id`` and no run envelope. It is
+        display-only: ``SessionHistoryProjector`` never turns it into model context.
+        Idempotent on ``request_id``. Nothing is written when ``previous == current``.
+
+        Args:
+            previous (SessionSettingsDAO): Settings before the change.
+            current (SessionSettingsDAO): Settings now in force.
+            request_id (str): Settings request row id, a command row id or a fresh uuid —
+                the idempotency key.
+
+        Returns:
+            bool: ``True`` when a new event was persisted, ``False`` on a duplicate
+                ``request_id``, an unchanged value, or when history is disabled.
+        """
+        if previous == current:
+            return False
+        return await self._append_display_event_once(
+            kind="session_settings_changed",
+            key_name="request_id",
+            key=request_id,
+            content=None,
+            metadata={
+                "previous_model_name": previous.model_name,
+                "previous_reasoning_level": previous.reasoning_level,
+                "model_name": current.model_name,
+                "reasoning_level": current.reasoning_level,
+                "request_id": request_id,
+            },
+        )
+
+    async def _append_display_event_once(
+        self,
+        *,
+        kind: HistoryEventKind,
+        key_name: str,
+        key: str,
+        content: Optional[str],
+        metadata: dict[str, Any],
+    ) -> bool:
+        """Append one display-only event in a fresh turn unless ``key`` was already recorded for ``kind``.
+
+        Args:
+            kind (HistoryEventKind): Event kind to write.
+            key_name (str): Metadata field that holds the idempotency key.
+            key (str): Idempotency key of this event.
+            content (Optional[str]): Payload content, if the kind has any.
+            metadata (dict[str, Any]): Payload metadata; includes ``key_name``.
+
+        Returns:
+            bool: ``True`` when persisted, ``False`` on a duplicate or when history is disabled.
+        """
+        if not self._enable_history or self._history_store is None:
+            return False
+        await self._ensure_history_session()
+        seen_keys: set[str] = await self._seen_display_event_keys(kind=kind, key_name=key_name)
+        if key in seen_keys:
+            return False
+        await self._history_store.append_event(
+            event=SessionHistoryEventDAO(
+                session_id=self._session_id,
+                turn_id=str(uuid4()),
+                kind=kind,
+                payload=SessionHistoryEventPayloadDAO(content=content, metadata=metadata),
+            )
+        )
+        seen_keys.add(key)
+        return True
+
+    async def _seen_display_event_keys(self, *, kind: HistoryEventKind, key_name: str) -> set[str]:
+        """Return the persisted idempotency keys of one display event kind, seeding the cache once.
+
+        Args:
+            kind (HistoryEventKind): Event kind whose keys are wanted.
+            key_name (str): Metadata field holding the key.
+
+        Returns:
+            set[str]: Mutable cache of already-recorded keys.
+        """
+        cached: Optional[set[str]] = self._display_event_keys_seen.get(kind)
+        if cached is not None:
+            return cached
+        events: list[SessionHistoryEventDAO] = (
+            await self._history_store.load_events(session_id=self._session_id)
+            if self._history_store is not None
+            else []
+        )
+        seeded: set[str] = {
+            str(event.payload.metadata[key_name])
+            for event in events
+            if event.kind == kind and event.payload.metadata.get(key_name)
+        }
+        self._display_event_keys_seen[kind] = seeded
+        return seeded
+
+    async def _seen_slash_command_message_ids(self) -> set[str]:
+        """Return the persisted slash command channel message ids, seeding the cache once.
+
+        Returns:
+            set[str]: Mutable cache of already-recorded channel message ids.
+        """
+        if self._slash_command_message_ids_seen is not None:
+            return self._slash_command_message_ids_seen
+        if self._history_store is None:
+            self._slash_command_message_ids_seen = set()
+            return self._slash_command_message_ids_seen
+        events: list[SessionHistoryEventDAO] = await self._history_store.load_events(
+            session_id=self._session_id,
+        )
+        self._slash_command_message_ids_seen = {
+            str(event.payload.metadata["channel_message_id"])
+            for event in events
+            if event.kind == "slash_command" and event.payload.metadata.get("channel_message_id")
+        }
+        return self._slash_command_message_ids_seen
+
     def subscribe(self, *, handler: AgentEventSubscriber) -> None:
         """Register an async event handler."""
         self._subscribers.append(handler)
@@ -3038,6 +3287,30 @@ class SloAgentSession:
             await summariser.close()
             if adapter in self._bridge_candidates:
                 self._bridge_candidates.remove(adapter)
+
+    async def complete_text_once(self, *, system_prompt: str, user_text: str, max_output_tokens: int) -> str:
+        """Ask the session's current model for one tool-free text completion.
+
+        Uses the same model and request shaping as compaction summaries
+        (``Compacter.complete_once``). It touches no history and no usage ledger.
+
+        Args:
+            system_prompt (str): Instruction for the model.
+            user_text (str): The single human message.
+            max_output_tokens (int): Output cap for the call.
+
+        Returns:
+            str: The model's text; empty when the session has no built model.
+        """
+        if self._agent is None or self._agent.llm is None:
+            return ""
+        async with self._summariser_model() as model:
+            return await Compacter.complete_once(
+                llm=model,
+                system_prompt=system_prompt,
+                user_text=user_text,
+                max_output_tokens=max_output_tokens,
+            )
 
     def _discard_retired_bridge(self) -> None:
         """Let the normal preparation and agent build replace a bridge closed with confirmed cleanup.
@@ -6352,6 +6625,15 @@ class SloAgentSession:
         # turn. Setting the dirty flag here ensures _preflight_compaction_if_dirty
         # runs and calls _run_compaction_if_needed with the correct window size.
         self._context_window_dirty = True
+
+    async def ensure_history_session(self) -> None:
+        """Create the session's persisted metadata now, instead of on its first prompt.
+
+        WHO: The session host calls it before it reports ``ready``. The desktop lists a session
+            from its ``session.json``, and a session that has not taken a prompt yet has none.
+        WHEN: Once, after the session is built. Idempotent: existing metadata is kept as it is.
+        """
+        await self._ensure_history_session()
 
     async def _ensure_history_session(self) -> None:
         """Create or validate the persisted session metadata.

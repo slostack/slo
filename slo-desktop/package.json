@@ -6,14 +6,25 @@
   "main": "./out/main/index.js",
   "scripts": {
     "dev": "electron-vite dev",
-    "dev:web": "vite src/renderer --host 0.0.0.0 --port 9911 --strictPort",
+    "dev:web": "vite src/renderer --host 127.0.0.1 --port 9911 --strictPort",
     "build": "electron-vite build",
     "start": "electron-vite preview",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run"
   },
   "devDependencies": {
+    "@types/markdown-it": "^14.1.2",
+    "@types/node": "^24.10.1",
     "electron": "45.5.0",
     "electron-vite": "6.0.0",
-    "typescript": "7.0.2"
+    "jsdom": "^26.1.0",
+    "typescript": "7.0.2",
+    "vitest": "^3.2.4"
+  },
+  "dependencies": {
+    "dompurify": "^3.2.6",
+    "highlight.js": "^11.11.1",
+    "markdown-it": "^14.1.0",
+    "zod": "^3.25.76"
   }
 }

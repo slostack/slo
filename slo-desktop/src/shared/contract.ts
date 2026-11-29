@@ -1,0 +1,666 @@
+/**
+ * The single owner of every type that crosses the Electron bridge
+ * (renderer ⇄ preload ⇄ main). Fields are camelCase; the snake_case helper wire
+ * shape is converted in exactly one place, `src/main/helper/helperContract.ts`.
+ *
+ * Specification family 113 (113.a.2.1 – 113.a.2.5, 113.a.2.8, 113.a.2.9). Later slices extend this file;
+ * they never add parallel bridge types elsewhere.
+ */
+import { z } from 'zod'
+
+// ── Sessions (113.a.2.1, 113.a.2.3, 113.a.2.4) ─────────────────────────────────
+
+export const SessionAvailabilitySchema = z.enum(['live', 'headless', 'stopped'])
+export type SessionAvailability = z.infer<typeof SessionAvailabilitySchema>
+
+export const SessionActivitySchema = z.enum(['working', 'idle', 'unknown'])
+export type SessionActivity = z.infer<typeof SessionActivitySchema>
+
+export const OwnerKindSchema = z.enum(['tui', 'desktop'])
+export type OwnerKind = z.infer<typeof OwnerKindSchema>
+
+export const SessionIdSchema = z.string().uuid()
+
+// ── Nodes (113.a.2.9) ──────────────────────────────────────────────────────────
+
+/** The node id of this computer. Every other node is a remote node reached over SSH. */
+export const LOCAL_NODE_ID = 'local' as const
+
+export const RemoteNodeIdSchema = z.string().uuid()
+export const NodeIdSchema = z.union([z.literal(LOCAL_NODE_ID), RemoteNodeIdSchema])
+export type NodeId = z.infer<typeof NodeIdSchema>
+
+export const MAX_REMOTE_NODES = 16
+export const NODE_LABEL_MAX_CHARS = 64
+
+/** Host name, address or `~/.ssh/config` alias. No user part, no spaces, never starts with `-`. */
+export const SSH_HOST_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9._:%-]{0,252}$/
+/** Login name. Never starts with `-`. */
+export const SSH_USER_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}$/
+/** A local key path: starts with `/` or `~/`, one line, no NUL. */
+export const IDENTITY_FILE_PATTERN = /^(?:\/|~\/)[^\0\r\n]+$/
+/**
+ * The `slo` command on the remote node: a bare name, an absolute path, or a `~/` path.
+ * ssh hands this text to the remote login shell, so only shell-inert characters are allowed.
+ */
+export const REMOTE_SLO_PATH_PATTERN = /^(?!-)(?:~\/|\/)?[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)*$/
+
+/** What the user types to add a remote node (113.a.2.9 §4.1). Null fields fall back to ssh's own config. */
+export const AddRemoteNodeInputSchema = z.object({
+  label: z.string().trim().min(1).max(NODE_LABEL_MAX_CHARS),
+  sshHost: z.string().regex(SSH_HOST_PATTERN),
+  /** Null uses the port from `~/.ssh/config`, or 22. */
+  sshPort: z.number().int().min(1).max(65_535).nullable(),
+  /** Null uses the user from `~/.ssh/config`, or the local login name. */
+  sshUser: z.string().regex(SSH_USER_PATTERN).nullable(),
+  /** Null uses the agent and `~/.ssh/config`. */
+  identityFile: z.string().max(4096).regex(IDENTITY_FILE_PATTERN).nullable(),
+  /** Null runs `slo`. */
+  sloPath: z.string().max(255).regex(REMOTE_SLO_PATH_PATTERN).nullable()
+})
+export type AddRemoteNodeInput = z.infer<typeof AddRemoteNodeInputSchema>
+
+export const NodeKindSchema = z.enum(['local', 'ssh'])
+export type NodeKind = z.infer<typeof NodeKindSchema>
+
+export const NodeConnectionStateSchema = z.enum(['disconnected', 'connecting', 'connected', 'failed'])
+export type NodeConnectionState = z.infer<typeof NodeConnectionStateSchema>
+
+export const NodeFailureKindSchema = z.enum([
+  'auth_failed',
+  'host_key_rejected',
+  'unreachable',
+  'slo_not_found',
+  'helper_unsupported',
+  'timeout',
+  'connection_lost',
+  /** The local `ssh` executable did not start, so no node can be reached until it is installed or configured. */
+  'ssh_unavailable'
+])
+export type NodeFailureKind = z.infer<typeof NodeFailureKindSchema>
+
+export const NodeFailureSchema = z.object({
+  kind: NodeFailureKindSchema,
+  /** Fixed wording per kind (113.a.2.9 §5.3), saying what the user can do. */
+  message: z.string().min(1),
+  /** Last stderr line, control characters removed, at most 200 characters. Plain text only. */
+  detail: z.string().max(200).nullable(),
+  /** True when the desktop will try again by itself. */
+  willRetry: z.boolean()
+})
+export type NodeFailure = z.infer<typeof NodeFailureSchema>
+
+export const NodeViewSchema = z.object({
+  nodeId: NodeIdSchema,
+  kind: NodeKindSchema,
+  label: z.string().min(1),
+  /** `user@host:port`, leaving out parts that were not set; null for the local node. */
+  target: z.string().nullable(),
+  state: NodeConnectionStateSchema,
+  failure: NodeFailureSchema.nullable(),
+  /** UTC ISO-8601 time of the next automatic attempt; null when none is planned. */
+  nextAttemptAt: z.string().nullable(),
+  /** UTC ISO-8601 time of the last successful session list; null before the first one. */
+  sessionsReadAt: z.string().nullable()
+})
+export type NodeView = z.infer<typeof NodeViewSchema>
+
+export const NodeReferenceInputSchema = z.object({ nodeId: NodeIdSchema })
+export type NodeReferenceInput = z.infer<typeof NodeReferenceInputSchema>
+
+/** Connect, disconnect and remove apply to remote nodes only; the local node fails validation. */
+export const RemoteNodeReferenceInputSchema = z.object({ nodeId: RemoteNodeIdSchema })
+export type RemoteNodeReferenceInput = z.infer<typeof RemoteNodeReferenceInputSchema>
+
+/** The identity of a session in the desktop (113.a.2.9 §2). */
+export const SessionRefSchema = z.object({ nodeId: NodeIdSchema, sessionId: SessionIdSchema })
+export type SessionRef = z.infer<typeof SessionRefSchema>
+
+export const LocalSessionSummarySchema = z.object({
+  sessionId: SessionIdSchema,
+  label: z.string().min(1),
+  /** Generated short name (113.a.2.7 §5). Null until one exists; `label` already applies the display rule. */
+  topicName: z.string().nullable(),
+  /** First 8 characters of the id, shown muted under the label. */
+  shortId: z.string().min(1),
+  projectPath: z.string(),
+  projectName: z.string(),
+  /** UTC ISO-8601 timestamp. */
+  updatedAt: z.string(),
+  availability: SessionAvailabilitySchema,
+  activity: SessionActivitySchema,
+  /** Set only when `availability === "live"` (113.a.2.4 §5.2). */
+  ownerKind: OwnerKindSchema.nullable()
+})
+export type LocalSessionSummary = z.infer<typeof LocalSessionSummarySchema>
+
+/** A sidebar row. Hidden rows never reach the renderer (113.a.2.3 §5.4). */
+export const SidebarSessionSchema = LocalSessionSummarySchema.extend({
+  /** The node the session runs on (113.a.2.9). */
+  nodeId: NodeIdSchema,
+  hidden: z.literal(false),
+  /** Set by Electron main: only these sessions show **Stop session**. */
+  hostedByThisDesktop: z.boolean()
+})
+export type SidebarSession = z.infer<typeof SidebarSessionSchema>
+
+// ── History (113.a.2.1) ────────────────────────────────────────────────────────
+
+export const DesktopEventKindSchema = z.enum([
+  'user_message',
+  'steering_message',
+  'assistant_delta',
+  'assistant_message',
+  'tool_call',
+  'tool_output_update',
+  'tool_result',
+  'run_started',
+  'run_completed',
+  'run_failed',
+  'run_aborted',
+  'workflow_update',
+  'slash_command',
+  'slash_command_started',
+  'session_settings_changed'
+])
+export type DesktopEventKind = z.infer<typeof DesktopEventKindSchema>
+
+/** How a slash command ended (113.a.2.6 §5). */
+export const CommandStatusSchema = z.enum(['completed', 'refused', 'failed'])
+export type CommandStatus = z.infer<typeof CommandStatusSchema>
+
+export const HistoryEventViewSchema = z.object({
+  eventId: z.string(),
+  sequence: z.number().int().min(1),
+  turnId: z.string().nullable(),
+  iteration: z.number().int().min(0),
+  kind: DesktopEventKindSchema,
+  recordedAt: z.string(),
+  text: z.string().nullable(),
+  deltaKind: z.string().nullable(),
+  blockId: z.string().nullable(),
+  toolName: z.string().nullable(),
+  toolCallId: z.string().nullable(),
+  toolInputPreview: z.string().nullable(),
+  toolOutput: z.string().nullable(),
+  errorMessage: z.string().nullable(),
+  channelMessageId: z.string().nullable(),
+  /** `slash_command` only: the command's result text (Markdown). `text` holds the command line. */
+  resultText: z.string().nullable(),
+  /** `slash_command` only. */
+  commandStatus: CommandStatusSchema.nullable(),
+  /** `slash_command` only: a draft the composer should get back (for example `/queue edit 1`). */
+  restoreDraft: z.string().nullable(),
+  /** `session_settings_changed` only (113.a.2.7 §4): the values before and after the change. */
+  previousModelName: z.string().nullable(),
+  previousReasoningLevel: z.string().nullable(),
+  modelName: z.string().nullable(),
+  reasoningLevel: z.string().nullable()
+})
+export type HistoryEventView = z.infer<typeof HistoryEventViewSchema>
+
+export const HistoryPageSchema = z.object({
+  sessionId: SessionIdSchema,
+  events: z.array(HistoryEventViewSchema),
+  /** Highest sequence seen, including skipped kinds. */
+  lastSequence: z.number().int().min(0),
+  revision: z.string(),
+  earlierOmitted: z.boolean()
+})
+export type HistoryPage = z.infer<typeof HistoryPageSchema>
+
+// ── Errors ─────────────────────────────────────────────────────────────────────
+
+export const DesktopErrorCodeSchema = z.enum([
+  // Helper wire codes (113.a.2.1 §6.1, 113.a.2.2 §6.1)
+  'invalid_request',
+  'unsupported_version',
+  'unknown_operation',
+  'frame_too_large',
+  'session_not_found',
+  'history_unavailable',
+  'too_many_subscriptions',
+  'internal_error',
+  'invalid_prompt',
+  'session_unavailable',
+  'idempotency_conflict',
+  'prompt_not_found',
+  // Model and reasoning settings (113.a.2.5 §5.8)
+  'model_unavailable',
+  'reasoning_unsupported',
+  'settings_request_not_found',
+  // Provider authentication (113.a.2.8 §5, §9.5)
+  'sign_in_in_progress',
+  'sign_in_not_found',
+  'sign_in_method_unsupported',
+  'authorization_response_already_submitted',
+  'credential_store_unavailable',
+  // Electron main codes
+  'helper_timeout',
+  'helper_unavailable',
+  'invalid_sender',
+  'session_is_running',
+  'authorization_page_unavailable',
+  // Remote nodes (113.a.2.9)
+  'node_not_found',
+  'node_not_connected',
+  'node_already_added',
+  'node_limit_reached',
+  'node_action_unsupported'
+])
+export type DesktopErrorCode = z.infer<typeof DesktopErrorCodeSchema>
+
+export const DesktopErrorSchema = z.object({
+  code: DesktopErrorCodeSchema,
+  message: z.string()
+})
+export type DesktopError = z.infer<typeof DesktopErrorSchema>
+
+/** Thrown by the preload bridge and main-process owners; carries a stable code. */
+export class DesktopBridgeError extends Error {
+  readonly code: DesktopErrorCode
+
+  constructor(input: DesktopError) {
+    super(input.message)
+    this.name = 'DesktopBridgeError'
+    this.code = input.code
+  }
+}
+
+export const HistoryFollowUpdateSchema = z.object({
+  kind: z.enum(['history_events', 'history_reset', 'follow_failed']),
+  page: HistoryPageSchema.nullable(),
+  error: DesktopErrorSchema.nullable()
+})
+export type HistoryFollowUpdate = z.infer<typeof HistoryFollowUpdateSchema>
+
+export const HelperStatusSchema = z.enum(['connected', 'offline'])
+export type HelperStatus = z.infer<typeof HelperStatusSchema>
+
+// ── Prompts (113.a.2.2) ────────────────────────────────────────────────────────
+
+export const PROMPT_TEXT_MAX_CHARS = 65_536
+
+export const PromptReceiptStateSchema = z.enum(['queued', 'accepted', 'answered', 'cancelled'])
+export type PromptReceiptState = z.infer<typeof PromptReceiptStateSchema>
+
+export const PromptReceiptSchema = z.object({
+  clientMessageId: z.string().uuid(),
+  sessionId: SessionIdSchema,
+  state: PromptReceiptStateSchema,
+  messageIndex: z.number().int().min(1),
+  cancelReason: z.string().nullable()
+})
+export type PromptReceipt = z.infer<typeof PromptReceiptSchema>
+
+// ── Model and reasoning settings (113.a.2.5) ───────────────────────────────────
+
+export const ReasoningLevelSchema = z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+export type ReasoningLevel = z.infer<typeof ReasoningLevelSchema>
+
+/** One model the user can choose: only models whose provider is signed in are listed. */
+export const ModelOptionSchema = z.object({
+  modelName: z.string().min(1),
+  displayName: z.string().min(1),
+  provider: z.string().min(1),
+  /** Empty when the model's reasoning is not adjustable. */
+  reasoningLevels: z.array(ReasoningLevelSchema),
+  defaultReasoningLevel: ReasoningLevelSchema
+})
+export type ModelOption = z.infer<typeof ModelOptionSchema>
+
+export const SettingsSourceSchema = z.enum(['live', 'saved'])
+
+/** What a session runs on. `source: "saved"` values come from `session.json`, so the level may be unknown. */
+export const SessionSettingsSchema = z.object({
+  modelName: z.string().nullable(),
+  reasoningLevel: ReasoningLevelSchema.nullable(),
+  source: SettingsSourceSchema,
+  /** True only for a live session. */
+  canChange: z.boolean()
+})
+export type SessionSettings = z.infer<typeof SessionSettingsSchema>
+
+export const SettingsRequestStateSchema = z.enum(['pending', 'applied', 'refused', 'superseded', 'cancelled'])
+export type SettingsRequestState = z.infer<typeof SettingsRequestStateSchema>
+
+export const SettingsReceiptSchema = z.object({
+  clientRequestId: z.string().uuid(),
+  sessionId: SessionIdSchema,
+  state: SettingsRequestStateSchema,
+  /** Set for `refused`: Slo's reason. */
+  outcomeMessage: z.string().nullable()
+})
+export type SettingsReceipt = z.infer<typeof SettingsReceiptSchema>
+
+// ── Provider authentication (113.a.2.8) ────────────────────────────────────────
+
+export const ProviderIdSchema = z.enum(['anthropic', 'openai', 'kimi_for_coding', 'openrouter'])
+export type ProviderId = z.infer<typeof ProviderIdSchema>
+export const SignInMethodSchema = z.enum(['browser_authorization', 'device_authorization', 'api_key'])
+export type SignInMethod = z.infer<typeof SignInMethodSchema>
+export const AuthenticationStateSchema = z.enum(['signed_in', 'signed_out', 'expired'])
+export const CredentialSourceSchema = z.enum(['environment', 'store', 'legacy'])
+export const CredentialKindSchema = z.enum(['api_key', 'oauth'])
+
+export const ProviderAuthenticationSchema = z.object({
+  provider: ProviderIdSchema,
+  displayName: z.string().min(1),
+  methods: z.array(SignInMethodSchema).min(1),
+  state: AuthenticationStateSchema,
+  source: CredentialSourceSchema.nullable(),
+  authType: CredentialKindSchema.nullable(),
+  subject: z.string().nullable(),
+  /** UTC ISO-8601. */
+  expiresAt: z.string().nullable(),
+  notice: z.string().nullable()
+})
+export type ProviderAuthentication = z.infer<typeof ProviderAuthenticationSchema>
+
+export const SignInStageSchema = z.enum(['browser_authorization', 'device_authorization', 'callback_unavailable',
+  'verifying', 'succeeded', 'failed'])
+export type SignInStage = z.infer<typeof SignInStageSchema>
+export const SignInFailureCodeSchema = z.enum(['state_mismatch', 'callback_port_in_use', 'device_unsupported',
+  'device_expired', 'device_denied', 'device_failed', 'token_rejected', 'attempt_expired', 'timed_out',
+  'sign_in_failed', 'openrouter_not_verified', 'credential_store_unavailable', 'helper_unavailable'])
+export type SignInFailureCode = z.infer<typeof SignInFailureCodeSchema>
+
+/** Main → renderer. Never carries the browser authorize URL; `hasAuthorizationPage` says main holds a page. */
+export const ProviderSignInUpdateSchema = z.object({
+  attemptId: z.string().uuid(),
+  provider: ProviderIdSchema,
+  method: SignInMethodSchema,
+  stage: SignInStageSchema,
+  hasAuthorizationPage: z.boolean(),
+  redirectUri: z.string().nullable(),
+  userCode: z.string().nullable(),
+  verificationUri: z.string().nullable(),
+  expiresInSeconds: z.number().int().positive().nullable(),
+  subject: z.string().nullable(),
+  message: z.string().nullable(),
+  failureCode: SignInFailureCodeSchema.nullable()
+})
+export type ProviderSignInUpdate = z.infer<typeof ProviderSignInUpdateSchema>
+
+export const API_KEY_MAX_CHARS = 4096
+export const AUTHORIZATION_RESPONSE_MAX_CHARS = 8192
+
+const SignInAttemptIdSchema = z.string().uuid()
+export const StartProviderSignInInputSchema = z.discriminatedUnion('method', [
+  z.object({
+    attemptId: SignInAttemptIdSchema,
+    provider: ProviderIdSchema,
+    method: z.literal('api_key'),
+    apiKey: z.string().max(API_KEY_MAX_CHARS).refine((key) => key.trim() !== '', { message: 'API key is required.' })
+  }).strict(),
+  z.object({ attemptId: SignInAttemptIdSchema, provider: ProviderIdSchema, method: z.literal('browser_authorization') }).strict(),
+  z.object({ attemptId: SignInAttemptIdSchema, provider: ProviderIdSchema, method: z.literal('device_authorization') }).strict()
+])
+export type StartProviderSignInInput = z.infer<typeof StartProviderSignInInputSchema>
+
+export const SubmitAuthorizationResponseInputSchema = z.object({
+  attemptId: SignInAttemptIdSchema,
+  authorizationResponse: z.string().min(1).max(AUTHORIZATION_RESPONSE_MAX_CHARS)
+})
+export type SubmitAuthorizationResponseInput = z.infer<typeof SubmitAuthorizationResponseInputSchema>
+
+export const ProviderSignInReferenceInputSchema = z.object({ attemptId: SignInAttemptIdSchema })
+export type ProviderSignInReferenceInput = z.infer<typeof ProviderSignInReferenceInputSchema>
+
+// ── Preferences (113.a.2.3) ────────────────────────────────────────────────────
+
+export const SIDEBAR_WIDTH_DEFAULT_PX = 300
+export const SIDEBAR_WIDTH_MIN_PX = 240
+export const SIDEBAR_WIDTH_MAX_PX = 480
+
+/** Rounds a width to whole CSS pixels and clamps it into the sidebar range. Out-of-range widths are adjusted, not rejected. */
+export function clampSidebarWidthPx({ widthPx }: { readonly widthPx: number }): number {
+  return Math.min(SIDEBAR_WIDTH_MAX_PX, Math.max(SIDEBAR_WIDTH_MIN_PX, Math.round(widthPx)))
+}
+
+export const DesktopPreferencesSchema = z.object({
+  selectedSessionId: SessionIdSchema.nullable(),
+  sidebarWidthPx: z.number().int()
+})
+export type DesktopPreferences = z.infer<typeof DesktopPreferencesSchema>
+
+// ── Session hosts (113.a.2.4) ──────────────────────────────────────────────────
+
+export const HostStartResultSchema = z.discriminatedUnion('outcome', [
+  z.object({ outcome: z.literal('ready'), sessionId: SessionIdSchema }),
+  z.object({ outcome: z.literal('owned_elsewhere'), sessionId: SessionIdSchema }),
+  z.object({ outcome: z.literal('cancelled') }),
+  z.object({ outcome: z.literal('failed'), code: z.string(), message: z.string() })
+])
+/** `cancelled` is returned by `startSession` when the user closes the folder picker. */
+export type HostStartResult = z.infer<typeof HostStartResultSchema>
+
+export const HostStoppedNoticeSchema = z.object({
+  sessionId: SessionIdSchema,
+  reason: z.string()
+})
+export type HostStoppedNotice = z.infer<typeof HostStoppedNoticeSchema>
+
+// ── Bridge inputs (validated in main for every invoke) ─────────────────────────
+
+export const ReadSessionHistoryInputSchema = z.object({
+  sessionId: SessionIdSchema,
+  afterSequence: z.number().int().min(0),
+  /** The session's node (113.a.2.9 §6). Absent means the local node. */
+  nodeId: NodeIdSchema.optional()
+})
+export type ReadSessionHistoryInput = z.infer<typeof ReadSessionHistoryInputSchema>
+
+/**
+ * `revision` is the revision of the page that supplied `afterSequence`. When the log was rewritten
+ * after that page was read, the helper's first follow tick is a `history_reset`. Omitted when the
+ * caller has no page revision, such as a reconnect.
+ */
+export const FollowSessionHistoryInputSchema = ReadSessionHistoryInputSchema.extend({
+  revision: z.string().min(1).optional()
+})
+export type FollowSessionHistoryInput = z.infer<typeof FollowSessionHistoryInputSchema>
+
+export const FollowStartedSchema = z.object({ subscriptionId: z.string().uuid() })
+export type FollowStarted = z.infer<typeof FollowStartedSchema>
+
+export const StopFollowingInputSchema = FollowStartedSchema
+export type StopFollowingInput = z.infer<typeof StopFollowingInputSchema>
+
+/** Main → renderer event payload for one follow subscription. */
+export const FollowUpdateNoticeSchema = z.object({
+  subscriptionId: z.string().uuid(),
+  update: HistoryFollowUpdateSchema
+})
+export type FollowUpdateNotice = z.infer<typeof FollowUpdateNoticeSchema>
+
+export const SendPromptInputSchema = z.object({
+  sessionId: SessionIdSchema,
+  clientMessageId: z.string().uuid(),
+  text: z.string().min(1).max(PROMPT_TEXT_MAX_CHARS),
+  /** The session's node (113.a.2.9 §6). Absent means the local node. */
+  nodeId: NodeIdSchema.optional()
+})
+export type SendPromptInput = z.infer<typeof SendPromptInputSchema>
+
+export const GetPromptReceiptInputSchema = z.object({
+  clientMessageId: z.string().uuid(),
+  /** The session's node (113.a.2.9 §6). Absent means the local node. */
+  nodeId: NodeIdSchema.optional()
+})
+export type GetPromptReceiptInput = z.infer<typeof GetPromptReceiptInputSchema>
+
+/** At least one of `modelName` and `reasoningLevel` must be set. */
+export const RequestSessionSettingsInputSchema = z
+  .object({
+    sessionId: SessionIdSchema,
+    clientRequestId: z.string().uuid(),
+    modelName: z.string().min(1).optional(),
+    reasoningLevel: ReasoningLevelSchema.optional(),
+    /** The session's node (113.a.2.9 §6). Absent means the local node. */
+    nodeId: NodeIdSchema.optional()
+  })
+  .refine((input) => input.modelName !== undefined || input.reasoningLevel !== undefined, {
+    message: 'A settings request must change the model, the reasoning level, or both.'
+  })
+export type RequestSessionSettingsInput = z.infer<typeof RequestSessionSettingsInputSchema>
+
+export const GetSettingsReceiptInputSchema = z.object({
+  clientRequestId: z.string().uuid(),
+  /** The session's node (113.a.2.9 §6). Absent means the local node. */
+  nodeId: NodeIdSchema.optional()
+})
+export type GetSettingsReceiptInput = z.infer<typeof GetSettingsReceiptInputSchema>
+
+export const SessionReferenceInputSchema = z.object({
+  sessionId: SessionIdSchema,
+  /** The session's node (113.a.2.9 §6). Absent means the local node. */
+  nodeId: NodeIdSchema.optional()
+})
+export type SessionReferenceInput = z.infer<typeof SessionReferenceInputSchema>
+
+/** The longest text `copyText` accepts, in UTF-8 bytes (113.a.2.7 §6). */
+export const COPY_TEXT_MAX_BYTES = 4096
+
+export const CopyTextInputSchema = z.object({
+  text: z.string().refine((text) => new TextEncoder().encode(text).length <= COPY_TEXT_MAX_BYTES, {
+    message: `Text to copy must be at most ${COPY_TEXT_MAX_BYTES} bytes.`
+  })
+})
+export type CopyTextInput = z.infer<typeof CopyTextInputSchema>
+
+export const PreferencesUpdateSchema = z.object({
+  selectedSessionId: SessionIdSchema.nullable().optional(),
+  sidebarWidthPx: z.number().optional()
+})
+export type PreferencesUpdate = z.infer<typeof PreferencesUpdateSchema>
+
+// ── IPC envelope ───────────────────────────────────────────────────────────────
+
+/**
+ * Every `ipcMain.handle` returns this envelope instead of throwing, because Electron
+ * flattens thrown errors into a string. The preload unwraps it and throws
+ * `DesktopBridgeError` with the original code.
+ */
+export type BridgeResult<TValue> = { ok: true; value: TValue } | { ok: false; error: DesktopError }
+
+export const BridgeFailureSchema = z.object({ ok: z.literal(false), error: DesktopErrorSchema })
+
+/** IPC channel names. Main and preload import these; no string literals elsewhere. */
+export const IpcChannel = {
+  listSessions: 'slo:sessions:list',
+  readSessionHistory: 'slo:history:read',
+  followSessionHistory: 'slo:history:follow',
+  stopFollowing: 'slo:history:stop-following',
+  followUpdate: 'slo:history:update', // main → renderer
+  reconnect: 'slo:helper:reconnect',
+  helperStatus: 'slo:helper:status', // main → renderer
+  sendPrompt: 'slo:prompts:send',
+  getPromptReceipt: 'slo:prompts:receipt',
+  listModels: 'slo:models:list',
+  getSessionSettings: 'slo:settings:get',
+  requestSessionSettings: 'slo:settings:request',
+  getSettingsReceipt: 'slo:settings:receipt',
+  hideSession: 'slo:catalog:hide-session',
+  getPreferences: 'slo:catalog:get-preferences',
+  savePreferences: 'slo:catalog:save-preferences',
+  listHiddenSessions: 'slo:catalog:list-hidden-sessions',
+  unhideSession: 'slo:catalog:unhide-session',
+  startSession: 'slo:hosts:start',
+  resumeSession: 'slo:hosts:resume',
+  stopSession: 'slo:hosts:stop',
+  hostStopped: 'slo:hosts:stopped', // main → renderer
+  listNodes: 'slo:nodes:list',
+  addRemoteNode: 'slo:nodes:add',
+  removeRemoteNode: 'slo:nodes:remove',
+  connectRemoteNode: 'slo:nodes:connect',
+  disconnectRemoteNode: 'slo:nodes:disconnect',
+  nodeStatus: 'slo:nodes:status', // main → renderer
+  copyText: 'slo:clipboard:copy',
+  // 113.a.2.8
+  listProviderAuthentications: 'slo:auth:list',
+  startProviderSignIn: 'slo:auth:start',
+  submitAuthorizationResponse: 'slo:auth:submit-response',
+  cancelProviderSignIn: 'slo:auth:cancel',
+  openAuthorizationPage: 'slo:auth:open-page',
+  copyAuthorizationLink: 'slo:auth:copy-link',
+  providerSignInUpdate: 'slo:auth:update' // main → renderer
+} as const
+export type IpcChannelName = (typeof IpcChannel)[keyof typeof IpcChannel]
+
+// ── The bridge the renderer uses ───────────────────────────────────────────────
+
+/** The renderer-side bridge. Built by `createDesktopBridge` over `SloDesktopPreloadBridge`. */
+export interface SloDesktopBridge {
+  // 113.a.2.1
+  listSessions(): Promise<SidebarSession[]>
+  readSessionHistory(input: ReadSessionHistoryInput): Promise<HistoryPage>
+  /** Resolves to an unsubscribe function once the helper accepted the subscription. */
+  followSessionHistory(
+    input: FollowSessionHistoryInput & { onUpdate: (update: HistoryFollowUpdate) => void }
+  ): Promise<() => void>
+  reconnect(): Promise<void>
+  onHelperStatus(listener: (status: HelperStatus) => void): () => void
+  // 113.a.2.2
+  sendPrompt(input: SendPromptInput): Promise<PromptReceipt>
+  getPromptReceipt(input: GetPromptReceiptInput): Promise<PromptReceipt>
+  // 113.a.2.5
+  listModels(input?: NodeReferenceInput): Promise<ModelOption[]>
+  getSessionSettings(input: SessionReferenceInput): Promise<SessionSettings>
+  requestSessionSettings(input: RequestSessionSettingsInput): Promise<SettingsReceipt>
+  getSettingsReceipt(input: GetSettingsReceiptInput): Promise<SettingsReceipt>
+  // 113.a.2.3
+  hideSession(input: SessionReferenceInput): Promise<void>
+  getPreferences(): Promise<DesktopPreferences>
+  savePreferences(input: PreferencesUpdate): Promise<DesktopPreferences>
+  /** Hidden, still-stopped sessions for the **Show hidden** toggle; not sidebar rows. */
+  listHiddenSessions(): Promise<LocalSessionSummary[]>
+  unhideSession(input: SessionReferenceInput): Promise<void>
+  // 113.a.2.4
+  /** Opens the folder picker in main; the renderer never supplies a path. */
+  startSession(): Promise<HostStartResult>
+  resumeSession(input: SessionReferenceInput): Promise<HostStartResult>
+  stopSession(input: SessionReferenceInput): Promise<void>
+  onHostStopped(listener: (notice: HostStoppedNotice) => void): () => void
+  // 113.a.2.7
+  /** Puts text on the system clipboard through main; the sandboxed renderer cannot. At most 4 KiB. */
+  copyText(input: CopyTextInput): Promise<void>
+  // 113.a.2.9
+  /** The local node first, then remote nodes by label. */
+  listNodes(): Promise<NodeView[]>
+  /** Saves the node and starts connecting. Resolves with its first view (`connecting`). */
+  addRemoteNode(input: AddRemoteNodeInput): Promise<NodeView>
+  /** Disconnects and forgets the node. Its sessions leave the sidebar. Nothing on the node changes. */
+  removeRemoteNode(input: RemoteNodeReferenceInput): Promise<void>
+  /** Connects now (also Retry). Does nothing when the node is connected or connecting. */
+  connectRemoteNode(input: RemoteNodeReferenceInput): Promise<void>
+  /** Closes the connection and stops automatic retries until the next connect or launch. */
+  disconnectRemoteNode(input: RemoteNodeReferenceInput): Promise<void>
+  onNodeStatus(listener: (node: NodeView) => void): () => void
+  // 113.a.2.8
+  listProviderAuthentications(): Promise<ProviderAuthentication[]>
+  /** `attemptId` is generated by the renderer before the call, so no update can arrive unrecognised. */
+  startProviderSignIn(input: StartProviderSignInInput): Promise<void>
+  submitAuthorizationResponse(input: SubmitAuthorizationResponseInput): Promise<void>
+  /** Unknown or finished attempts are a no-op. */
+  cancelProviderSignIn(input: ProviderSignInReferenceInput): Promise<void>
+  /** Main opens the page it holds for this attempt; `authorization_page_unavailable` when it holds none. */
+  openAuthorizationPage(input: ProviderSignInReferenceInput): Promise<void>
+  /** Main copies the page link to the clipboard; same error as above. */
+  copyAuthorizationLink(input: ProviderSignInReferenceInput): Promise<void>
+  onProviderSignInUpdate(listener: (update: ProviderSignInUpdate) => void): () => void
+}
+
+/**
+ * What the preload exposes as `window.sloDesktop`. Every async method resolves to a plain
+ * `BridgeResult` envelope instead of rejecting: `contextBridge` copies a rejected Error without
+ * its custom properties, so a thrown `DesktopBridgeError.code` would never reach the renderer.
+ * The renderer's `createDesktopBridge` unwraps the envelope and throws `DesktopBridgeError`.
+ */
+export type SloDesktopPreloadBridge = {
+  [TMethod in keyof SloDesktopBridge]: EnvelopedMethod<SloDesktopBridge[TMethod]>
+}
+
+type EnvelopedMethod<TMethod> = TMethod extends (...args: infer TArgs) => Promise<infer TValue>
+  ? (...args: TArgs) => Promise<BridgeResult<TValue>>
+  : TMethod

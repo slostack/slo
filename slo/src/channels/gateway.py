@@ -25,6 +25,7 @@ from src.channels.dao import (
     NewMessageDAO,
     ParticipantDAO,
     SentMessageRowDAO,
+    SessionSettingsDAO,
     utc_now,
 )
 from src.channels.errors import (
@@ -653,6 +654,68 @@ class ChannelGateway:
         if wake is not None:
             wake.set()
         return stored_message
+
+    async def record_session_settings(
+        self, *, session_id: UUID, settings: SessionSettingsDAO
+    ) -> ChannelMessageDAO:
+        """Store an accepted ``configured`` row stating a session's settings (113.a.2.5 §5.6).
+
+        Args:
+            session_id (UUID): The session's agent participant id, which is also its
+                conversation id; the record's sender and recipient.
+            settings (SessionSettingsDAO): The settings the session now runs with.
+
+        Returns:
+            ChannelMessageDAO: The stored record.
+        """
+        return await self._repository.record_session_settings(session_id=session_id, settings=settings)
+
+    async def latest_session_settings(self, *, session_id: UUID) -> Optional[SessionSettingsDAO]:
+        """Return a session's current settings: the newest record wins.
+
+        Args:
+            session_id (UUID): Session to read.
+
+        Returns:
+            Optional[SessionSettingsDAO]: The latest recorded settings, or ``None`` when none exist.
+        """
+        record: Optional[ChannelMessageDAO] = await self._repository.find_latest_settings_record(
+            session_id=session_id
+        )
+        return SessionSettingsDAO.from_message(message=record) if record is not None else None
+
+    async def apply_settings_request(self, *, request_id: UUID, settings: SessionSettingsDAO) -> bool:
+        """Accept a pending settings request and record the result in one transaction.
+
+        A no-op when the request is no longer pending, so a repeat after a
+        crash writes nothing twice (113.a.2.5 §5.6).
+
+        Args:
+            request_id (UUID): The pending ``configure`` row.
+            settings (SessionSettingsDAO): The settings now in force.
+
+        Returns:
+            bool: ``True`` when this call accepted the request and wrote its
+                record; ``False`` when it was no longer pending (nothing written).
+        """
+        return await self._repository.apply_settings_request(request_id=request_id, settings=settings)
+
+    async def refuse_settings_request(self, *, request_id: UUID, refusal: NewMessageDAO) -> bool:
+        """Cancel a pending settings request as ``refused`` and store its reply in one transaction.
+
+        A no-op when the request is no longer pending. The caller builds
+        ``refusal`` (``ReplyWriter.refusal_for``) because the gateway must not
+        import ``channel_delivery``.
+
+        Args:
+            request_id (UUID): The pending ``configure`` row.
+            refusal (NewMessageDAO): The reply row that explains the refusal.
+
+        Returns:
+            bool: ``True`` when this call refused the request and stored the
+                reply; ``False`` when it was no longer pending (nothing written).
+        """
+        return await self._repository.refuse_settings_request(request_id=request_id, refusal=refusal)
 
     async def list_conversation_messages(
         self,

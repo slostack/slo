@@ -3,16 +3,22 @@
 The body is what ``SloTUI._run_prompt`` used to do for one prompt: begin a
 transcript run, echo the user's text, mount the spinner, drain
 ``session.invoke`` (carrying the channel message id), render failures, and
-refresh the usage surfaces. The terminal event maps to a ``TurnOutcomeDAO``.
+refresh the usage surfaces. ``TurnOutcomeTracker`` maps the stream to the
+``TurnOutcomeDAO``; this runner only renders the transcript.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from typing import Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
-from src.agents.slo_agent.channel_delivery.turn_runner import TurnOutcomeDAO
+from src.agents.slo_agent.channel_delivery.turn_runner import (
+    FAILED_RUN_EVENT_KINDS,
+    TurnOutcomeDAO,
+    TurnOutcomeTracker,
+    format_turn_error,
+)
 from src.channels.dao import ChannelMessageDAO
 from src.tui.components.chat_transcript.commands import (
     BeginTranscriptRunDAO,
@@ -48,7 +54,7 @@ class TuiTurnRunner:
         Echoes the text at run start (so the transcript order matches the
         model's context order), drains ``session.invoke`` carrying the
         channel message id, calls ``on_started`` after the first yielded
-        event, and maps the terminal event to a ``TurnOutcomeDAO``.
+        event, and maps the stream to a ``TurnOutcomeDAO`` through the tracker.
 
         Args:
             message (ChannelMessageDAO): The accepted prompt row.
@@ -67,43 +73,35 @@ class TuiTurnRunner:
         await transcript.handle(command=EchoUserDAO(text=message.message_contents))
         app._reset_escape_sequence()
         await app._mount_spinner()
+        tracker: TurnOutcomeTracker = TurnOutcomeTracker()
         started: bool = False
         saw_failed_event: bool = False
-        status: str = "not_started"
-        final_text: str = ""
-        error: Optional[str] = None
         stream = self._session_invoke_stream(message=message)
         try:
             async for event in stream:
                 if not started:
                     started = True
                     await on_started()
-                if event.kind == "run_completed":
-                    status = "completed"
-                    final_text = event.content or ""
-                elif event.kind == "run_aborted":
-                    status = "aborted"
-                elif event.kind in {"run_failed", "recovery_exhausted"}:
-                    status = "failed"
-                    saw_failed_event = True
-                    error = event.content or "run failed"
+                tracker.observe(event=event)
+                saw_failed_event = saw_failed_event or event.kind in FAILED_RUN_EVENT_KINDS
         except asyncio.CancelledError:
-            status = "aborted"
+            tracker.record_cancelled()
             await transcript.handle(
                 command=TranscriptNoticeDAO(content="(aborted)", classes="assistant-aborted")
             )
         except ValueError as exc:
-            status = "failed" if started else "not_started"
-            error = f"configuration error: {exc}"
+            tracker.record_error(started=started, error=exc)
             await transcript.handle(
                 command=TranscriptNoticeDAO(content=f"(configuration error: {exc})", classes="tool-result")
             )
         except Exception as exc:  # noqa: BLE001 — surface every failure to the user
-            status = "failed" if started else "not_started"
-            error = app._format_exception_for_transcript(exc=exc)
+            tracker.record_error(started=started, error=exc)
             if not saw_failed_event:
                 await transcript.handle(
-                    command=TranscriptNoticeDAO(content=f"(error: {error})", classes="assistant-aborted")
+                    command=TranscriptNoticeDAO(
+                        content=f"(error: {format_turn_error(error=exc)})",
+                        classes="assistant-aborted",
+                    )
                 )
         finally:
             app._reset_escape_sequence()
@@ -112,11 +110,7 @@ class TuiTurnRunner:
             app._refresh_usage_status_bar()
             await app._unmount_spinner()
             await app._cleanup_sub_agent_state()
-        return TurnOutcomeDAO(
-            status=status,  # type: ignore[arg-type]
-            final_text=final_text,
-            error=error,
-        )
+        return tracker.outcome()
 
     def _session_invoke_stream(self, *, message: ChannelMessageDAO):
         """Open the session stream carrying the row's channel message id.

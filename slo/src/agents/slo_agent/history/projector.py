@@ -374,6 +374,10 @@ class SessionHistoryProjector:
         ``assistant_delta`` and every other lifecycle kind also project to
         ``None``.
 
+        ``slash_command`` (113.a.2.6) is the desktop's record of a session command
+        and its result; it is display-only and never becomes model context. So are
+        ``slash_command_started`` and ``session_settings_changed`` (113.a.2.7).
+
         ``recovery_observation`` (feature 50) is a synthetic observation
         injected by the recovery loop; it is included in model context as a
         ``HumanMessage`` so the model can reason about the previous failure.
@@ -396,6 +400,9 @@ class SessionHistoryProjector:
             "stream_reconnecting",
             "run_recovering",
             "tool_output_update",
+            "slash_command",
+            "slash_command_started",
+            "session_settings_changed",
         ):
             return None
         if event.kind == "user_message":

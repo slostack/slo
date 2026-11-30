@@ -8,6 +8,7 @@ change sits on disk.
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -337,6 +338,9 @@ class TestHelperSummaryCarriesLineage:
 class TestListingSurvivesDamagedLineageData:
     """Lineage is extra information: unreadable or unknown lineage data never removes a session from the list."""
 
+    @pytest.mark.skipif(
+        os.geteuid() == 0, reason="root reads a chmod 000 directory, so it cannot be made unreadable"
+    )
     async def test_unreadable_children_directory_does_not_fail_the_listing(
         self,
         session_history_store: FilesystemSessionHistoryStore,

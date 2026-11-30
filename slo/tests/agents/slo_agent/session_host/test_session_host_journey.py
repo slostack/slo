@@ -241,6 +241,7 @@ class RenewalProbeLeaseStore(SessionOwnershipLeaseStore):
         self.renew_calls: int = 0
         self.refused_renewals: int = 0
         self.cancelled_renewals: int = 0
+        self.failure_limit_reached: asyncio.Event = asyncio.Event()
         self._failing_renewals: int = failing_renewals
 
     async def renew(
@@ -267,6 +268,8 @@ class RenewalProbeLeaseStore(SessionOwnershipLeaseStore):
         """
         self.renew_calls += 1
         if self.renew_calls <= self._failing_renewals:
+            if self.renew_calls == LEASE_RENEWAL_FAILURE_LIMIT:
+                self.failure_limit_reached.set()
             raise OSError("lease store is unavailable")
         try:
             return await super().renew(
@@ -325,6 +328,37 @@ class RecordingCloseGateway(ChannelGateway):
         """Record the close, then close the real repository."""
         self.close_calls += 1
         await super().close()
+
+
+class HeldRegistrationGateway(ChannelGateway):
+    """Real gateway whose agent registration waits at a gate, holding the poller's start mid-flight."""
+
+    def __init__(self, *, repository: ChannelRepository) -> None:
+        """Wrap the default repository with a closed gate.
+
+        Args:
+            repository (ChannelRepository): Repository over the per-test ``channels.db``.
+        """
+        super().__init__(repository=repository)
+        self.registration_entered: asyncio.Event = asyncio.Event()
+        self.release_registration: asyncio.Event = asyncio.Event()
+
+    async def register_agent(
+        self, *, session_id: UUID, name: str, durable_inbox: bool = False
+    ) -> ParticipantDAO:
+        """Signal the registration, wait for the gate, then register for real.
+
+        Args:
+            session_id (UUID): Agent session id.
+            name (str): Agent display name.
+            durable_inbox (bool, optional): Whether the inbox outlives a closed process. Defaults to False.
+
+        Returns:
+            ParticipantDAO: The registered agent participant.
+        """
+        self.registration_entered.set()
+        await self.release_registration.wait()
+        return await super().register_agent(session_id=session_id, name=name, durable_inbox=durable_inbox)
 
 
 def _live_session_finder(
@@ -810,7 +844,9 @@ class TestSessionHostJourney:
 
         reason: str = await asyncio.wait_for(serve, timeout=WAIT_SECONDS)
 
-        command_frames: list[dict[str, Any]] = [frame for frame in frames.frames() if frame["frame"] == "command_result"]
+        command_frames: list[dict[str, Any]] = [
+            frame for frame in frames.frames() if frame["frame"] == "command_result"
+        ]
         assert reason == "shutdown_requested"
         assert command_frames == [
             {
@@ -939,13 +975,19 @@ class TestSessionHostJourney:
         ready: HostReadyFrameDAO = await host.start()
         try:
             compact: ChannelMessageDAO = await _send_prompt(
-                gateway=sender_gateway, sender=desktop_user, recipient_session_id=ready.session_id, text="/compact"
+                gateway=sender_gateway,
+                sender=desktop_user,
+                recipient_session_id=ready.session_id,
+                text="/compact",
             )
             compact_reply: ChannelMessageDAO = await _wait_for_reply(
                 gateway=sender_gateway, recipient_id=desktop_user.id, request=compact
             )
             unknown: ChannelMessageDAO = await _send_prompt(
-                gateway=sender_gateway, sender=desktop_user, recipient_session_id=ready.session_id, text="/nope"
+                gateway=sender_gateway,
+                sender=desktop_user,
+                recipient_session_id=ready.session_id,
+                text="/nope",
             )
             unknown_reply: ChannelMessageDAO = await _wait_for_reply(
                 gateway=sender_gateway, recipient_id=desktop_user.id, request=unknown
@@ -1369,6 +1411,53 @@ class TestSessionHostJourney:
         assert store.renew_calls == LEASE_RENEWAL_FAILURE_LIMIT
         assert participant_id in open_agent_ids
 
+    async def test_lease_lost_while_the_queue_starts_stops_the_host_last_and_leaves_no_poller(
+        self,
+        tmp_path: Path,
+        frames: FrameSink,
+    ) -> None:
+        """A lease lost while the poller is still starting ends with ``stopped`` and no poller left running."""
+        store: RenewalProbeLeaseStore = RenewalProbeLeaseStore(
+            history_root=FilesystemSessionHistoryStore().root,
+            failing_renewals=RENEWALS_ALWAYS_FAIL,
+        )
+        gateway: HeldRegistrationGateway = HeldRegistrationGateway(
+            repository=ChannelRepository(db_path=ChannelGateway.default_channels_dir() / "channels.db")
+        )
+        builder: FauxSessionBuilder = FauxSessionBuilder(model=FauxChatModel(responses=[]))
+        host: SessionHost = SessionHost(
+            config_builder=build_host_session_config,
+            workdir=_project_dir(tmp_path=tmp_path),
+            resume_session_id=None,
+            lease_store=store,
+            gateway_factory=lambda: gateway,
+            session_builder=builder,
+            frame_writer=frames.host_frame_writer(),
+            heartbeat_seconds=RACE_HEARTBEAT_SECONDS,
+        )
+        gateway_probe: ChannelGateway = ChannelGateway.at_default_path()
+        await gateway_probe.open()
+        try:
+            async with asyncio.timeout(WAIT_SECONDS):
+                start: asyncio.Task[Any] = asyncio.create_task(host.start())
+                await gateway.registration_entered.wait()
+                await store.failure_limit_reached.wait()
+                gateway.release_registration.set()
+                await start
+                reason: str = await host.serve_until_shutdown(reader=asyncio.StreamReader())
+            open_agent_ids: set[UUID] = {
+                agent.id for agent in await gateway_probe.list_agents(open_only=True)
+            }
+        finally:
+            await gateway_probe.close()
+
+        session: SloAgentSession = builder.sessions[0]
+        assert [frame["frame"] for frame in frames.frames()] == ["ready", "stopped"]
+        assert frames.frames()[-1]["reason"] == "lease_lost"
+        assert reason == "lease_lost"
+        assert session.channel_poller is None
+        assert channel_participant_id_for_session(session_id=session.session_id) in open_agent_ids
+
     async def test_one_failed_renewal_does_not_stop_the_host(
         self,
         tmp_path: Path,
@@ -1633,7 +1722,9 @@ def test_host_enters_its_project_folder(tmp_path: Path, monkeypatch: pytest.Monk
     assert Path.cwd() == project.resolve()
 
 
-def test_host_stays_put_when_its_project_folder_is_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_host_stays_put_when_its_project_folder_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A missing ``--workdir`` leaves the folder unchanged, so ``host.start`` can report workdir_invalid."""
     monkeypatch.chdir(tmp_path)
 

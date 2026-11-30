@@ -169,6 +169,8 @@ class ChannelPoller:
         self._paused_reason: Optional[str] = None
         self._stopping: bool = False
         self._started: bool = False
+        self._start_settled: asyncio.Event = asyncio.Event()
+        self._start_settled.set()
         self._display: Optional[ChannelDisplaySink] = display
         self._auto_run: bool = auto_run
         self._settings_applier: Optional[SessionSettingsApplier] = settings_applier if auto_run else None
@@ -241,24 +243,37 @@ class ChannelPoller:
         agents and systems (a workflow that reported while the session was
         closed) never pause it (108.3 §6) — the same operator rule that
         admission and closure apply.
+
+        A ``stop`` requested while this start is still awaiting wins: ``stop``
+        waits for the start to settle, and the start then returns without
+        creating the loop, so no loop can outlive the stop.
         """
         if self._started:
             return
         self._started = True
-        await self._gateway.register_agent(
-            session_id=self._participant_id,
-            name=self._participant_name,
-            durable_inbox=self._durable_inbox,
-        )
-        await self._recover_on_start()
-        await self._record_settings_if_changed()
         self._stopping = False
-        self._task = asyncio.create_task(self._loop())
+        self._start_settled.clear()
+        try:
+            await self._gateway.register_agent(
+                session_id=self._participant_id,
+                name=self._participant_name,
+                durable_inbox=self._durable_inbox,
+            )
+            await self._recover_on_start()
+            await self._record_settings_if_changed()
+            if self._stopping:
+                return
+            self._task = asyncio.create_task(self._loop())
+        finally:
+            self._start_settled.set()
 
     async def stop(self, *, reason: str, close_participant: bool = True) -> None:
         """Finish the current run, settle it, stop the loop, and by default close the agent.
 
-        The loop task is cancelled first, so the in-flight run (if any) is
+        A ``start`` still in flight is waited for first; it sees the stop and
+        returns without creating the loop.
+
+        The loop task is cancelled next, so the in-flight run (if any) is
         awaited and settled here: its reply is written exactly once (the
         reply id is stable, so a settlement the cancelled loop had already
         begun is not duplicated) and the model is never run again. A
@@ -277,6 +292,8 @@ class ChannelPoller:
                 pending rows are kept. Defaults to True.
         """
         self._stopping = True
+        # A start still in flight sees ``_stopping`` and never creates the loop.
+        await self._start_settled.wait()
         try:
             await self._finish_loop_and_last_run()
         finally:

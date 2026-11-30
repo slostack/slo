@@ -165,6 +165,8 @@ class SessionHost:
         self._heartbeat_stop: asyncio.Event = asyncio.Event()
         self._lease_lost_shutdown: Optional[asyncio.Task[None]] = None
         self._shutdown_started: bool = False
+        self._start_settled: asyncio.Event = asyncio.Event()
+        self._start_settled.set()
         self._shutdown_finished: asyncio.Event = asyncio.Event()
         self._stop_reason: Optional[HostStopReason] = None
         self._command_results_by_id: dict[str, HostCommandResultFrameDAO] = {}
@@ -179,6 +181,24 @@ class SessionHost:
         WHO: ``run_session_host`` calls it once, before it reads any prompt.
         WHEN: First. The desktop sends prompts only after ``ready``: a closed durable
             inbox refuses operator prompts, so a prompt sent earlier would be refused.
+
+        Returns:
+            SessionHostStartOutcome: The ``ready``, ``owned_elsewhere`` or ``failed`` frame
+                that was written.
+
+        Raises:
+            BaseException: Whatever stopped the write of ``ready``, after the start was undone.
+        """
+        # A shutdown requested meanwhile (a lost lease) waits for this to settle, so ``stopped``
+        # is always the last frame and never races the queue start.
+        self._start_settled.clear()
+        try:
+            return await self._build_claim_and_start()
+        finally:
+            self._start_settled.set()
+
+    async def _build_claim_and_start(self) -> SessionHostStartOutcome:
+        """Check the request, build the session, then claim it and start its queue.
 
         Returns:
             SessionHostStartOutcome: The ``ready``, ``owned_elsewhere`` or ``failed`` frame
@@ -247,7 +267,9 @@ class SessionHost:
             releases this host's lease. 4) Closes the gateway. 5) Writes ``stopped{reason}``.
         WHO: ``serve_until_shutdown`` (stdin), the CLI's SIGTERM handler, and the heartbeat
             when the lease is lost.
-        WHEN: Once per host, after ``ready``.
+        WHEN: Once per host, after ``ready``. A shutdown requested while ``start`` is still
+            running (the heartbeat runs from the claim on) first waits for ``start`` to settle.
+            Stopping a poller that is still starting would leave its loop on a closed gateway.
 
         Args:
             reason (HostStopReason): Why the host stops; reported in the ``stopped`` frame.
@@ -258,6 +280,7 @@ class SessionHost:
         self._shutdown_started = True
         self._stop_reason = reason
         try:
+            await self._start_settled.wait()
             await self._stop_session_delivery(close_participant=reason != "lease_lost")
             await self._frame_writer.write_stopped(reason=reason)
         finally:

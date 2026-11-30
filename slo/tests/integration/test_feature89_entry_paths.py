@@ -124,7 +124,5 @@ def test_feature89_cli_pool_resume_and_explicit_model_precedence(
     monkeypatch.setenv(name="SLO_MODEL_POOL", value='["gpt-6-luna", "gpt-6-sol"]')
     pooled = InteractiveSessionConfig.build(workdir=root, resumed_model_name=model_name)
     assert pooled.model_name == "gpt-6-luna" and pooled.model_pool_dao is not None
-    explicit = InteractiveSessionConfig.build(
-        workdir=root, resumed_model_name="gpt-5.4", model=model_name
-    )
+    explicit = InteractiveSessionConfig.build(workdir=root, resumed_model_name="gpt-5.4", model=model_name)
     assert explicit.model_name == model_name and explicit.model_pool_dao is None

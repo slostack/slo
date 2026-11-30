@@ -40,6 +40,8 @@ from langgraph.graph.state import CompiledStateGraph
 from config.logger import log_info
 from src.agents.base import LLM
 from src.agents.slo_agent.boundary_inbox import BoundaryDeliveryDAO, BoundaryInbox, MemoryBoundaryInbox
+from src.connectors.permissions.confirmation import ConfirmationGateHolder
+from src.connectors.service import ConnectorService
 from src.agents.hooks import (
     Hook,
     ShouldStopAfterTurnHook,
@@ -138,8 +140,14 @@ class SloAgent:
         bridge_adapter_class: Optional[type[SloBridgeAdapterProtocol]] = None,
         bridge_adapter: Optional[SloBridgeAdapterProtocol] = None,
         boundary_inbox: Optional[BoundaryInbox] = None,
+        connector_service: Optional[ConnectorService] = None,
+        gate_holder: Optional[ConfirmationGateHolder] = None,
+        owns_connector_service: bool = False,
     ) -> None:
-        """Build the agent.
+        """Build the graph and retain explicitly owned connector service dependencies.
+
+        The session borrows its connector service; standalone default-bundle agents
+        own the service they create. The gate holder is borrowed in either case.
 
         Args:
             model_name (Optional[str]): Identifier passed to
@@ -190,9 +198,22 @@ class SloAgent:
             boundary_inbox (Optional[BoundaryInbox]): Where forced messages
                 (108.2) are taken at each safe boundary. ``None`` builds a
                 ``MemoryBoundaryInbox`` for in-process senders and tests.
+            connector_service (Optional[ConnectorService]): Session-borrowed connector runtime. Defaults to ``None``.
+            gate_holder (Optional[ConfirmationGateHolder]): Live gate shared by bound connector tools.
+                Defaults to ``None``.
+            owns_connector_service (bool): Close a supplied service when this agent owns it. Defaults to ``False``.
         """
         self._llm: Optional[LLM] = llm
         self._plugin_dispatcher: Optional["PluginDispatcher"] = plugin_dispatcher
+        resolved_connector_service: Optional[ConnectorService] = connector_service
+        owns_resolved_connector_service: bool = owns_connector_service
+        if (
+            tools is None
+            and resolved_connector_service is None
+            and not (model_name is not None and model_name.startswith("claude-bridge:"))
+        ):
+            resolved_connector_service = ConnectorService.build()
+            owns_resolved_connector_service = True
         _build_result: SloAgentBuildResult = build_slo_agent(
             model_name=model_name,
             model_pool_dao=model_pool_dao,
@@ -204,6 +225,8 @@ class SloAgent:
             snapshot=snapshot,
             bridge_adapter_class=bridge_adapter_class,
             bridge_adapter=bridge_adapter,
+            connector_service=resolved_connector_service,
+            gate_holder=gate_holder,
         )
         self._catalog_snapshot: Optional[ModelCatalogSnapshotDAO] = _build_result.snapshot
         self._graph: CompiledStateGraph = _build_result.graph
@@ -239,6 +262,9 @@ class SloAgent:
             workspace_folders=self._workspace_folders,
         )
         self._bridge_owner: Optional[SloBridgeProtocol] = _build_result.bridge_owner
+        self._connector_service: Optional[ConnectorService] = resolved_connector_service
+        self._gate_holder: Optional[ConfirmationGateHolder] = gate_holder
+        self._owns_connector_service: bool = owns_resolved_connector_service
         if self._bridge_owner is not None:
             self._bridge_owner.configure_session(
                 session_options=SloBridgeSessionOptionsDAO(
@@ -1526,9 +1552,14 @@ class SloAgent:
             self._bridge_owner.request_cancellation(reason="user_abort")
 
     async def close(self) -> None:
-        """Await the retained model bridge without closing borrowed session resources."""
+        """Await owned bridge and connector resources without closing borrowed services."""
         if self._bridge_owner is not None:
             await self._bridge_owner.close()
+        if self._owns_connector_service and self._connector_service is not None:
+            if self._gate_holder is not None:
+                await self._gate_holder.cancel_all(reason="standalone_agent_closed")
+            await self._connector_service.close()
+            self._connector_service = None
 
     # ---- Private helpers --------------------------------------------------
 

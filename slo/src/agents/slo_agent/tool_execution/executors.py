@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 from langchain_core.runnables import RunnableConfig
 
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from config.logger import log_error
 from src.agents.slo_agent.plugins.dao import AfterToolResultPatchDAO, BeforeToolCallDecisionDAO
@@ -21,15 +22,93 @@ from src.agents.slo_agent.tool_execution.dao import (
     ToolResultDAO,
 )
 from src.agents.tools.tool_output import ToolOutputUpdateDAO
+from src.connectors.errors import ConnectorError, ConnectorUncertainWriteError
 
 if TYPE_CHECKING:
     from src.agents.slo_agent.plugins.dispatcher import PluginToolInterceptorProtocol
 
 __all__ = [
     "ConcurrentToolExecutor",
+    "ConnectorToolErrorDAO",
     "SequentialToolExecutor",
     "ToolExecutor",
 ]
+
+_CONNECTOR_ERROR_PREFIX: str = "Error: connector_action_failed"
+
+
+class ConnectorToolErrorDAO(BaseModel):
+    """Model-visible connector failure built only from service-redacted typed error metadata.
+
+    The connector service scrubs ``error_code``, ``reconciliation_ids`` and ``verification_hint``
+    with the operation's ``SecretRedactor`` before re-raising. Exception ``args``, ``str(error)``,
+    provider bodies and raw tool arguments are never read, so none of them can reach the model.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    error_type: str = Field(description="Exact exception class name, e.g. GoogleDocsRevisionConflictError.")
+    error_code: Optional[str] = Field(description="Service-redacted safe domain error code, if any.")
+    outcome_uncertain: bool = Field(
+        description="True only for an uncertain write: the remote effect may exist, so never resend blindly."
+    )
+    reconciliation_ids: dict[str, str] = Field(
+        description="Service-redacted recovery handles for checking the remote state before any retry."
+    )
+    verification_hint: Optional[str] = Field(
+        description="Service-redacted adapter guidance on how to verify the outcome, if any."
+    )
+
+    @classmethod
+    def from_connector_error(cls, *, error: ConnectorError) -> "ConnectorToolErrorDAO":
+        """Read only the typed, already-redacted recovery attributes of a connector error.
+
+        Args:
+            error (ConnectorError): Error re-raised by the connector service or tool bridge.
+
+        Returns:
+            ConnectorToolErrorDAO: Safe model-visible description of the failure.
+        """
+        reconciliation_ids: object = getattr(error, "reconciliation_ids", None)
+        verification_hint: object = getattr(error, "verification_hint", None)
+        return cls(
+            error_type=type(error).__name__,
+            error_code=error.error_code,
+            outcome_uncertain=isinstance(error, ConnectorUncertainWriteError),
+            reconciliation_ids=(
+                {
+                    recovery_key: recovery_value
+                    for recovery_key, recovery_value in reconciliation_ids.items()
+                    if isinstance(recovery_key, str) and isinstance(recovery_value, str)
+                }
+                if isinstance(reconciliation_ids, dict)
+                else {}
+            ),
+            verification_hint=verification_hint if isinstance(verification_hint, str) else None,
+        )
+
+    @classmethod
+    def for_invalid_arguments(cls) -> "ConnectorToolErrorDAO":
+        """Describe a schema-rejected call without echoing the model-supplied arguments.
+
+        Returns:
+            ConnectorToolErrorDAO: Fixed argument-validation failure; no service call happened.
+        """
+        return cls(
+            error_type=ValidationError.__name__,
+            error_code="connector_arguments_invalid",
+            outcome_uncertain=False,
+            reconciliation_ids={},
+            verification_hint=None,
+        )
+
+    def to_tool_content(self) -> str:
+        """Render the ``Error:``-prefixed ToolMessage content with a compact JSON payload.
+
+        Returns:
+            str: Model-visible error content.
+        """
+        return f"{_CONNECTOR_ERROR_PREFIX}: {self.model_dump_json()}"
 
 
 class ToolExecutor(ABC):
@@ -118,14 +197,16 @@ class ToolExecutor(ABC):
             tool_call_id=tool_call_id,
             tool_name=tool_name,
         )
+        invocation_config = self._attach_tool_call_id(config=invocation_config, tool_call_id=tool_call_id)
         try:
             result: Any = await invocation_tool.ainvoke(tool_input, config=invocation_config)
         except Exception as exc:  # noqa: BLE001
-            log_error(msg=f"ToolExecutor: {tool_name} raised", e=exc, stack_trace=False)
+            error_content: str = self._tool_error_content(tool=invocation_tool, error=exc)
+            self._log_tool_failure(tool=invocation_tool, tool_name=tool_name, error=exc)
             return envelope.source_index, await self._build_terminal_message(
                 tool_call_id=tool_call_id,
                 tool_name=tool_name,
-                content=f"Error: {exc}",
+                content=error_content,
                 is_error=True,
             )
 
@@ -213,6 +294,15 @@ class ToolExecutor(ABC):
             additional_kwargs={"image_reference": image_reference} if image_reference is not None else {},
         )
 
+    @staticmethod
+    def _attach_tool_call_id(*, config: RunnableConfig | None, tool_call_id: str) -> RunnableConfig:
+        """Add the opaque executor identity to a tool-local LangChain config."""
+        invocation_config: dict[str, Any] = dict(config or {})
+        configurable: dict[str, Any] = dict(invocation_config.get("configurable", {}))
+        configurable["slo_tool_call_id"] = tool_call_id
+        invocation_config["configurable"] = configurable
+        return cast(RunnableConfig, invocation_config)
+
     def _prepare_output_update_transport(
         self,
         *,
@@ -237,7 +327,7 @@ class ToolExecutor(ABC):
                 optional LangChain config containing the output callback.
         """
         if self._output_update_sink is None:
-            return tool, None
+            return tool, RunnableConfig()
 
         sink: Callable[..., Awaitable[None]] = self._output_update_sink
 
@@ -256,6 +346,41 @@ class ToolExecutor(ABC):
         return tool, RunnableConfig(
             configurable={"slo_tool_output_update_callback": on_update},
         )
+
+    @staticmethod
+    def _tool_error_content(*, tool: BaseTool, error: Exception) -> str:
+        """Render connector failures from redacted typed metadata; keep legacy tool diagnostics verbatim.
+
+        Args:
+            tool (BaseTool): Tool whose invocation raised.
+            error (Exception): Raised exception.
+
+        Returns:
+            str: Model-visible error content. Connector errors expose only their class, redacted code,
+                uncertainty, recovery IDs and verification hint; argument validation failures and
+                unexpected exceptions expose no exception or input text.
+        """
+        connector_tool: bool = bool(
+            tool.metadata is not None and tool.metadata.get("connector_action_class") is not None
+        )
+        if not connector_tool:
+            return f"Error: {error}"
+        if isinstance(error, ConnectorError):
+            return ConnectorToolErrorDAO.from_connector_error(error=error).to_tool_content()
+        if isinstance(error, ValidationError):
+            return ConnectorToolErrorDAO.for_invalid_arguments().to_tool_content()
+        return _CONNECTOR_ERROR_PREFIX
+
+    @staticmethod
+    def _log_tool_failure(*, tool: BaseTool, tool_name: str, error: Exception) -> None:
+        """Log ordinary failures verbatim but exclude connector exceptions that may contain secrets."""
+        connector_tool: bool = bool(
+            tool.metadata is not None and tool.metadata.get("connector_action_class") is not None
+        )
+        if connector_tool:
+            log_error(msg=f"ToolExecutor: {tool_name} raised", stack_trace=False)
+            return
+        log_error(msg=f"ToolExecutor: {tool_name} raised", e=error, stack_trace=False)
 
     def _coerce_tool_content(self, *, result: Any) -> str | list[str | dict[Any, Any]]:
         """Normalize one tool return value into ``ToolMessage`` content.

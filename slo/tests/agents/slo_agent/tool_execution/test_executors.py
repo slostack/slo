@@ -6,9 +6,12 @@ import asyncio
 import base64
 from pathlib import Path
 
+import json
+
 import pytest
-from langchain_core.tools import tool
+from langchain_core.tools import StructuredTool, tool
 from PIL import Image
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.agents.slo_agent.tool_execution import (
     ConcurrentToolExecutor,
@@ -18,6 +21,8 @@ from src.agents.slo_agent.tool_execution import (
 )
 from src.agents.slo_agent.tool_execution.dao import ToolCallEnvelopeDAO, ToolResultDAO
 from src.agents.tools.read import read_tool
+from src.connectors.adapters.gmail.client import GmailUncertainWriteError
+from src.connectors.adapters.google_drive_docs.errors import GoogleDocsRevisionConflictError
 
 
 @tool
@@ -52,6 +57,15 @@ async def delayed_record_b() -> str:
 async def broken_read() -> str:
     """Always raise for executor error tests."""
     raise RuntimeError("boom")
+
+
+@tool
+async def broken_connector_read() -> str:
+    """Raise a secret-bearing provider error through the connector boundary."""
+    raise RuntimeError("private token text must not cross the tool boundary")
+
+
+broken_connector_read.metadata = {"connector_action_class": "read"}
 
 
 def _concurrent_plan() -> ToolExecutionPlanDAO:
@@ -148,6 +162,147 @@ async def test_concurrent_executor_surfaces_tool_error_as_error_tool_message() -
 
     assert result[0].status == "error"
     assert "boom" in str(result[0].content)
+
+
+@pytest.mark.asyncio
+async def test_connector_tool_failure_hides_private_exception_text(caplog: pytest.LogCaptureFixture) -> None:
+    """Return a fixed safe connector error without logging private exception text."""
+    executor: SequentialToolExecutor = SequentialToolExecutor(
+        tools_by_name={"connector_read": broken_connector_read}
+    )
+    plan: ToolExecutionPlanDAO = ToolExecutionPlanDAO(
+        run_concurrently=False,
+        calls=[
+            ToolCallEnvelopeDAO(
+                source_index=0,
+                call={"id": "connector-error", "name": "connector_read", "args": {}},
+                concurrency_class=ToolConcurrencyClass.READ_ONLY,
+            )
+        ],
+    )
+
+    result = await executor.execute(plan=plan)
+
+    assert result[0].status == "error"
+    assert str(result[0].content) == "Error: connector_action_failed"
+    assert "private token text" not in str(result[0].content)
+    connector_error_records = [record for record in caplog.records if record.name == "slo"]
+    assert connector_error_records
+    assert all(not hasattr(record, "e") for record in connector_error_records)
+
+
+def _single_connector_plan(*, tool_name: str, args: dict[str, object]) -> ToolExecutionPlanDAO:
+    """Build a one-call sequential plan for a connector tool."""
+    return ToolExecutionPlanDAO(
+        run_concurrently=False,
+        calls=[
+            ToolCallEnvelopeDAO(
+                source_index=0,
+                call={"id": "connector-call", "name": tool_name, "args": args},
+                concurrency_class=ToolConcurrencyClass.MUTATING,
+            )
+        ],
+    )
+
+
+@pytest.mark.asyncio
+async def test_connector_uncertain_write_error_reaches_model_with_recovery_guidance() -> None:
+    """Render the service-redacted code, exact class, recovery IDs and hint, never exception args."""
+
+    @tool
+    async def uncertain_connector_send() -> str:
+        """Raise the typed uncertain write the connector service re-raises after auditing."""
+        error: GmailUncertainWriteError = GmailUncertainWriteError(
+            error_code="uncertain_send_outcome", client_message_id="<slo-1@example.test>"
+        )
+        error.args = ("raw provider text must stay private",)
+        raise error
+
+    uncertain_connector_send.metadata = {"connector_action_class": "mutating"}
+    executor: SequentialToolExecutor = SequentialToolExecutor(
+        tools_by_name={"connector_send": uncertain_connector_send}
+    )
+
+    result = await executor.execute(plan=_single_connector_plan(tool_name="connector_send", args={}))
+
+    assert result[0].status == "error"
+    content: str = str(result[0].content)
+    assert content.startswith("Error: connector_action_failed: ")
+    assert json.loads(content.removeprefix("Error: connector_action_failed: ")) == {
+        "error_type": "GmailUncertainWriteError",
+        "error_code": "uncertain_send_outcome",
+        "outcome_uncertain": True,
+        "reconciliation_ids": {"client_message_id": "<slo-1@example.test>"},
+        "verification_hint": (
+            "Do not blindly resend; check Sent mail with gmail_search_messages "
+            "using in:sent rfc822msgid:<id>, or check Drafts first."
+        ),
+    }
+    assert "raw provider text" not in content
+
+
+@pytest.mark.asyncio
+async def test_connector_definite_error_reports_exact_subclass_without_uncertainty() -> None:
+    """A deterministic connector rejection is reported as not uncertain, with its exact class."""
+
+    @tool
+    async def conflicting_connector_edit() -> str:
+        """Raise a deterministic revision conflict that applied nothing."""
+        raise GoogleDocsRevisionConflictError(document_id="doc_1234567890", expected_revision_id="r1")
+
+    conflicting_connector_edit.metadata = {"connector_action_class": "mutating"}
+    executor: SequentialToolExecutor = SequentialToolExecutor(
+        tools_by_name={"connector_edit": conflicting_connector_edit}
+    )
+
+    result = await executor.execute(plan=_single_connector_plan(tool_name="connector_edit", args={}))
+
+    assert result[0].status == "error"
+    assert str(result[0].content) == (
+        "Error: connector_action_failed: "
+        '{"error_type":"GoogleDocsRevisionConflictError","error_code":"revision_conflict",'
+        '"outcome_uncertain":false,"reconciliation_ids":{},"verification_hint":null}'
+    )
+
+
+@pytest.mark.asyncio
+async def test_connector_argument_validation_failure_never_echoes_model_input() -> None:
+    """Schema-invalid connector arguments fail before the service without echoing raw input."""
+
+    class StrictConnectorArgumentsDAO(BaseModel):
+        """Strict connector argument carrier."""
+
+        model_config = ConfigDict(extra="forbid")
+
+        count: int = Field(description="Positive count.", gt=0)
+
+    async def strict_connector_read(count: int) -> str:
+        """Return the validated count."""
+        return str(count)
+
+    strict_tool: StructuredTool = StructuredTool.from_function(
+        coroutine=strict_connector_read,
+        name="connector_strict_read",
+        description="Read with strict arguments.",
+        args_schema=StrictConnectorArgumentsDAO,
+        metadata={"connector_action_class": "read"},
+    )
+    executor: SequentialToolExecutor = SequentialToolExecutor(
+        tools_by_name={"connector_strict_read": strict_tool}
+    )
+
+    result = await executor.execute(
+        plan=_single_connector_plan(
+            tool_name="connector_strict_read", args={"count": 0, "leak": "model-supplied-secret-value"}
+        )
+    )
+
+    assert result[0].status == "error"
+    assert str(result[0].content) == (
+        "Error: connector_action_failed: "
+        '{"error_type":"ValidationError","error_code":"connector_arguments_invalid",'
+        '"outcome_uncertain":false,"reconciliation_ids":{},"verification_hint":null}'
+    )
 
 
 @pytest.mark.asyncio

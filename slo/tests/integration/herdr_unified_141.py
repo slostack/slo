@@ -13,6 +13,7 @@ from src.agents.slo_agent.sessions.dao import SessionConfigDAO
 from src.agents.slo_agent.sessions.service import SloAgentSession
 from src.tui.app import SloTUI
 from tests.state_isolation import FakeHerdrFixture
+from tests.tui.test_claude_bridge import wait_for_settings_line_recorded
 from tests.tui.test_herdr_activation_composed import commands, eventually
 
 
@@ -46,6 +47,7 @@ class UnifiedMountedJourney:
         await self.assert_advertised(session=session)
         assert session.usage_snapshot().session_totals.total_tokens == 8
         assert session._history_store is not None
+        await wait_for_settings_line_recorded(session=session)
         before = await session._history_store.load_events(session_id=session.session_id)
         assert [event.payload.content for event in before if event.kind == "user_message"] == [
             "Run the clock then finish"

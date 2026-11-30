@@ -10,6 +10,7 @@ import typer.core
 from typer._click.core import Context as ClickContext
 
 from src.cli.channel_commands import channel_app
+from src.cli.connector_commands import connect_command, connector_app
 from src.cli.desktop_commands import desktop_app
 from src.cli.plugin import plugin_app
 from src.cli.schedule_commands import schedule_app
@@ -88,6 +89,8 @@ app: typer.Typer = typer.Typer(
 app.add_typer(schedule_app, name="schedule")
 app.add_typer(plugin_app, name="plugin")
 app.add_typer(channel_app, name="channel")
+app.add_typer(connector_app, name="connector")
+app.command(name="connect")(connect_command)
 app.add_typer(desktop_app, name="desktop-helper", hidden=True)
 app.add_typer(session_host_app, name="session-host", hidden=True)
 

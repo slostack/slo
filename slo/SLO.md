@@ -47,6 +47,15 @@ gates; process completion alone does not establish workflow acceptance.
 
 ## Workflow and testing rules
 
+- **Never run the full test suite with more than 6 workers.** This host is
+  shared, and the full suite at `-n auto` (16 workers) uses up the CPU and
+  memory for the whole instance. Use
+  `poetry run pytest -n 4 -m 'not e2e'`; `-n 6` is the hard ceiling. Do not use
+  `make test` or `-n auto`, because `make test` runs `pytest -n auto`. Run
+  one full-suite process at a time. Kill your own leftover
+  or background pytest processes when the run ends or is abandoned. Apply this
+  to every agent and orchestrator brief.
+
 - **Named workflows come from the `workflows/` folder.** When the user names a
   workflow, load `skills/orchestration/workflows/<name>.md` — never a skill
   with a similar-sounding name. `code-test-loop` is Step 1 *inside* the

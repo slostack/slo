@@ -96,6 +96,9 @@ from src.agents.slo_agent.herdr.dao import (
 )
 from src.agents.slo_agent.sessions.identity import is_canonical_uuid_session_id
 from src.agents.slo_agent.agent import SloAgent
+from src.connectors.permissions.confirmation import ConfirmationGateHolder, ConnectorConfirmationGate
+from src.connectors.tools.factory import ConnectorToolFactory
+from src.connectors.service import ConnectorService
 from src.agents.slo_agent.boundary_inbox import BoundaryInbox, MemoryBoundaryInbox
 from src.agents.slo_agent.history.dao import (
     HistoryEventKind,
@@ -690,6 +693,8 @@ class SloAgentSession:
         self._admitted_openrouter_credential: Optional[CredentialDAO] = None
         self._agent_openrouter_fingerprint: Optional[str] = None
         self._agent: Optional[SloAgent] = agent
+        self._connector_service: Optional[ConnectorService] = None
+        self._connector_gate_holder: ConfirmationGateHolder = ConfirmationGateHolder()
         self._agent_is_injected: bool = agent is not None
         self._herdr_reporter: HerdrReporterProtocol = NullHerdrReporter(destination="platform")
         self._herdr_start_task: Optional[asyncio.Task[None]] = None
@@ -859,6 +864,17 @@ class SloAgentSession:
     def bridge_adapter_class(self) -> Optional[type[SloBridgeAdapterProtocol]]:
         """Return the retained construction seam, never a native lifecycle owner."""
         return self._bridge_adapter_class
+
+    def get_connector_service(self) -> Optional[ConnectorService]:
+        """Return the session-owned connector service, if agent tools initialized it.
+
+        WHO: SloTUI borrows this same service for /connect so lifecycle screens can see native sessions.
+        WHEN: After the session-built agent has bound its default connector tools.
+
+        Returns:
+            Optional[ConnectorService]: The live session service, or ``None`` before tool construction.
+        """
+        return self._connector_service
 
     @property
     def preparation_status(self) -> Literal["pending", "ready", "failed", "unprepared"]:
@@ -1069,6 +1085,10 @@ class SloAgentSession:
         events = await self._history_store.load_events(session_id=self._session_id)
         return ReplayEntryProjector.build_entries(events=events)
 
+    def set_connector_confirmation_gate(self, *, gate: Optional[ConnectorConfirmationGate]) -> None:
+        """Replace the session's live gate for every already-bound connector tool."""
+        self._connector_gate_holder.set_gate(gate=gate)
+
     def _build_agent(self) -> SloAgent:
         """Construct the ``SloAgent`` from the stored config.
 
@@ -1087,13 +1107,26 @@ class SloAgentSession:
         if self.active_model_name.startswith("claude-bridge:"):
             self._reject_unsupported_bridge_extensions(model_name=self.active_model_name)
         extension_tools: list[BaseTool] = extra_tools + plugin_tools
+        if not self.active_model_name.startswith("claude-bridge:"):
+            self._connector_service = self._connector_service or ConnectorService.build()
         all_tools: list[BaseTool] | None = (
-            [*default_tools_for_model(model_name=self.active_model_name), *extension_tools]
+            [
+                *default_tools_for_model(
+                    model_name=self.active_model_name,
+                    connector_service=self._connector_service,
+                    gate_holder=self._connector_gate_holder,
+                    existing_tool_names=frozenset(tool.name for tool in extension_tools),
+                ),
+                *extension_tools,
+            ]
             if extension_tools
             else None
         )
         return SloAgent(
             model_name=self.active_model_name,
+            connector_service=self._connector_service,
+            gate_holder=self._connector_gate_holder,
+            owns_connector_service=False,
             model_pool_dao=self._config.model_pool_dao,
             reasoning_level=self.active_reasoning_level,
             system_prompt=self._config.system_prompt,
@@ -1142,7 +1175,12 @@ class SloAgentSession:
                 text=text,
             ),
         )
-        builtin_tools: frozenset[str] = frozenset(tool.name for tool in create_extended_tools())
+        builtin_tools: frozenset[str] = frozenset(
+            {
+                *ConnectorToolFactory.read_active_tool_names_sync(),
+                *(tool.name for tool in create_extended_tools()),
+            }
+        )
         registry = PluginRegistry(registrations=result.registrations, builtin_tool_names=builtin_tools)
         registry.merge_all()
         dispatcher = PluginDispatcher(registry=registry)
@@ -3200,9 +3238,13 @@ class SloAgentSession:
         )
 
     async def close_agent_resources(self) -> None:
-        """Join the retained agent bridge independently of reporting and history."""
+        """Join model and connector resources independently of reporting and history."""
         self._agent_resources_closed = True
+        await self._connector_gate_holder.cancel_all(reason="session_resources_closed")
         await self._close_current_agent_resources()
+        if self._connector_service is not None:
+            await self._connector_service.close()
+            self._connector_service = None
         for candidate in tuple(self._bridge_candidates):
             await candidate.close()
             if candidate in self._bridge_candidates:

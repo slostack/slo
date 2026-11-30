@@ -1,6 +1,6 @@
 [project]
 name = "slo"
-version = "0.33.0"
+version = "0.35.0"
 description = "Python ReAct agent harness, modelled on pi.dev"
 authors = [{ name = "Siddharth Ravichandran", email = "sid@core27.co" }]
 license = "GPL-2.0-only"
@@ -132,6 +132,7 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 markers = [
     "e2e: integration tests that call real provider APIs or run the installer in Docker (off by default)",
+    "tdlib_native: opt-in real libtdjson v1.8.0 ABI checks (requires SLO_RUN_TDLIB_NATIVE_TESTS=1)",
 ]
 addopts = "-m 'not e2e'"
 

@@ -1,0 +1,26 @@
+#connector-modal-body {
+    background: $surface;
+    border: solid $border-hairline;
+    padding: 1 2;
+    width: 76;
+    max-width: 100%;
+    height: auto;
+    max-height: 100%;
+}
+
+.connector-title { color: $text-muted; text-style: bold; margin-bottom: 1; }
+
+#connector-list {
+    height: auto;
+    max-height: 12;
+    background: $surface;
+    scrollbar-color: $border-hairline;
+}
+#connector-list > .datatable--header { color: $text-muted; background: $surface; text-style: bold; }
+#connector-list > .datatable--cursor { background: $accent; color: $button-color-foreground; }
+
+#connector-auth-panel { height: auto; margin-top: 1; }
+#connector-auth-panel .connector-url { width: 1fr; height: auto; overflow-x: hidden; text-wrap: wrap; }
+
+.connector-status { color: $foreground; width: 1fr; height: auto; margin-top: 1; }
+.connector-hints { color: $text-muted; width: 1fr; height: auto; }

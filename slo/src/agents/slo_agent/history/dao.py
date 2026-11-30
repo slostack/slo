@@ -13,10 +13,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, get_args
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.agents.providers.message_extension import ProviderMessageExtensionDAO
 
@@ -29,12 +29,16 @@ __all__ = [
     "SessionHistoryEventPayloadDAO",
     "SessionHistoryEventDAO",
     "SessionHistoryMetadataDAO",
+    "SessionRole",
     "SlashCommandStatus",
 ]
 
 
 SlashCommandStatus = Literal["completed", "refused", "failed"]
 """Outcome of a desktop slash command, stored in a ``slash_command`` event's metadata (113.a.2.6 §5)."""
+
+SessionRole = Literal["primary", "headless", "sub_agent"]
+"""Who launched a persisted session (113.a.2.12 §3). Written once at creation; absent in older sessions."""
 
 HistoryEventKind = Literal[
     "session_started",
@@ -157,6 +161,10 @@ class SessionHistoryMetadataDAO(BaseModel):
             the one-time startup notice was first rendered.
         topic_name (Optional[str]): Generated short topic (113.a.2.7); never a
             ``session_name``, not unique, shown only when no name exists.
+        parent_session_id (Optional[str]): Canonical UUID of the session that launched
+            this one (113.a.2.12). ``None`` when no parent is known. Written once at creation.
+        session_role (Optional[SessionRole]): ``primary``, ``headless`` or ``sub_agent``
+            (113.a.2.12). ``None`` only in sessions written before 113.a.2.12; readers derive it.
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -169,11 +177,42 @@ class SessionHistoryMetadataDAO(BaseModel):
     session_name: Optional[str] = None
     session_name_key: Optional[str] = None
     topic_name: Optional[str] = None
+    parent_session_id: Optional[str] = None
+    session_role: Optional[SessionRole] = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     latest_sequence: int = 0
     last_completed_turn_id: Optional[str] = None
     startup_notice_shown_at: Optional[datetime] = None
+
+    @field_validator("session_role", mode="before")
+    @classmethod
+    def read_unknown_session_role_as_absent(cls, value: object) -> object:
+        """Read a role this build does not know as absent, so the session still loads.
+
+        Lineage is extra information. A ``session.json`` written by a newer build, or edited by hand,
+        must never make its session unreadable.
+
+        Args:
+            value (object): Raw ``session_role`` from the file or the caller.
+
+        Returns:
+            object: The value when it is one of the known roles; otherwise ``None``.
+        """
+        return value if value in get_args(SessionRole) else None
+
+    @field_validator("parent_session_id", mode="before")
+    @classmethod
+    def read_non_text_parent_session_id_as_absent(cls, value: object) -> object:
+        """Read a parent id that is not text as absent, so the session still loads.
+
+        Args:
+            value (object): Raw ``parent_session_id`` from the file or the caller.
+
+        Returns:
+            object: The value when it is a string; otherwise ``None``.
+        """
+        return value if isinstance(value, str) else None
 
 
 # Upper bounds for one progress observation (spec 94.a.3); callers may ask for less, never more.

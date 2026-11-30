@@ -7,9 +7,11 @@ row and never writes history.
 from __future__ import annotations
 
 import asyncio
+import os
 import socket
 from collections.abc import Callable
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 from config.logger import log_warning
@@ -17,6 +19,7 @@ from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_
 from src.agents.slo_agent.history.dao import SessionHistoryMetadataDAO
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.orchestrator.process_probe import ProcessProbe
+from src.agents.slo_agent.sessions.lineage import SessionLineageDAO
 from src.agents.slo_agent.sessions.ownership import (
     OwnerKind,
     SessionOwnershipLeaseDAO,
@@ -89,7 +92,7 @@ class LiveSessionFinder:
         The listing covers the MAX_LISTED_SESSIONS most recently updated sessions, live,
         headless and stopped alike. Activity is read only for live and headless sessions.
         Sessions whose id is not a canonical UUID are left out, because the desktop cannot
-        address them.
+        address them. The legacy children index is built once for the whole listing.
 
         Returns:
             list[LocalSessionSummaryDAO]: One summary per session, ordered by ``updated_at``, newest first.
@@ -101,6 +104,7 @@ class LiveSessionFinder:
         live_leases_by_session_id: dict[str, SessionOwnershipLeaseDAO] = (
             await self._live_leases_by_session_id(now=now)
         )
+        legacy_parent_by_child_id: dict[str, str] = await self._legacy_parent_by_child_id()
         summaries: list[LocalSessionSummaryDAO] = []
         for metadata in self._listable_metadata(metadata_items=metadata_items):
             session_id: str = str(metadata.session_id)
@@ -111,7 +115,12 @@ class LiveSessionFinder:
                 now=now,
             )
             summaries.append(
-                await self._summary_for(metadata=metadata, availability=availability, live_lease=live_lease)
+                await self._summary_for(
+                    metadata=metadata,
+                    availability=availability,
+                    live_lease=live_lease,
+                    legacy_parent_by_child_id=legacy_parent_by_child_id,
+                )
             )
         return summaries
 
@@ -152,7 +161,12 @@ class LiveSessionFinder:
         )
         if metadata is None:
             return None
-        return await self._summary_for(metadata=metadata, availability=availability, live_lease=live_lease)
+        return await self._summary_for(
+            metadata=metadata,
+            availability=availability,
+            live_lease=live_lease,
+            legacy_parent_by_child_id=await self._legacy_parent_by_child_id(),
+        )
 
     @staticmethod
     def _listable_metadata(
@@ -271,13 +285,15 @@ class LiveSessionFinder:
         metadata: SessionHistoryMetadataDAO,
         availability: SessionAvailability,
         live_lease: Optional[SessionOwnershipLeaseDAO],
+        legacy_parent_by_child_id: dict[str, str],
     ) -> LocalSessionSummaryDAO:
-        """Build one session's summary from its metadata, state and lease.
+        """Build one session's summary from its metadata, state, lease and lineage.
 
         Args:
             metadata (SessionHistoryMetadataDAO): The session's readable session.json.
             availability (SessionAvailability): The state already decided for this session.
             live_lease (Optional[SessionOwnershipLeaseDAO]): The live lease, when one exists.
+            legacy_parent_by_child_id (dict[str, str]): Children index of the same request.
 
         Returns:
             LocalSessionSummaryDAO: The sidebar summary. ``owner_kind`` is set only when live.
@@ -290,12 +306,69 @@ class LiveSessionFinder:
         owner_kind: Optional[OwnerKind] = (
             live_lease.owner_kind if availability == "live" and live_lease is not None else None
         )
+        lineage: SessionLineageDAO = SessionLineageDAO.from_stored(
+            metadata=metadata,
+            legacy_parent_session_id=legacy_parent_by_child_id.get(session_id),
+        )
         return LocalSessionSummaryDAO.from_metadata(
             metadata=metadata,
             availability=availability,
             activity=activity,
             owner_kind=owner_kind,
+            lineage=lineage,
         )
+
+    async def _legacy_parent_by_child_id(self) -> dict[str, str]:
+        """Index which orchestrator holds each session under ``children/`` (sessions older than 113.a.2.12).
+
+        WHAT: Scans ``<history root>/<orchestrator>/children/<child>/`` and maps each child directory
+            name to its orchestrator's directory name. A child with no stored parent is shown as that
+            orchestrator's sub-agent. When two orchestrators hold the same child name, the first in
+            sorted order wins. A directory that cannot be read is skipped and logged, so the scan never
+            fails a request.
+        WHO: list_sessions and find_live_session, once per request, before lineage is read.
+        WHEN: On every request; never cached, like the other request-time reads. One pass over the
+            history root per request: a directory listing of the root, one ``children`` check per session
+            directory, and one listing per orchestrator. It runs in a worker thread.
+
+        Returns:
+            dict[str, str]: Child directory name to orchestrator directory name. Empty when the history
+                root does not exist.
+        """
+        return await asyncio.to_thread(self._scan_children_directories_sync)
+
+    def _scan_children_directories_sync(self) -> dict[str, str]:
+        """Synchronously build the children index from the history root's directory layout.
+
+        Returns:
+            dict[str, str]: Child directory name to orchestrator directory name.
+        """
+        legacy_parent_by_child_id: dict[str, str] = {}
+        for orchestrator_dir in self._subdirectories_of(directory=self._history_store.root):
+            for child_dir in self._subdirectories_of(directory=orchestrator_dir / "children"):
+                legacy_parent_by_child_id.setdefault(child_dir.name, orchestrator_dir.name)
+        return legacy_parent_by_child_id
+
+    @staticmethod
+    def _subdirectories_of(*, directory: Path) -> list[Path]:
+        """List the directories directly inside ``directory``, in name order.
+
+        Args:
+            directory (Path): Directory to list. It may be missing, a file, or unreadable.
+
+        Returns:
+            list[Path]: Its subdirectories. Empty when ``directory`` is missing or is not a directory.
+                Also empty, with one warning, when it exists but cannot be listed.
+        """
+        try:
+            with os.scandir(directory) as entries:
+                names: list[str] = sorted(entry.name for entry in entries if entry.is_dir())
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+        except OSError as error:
+            log_warning(msg="session_children_directory_unreadable", path=str(directory), error=str(error))
+            return []
+        return [directory / name for name in names]
 
     async def _activity_for(self, *, session_id: str, availability: SessionAvailability) -> SessionActivity:
         """Describe a session's activity, reading history only for running sessions.

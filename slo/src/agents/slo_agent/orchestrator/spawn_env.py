@@ -23,6 +23,7 @@ from src.auth.credential_resolver import CredentialResolver
 __all__ = [
     "CHANNEL_PARENT_ID_ENV",
     "CHANNEL_PARTICIPANT_NAME_ENV",
+    "PARENT_SESSION_ID_ENV",
     "AgentLaunchPolicy",
     "build_headless_child_env",
     "open_capture_file_append",
@@ -55,7 +56,15 @@ Set only by the pool for its own children. It is identity, not a setting.
 CHANNEL_PARTICIPANT_NAME_ENV: str = "SLO_CHANNEL_PARTICIPANT_NAME"
 """Display name a pool child registers under: ``<task_id> (child of <short parent>)`` (108.4 §5)."""
 
+PARENT_SESSION_ID_ENV: str = "SLO_PARENT_SESSION_ID"
+"""Session id of the orchestrator that spawned this child (113.a.2.12 §3).
+
+Set only by the pool for its own children, next to ``SLO_CHANNEL_PARENT_ID``. Its presence is what makes a
+``slo run`` a ``sub_agent``, so it must never be inherited from the launching process.
+"""
+
 _CHANNEL_IDENTITY_ENV: frozenset[str] = frozenset({CHANNEL_PARENT_ID_ENV, CHANNEL_PARTICIPANT_NAME_ENV})
+_LAUNCH_LINEAGE_ENV: frozenset[str] = frozenset({PARENT_SESSION_ID_ENV})
 
 
 def build_headless_child_env(
@@ -674,13 +683,13 @@ def redact_openrouter_credential(*, raw: bytes, credential: bytes) -> bytes:
 def _allowlisted_parent_env() -> dict[str, str]:
     """Return allowed non-secret values from the current process environment.
 
-    ``SLO_CHANNEL_PARENT_ID`` and ``SLO_CHANNEL_PARTICIPANT_NAME`` name this
-    process's own channel identity, so they are never inherited: a launch
-    that has a parent receives them explicitly as ``extra``.
+    ``SLO_CHANNEL_PARENT_ID``, ``SLO_CHANNEL_PARTICIPANT_NAME`` and ``SLO_PARENT_SESSION_ID`` name this
+    process's own identity, so they are never inherited: a launch that has a parent receives them
+    explicitly as ``extra``.
     """
     child_env: dict[str, str] = {}
     for name, value in os.environ.items():
-        if name in _CHANNEL_IDENTITY_ENV:
+        if name in _CHANNEL_IDENTITY_ENV or name in _LAUNCH_LINEAGE_ENV:
             continue
         if name in _ENV_ALLOWLIST_EXACT:
             child_env[name] = value

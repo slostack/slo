@@ -62,6 +62,7 @@ from src.agents.slo_agent.orchestrator.layout import OrchestrationLayout
 from src.agents.slo_agent.orchestrator.spawn_env import (
     CHANNEL_PARENT_ID_ENV,
     CHANNEL_PARTICIPANT_NAME_ENV,
+    PARENT_SESSION_ID_ENV,
     AgentLaunchPolicy,
 )
 from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_for_session
@@ -505,8 +506,10 @@ class SubAgentProcess:
         WHAT: Adds the current orchestrator PID, this child's canonical capture
             directory and its channel identity (108.4) to the shared non-secret
             child environment. A child with a parent session learns the parent's
-            channel participant id (``SLO_CHANNEL_PARENT_ID``); every child runs
-            its one task without follow-up turns (``SLO_HEADLESS_FOLLOWUP_TURNS=0``).
+            channel participant id (``SLO_CHANNEL_PARENT_ID``) and the parent's
+            session id (``SLO_PARENT_SESSION_ID``, which the child records as its
+            lineage, 113.a.2.12); every child runs its one task without follow-up
+            turns (``SLO_HEADLESS_FOLLOWUP_TURNS=0``).
         WHO: Called by run before it creates the headless child process.
         WHEN: Once for each SubAgentProcess spawn.
 
@@ -527,6 +530,7 @@ class SubAgentProcess:
             parent_participant_id: UUID = channel_participant_id_for_session(
                 session_id=self._parent_session_id
             )
+            extra[PARENT_SESSION_ID_ENV] = self._parent_session_id
             extra[CHANNEL_PARENT_ID_ENV] = str(parent_participant_id)
             extra[CHANNEL_PARTICIPANT_NAME_ENV] = (
                 f"{self._task.task_id} (child of {str(parent_participant_id)[:8]})"

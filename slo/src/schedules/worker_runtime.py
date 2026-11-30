@@ -102,7 +102,13 @@ _ALREADY_RUNNING_REASON: str = (
 _STILL_STARTING_REASON: str = "another command is still starting the schedule worker"
 
 _SESSION_CONTROL_NAMES: frozenset[str] = frozenset(
-    {"SLO_WORKFLOW_ID", "SLO_SESSION_ID", "SLO_CHANNEL_PARENT_ID", "SLO_CHANNEL_PARTICIPANT_NAME"}
+    {
+        "SLO_WORKFLOW_ID",
+        "SLO_SESSION_ID",
+        "SLO_CHANNEL_PARENT_ID",
+        "SLO_CHANNEL_PARTICIPANT_NAME",
+        "SLO_PARENT_SESSION_ID",
+    }
 )
 """Inherited identity of the creating session; the shared worker belongs to no session."""
 

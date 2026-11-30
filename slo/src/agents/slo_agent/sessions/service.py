@@ -6675,6 +6675,8 @@ class SloAgentSession:
             workdir=self._workdir,
             model_name=self.active_model_name,
             workspace_file=(self._config.workspace_file if self._config is not None else None),
+            parent_session_id=(self._config.parent_session_id if self._config is not None else None),
+            session_role=(self._config.session_role if self._config is not None else "primary"),
         )
         self._history_session_ensured = True
         self._adopt_herdr_capture(capture=self._capture_herdr_restore())

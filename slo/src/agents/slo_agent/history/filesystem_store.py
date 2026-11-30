@@ -40,6 +40,7 @@ from src.agents.slo_agent.history.dao import (
     SessionHistoryEventDAO,
     SessionHistoryEventPayloadDAO,
     SessionHistoryMetadataDAO,
+    SessionRole,
 )
 
 # ``history`` owns persistence and accepts ``CompactionResult`` as a command
@@ -303,11 +304,14 @@ class FilesystemSessionHistoryStore:
         workdir: Path,
         model_name: Optional[str],
         workspace_file: Optional[Path] = None,
+        parent_session_id: Optional[str] = None,
+        session_role: SessionRole = "primary",
     ) -> SessionHistoryMetadataDAO:
         """Create the per-session directory and metadata file if needed.
 
         Idempotent: when the session already exists the persisted
-        metadata is returned unchanged.
+        metadata is returned unchanged, so a resume keeps the lineage
+        written at creation (113.a.2.12).
 
         Args:
             session_id (str): The session identifier.
@@ -315,6 +319,10 @@ class FilesystemSessionHistoryStore:
             model_name (Optional[str]): Active model name.
             workspace_file (Optional[Path]): Optional workspace file to persist
                 for resume-time context reconstruction.
+            parent_session_id (Optional[str]): Canonical UUID of the launching
+                session, or None. Persisted only when the metadata is created.
+            session_role (SessionRole): Who launched the session. Defaults to
+                ``primary``. Persisted only when the metadata is created.
 
         Returns:
             SessionHistoryMetadataDAO: The persisted (or newly created)
@@ -327,6 +335,8 @@ class FilesystemSessionHistoryStore:
                 workdir=workdir,
                 model_name=model_name,
                 workspace_file=workspace_file,
+                parent_session_id=parent_session_id,
+                session_role=session_role,
             )
 
     async def read_metadata(self, *, session_id: str) -> SessionHistoryMetadataDAO:
@@ -762,8 +772,13 @@ class FilesystemSessionHistoryStore:
         workdir: Path,
         model_name: Optional[str],
         workspace_file: Optional[Path],
+        parent_session_id: Optional[str],
+        session_role: SessionRole,
     ) -> SessionHistoryMetadataDAO:
-        """Synchronously ensure the per-session directory + metadata."""
+        """Synchronously ensure the per-session directory + metadata.
+
+        The lineage arguments are written only into a newly created ``session.json``.
+        """
         self._ensure_root()
         session_dir: Path = self._session_dir(session_id=session_id)
         self._ensure_session_dir(path=session_dir)
@@ -775,6 +790,8 @@ class FilesystemSessionHistoryStore:
             workdir=workdir,
             model_name=model_name,
             workspace_file=workspace_file,
+            parent_session_id=parent_session_id,
+            session_role=session_role,
         )
         self._write_metadata_sync(metadata=metadata)
         events_path: Path = self._events_path(session_id=session_id)

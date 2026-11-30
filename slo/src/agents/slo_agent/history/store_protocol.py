@@ -22,6 +22,7 @@ from src.agents.slo_agent.history.dao import (
     HistoryObservationWindowDAO,
     SessionHistoryEventDAO,
     SessionHistoryMetadataDAO,
+    SessionRole,
 )
 from src.agents.slo_agent.compaction.compacter import CompactionResult
 
@@ -44,14 +45,21 @@ class SessionHistoryStoreProtocol(Protocol):
         workdir: Path,
         model_name: Optional[str],
         workspace_file: Optional[Path] = None,
+        parent_session_id: Optional[str] = None,
+        session_role: SessionRole = "primary",
     ) -> SessionHistoryMetadataDAO:
         """Create the per-session directory and metadata file if needed.
+
+        The lineage arguments apply only when the metadata is first created; an existing
+        session keeps the lineage it was created with (113.a.2.12).
 
         Args:
             session_id (str): The session identifier.
             workdir (Path): Workdir captured at session creation.
             model_name (Optional[str]): Active model name.
             workspace_file (Optional[Path]): Optional workspace file.
+            parent_session_id (Optional[str]): Canonical UUID of the launching session, or None.
+            session_role (SessionRole): Who launched the session. Defaults to ``primary``.
 
         Returns:
             SessionHistoryMetadataDAO: Persisted (or existing) metadata.

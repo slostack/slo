@@ -36,6 +36,7 @@ from src.agents.slo_agent.orchestrator.process import SubAgentProcess
 from src.agents.slo_agent.orchestrator.registry import ProcessRegistry
 from src.agents.slo_agent.orchestrator.spawn_env import (
     CHANNEL_PARENT_ID_ENV,
+    PARENT_SESSION_ID_ENV,
     AgentLaunchPolicy,
     build_headless_child_env,
 )
@@ -265,6 +266,78 @@ class TestParentChannelIdIsNeverInherited:
 
         assert CHANNEL_PARENT_ID_ENV not in detached_environment
         assert child_environment[CHANNEL_PARENT_ID_ENV] == parent_id
+
+
+# ── SLO_PARENT_SESSION_ID propagation (113.a.2.12) ─────────────────────────
+
+
+class TestChildEnvironmentCarriesParentSessionId:
+    """Every pool child learns its orchestrator's session id, the source of its persisted lineage."""
+
+    @pytest.mark.parametrize(
+        "orchestrator_session_id", ["5f0c8a5e-3c1d-4b8e-9a51-2f7d6c4b3a10", "orch-named-session"]
+    )
+    async def test_dispatched_child_env_names_the_orchestrator_session_when_pool_dispatches(
+        self, tmp_path: Path, orchestrator_session_id: str
+    ) -> None:
+        spawn: RecordingChildSpawn = RecordingChildSpawn()
+        pool: SubAgentPool = _pool(
+            tmp_path=tmp_path, orchestrator_session_id=orchestrator_session_id, spawn=spawn
+        )
+
+        await pool.dispatch(mode="single", tasks=[_task(task_id="review-1")])
+
+        assert [environment[PARENT_SESSION_ID_ENV] for environment in spawn.environments] == [
+            orchestrator_session_id
+        ]
+
+    async def test_child_without_parent_session_gets_no_parent_session_id(self, tmp_path: Path) -> None:
+        spawn: RecordingChildSpawn = RecordingChildSpawn()
+        registry: ProcessRegistry = ProcessRegistry()
+        dispatch_id: str = str(uuid4())
+        registry.begin_dispatch(dispatch_id=dispatch_id)
+        execution_id: str = registry.register(
+            dispatch_id=dispatch_id, task_id="review-1", session_id="child-1", task=_task(task_id="review-1")
+        )
+        process: SubAgentProcess = SubAgentProcess(
+            task=_task(task_id="review-1"),
+            session_id="child-1",
+            model=None,
+            relay=_ignore_event,
+            registry=registry,
+            execution_id=execution_id,
+            spawn=spawn,  # type: ignore[arg-type]
+        )
+
+        await process.run()
+
+        assert PARENT_SESSION_ID_ENV not in spawn.environments[0]
+
+
+class TestParentSessionIdIsNeverInherited:
+    """A stale orchestrator id in the launching process never leaks into another launch."""
+
+    def test_headless_child_env_drops_inherited_parent_session_id(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(PARENT_SESSION_ID_ENV, str(uuid4()))
+
+        assert PARENT_SESSION_ID_ENV not in build_headless_child_env(workflow_id="wf-1")
+
+    def test_launch_policy_sets_parent_session_id_only_when_supplied(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(PARENT_SESSION_ID_ENV, str(uuid4()))
+        parent_session_id: str = str(uuid4())
+        policy: AgentLaunchPolicy = AgentLaunchPolicy()
+
+        detached_environment: dict[str, str] = policy.build_environment(workflow_id="wf-1")
+        child_environment: dict[str, str] = policy.build_environment(
+            extra={PARENT_SESSION_ID_ENV: parent_session_id}
+        )
+
+        assert PARENT_SESSION_ID_ENV not in detached_environment
+        assert child_environment[PARENT_SESSION_ID_ENV] == parent_session_id
 
 
 # ── ChildDirectory ───────────────────────────────────────────────────────────

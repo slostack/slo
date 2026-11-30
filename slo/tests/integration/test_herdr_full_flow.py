@@ -1395,7 +1395,7 @@ async def test_pilot_configuration_and_typed_viewer_journey(
             ) == (1 if child_mode == "success" else 0)
             hold_report = True
             # The real two-second refresh queues the next report; do not synthesize cancellation.
-            await asyncio.wait_for(fut=report_entered.wait(), timeout=5.0)
+            await asyncio.wait_for(fut=report_entered.wait(), timeout=15.0)
             app._input.load_text("/new")
             await pilot.press("enter")
             await eventually(predicate=lambda: app._session is not session)

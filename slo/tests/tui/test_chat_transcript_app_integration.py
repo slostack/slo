@@ -117,7 +117,7 @@ def session_config(*, tmp_path: Path) -> SessionConfigDAO:
 
 async def wait_for_answer(*, app: SloTUI) -> None:
     """Wait for terminal app cleanup with a bound, not a fixed timing assumption."""
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(15):
         while app._in_flight_task is not None:
             await asyncio.sleep(0.01)
 

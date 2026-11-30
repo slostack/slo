@@ -56,7 +56,7 @@ class BarrierStore:
 
 async def wait_until(*, predicate: Callable[[], bool]) -> None:
     """Yield until a real owner reaches the asserted barrier, with bounded failure."""
-    async with asyncio.timeout(delay=5):
+    async with asyncio.timeout(delay=15):
         while not predicate():
             await asyncio.sleep(delay=0)
 

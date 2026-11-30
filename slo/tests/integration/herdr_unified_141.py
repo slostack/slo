@@ -1,13 +1,17 @@
 """Assertions for the same mounted prompt/configuration/both-viewer continuation."""
 
+import asyncio
 import json
 from src.tui.components.chat_transcript.component import ChatTranscriptComponent
 from pathlib import Path
+from typing import Optional
 
 from textual.pilot import Pilot
 
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
 from src.agents.slo_agent.herdr.reporter import HerdrReporter
+from src.agents.slo_agent.history.dao import SessionHistoryEventDAO
+from src.agents.slo_agent.history.store_protocol import SessionHistoryStoreProtocol
 from src.agents.slo_agent.orchestrator.context_dao import OrchestratorContextDAO
 from src.agents.slo_agent.sessions.dao import SessionConfigDAO
 from src.agents.slo_agent.sessions.service import SloAgentSession
@@ -45,8 +49,7 @@ class UnifiedMountedJourney:
         )
         await self.assert_advertised(session=session)
         assert session.usage_snapshot().session_totals.total_tokens == 8
-        assert session._history_store is not None
-        before = await session._history_store.load_events(session_id=session.session_id)
+        before = await self.history_with_settings_line(session=session, model_name="gpt-4.1")
         assert [event.payload.content for event in before if event.kind == "user_message"] == [
             "Run the clock then finish"
         ]
@@ -73,6 +76,37 @@ class UnifiedMountedJourney:
         assert not reporter.retains_external_resources
         assert not app._visualizer_launch_tasks
         self.assert_immutable()
+
+    @staticmethod
+    async def history_with_settings_line(
+        *, session: SloAgentSession, model_name: str
+    ) -> list[SessionHistoryEventDAO]:
+        """Return the session's history once its poller recorded the switch to ``model_name``.
+
+        A TUI ``/model`` changes the session at once, but its ``session_settings_changed``
+        line is written by the next channel-poller tick (``record_if_changed``). Reading
+        history before that tick lets the line land after the snapshot, while ``/new`` is
+        still stopping the old poller.
+
+        Args:
+            session (SloAgentSession): The session whose model was switched.
+            model_name (str): The model the settings line must name.
+
+        Returns:
+            list[SessionHistoryEventDAO]: The settled history, settings line included.
+        """
+        store: Optional[SessionHistoryStoreProtocol] = session._history_store
+        assert store is not None
+        async with asyncio.timeout(15):
+            while True:
+                events: list[SessionHistoryEventDAO] = await store.load_events(session_id=session.session_id)
+                if any(
+                    event.kind == "session_settings_changed"
+                    and event.payload.metadata.get("model_name") == model_name
+                    for event in events
+                ):
+                    return events
+                await asyncio.sleep(0.01)
 
     @staticmethod
     async def submit(*, app: SloTUI, pilot: Pilot[None], text: str) -> None:

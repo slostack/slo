@@ -11,14 +11,54 @@ from pathlib import Path
 import pytest
 
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
+from src.agents.slo_agent.history.dao import SessionHistoryEventDAO
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.history.tree_store import TreeBasedFilesystemSessionHistoryStore
 from src.agents.slo_agent.sessions.dao import SessionConfigDAO
 from src.agents.slo_agent.sessions.service import SloAgentSession
+from src.channels.dao import SessionSettingsDAO
 from src.tui.app import SloTUI
 from src.tui.components.prompt_input.component import PromptInputComponent
 from src.tui.widgets.assistant_stream_block import AssistantStreamBlock
 from tests.cli.test_claude_bridge import ScriptedClaudeTransport, scripted_adapter_class
+
+
+def latest_recorded_settings(*, events: list[SessionHistoryEventDAO]) -> SessionSettingsDAO | None:
+    """Return the settings named by the newest ``session_settings_changed`` line, if any.
+
+    Args:
+        events (list[SessionHistoryEventDAO]): One session's persisted history, in order.
+
+    Returns:
+        SessionSettingsDAO | None: The newest recorded settings, or ``None`` before the first line.
+    """
+    lines = [event for event in events if event.kind == "session_settings_changed"]
+    if not lines:
+        return None
+    metadata = lines[-1].payload.metadata
+    return SessionSettingsDAO(model_name=metadata["model_name"], reasoning_level=metadata["reasoning_level"])
+
+
+async def wait_for_settings_line_recorded(*, session: SloAgentSession) -> None:
+    """Wait until history's newest settings line names the settings now in force.
+
+    A TUI ``/model`` or ``/reasoning`` changes the session in memory only; the channel
+    poller's settings applier persists the display-only ``session_settings_changed``
+    line on its next tick, after the command has returned. A history snapshot taken
+    before that tick misses the line, which then lands during a later assertion.
+
+    Args:
+        session (SloAgentSession): Mounted session whose poller records the change.
+    """
+    store = session.history_store
+    assert store is not None
+    in_force: SessionSettingsDAO = session.current_settings()
+    async with asyncio.timeout(15):
+        while (
+            latest_recorded_settings(events=await store.load_events(session_id=session.session_id))
+            != in_force
+        ):
+            await asyncio.sleep(0.01)
 
 
 @pytest.mark.parametrize("tree_history", [False, True])
@@ -118,6 +158,7 @@ async def test_fresh_prompt_streams_and_persists_answer(
         assert rejections == []
         assert session.active_model_name == "claude-bridge:claude-haiku-5-5"
         assert transport.prompts == ["hello"]
+        await wait_for_settings_line_recorded(session=session)
         history_before_clear = await store.load_events(session_id=session.session_id)
         history_bytes_before_clear = {
             path.relative_to(tmp_path): path.read_bytes()

@@ -202,6 +202,9 @@ class ChannelCommandRunner:
     async def _dispatch_and_apply(self, *, row: ChannelMessageDAO, line: str) -> CommandResultDAO:
         """Admit, dispatch and apply one command line, then publish any settings it changed.
 
+        The settings applier's ``command_change`` wraps the dispatch, so a change the command
+        makes is published under its row id even when a poller tick runs meanwhile.
+
         Args:
             row (ChannelMessageDAO): The command row.
             line (str): The row's stripped command line.
@@ -215,14 +218,26 @@ class ChannelCommandRunner:
         )
         if admission.action != "dispatch":
             return CommandResultDAO(text=_REFUSED_BEFORE_READY_TEXT, status="refused")
+        if self._settings_applier is None:
+            return await self._dispatch_known(row=row, line=line)
+        async with self._settings_applier.command_change(command_id=str(row.id)):
+            return await self._dispatch_known(row=row, line=line)
+
+    async def _dispatch_known(self, *, row: ChannelMessageDAO, line: str) -> CommandResultDAO:
+        """Dispatch an admitted line and apply its effects; an unknown command is refused.
+
+        Args:
+            row (ChannelMessageDAO): The command row.
+            line (str): The row's stripped command line.
+
+        Returns:
+            CommandResultDAO: ``refused`` for an unknown command, otherwise the applied result.
+        """
         spec: Optional[SlashCommandSpecDAO] = self._spec_for(line=line)
         result: SlashCommandResultDAO = await SlashRouter.dispatch(line=line, session=self._session)
         if spec is None:
             return CommandResultDAO(text=result.rendered or _NOTHING_TO_SHOW_TEXT, status="refused")
-        applied: CommandResultDAO = await self._apply(row=row, spec=spec, result=result)
-        if self._settings_applier is not None:
-            await self._settings_applier.record_if_changed(change_request_id=str(row.id))
-        return applied
+        return await self._apply(row=row, spec=spec, result=result)
 
     def _spec_for(self, *, line: str) -> Optional[SlashCommandSpecDAO]:
         """Resolve the command a line names, aliases included.

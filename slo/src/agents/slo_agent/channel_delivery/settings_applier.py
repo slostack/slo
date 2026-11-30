@@ -6,7 +6,9 @@ session's model and reasoning level. This applier does two jobs for one poller:
 * ``record_if_changed`` publishes the session's current settings as a
   ``configured`` row whenever they differ from the last published value;
 * ``apply`` settles one pending ``configure`` row (a settings request) as
-  applied or refused, asking the session's own methods to make the change.
+  applied or refused, asking the session's own methods to make the change;
+* ``command_change`` wraps a slash command so the change it makes is published
+  under the command row's id, never claimed by a poller tick first.
 
 The applier never validates models itself: ``SloAgentSession`` owns those rules.
 """
@@ -14,6 +16,8 @@ The applier never validates models itself: ``SloAgentSession`` owns those rules.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Callable, Optional, TYPE_CHECKING
 from uuid import UUID, uuid4
 
@@ -71,31 +75,73 @@ class SessionSettingsApplier:
         # Serialises compare-then-publish: a poller tick, a command task and a settled request can
         # meet the same change, and it must reach the log and the chat once.
         self._publish_lock: asyncio.Lock = asyncio.Lock()
+        # Commands between changing the session and publishing the change. While any is in
+        # flight, ``record_if_changed`` leaves the change to the command (113.a.2.7 A4).
+        self._commands_in_flight: int = 0
 
     async def record_if_changed(self, *, change_request_id: Optional[str] = None) -> None:
         """Write a settings record when the session's settings differ from the last one written.
 
         WHAT: Publishes the owner's in-memory settings as a ``configured`` row and, when a
             previous value was known, the matching ``session_settings_changed`` history line.
-        WHEN: On delivery start and on every poller tick; the command runner calls it after
-            ``/model`` and ``/reasoning`` with the command row's id.
+        WHEN: On delivery start and on every poller tick. Skipped while a command runs inside
+            ``command_change``: that command publishes the change under its own row id, and a
+            skipped tick is retried on the next one.
         A failed write is logged and retried on the next tick; it never raises.
 
         Args:
             change_request_id (Optional[str]): Idempotency key of the settings line, such as a
                 command row id. ``None`` uses a fresh uuid (a TUI keyboard change).
         """
+        async with self._publish_lock:
+            if self._commands_in_flight > 0:
+                return
+            await self._publish_if_changed(change_request_id=change_request_id)
+
+    @asynccontextmanager
+    async def command_change(self, *, command_id: str) -> AsyncIterator[None]:
+        """Run one slash command, then publish any settings it changed under its row id.
+
+        WHAT: From entry until the command's own publish, ``record_if_changed`` skips, so a
+            poller tick cannot publish the command's change first under a fresh uuid (the
+            desktop matches its settings receipt by the command row id, 113.a.2.7 A4). The
+            publish lock is not held while the command runs, so slow model preparation never
+            stalls a tick. A command that raises publishes nothing; the next tick does.
+        WHO: ``ChannelCommandRunner`` wraps every dispatched command.
+
+        Args:
+            command_id (str): The command row's id, the settings line's idempotency key.
+
+        Yields:
+            None: The command runs in the body.
+        """
+        self._commands_in_flight += 1
         try:
+            yield
             async with self._publish_lock:
-                current: SessionSettingsDAO = self._session.current_settings()
-                previous: Optional[SessionSettingsDAO] = await self._recorded_settings()
-                if current == previous:
-                    return
-                await self._gateway.record_session_settings(session_id=self._participant_id, settings=current)
-                self._remember_recorded(settings=current)
-                await self._record_settings_line(
-                    previous=previous, current=current, request_id=change_request_id or str(uuid4())
-                )
+                await self._publish_if_changed(change_request_id=command_id)
+        finally:
+            self._commands_in_flight -= 1
+
+    async def _publish_if_changed(self, *, change_request_id: Optional[str]) -> None:
+        """Publish the session's settings and their line when they differ from the last record.
+
+        Precondition: the caller holds ``_publish_lock``. A failed write is logged; it never raises.
+
+        Args:
+            change_request_id (Optional[str]): Idempotency key of the settings line; ``None``
+                uses a fresh uuid.
+        """
+        try:
+            current: SessionSettingsDAO = self._session.current_settings()
+            previous: Optional[SessionSettingsDAO] = await self._recorded_settings()
+            if current == previous:
+                return
+            await self._gateway.record_session_settings(session_id=self._participant_id, settings=current)
+            self._remember_recorded(settings=current)
+            await self._record_settings_line(
+                previous=previous, current=current, request_id=change_request_id or str(uuid4())
+            )
         except Exception as exc:  # noqa: BLE001 -- recording is best-effort; the next tick retries
             log_warning(msg=f"session settings record failed; retried on the next tick: {exc}")
 

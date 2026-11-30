@@ -94,6 +94,24 @@ class GatedPreparationSession(SloAgentSession):
         return await super().prepare_model_selection(model_name=model_name)
 
 
+class SlowAfterSwitchSession(SloAgentSession):
+    """Real session that pauses after a model switch commits, until the test releases it.
+
+    The pause sits where a ``/model`` command has already changed the model but has not
+    yet published it, so poller ticks can run in that window without patching.
+    """
+
+    model_switched: asyncio.Event
+    publish_release: asyncio.Event
+
+    async def prepare_model_selection(self, *, model_name: str) -> str:
+        """Switch the model for real, signal it, then wait for release."""
+        outcome: str = await super().prepare_model_selection(model_name=model_name)
+        self.model_switched.set()
+        await self.publish_release.wait()
+        return outcome
+
+
 class SettingsDesk:
     """A real gateway, a real session and a desktop-like requester for one test."""
 
@@ -619,6 +637,37 @@ class TestSettingsLine:
         (line,) = await desk.settings_lines(session=session)
         assert line.payload.metadata["request_id"] == str(command.id)
         assert line.payload.metadata["previous_model_name"] == _START_MODEL
+        assert line.payload.metadata["model_name"] == _OTHER_MODEL
+
+    async def test_tick_during_a_model_command_leaves_the_line_to_the_command(
+        self, desk: SettingsDesk
+    ) -> None:
+        """A4: poller ticks between ``/model`` applying and publishing never claim the change."""
+        session: SloAgentSession = desk.build_session(session_type=SlowAfterSwitchSession)
+        assert isinstance(session, SlowAfterSwitchSession)
+        session.model_switched = asyncio.Event()
+        session.publish_release = asyncio.Event()
+        await session.start_channel_delivery(
+            gateway=desk.gateway,
+            runner=RecordingTurnRunner(session=session),
+            interval=_FAST_INTERVAL,
+            handle_slash_commands=True,
+        )
+        desk.started.append(session)
+        command: ChannelMessageDAO = await desk.prompt(text=f"/model {_OTHER_MODEL}")
+
+        await asyncio.wait_for(session.model_switched.wait(), timeout=10.0)
+        await _settle_ticks()
+        session.publish_release.set()
+
+        async def _line_written() -> bool:
+            return len(await desk.settings_lines(session=session)) == 1
+
+        await _wait_until(predicate=_line_written)
+        await _settle_ticks()
+
+        (line,) = await desk.settings_lines(session=session)
+        assert line.payload.metadata["request_id"] == str(command.id)
         assert line.payload.metadata["model_name"] == _OTHER_MODEL
 
     async def test_two_publishers_of_one_change_write_one_record_and_one_line(

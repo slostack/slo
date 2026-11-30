@@ -236,6 +236,8 @@ describe('SidebarSessionSchema nodeId', () => {
     availability: 'live',
     activity: 'working',
     ownerKind: 'tui',
+    parentSessionId: null,
+    sessionRole: 'primary',
     hidden: false,
     hostedByThisDesktop: false
   }

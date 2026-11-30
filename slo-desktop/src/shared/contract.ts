@@ -19,6 +19,10 @@ export type SessionActivity = z.infer<typeof SessionActivitySchema>
 export const OwnerKindSchema = z.enum(['tui', 'desktop'])
 export type OwnerKind = z.infer<typeof OwnerKindSchema>
 
+/** How a session was started (113.a.2.12 §3): a TUI or session-host primary, a headless `slo run`, or a pool sub-agent. */
+export const SessionRoleSchema = z.enum(['primary', 'headless', 'sub_agent'])
+export type SessionRole = z.infer<typeof SessionRoleSchema>
+
 export const SessionIdSchema = z.string().uuid()
 
 // ── Nodes (113.a.2.9) ──────────────────────────────────────────────────────────
@@ -75,7 +79,11 @@ export const NodeFailureKindSchema = z.enum([
   'timeout',
   'connection_lost',
   /** The local `ssh` executable did not start, so no node can be reached until it is installed or configured. */
-  'ssh_unavailable'
+  'ssh_unavailable',
+  /** Another desktop helper already runs for this OS user on the node, so this one must not start (113.a.2.11). */
+  'helper_already_running',
+  /** The desktop helper on the node could not create its instance lock, so it did not start (113.a.2.11). */
+  'helper_lock_unavailable'
 ])
 export type NodeFailureKind = z.infer<typeof NodeFailureKindSchema>
 
@@ -130,7 +138,11 @@ export const LocalSessionSummarySchema = z.object({
   availability: SessionAvailabilitySchema,
   activity: SessionActivitySchema,
   /** Set only when `availability === "live"` (113.a.2.4 §5.2). */
-  ownerKind: OwnerKindSchema.nullable()
+  ownerKind: OwnerKindSchema.nullable(),
+  /** The session that launched this one, when Slo recorded it (113.a.2.12). Null for a primary session. */
+  parentSessionId: SessionIdSchema.nullable(),
+  /** How the session was started (113.a.2.12). A helper that predates it sends no role, which reads as `primary`. */
+  sessionRole: SessionRoleSchema
 })
 export type LocalSessionSummary = z.infer<typeof LocalSessionSummarySchema>
 
@@ -519,8 +531,11 @@ export const SessionReferenceInputSchema = z.object({
 })
 export type SessionReferenceInput = z.infer<typeof SessionReferenceInputSchema>
 
-/** The longest text `copyText` accepts, in UTF-8 bytes (113.a.2.7 §6). */
-export const COPY_TEXT_MAX_BYTES = 4096
+/**
+ * The longest text `copyText` accepts, in UTF-8 bytes (113.a.2.7 §6). 2 MiB, the size of the largest helper
+ * frame (`MAX_FRAME_BYTES`), so any code block or diff the chat can show can be copied (113.a.2.10 §4).
+ */
+export const COPY_TEXT_MAX_BYTES = 2_097_152
 
 export const CopyTextInputSchema = z.object({
   text: z.string().refine((text) => new TextEncoder().encode(text).length <= COPY_TEXT_MAX_BYTES, {
@@ -623,7 +638,7 @@ export interface SloDesktopBridge {
   stopSession(input: SessionReferenceInput): Promise<void>
   onHostStopped(listener: (notice: HostStoppedNotice) => void): () => void
   // 113.a.2.7
-  /** Puts text on the system clipboard through main; the sandboxed renderer cannot. At most 4 KiB. */
+  /** Puts text on the system clipboard through main; the sandboxed renderer cannot. At most 2 MiB ({@link COPY_TEXT_MAX_BYTES}). */
   copyText(input: CopyTextInput): Promise<void>
   // 113.a.2.9
   /** The local node first, then remote nodes by label. */

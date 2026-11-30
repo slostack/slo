@@ -12,6 +12,8 @@ import {
 } from '../src/main/nodes/remoteNodeConnection'
 import type { ProcessCommand } from '../src/main/process/lineProcess'
 import { DesktopBridgeError, type NodeFailure, type NodeFailureKind, type NodeView } from '../src/shared/contract'
+import { MAX_AUTOMATIC_ATTEMPTS } from '../src/main/nodes/remoteNodeConnection'
+import { isProcessAlive, maxConcurrentSshChildren, startedPids, startedRoles } from './fixtures/sshChildRecords'
 
 /** Real child processes: `fake-ssh.mjs` stands in for ssh and runs `fake-helper.mjs` for the scenario (§11.5). */
 const FAKE_SSH_PATH: string = fileURLToPath(new URL('./fixtures/fake-ssh.mjs', import.meta.url))
@@ -20,7 +22,15 @@ const NODE_ID: string = '4b7e0c52-7d6e-4a8f-9d3e-1c2b3a4f5e60'
 const SESSION_ID: string = '6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f'
 const DROP_MESSAGE: string = 'Connection to drop.test closed by remote host.'
 /** Two probes and polls per second, and short retries, so the scenarios finish in about a second. */
-const SHORT_TIMINGS: RemoteNodeTimings = { probeTimeoutMs: 1_500, sessionPollMs: 100, reconnectDelaysMs: [100, 200] }
+const SHORT_TIMINGS: RemoteNodeTimings = {
+  capabilityProbeTimeoutMs: 5_000,
+  probeTimeoutMs: 1_500,
+  sessionPollMs: 100,
+  reconnectDelaysMs: [100, 200],
+  stableConnectionMs: 60_000,
+  ownStopGraceMs: 10_000,
+  helperReleaseRetryDelayMs: 3_000
+}
 const WAIT_OPTIONS = { timeout: 5_000, interval: 20 }
 /** Tolerance for planned delays: the view is observed in the same tick that planned the retry. */
 const DELAY_TOLERANCE_MS: number = 25
@@ -67,6 +77,7 @@ function createConnection(input: {
   readonly sshHost: string
   readonly timings?: RemoteNodeTimings
   readonly ssh?: ProcessCommand
+  readonly maxAutomaticAttempts?: number
 }): ConnectionRun {
   const views: ObservedView[] = []
   const options: RemoteNodeConnectionOptions = {
@@ -77,7 +88,8 @@ function createConnection(input: {
       views.push({ view, observedAtMs: Date.now() })
     },
     onEvent: (): void => undefined,
-    timings: input.timings ?? SHORT_TIMINGS
+    timings: input.timings ?? SHORT_TIMINGS,
+    maxAutomaticAttempts: input.maxAutomaticAttempts
   }
   const connection: RemoteNodeConnection = new RemoteNodeConnection(options)
   runs.push(connection)
@@ -337,7 +349,7 @@ describe('RemoteNodeConnection failures (113.a.2.9 §5.3, A9)', () => {
     vi.stubEnv('FAKE_SSH_RECORD', recordPath)
     const run: ConnectionRun = createConnection({
       sshHost: 'silent.test',
-      timings: { probeTimeoutMs: 300, sessionPollMs: 100, reconnectDelaysMs: [60_000] }
+      timings: { capabilityProbeTimeoutMs: 5_000, probeTimeoutMs: 300, sessionPollMs: 100, reconnectDelaysMs: [60_000], stableConnectionMs: 60_000, ownStopGraceMs: 10_000, helperReleaseRetryDelayMs: 3_000 }
     })
 
     run.connection.connect()
@@ -357,8 +369,12 @@ describe('RemoteNodeConnection failures (113.a.2.9 §5.3, A9)', () => {
     }, WAIT_OPTIONS)
   })
 
-  it('WHEN the connection drops after it was connected THEN the node fails with connection_lost, retries after 100 ms, connects again and resets the delay', async () => {
-    const run: ConnectionRun = createConnection({ sshHost: 'drop.test' })
+  it('WHEN the connection drops after it held for the stable time THEN the node fails with connection_lost, retries after 100 ms, connects again and resets the delay', async () => {
+    // drop.test drops 150 ms after its first answer, so a 20 ms stable time has passed at each drop.
+    const run: ConnectionRun = createConnection({
+      sshHost: 'drop.test',
+      timings: { ...SHORT_TIMINGS, stableConnectionMs: 20 }
+    })
 
     run.connection.connect()
 
@@ -383,7 +399,7 @@ describe('RemoteNodeConnection connect and disconnect (113.a.2.9 §5.4, A11)', (
   it('WHEN connect is called during a planned retry THEN the node connects at once instead of waiting', async () => {
     const run: ConnectionRun = createConnection({
       sshHost: 'down.test',
-      timings: { probeTimeoutMs: 1_500, sessionPollMs: 100, reconnectDelaysMs: [60_000] }
+      timings: { capabilityProbeTimeoutMs: 5_000, probeTimeoutMs: 1_500, sessionPollMs: 100, reconnectDelaysMs: [60_000], stableConnectionMs: 60_000, ownStopGraceMs: 10_000, helperReleaseRetryDelayMs: 3_000 }
     })
     run.connection.connect()
     await vi.waitFor((): void => {
@@ -401,7 +417,7 @@ describe('RemoteNodeConnection connect and disconnect (113.a.2.9 §5.4, A11)', (
   it('WHEN disconnect is called during a planned retry THEN the node stays disconnected and no later state change is published', async () => {
     const run: ConnectionRun = createConnection({
       sshHost: 'down.test',
-      timings: { probeTimeoutMs: 1_500, sessionPollMs: 100, reconnectDelaysMs: [100] }
+      timings: { capabilityProbeTimeoutMs: 5_000, probeTimeoutMs: 1_500, sessionPollMs: 100, reconnectDelaysMs: [100], stableConnectionMs: 60_000, ownStopGraceMs: 10_000, helperReleaseRetryDelayMs: 3_000 }
     })
     run.connection.connect()
     await vi.waitFor((): void => {
@@ -426,4 +442,377 @@ describe('RemoteNodeConnection connect and disconnect (113.a.2.9 §5.4, A11)', (
     expect(publishedStates(run)).toEqual(['connecting', 'disconnected'])
     expect(run.connection.sessions()).toEqual([])
   })
+})
+
+describe('RemoteNodeConnection capability probe (113.a.2.11 §5)', () => {
+  it('WHEN the remote Slo refuses --desktop-helper-protocol THEN the node fails with helper_unsupported, no helper starts and no retry is planned', async () => {
+    const recordPath: string = join(recordDirectory, 'ssh-record.jsonl')
+    vi.stubEnv('FAKE_SSH_RECORD', recordPath)
+    const run: ConnectionRun = createConnection({
+      sshHost: 'probe-refused.test',
+      timings: { capabilityProbeTimeoutMs: 5_000, probeTimeoutMs: 1_500, sessionPollMs: 100, reconnectDelaysMs: [100], stableConnectionMs: 60_000, ownStopGraceMs: 10_000, helperReleaseRetryDelayMs: 3_000 }
+    })
+
+    run.connection.connect()
+
+    await vi.waitFor((): void => {
+      expect(lastView(run).state).toBe('failed')
+    }, WAIT_OPTIONS)
+    expect(lastView(run).failure).toEqual({
+      kind: 'helper_unsupported',
+      message: NODE_FAILURE_MESSAGES.helper_unsupported,
+      detail: 'Error: No such option: --desktop-helper-protocol',
+      willRetry: false
+    })
+    expect(lastView(run).nextAttemptAt).toBeNull()
+    await sleep({ milliseconds: 500 })
+    expect(lastView(run).state).toBe('failed')
+    expect(publishedStates(run)).toEqual(['connecting', 'failed'])
+    expect(startedRoles({ recordPath })).toEqual(['probe'])
+  })
+
+  it('WHEN the capability probe gets no exit in time THEN the desktop kills it, the node fails with timeout and no helper starts', async () => {
+    const recordPath: string = join(recordDirectory, 'ssh-record.jsonl')
+    vi.stubEnv('FAKE_SSH_RECORD', recordPath)
+    const run: ConnectionRun = createConnection({
+      sshHost: 'probe-hang.test',
+      timings: { capabilityProbeTimeoutMs: 300, probeTimeoutMs: 1_500, sessionPollMs: 100, reconnectDelaysMs: [60_000], stableConnectionMs: 60_000, ownStopGraceMs: 10_000, helperReleaseRetryDelayMs: 3_000 }
+    })
+
+    run.connection.connect()
+
+    await vi.waitFor((): void => {
+      expect(lastView(run).state).toBe('failed')
+    }, WAIT_OPTIONS)
+    expect(lastView(run).failure).toEqual({
+      kind: 'timeout',
+      message: NODE_FAILURE_MESSAGES.timeout,
+      detail: null,
+      willRetry: true
+    })
+    const probePids: number[] = startedPids({ recordPath })
+    expect(probePids).toHaveLength(1)
+    await vi.waitFor((): void => {
+      expect(isProcessAlive({ pid: probePids[0] ?? 0 })).toBe(false)
+    }, WAIT_OPTIONS)
+    expect(startedRoles({ recordPath })).toEqual(['probe'])
+  })
+
+  it('WHEN the probe prints 1 and the helper exits 75 because another helper runs THEN the node fails with helper_already_running and plans no retry', async () => {
+    const recordPath: string = join(recordDirectory, 'ssh-record.jsonl')
+    vi.stubEnv('FAKE_SSH_RECORD', recordPath)
+    const run: ConnectionRun = createConnection({
+      sshHost: 'busy.test',
+      timings: { capabilityProbeTimeoutMs: 5_000, probeTimeoutMs: 1_500, sessionPollMs: 100, reconnectDelaysMs: [100], stableConnectionMs: 60_000, ownStopGraceMs: 10_000, helperReleaseRetryDelayMs: 3_000 }
+    })
+
+    run.connection.connect()
+
+    await vi.waitFor((): void => {
+      expect(lastView(run).state).toBe('failed')
+    }, WAIT_OPTIONS)
+    expect(lastView(run).failure).toEqual({
+      kind: 'helper_already_running',
+      message: 'A Slo desktop helper is already running on this node.',
+      detail: 'slo desktop-helper: another desktop helper is already running (pid 4242)',
+      willRetry: false
+    })
+    expect(lastView(run).nextAttemptAt).toBeNull()
+    await sleep({ milliseconds: 500 })
+    expect(plannedRetryViews(run)).toHaveLength(0)
+    expect(startedRoles({ recordPath })).toEqual(['probe', 'helper'])
+  })
+})
+
+describe('RemoteNodeConnection runs one child at a time (113.a.2.11 §5, A3)', () => {
+  it('WHEN a retry is due while the previous helper is still exiting THEN no two ssh children are alive at once', async () => {
+    const recordPath: string = join(recordDirectory, 'ssh-record.jsonl')
+    vi.stubEnv('FAKE_SSH_RECORD', recordPath)
+    const run: ConnectionRun = createConnection({
+      sshHost: 'slow-exit.test',
+      timings: { capabilityProbeTimeoutMs: 5_000, probeTimeoutMs: 300, sessionPollMs: 100, reconnectDelaysMs: [50], stableConnectionMs: 60_000, ownStopGraceMs: 10_000, helperReleaseRetryDelayMs: 3_000 }
+    })
+
+    run.connection.connect()
+
+    // The first helper never answers and ignores its stdin closing, so it takes about two seconds to stop.
+    // The retry after 50 ms must wait for that exit. The third child is the retry's capability probe.
+    await vi.waitFor((): void => {
+      expect(startedRoles({ recordPath })).toHaveLength(3)
+    }, { timeout: 10_000, interval: 20 })
+    expect(maxConcurrentSshChildren({ recordPath })).toBe(1)
+  }, 15_000)
+
+  it('WHEN connect is called after a disconnect while the previous helper is still exiting THEN the new child starts only after that exit', async () => {
+    const recordPath: string = join(recordDirectory, 'ssh-record.jsonl')
+    vi.stubEnv('FAKE_SSH_RECORD', recordPath)
+    const run: ConnectionRun = createConnection({
+      sshHost: 'slow-exit.test',
+      timings: { capabilityProbeTimeoutMs: 5_000, probeTimeoutMs: 60_000, sessionPollMs: 100, reconnectDelaysMs: [60_000], stableConnectionMs: 60_000, ownStopGraceMs: 10_000, helperReleaseRetryDelayMs: 3_000 }
+    })
+    run.connection.connect()
+    await vi.waitFor((): void => {
+      expect(startedRoles({ recordPath })).toContain('helper')
+    }, WAIT_OPTIONS)
+
+    const disconnecting: Promise<void> = run.connection.disconnect()
+    run.connection.connect()
+    await disconnecting
+    // The helper has exited by now, so only the new attempt's capability probe may start, and only after it.
+    expect(maxConcurrentSshChildren({ recordPath })).toBe(1)
+
+    await vi.waitFor((): void => {
+      expect(startedRoles({ recordPath })).toEqual(['probe', 'helper', 'probe'])
+    }, { timeout: 10_000, interval: 20 })
+    expect(maxConcurrentSshChildren({ recordPath })).toBe(1)
+  }, 15_000)
+})
+
+describe('RemoteNodeConnection retry cap (113.a.2.11 §5, A3)', () => {
+  it('WHEN the automatic attempts in a row reach the cap THEN the node stays failed with no next attempt, and a manual connect starts a new run', async () => {
+    const recordPath: string = join(recordDirectory, 'ssh-record.jsonl')
+    vi.stubEnv('FAKE_SSH_RECORD', recordPath)
+    const run: ConnectionRun = createConnection({
+      sshHost: 'down.test',
+      timings: { capabilityProbeTimeoutMs: 5_000, probeTimeoutMs: 1_500, sessionPollMs: 100, reconnectDelaysMs: [20], stableConnectionMs: 60_000, ownStopGraceMs: 10_000, helperReleaseRetryDelayMs: 3_000 }
+    })
+
+    run.connection.connect()
+
+    await vi.waitFor((): void => {
+      expect(lastView(run)).toMatchObject({ state: 'failed', nextAttemptAt: null })
+    }, { timeout: 10_000, interval: 20 })
+    // One attempt from connect, then MAX_AUTOMATIC_ATTEMPTS automatic ones.
+    expect(startedRoles({ recordPath })).toHaveLength(1 + MAX_AUTOMATIC_ATTEMPTS)
+    expect(plannedRetryViews(run)).toHaveLength(MAX_AUTOMATIC_ATTEMPTS)
+    expect(lastView(run).failure).toMatchObject({ kind: 'unreachable', willRetry: false })
+    await sleep({ milliseconds: 300 })
+    expect(startedRoles({ recordPath })).toHaveLength(1 + MAX_AUTOMATIC_ATTEMPTS)
+
+    run.connection.connect()
+
+    await vi.waitFor((): void => {
+      expect(startedRoles({ recordPath })).toHaveLength(2 + MAX_AUTOMATIC_ATTEMPTS)
+      expect(lastView(run)).toMatchObject({ state: 'failed', nextAttemptAt: expect.any(String) })
+    }, { timeout: 10_000, interval: 20 })
+  }, 20_000)
+
+  it('WHEN the node connects and drops again before the stable time, over and over, THEN the attempts still stop at the cap', async () => {
+    const recordPath: string = join(recordDirectory, 'ssh-record.jsonl')
+    vi.stubEnv('FAKE_SSH_RECORD', recordPath)
+    // drop.test connects, then drops 150 ms later. A connect that short must not start a new run of attempts.
+    const run: ConnectionRun = createConnection({
+      sshHost: 'drop.test',
+      timings: { ...SHORT_TIMINGS, reconnectDelaysMs: [20], stableConnectionMs: 60_000, ownStopGraceMs: 10_000, helperReleaseRetryDelayMs: 3_000 }
+    })
+
+    run.connection.connect()
+
+    await vi.waitFor((): void => {
+      expect(lastView(run)).toMatchObject({ state: 'failed', nextAttemptAt: null })
+    }, { timeout: 20_000, interval: 20 })
+    const helperStarts = (): number =>
+      startedRoles({ recordPath }).filter((role: string): boolean => role === 'helper').length
+    expect(helperStarts()).toBe(1 + MAX_AUTOMATIC_ATTEMPTS)
+    expect(lastView(run).failure).toMatchObject({ kind: 'connection_lost', willRetry: false })
+    await sleep({ milliseconds: 500 })
+    expect(helperStarts()).toBe(1 + MAX_AUTOMATIC_ATTEMPTS)
+    expect(maxConcurrentSshChildren({ recordPath })).toBe(1)
+  }, 30_000)
+})
+
+describe('RemoteNodeConnection under repeated connect and disconnect (113.a.2.11 §5, A3)', () => {
+  it('WHEN connect is called many times in a row THEN one probe and one helper start', async () => {
+    const recordPath: string = join(recordDirectory, 'ssh-record.jsonl')
+    vi.stubEnv('FAKE_SSH_RECORD', recordPath)
+    const run: ConnectionRun = createConnection({ sshHost: 'ok.test' })
+
+    for (let call: number = 0; call < 20; call += 1) run.connection.connect()
+    await vi.waitFor((): void => {
+      expect(lastView(run).state).toBe('connected')
+    }, WAIT_OPTIONS)
+    for (let call: number = 0; call < 20; call += 1) run.connection.connect()
+    await sleep({ milliseconds: 300 })
+
+    expect(startedRoles({ recordPath })).toEqual(['probe', 'helper'])
+  })
+
+  it('WHEN connect and disconnect alternate quickly THEN no two ssh children are alive at once and the last connect wins', async () => {
+    const recordPath: string = join(recordDirectory, 'ssh-record.jsonl')
+    vi.stubEnv('FAKE_SSH_RECORD', recordPath)
+    const run: ConnectionRun = createConnection({ sshHost: 'ok.test' })
+    const disconnects: Promise<void>[] = []
+
+    for (let round: number = 0; round < 10; round += 1) {
+      run.connection.connect()
+      disconnects.push(run.connection.disconnect())
+    }
+    run.connection.connect()
+    await Promise.all(disconnects)
+
+    await vi.waitFor((): void => {
+      expect(lastView(run).state).toBe('connected')
+    }, { timeout: 10_000, interval: 20 })
+    await sleep({ milliseconds: 300 })
+    expect(maxConcurrentSshChildren({ recordPath })).toBe(1)
+    // Only the first connect found no live child. Every later one waited, and all but the last were cancelled.
+    // The first probe may be stopped before the fake ssh records its start, so it is not always in the record.
+    const roles: string[] = startedRoles({ recordPath })
+    expect(roles.filter((role: string): boolean => role === 'helper')).toHaveLength(1)
+    expect(roles.filter((role: string): boolean => role === 'probe').length).toBeLessThanOrEqual(2)
+  }, 15_000)
+
+  it('WHEN disconnect is called while a retry waits for the previous helper to exit THEN nothing starts afterwards', async () => {
+    const recordPath: string = join(recordDirectory, 'ssh-record.jsonl')
+    vi.stubEnv('FAKE_SSH_RECORD', recordPath)
+    const run: ConnectionRun = createConnection({
+      sshHost: 'slow-exit.test',
+      timings: { ...SHORT_TIMINGS, probeTimeoutMs: 300, reconnectDelaysMs: [50] }
+    })
+    run.connection.connect()
+    // The helper times out after 300 ms and takes about two seconds to stop. The retry is due 50 ms later and waits.
+    await vi.waitFor((): void => {
+      expect(publishedStates(run)).toEqual(['connecting', 'failed', 'connecting'])
+    }, WAIT_OPTIONS)
+
+    await run.connection.disconnect()
+    await sleep({ milliseconds: 500 })
+
+    expect(startedRoles({ recordPath })).toEqual(['probe', 'helper'])
+    expect(lastView(run).state).toBe('disconnected')
+  }, 15_000)
+})
+
+describe('RemoteNodeConnection when the helper cannot take its instance lock (113.a.2.11 §3, exit 73)', () => {
+  it('WHEN the helper exits 73 THEN the node fails with helper_lock_unavailable, shows the stderr line and plans no retry', async () => {
+    const recordPath: string = join(recordDirectory, 'ssh-record.jsonl')
+    vi.stubEnv('FAKE_SSH_RECORD', recordPath)
+    const run: ConnectionRun = createConnection({ sshHost: 'nolock.test' })
+
+    run.connection.connect()
+
+    await vi.waitFor((): void => {
+      expect(lastView(run).state).toBe('failed')
+    }, WAIT_OPTIONS)
+    expect(lastView(run).failure).toEqual({
+      kind: 'helper_lock_unavailable',
+      message: 'The Slo desktop helper could not take its instance lock on this node.',
+      detail: 'slo desktop-helper: cannot take the instance lock /home/dev/.slo/run/desktop-helper.lock: Permission denied',
+      willRetry: false
+    })
+    expect(lastView(run).nextAttemptAt).toBeNull()
+    await sleep({ milliseconds: 500 })
+    expect(startedRoles({ recordPath })).toEqual(['probe', 'helper'])
+  })
+})
+
+describe('RemoteNodeConnection exit 75 right after its own stop (113.a.2.11 §5)', () => {
+  const LATE_RELEASE_TIMINGS: RemoteNodeTimings = {
+    ...SHORT_TIMINGS,
+    ownStopGraceMs: 5_000,
+    helperReleaseRetryDelayMs: 600
+  }
+
+  /** Connects to late-release.test, whose helper holds its lock for `lingerMs` after its ssh child ended. */
+  async function connectToLateReleaseNode({
+    lingerMs,
+    timings
+  }: {
+    readonly lingerMs: number
+    readonly timings: RemoteNodeTimings
+  }): Promise<{ readonly run: ConnectionRun; readonly recordPath: string }> {
+    const recordPath: string = join(recordDirectory, 'ssh-record.jsonl')
+    vi.stubEnv('FAKE_SSH_RECORD', recordPath)
+    vi.stubEnv('FAKE_SSH_LOCK_FILE', join(recordDirectory, 'helper.lock'))
+    vi.stubEnv('FAKE_SSH_LOCK_LINGER_MS', String(lingerMs))
+    const run: ConnectionRun = createConnection({ sshHost: 'late-release.test', timings })
+    run.connection.connect()
+    await vi.waitFor((): void => {
+      expect(lastView(run).state).toBe('connected')
+    }, WAIT_OPTIONS)
+    return { run, recordPath }
+  }
+
+  it('WHEN a reconnect right after a disconnect meets exit 75 THEN one retry is planned after the release delay, and it connects', async () => {
+    const { run, recordPath } = await connectToLateReleaseNode({ lingerMs: 400, timings: LATE_RELEASE_TIMINGS })
+
+    await run.connection.disconnect()
+    run.connection.connect()
+
+    await vi.waitFor((): void => {
+      expect(plannedRetryViews(run)).toHaveLength(1)
+    }, WAIT_OPTIONS)
+    const planned: ObservedView | undefined = plannedRetryViews(run)[0]
+    expect(planned?.view.failure).toMatchObject({ kind: 'helper_already_running', willRetry: true })
+    if (planned !== undefined) expectDelayNear({ actualMs: plannedDelayMs({ observed: planned }), expectedMs: 600 })
+    await vi.waitFor((): void => {
+      expect(lastView(run).state).toBe('connected')
+    }, WAIT_OPTIONS)
+    expect(startedRoles({ recordPath })).toEqual(['probe', 'helper', 'probe', 'helper', 'probe', 'helper'])
+    expect(maxConcurrentSshChildren({ recordPath })).toBe(1)
+  }, 15_000)
+
+  it('WHEN the retry after its own stop meets exit 75 again THEN the node stays failed and nothing else starts', async () => {
+    const { run, recordPath } = await connectToLateReleaseNode({ lingerMs: 60_000, timings: LATE_RELEASE_TIMINGS })
+
+    await run.connection.disconnect()
+    run.connection.connect()
+
+    await vi.waitFor((): void => {
+      expect(startedRoles({ recordPath })).toHaveLength(6)
+      expect(lastView(run)).toMatchObject({ state: 'failed', nextAttemptAt: null })
+    }, WAIT_OPTIONS)
+    expect(lastView(run).failure).toMatchObject({ kind: 'helper_already_running', willRetry: false })
+    expect(plannedRetryViews(run)).toHaveLength(1)
+    await sleep({ milliseconds: 1_000 })
+    expect(startedRoles({ recordPath })).toHaveLength(6)
+    expect(maxConcurrentSshChildren({ recordPath })).toBe(1)
+  }, 15_000)
+
+  it('WHEN exit 75 arrives after the grace time since its own stop THEN no retry is planned', async () => {
+    const { run, recordPath } = await connectToLateReleaseNode({
+      lingerMs: 60_000,
+      timings: { ...LATE_RELEASE_TIMINGS, ownStopGraceMs: 100 }
+    })
+
+    await run.connection.disconnect()
+    await sleep({ milliseconds: 300 })
+    run.connection.connect()
+
+    await vi.waitFor((): void => {
+      expect(lastView(run).state).toBe('failed')
+    }, WAIT_OPTIONS)
+    expect(lastView(run).failure).toMatchObject({ kind: 'helper_already_running', willRetry: false })
+    expect(lastView(run).nextAttemptAt).toBeNull()
+    await sleep({ milliseconds: 800 })
+    expect(plannedRetryViews(run)).toHaveLength(0)
+    expect(startedRoles({ recordPath })).toEqual(['probe', 'helper', 'probe', 'helper'])
+  }, 15_000)
+
+  it('WHEN the cap is already reached THEN exit 75 right after its own stop plans no retry', async () => {
+    const recordPath: string = join(recordDirectory, 'ssh-record.jsonl')
+    vi.stubEnv('FAKE_SSH_RECORD', recordPath)
+    vi.stubEnv('FAKE_SSH_LOCK_FILE', join(recordDirectory, 'helper.lock'))
+    vi.stubEnv('FAKE_SSH_LOCK_LINGER_MS', '60000')
+    const run: ConnectionRun = createConnection({
+      sshHost: 'late-release.test',
+      timings: LATE_RELEASE_TIMINGS,
+      maxAutomaticAttempts: 0
+    })
+    run.connection.connect()
+    await vi.waitFor((): void => {
+      expect(lastView(run).state).toBe('connected')
+    }, WAIT_OPTIONS)
+
+    await run.connection.disconnect()
+    run.connection.connect()
+
+    await vi.waitFor((): void => {
+      expect(lastView(run).state).toBe('failed')
+    }, WAIT_OPTIONS)
+    expect(lastView(run).failure).toMatchObject({ kind: 'helper_already_running', willRetry: false })
+    expect(lastView(run).nextAttemptAt).toBeNull()
+    await sleep({ milliseconds: 1_000 })
+    expect(startedRoles({ recordPath })).toEqual(['probe', 'helper', 'probe', 'helper'])
+  }, 15_000)
 })

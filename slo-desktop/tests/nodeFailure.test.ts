@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { DesktopBridgeError, type NodeFailure, type NodeFailureKind } from '../src/shared/contract'
+import type { CapabilityProbeResult } from '../src/main/nodes/capabilityProbe'
 import {
   LOCAL_HELPER_STOPPED_FAILURE,
   NODE_FAILURE_MESSAGES,
   RETRYABLE_FAILURE_KINDS,
+  classifyCapabilityProbe,
+  classifyLocalHelperExit,
   classifyNodeExit,
   classifyProbeError,
   stderrDetail
@@ -21,6 +24,15 @@ interface ExitCase {
 
 /** One row per rule of 113.a.2.9 §5.3 (rules 3 to 9). Stderr lines are what OpenSSH and zsh print. */
 const EXIT_CASES: readonly ExitCase[] = [
+  {
+    name: 'WHEN the helper exits 75 because another desktop helper runs THEN the node fails with helper_already_running and plans no retry',
+    exitCode: 75,
+    stderrTail: 'slo desktop-helper: another desktop helper is already running (pid 4242)\n',
+    wasConnected: false,
+    kind: 'helper_already_running',
+    willRetry: false,
+    detail: 'slo desktop-helper: another desktop helper is already running (pid 4242)'
+  },
   {
     name: 'WHEN the node was connected and ssh exits 255 THEN the node fails with connection_lost and retries',
     exitCode: 255,
@@ -261,7 +273,9 @@ describe('NODE_FAILURE_MESSAGES and retry kinds (113.a.2.9 §5.3)', () => {
       timeout: 'The node did not answer in time.',
       connection_lost: 'The connection to the node was lost.',
       ssh_unavailable:
-        'Could not start ssh on this computer. Install OpenSSH, or set SLO_DESKTOP_SSH_PATH to the ssh executable and restart Slo Desktop.'
+        'Could not start ssh on this computer. Install OpenSSH, or set SLO_DESKTOP_SSH_PATH to the ssh executable and restart Slo Desktop.',
+      helper_already_running: 'A Slo desktop helper is already running on this node.',
+      helper_lock_unavailable: 'The Slo desktop helper could not take its instance lock on this node.'
     })
   })
 
@@ -308,5 +322,188 @@ describe('stderrDetail (113.a.2.9 §5.3)', () => {
 
   it('WHEN stderr is empty THEN the detail is null', () => {
     expect(stderrDetail({ stderrTail: '' })).toBeNull()
+  })
+})
+
+interface CapabilityProbeCase {
+  readonly name: string
+  readonly result: CapabilityProbeResult
+  readonly stderrTail: string
+  /** Null when the probe proves that the Slo runs a desktop helper. */
+  readonly kind: NodeFailureKind | null
+  readonly willRetry: boolean
+  readonly detail: string | null
+}
+
+/** One row per outcome of the capability probe (113.a.2.11 §5). Exit 0 with stdout `1` is the only supported answer. */
+const CAPABILITY_PROBE_CASES: readonly CapabilityProbeCase[] = [
+  {
+    name: 'WHEN the probe exits 0 and prints 1 THEN the Slo supports a desktop helper and no failure is classified',
+    result: { exit: { code: 0, spawnErrorCode: null }, stdout: '1\n', timedOut: false },
+    stderrTail: '',
+    kind: null,
+    willRetry: false,
+    detail: null
+  },
+  {
+    name: 'WHEN the probe exits 0 and prints 1 with surrounding white space THEN the Slo supports a desktop helper',
+    result: { exit: { code: 0, spawnErrorCode: null }, stdout: '  1 \r\n', timedOut: false },
+    stderrTail: '',
+    kind: null,
+    willRetry: false,
+    detail: null
+  },
+  {
+    name: 'WHEN the probe exits 0 and prints other text THEN the node fails with helper_unsupported and plans no retry',
+    result: { exit: { code: 0, spawnErrorCode: null }, stdout: 'Welcome to the node\n', timedOut: false },
+    stderrTail: '',
+    kind: 'helper_unsupported',
+    willRetry: false,
+    detail: null
+  },
+  {
+    name: 'WHEN the probe exits 0 and prints 1 and another line THEN the node fails with helper_unsupported',
+    result: { exit: { code: 0, spawnErrorCode: null }, stdout: '1\n2\n', timedOut: false },
+    stderrTail: '',
+    kind: 'helper_unsupported',
+    willRetry: false,
+    detail: null
+  },
+  {
+    name: 'WHEN the remote slo refuses the option with exit 2 THEN the node fails with helper_unsupported, plans no retry and shows the error line',
+    result: { exit: { code: 2, spawnErrorCode: null }, stdout: '', timedOut: false },
+    stderrTail: 'Usage: slo [OPTIONS] COMMAND [ARGS]...\nError: No such option: --desktop-helper-protocol\n',
+    kind: 'helper_unsupported',
+    willRetry: false,
+    detail: 'Error: No such option: --desktop-helper-protocol'
+  },
+  {
+    name: 'WHEN the probe exits 1 THEN the node fails with helper_unsupported, because any other exit is not a desktop helper',
+    result: { exit: { code: 1, spawnErrorCode: null }, stdout: '1\n', timedOut: false },
+    stderrTail: '',
+    kind: 'helper_unsupported',
+    willRetry: false,
+    detail: null
+  },
+  {
+    name: 'WHEN a signal ends the probe without a timeout THEN the node fails with helper_unsupported, as the probe contract says for any other exit',
+    result: { exit: { code: null, spawnErrorCode: null }, stdout: '', timedOut: false },
+    stderrTail: '',
+    kind: 'helper_unsupported',
+    willRetry: false,
+    detail: null
+  },
+  {
+    name: 'WHEN the probe gets no exit in time THEN the node fails with timeout and retries',
+    result: { exit: { code: null, spawnErrorCode: null }, stdout: '', timedOut: true },
+    stderrTail: '',
+    kind: 'timeout',
+    willRetry: true,
+    detail: null
+  },
+  {
+    name: 'WHEN the local ssh did not start THEN the node fails with ssh_unavailable and plans no retry',
+    result: { exit: { code: null, spawnErrorCode: 'ENOENT' }, stdout: '', timedOut: false },
+    stderrTail: '',
+    kind: 'ssh_unavailable',
+    willRetry: false,
+    detail: 'ssh did not start (ENOENT).'
+  },
+  {
+    name: 'WHEN ssh exits 255 with "Permission denied" THEN the node fails with auth_failed and plans no retry',
+    result: { exit: { code: 255, spawnErrorCode: null }, stdout: '', timedOut: false },
+    stderrTail: 'Permission denied (publickey).\n',
+    kind: 'auth_failed',
+    willRetry: false,
+    detail: 'Permission denied (publickey).'
+  },
+  {
+    name: 'WHEN ssh exits 255 with "Host key verification failed." THEN the node fails with host_key_rejected and plans no retry',
+    result: { exit: { code: 255, spawnErrorCode: null }, stdout: '', timedOut: false },
+    stderrTail: 'Host key verification failed.\n',
+    kind: 'host_key_rejected',
+    willRetry: false,
+    detail: 'Host key verification failed.'
+  },
+  {
+    name: 'WHEN the remote shell exits 127 THEN the node fails with slo_not_found and plans no retry',
+    result: { exit: { code: 127, spawnErrorCode: null }, stdout: '', timedOut: false },
+    stderrTail: 'zsh:1: command not found: slo\n',
+    kind: 'slo_not_found',
+    willRetry: false,
+    detail: 'zsh:1: command not found: slo'
+  },
+  {
+    name: 'WHEN ssh exits 255 with "Connection refused" THEN the node is unreachable and retries',
+    result: { exit: { code: 255, spawnErrorCode: null }, stdout: '', timedOut: false },
+    stderrTail: 'ssh: connect to host devbox.example port 22: Connection refused\n',
+    kind: 'unreachable',
+    willRetry: true,
+    detail: 'ssh: connect to host devbox.example port 22: Connection refused'
+  }
+]
+
+describe('classifyCapabilityProbe (113.a.2.11 §5)', () => {
+  it.each(CAPABILITY_PROBE_CASES)('$name', ({ result, stderrTail, kind, willRetry, detail }) => {
+    const failure: NodeFailure | null = classifyCapabilityProbe({ result, stderrTail })
+
+    if (kind === null) {
+      expect(failure).toBeNull()
+      return
+    }
+    expect(failure).toEqual({ kind, message: NODE_FAILURE_MESSAGES[kind], detail, willRetry })
+  })
+})
+
+describe('classifyNodeExit when the helper cannot take its instance lock (113.a.2.11 §3, exit 73)', () => {
+  it.each([
+    { name: 'WHEN the helper exits 73 before the node connected THEN the node fails with helper_lock_unavailable and plans no retry', wasConnected: false },
+    { name: 'WHEN the helper exits 73 on a connected node THEN it is still helper_lock_unavailable, not a lost connection', wasConnected: true }
+  ])('$name', ({ wasConnected }) => {
+    const failure: NodeFailure = classifyNodeExit({
+      exitCode: 73,
+      stderrTail: 'slo desktop-helper: cannot take the instance lock /home/dev/.slo/run/desktop-helper.lock: Permission denied\n',
+      wasConnected,
+      spawnErrorCode: null
+    })
+
+    expect(failure).toEqual({
+      kind: 'helper_lock_unavailable',
+      message: 'The Slo desktop helper could not take its instance lock on this node.',
+      detail: 'slo desktop-helper: cannot take the instance lock /home/dev/.slo/run/desktop-helper.lock: Permission denied',
+      willRetry: false
+    })
+  })
+})
+
+describe('classifyLocalHelperExit (113.a.2.11 §5, local helper)', () => {
+  it('WHEN the local helper exits 75 THEN the local node fails with helper_already_running and plans no retry', () => {
+    expect(
+      classifyLocalHelperExit({
+        exitCode: 75,
+        stderrTail: 'slo desktop-helper: another desktop helper is already running (pid 4242)\n'
+      })
+    ).toEqual({
+      kind: 'helper_already_running',
+      message: 'A Slo desktop helper is already running on this node.',
+      detail: 'slo desktop-helper: another desktop helper is already running (pid 4242)',
+      willRetry: false
+    })
+  })
+
+  it('WHEN the local helper exits 73 THEN the local node fails with helper_lock_unavailable, shows the stderr line and plans no retry', () => {
+    expect(classifyLocalHelperExit({ exitCode: 73, stderrTail: 'slo desktop-helper: cannot take the instance lock /home/dev/.slo/run/desktop-helper.lock: Permission denied\n' })).toEqual({
+      kind: 'helper_lock_unavailable',
+      message: 'The Slo desktop helper could not take its instance lock on this node.',
+      detail: 'slo desktop-helper: cannot take the instance lock /home/dev/.slo/run/desktop-helper.lock: Permission denied',
+      willRetry: false
+    })
+  })
+
+  it.each([
+    { name: 'WHEN the local helper exits with another code THEN the failure is the Reconnect message', exitCode: 1 },
+    { name: 'WHEN a signal ends the local helper THEN the failure is the Reconnect message', exitCode: null }
+  ])('$name', ({ exitCode }) => {
+    expect(classifyLocalHelperExit({ exitCode, stderrTail: 'Traceback: boom\n' })).toEqual(LOCAL_HELPER_STOPPED_FAILURE)
   })
 })

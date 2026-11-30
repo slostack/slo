@@ -45,6 +45,11 @@ export interface LineProcessOptions {
   readonly onExit: (exit: ProcessExit) => void
   /** Receives each stderr chunk as text, after it is forwarded to the log. */
   readonly onStderr?: (chunk: string) => void
+  /**
+   * Receives each stdout chunk as raw text, before it is split into lines and parsed. Use it when the
+   * output is not JSON, or when every byte matters, such as the one-line answer of a capability probe.
+   */
+  readonly onStdout?: (chunk: string) => void
 }
 
 type ChildWithPipes = ChildProcessByStdio<Writable, Readable, Readable>
@@ -179,6 +184,7 @@ export class LineProcess {
   private receiveStdout(chunk: string): void {
     // Output after the exit was reported comes from a grandchild that kept the pipe open. It is not the child's.
     if (this.hasExited) return
+    this.options.onStdout?.(chunk)
     const lines = `${this.pendingStdout}${chunk}`.split('\n')
     this.pendingStdout = lines.pop() ?? ''
     for (const line of lines) this.receiveTerminatedLine(line)

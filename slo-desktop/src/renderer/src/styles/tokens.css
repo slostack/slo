@@ -49,6 +49,13 @@
   --app-attn: #715f90;
   --app-diff-add: #287858;
   --app-diff-del: #b43e4c;
+  /* Diff view colours (113.a.2.10 §4): GitHub-like, light. */
+  --diff-add-bg: #e6ffec;
+  --diff-add-word: #abf2bc;
+  --diff-del-bg: #ffebe9;
+  --diff-del-word: #ffcecb;
+  --diff-hunk-bg: #ddf4ff;
+  --diff-gutter: #f6f8fa;
   --app-on-accent: #1c2230;
   --app-you: #53657a;
   --app-codebar: #edf0ea;
@@ -100,6 +107,13 @@
   --app-attn: #cab8ed;
   --app-diff-add: #7fc9a8;
   --app-diff-del: #ff98a3;
+  /* Diff view colours (113.a.2.10 §4): GitHub-like, dark. */
+  --diff-add-bg: rgba(46, 160, 67, 0.15);
+  --diff-add-word: rgba(46, 160, 67, 0.4);
+  --diff-del-bg: rgba(248, 81, 73, 0.15);
+  --diff-del-word: rgba(248, 81, 73, 0.4);
+  --diff-hunk-bg: rgba(56, 139, 253, 0.15);
+  --diff-gutter: #161b22;
   --app-on-accent: #141821;
   --app-you: #a3c6d8;
   --app-codebar: #1b202b;

@@ -1,5 +1,6 @@
 /**
- * Builds the `ssh` commands that reach a remote node and run `slo desktop-helper` there (113.a.2.9 §5.1).
+ * Builds the `ssh` commands that reach a remote node: the capability probe (113.a.2.11 §5) and the
+ * `slo desktop-helper` child (113.a.2.9 §5.1).
  *
  * ssh joins the remote command into one string for the remote login shell. The argv built here is
  * therefore safe only because every address field passes `AddRemoteNodeInputSchema` first (§4.2, §9).
@@ -24,6 +25,8 @@ export const DEFAULT_REMOTE_SLO_PATH: string = 'slo'
 const DEFAULT_SSH_EXECUTABLE: string = 'ssh'
 
 const REMOTE_HELPER_SUBCOMMAND: string = 'desktop-helper'
+/** The top-level option that answers the capability probe without starting anything (113.a.2.11 §3). */
+const REMOTE_CAPABILITY_PROBE_OPTION: string = '--desktop-helper-protocol'
 const INVALID_ADDRESS_MESSAGE: string = 'Remote node address is not valid.'
 
 /**
@@ -73,9 +76,19 @@ export interface FormatNodeTargetOptions {
  * @throws {Error} `Remote node address is not valid.` when the row fails `AddRemoteNodeInputSchema`.
  */
 export function buildRemoteHelperCommand({ ssh, node }: BuildRemoteHelperCommandOptions): ProcessCommand {
-  const validation = AddRemoteNodeInputSchema.safeParse(toAddressInput({ node }))
-  if (!validation.success) throw new Error(INVALID_ADDRESS_MESSAGE)
-  return { executable: ssh.executable, args: [...ssh.args, ...remoteHelperArguments({ address: validation.data })] }
+  return buildRemoteSloCommand({ ssh, node, sloArguments: [REMOTE_HELPER_SUBCOMMAND] })
+}
+
+/**
+ * Returns the ssh command of the capability probe (113.a.2.11 §5): the same fixed options and address as the
+ * helper command, with `slo --desktop-helper-protocol` as the remote command. The probe starts nothing on the node.
+ *
+ * @param {BuildRemoteHelperCommandOptions} options - The ssh command and the saved node.
+ * @returns {ProcessCommand} The executable and the full argument list. Spawn it without a shell.
+ * @throws {Error} `Remote node address is not valid.` when the row fails `AddRemoteNodeInputSchema`.
+ */
+export function buildRemoteCapabilityProbeCommand({ ssh, node }: BuildRemoteHelperCommandOptions): ProcessCommand {
+  return buildRemoteSloCommand({ ssh, node, sloArguments: [REMOTE_CAPABILITY_PROBE_OPTION] })
 }
 
 /**
@@ -106,6 +119,34 @@ export function formatNodeTarget({ node }: FormatNodeTargetOptions): string {
   return `${userPrefix}${hostText}${portSuffix}`
 }
 
+/**
+ * Validates the stored address, then builds
+ * `<ssh args> <fixed options> <optional groups> -- <host> <slo> <sloArguments>`.
+ * The remote command is the Slo path followed by the given arguments; no other text reaches the remote shell.
+ */
+function buildRemoteSloCommand({
+  ssh,
+  node,
+  sloArguments
+}: {
+  readonly ssh: ProcessCommand
+  readonly node: RemoteNodeRow
+  readonly sloArguments: readonly string[]
+}): ProcessCommand {
+  const validation = AddRemoteNodeInputSchema.safeParse(toAddressInput({ node }))
+  if (!validation.success) throw new Error(INVALID_ADDRESS_MESSAGE)
+  const address: AddRemoteNodeInput = validation.data
+  const remoteArguments: string[] = [
+    ...FIXED_SSH_OPTION_ARGUMENTS,
+    ...optionalArguments({ address }),
+    '--',
+    address.sshHost,
+    address.sloPath ?? DEFAULT_REMOTE_SLO_PATH,
+    ...sloArguments
+  ]
+  return { executable: ssh.executable, args: [...ssh.args, ...remoteArguments] }
+}
+
 function toAddressInput({ node }: { readonly node: RemoteNodeRow }): AddRemoteNodeInput {
   return {
     label: node.label,
@@ -115,18 +156,6 @@ function toAddressInput({ node }: { readonly node: RemoteNodeRow }): AddRemoteNo
     identityFile: node.identityFile,
     sloPath: node.sloPath
   }
-}
-
-/** The arguments after the ssh executable and its leading arguments, in the order of §5.1. */
-function remoteHelperArguments({ address }: { readonly address: AddRemoteNodeInput }): string[] {
-  return [
-    ...FIXED_SSH_OPTION_ARGUMENTS,
-    ...optionalArguments({ address }),
-    '--',
-    address.sshHost,
-    address.sloPath ?? DEFAULT_REMOTE_SLO_PATH,
-    REMOTE_HELPER_SUBCOMMAND
-  ]
 }
 
 /** The `-p`, `-l` and `-i` groups. A group is left out when its field is null, so the user's ssh config applies. */

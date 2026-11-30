@@ -7,6 +7,7 @@ import { CatalogDatabase } from '../src/main/catalog/catalogDatabase'
 import type { HelperEventFrame } from '../src/main/helper/helperContract'
 import { SloHelperProcess } from '../src/main/helper/sloHelperProcess'
 import { NodeDirectory, type NodeDirectoryOptions } from '../src/main/nodes/nodeDirectory'
+import { classifyLocalHelperExit } from '../src/main/nodes/nodeFailure'
 import { RemoteNodeCatalog } from '../src/main/nodes/remoteNodeCatalog'
 import type { RemoteNodeTimings } from '../src/main/nodes/remoteNodeConnection'
 import type { ProcessCommand } from '../src/main/process/lineProcess'
@@ -15,9 +16,11 @@ import {
   LOCAL_NODE_ID,
   type AddRemoteNodeInput,
   type HelperStatus,
+  type NodeFailure,
   type NodeView,
   type SidebarSession
 } from '../src/shared/contract'
+import { maxConcurrentSshChildren, startedRoles } from './fixtures/sshChildRecords'
 
 /**
  * 113.a.2.9 §11.3 and §11.5: the directory runs real children. `fake-ssh.mjs` stands in for ssh and runs
@@ -32,7 +35,15 @@ const SESSION_ID: string = '6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f'
 const UNKNOWN_NODE_ID: string = '7d1e2f30-4a5b-4c6d-8e7f-9a0b1c2d3e4f'
 const CREATED_AT: Date = new Date('2026-11-29T10:00:00.000Z')
 /** Short probes and retries, so every scenario finishes in about a second. */
-const SHORT_TIMINGS: RemoteNodeTimings = { probeTimeoutMs: 1_500, sessionPollMs: 100, reconnectDelaysMs: [100, 200] }
+const SHORT_TIMINGS: RemoteNodeTimings = {
+  capabilityProbeTimeoutMs: 5_000,
+  probeTimeoutMs: 1_500,
+  sessionPollMs: 100,
+  reconnectDelaysMs: [100, 200],
+  stableConnectionMs: 60_000,
+  ownStopGraceMs: 10_000,
+  helperReleaseRetryDelayMs: 3_000
+}
 const WAIT_OPTIONS = { timeout: 5_000, interval: 20 }
 
 interface StatusRecord {
@@ -82,11 +93,13 @@ function buildLocalHelper(scenario: string): SloHelperProcess {
 function buildDirectory({
   catalog,
   localHelper,
-  localStatus = 'connected'
+  localStatus = 'connected',
+  localFailure
 }: {
   readonly catalog: RemoteNodeCatalog
   readonly localHelper: SloHelperProcess
   readonly localStatus?: HelperStatus
+  readonly localFailure?: () => NodeFailure
 }): DirectoryRun {
   const statuses: StatusRecord[] = []
   const events: HelperEventFrame[] = []
@@ -94,6 +107,7 @@ function buildDirectory({
     catalog,
     localHelper: (): SloHelperProcess => localHelper,
     localStatus: (): HelperStatus => localStatus,
+    localFailure,
     ssh: FAKE_SSH,
     clock: (): Date => new Date(),
     onNodeStatus: (view: NodeView): void => {
@@ -390,5 +404,75 @@ describe('NodeDirectory closing (113.a.2.9 §8, A12)', () => {
 
     expect(readRecordLines({ recordPath })).toContainEqual({ helperExitCode: 0 })
     expect(nodes.listNodes()[1]?.state).toBe('disconnected')
+  })
+})
+
+describe('NodeDirectory keeps one connection per node (113.a.2.11 §5)', () => {
+  it('WHEN connect and list repeat on a connected node THEN the list holds one view for it and its children start once', async () => {
+    const recordPath: string = join(directory, 'ssh-record.jsonl')
+    vi.stubEnv('FAKE_SSH_RECORD', recordPath)
+    const { directory: nodes, statuses } = buildDirectory({
+      catalog: openRemoteNodeCatalog({ filePath: join(directory, 'desktop.db') }),
+      localHelper: buildLocalHelper('answer')
+    })
+    const added: NodeView = nodes.addRemoteNode(buildAddInput({ sshHost: 'ok.test' }))
+    await vi.waitFor((): void => {
+      expect(statesOf({ statuses })).toContain('connected')
+    }, WAIT_OPTIONS)
+
+    for (let attempt: number = 0; attempt < 3; attempt += 1) {
+      nodes.connectRemoteNode({ nodeId: added.nodeId })
+      nodes.listNodes()
+    }
+
+    expect(nodes.listNodes().filter((view: NodeView): boolean => view.nodeId === added.nodeId)).toHaveLength(1)
+    expect(nodes.listNodes()).toHaveLength(2)
+    expect(startedRoles({ recordPath })).toEqual(['probe', 'helper'])
+    expect(maxConcurrentSshChildren({ recordPath })).toBe(1)
+  })
+
+  it('WHEN a node is disconnected and connected again THEN the list still holds one view for it and one child runs at a time', async () => {
+    const recordPath: string = join(directory, 'ssh-record.jsonl')
+    vi.stubEnv('FAKE_SSH_RECORD', recordPath)
+    const { directory: nodes, statuses } = buildDirectory({
+      catalog: openRemoteNodeCatalog({ filePath: join(directory, 'desktop.db') }),
+      localHelper: buildLocalHelper('answer')
+    })
+    const added: NodeView = nodes.addRemoteNode(buildAddInput({ sshHost: 'ok.test' }))
+    await vi.waitFor((): void => {
+      expect(statesOf({ statuses })).toContain('connected')
+    }, WAIT_OPTIONS)
+
+    await nodes.disconnectRemoteNode({ nodeId: added.nodeId })
+    nodes.connectRemoteNode({ nodeId: added.nodeId })
+    await vi.waitFor((): void => {
+      expect(nodes.listNodes().find((view: NodeView): boolean => view.nodeId === added.nodeId)?.state).toBe('connected')
+    }, WAIT_OPTIONS)
+
+    expect(nodes.listNodes().filter((view: NodeView): boolean => view.nodeId === added.nodeId)).toHaveLength(1)
+    expect(maxConcurrentSshChildren({ recordPath })).toBe(1)
+  })
+})
+
+describe('NodeDirectory local node when its helper exits 75 (113.a.2.11 §5)', () => {
+  it('WHEN the local helper stopped with exit 75 THEN the local node fails with helper_already_running and plans no retry', () => {
+    const { directory: nodes } = buildDirectory({
+      catalog: openRemoteNodeCatalog({ filePath: join(directory, 'desktop.db') }),
+      localHelper: buildLocalHelper('answer'),
+      localStatus: 'offline',
+      localFailure: (): NodeFailure => classifyLocalHelperExit({ exitCode: 75, stderrTail: '' })
+    })
+
+    expect(nodes.localView()).toMatchObject({
+      nodeId: LOCAL_NODE_ID,
+      state: 'failed',
+      failure: {
+        kind: 'helper_already_running',
+        message: 'A Slo desktop helper is already running on this node.',
+        detail: null,
+        willRetry: false
+      },
+      nextAttemptAt: null
+    })
   })
 })

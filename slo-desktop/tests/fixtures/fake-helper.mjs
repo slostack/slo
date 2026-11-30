@@ -7,6 +7,10 @@
  *   reject-with-error   replies to every request with a session_not_found error
  *   silent              reads requests, never replies, exits when stdin closes
  *   exit-mid-request    exits with code 3 when the first request arrives
+ *   exit-75             exits with code 75 when the first request arrives, after the stderr line of a helper that
+ *                       finds another desktop helper running (113.a.2.11 §3)
+ *   exit-73             exits with code 73 at once, after the stderr line of a helper that cannot create its
+ *                       instance lock (113.a.2.11 §3)
  *   ignore-stdin-close  never replies and keeps running after stdin closes (forces SIGTERM)
  *   leak-stdout         exits when stdin closes, but a grandchild keeps the stdout pipe open for a few seconds
  *   sign-in             answers the provider sign-in operations; start_provider_sign_in also emits one browser
@@ -57,11 +61,31 @@ const promptReceiptsByClientMessageId = new Map()
 
 const lineReader = readline.createInterface({ input: process.stdin })
 
+// The real helper takes its lock before it reads anything, so this exit does not wait for a request.
+if (scenario === 'exit-73') exitBecauseLockIsUnavailable()
+
 lineReader.on('line', (line) => handleLine(line))
 lineReader.on('close', () => {
   if (scenario === 'ignore-stdin-close') setInterval(() => {}, 60_000)
   if (scenario === 'leak-stdout') leakStdoutAndExit()
 })
+
+/** The second desktop helper of an OS user says why on stderr and exits 75 without any stdout (113.a.2.11 §3). */
+function exitBecauseAnotherHelperRuns() {
+  process.stderr.write('slo desktop-helper: another desktop helper is already running (pid 4242)\n', () => {
+    process.exit(75)
+  })
+}
+
+/** A helper that cannot create its instance lock says why on stderr and exits 73 without any stdout (113.a.2.11 §3). */
+function exitBecauseLockIsUnavailable() {
+  process.stderr.write(
+    'slo desktop-helper: cannot take the instance lock /home/dev/.slo/run/desktop-helper.lock: Permission denied\n',
+    () => {
+      process.exit(73)
+    }
+  )
+}
 
 /** The grandchild inherits this process's stdout, so the pipe stays open after this process exits. */
 function leakStdoutAndExit() {
@@ -72,6 +96,7 @@ function leakStdoutAndExit() {
 function handleLine(line) {
   const request = JSON.parse(line)
   if (scenario === 'exit-mid-request') process.exit(3)
+  if (scenario === 'exit-75') exitBecauseAnotherHelperRuns()
   if (scenario === 'silent' || scenario === 'ignore-stdin-close') return
   if (scenario === 'reject-with-error') {
     writeFrame(errorResponse(request, 'session_not_found', 'Session was not found.'))

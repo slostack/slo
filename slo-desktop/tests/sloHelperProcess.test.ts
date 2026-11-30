@@ -114,7 +114,9 @@ describe('SloHelperProcess', () => {
         updatedAt: '2026-11-28T09:00:00Z',
         availability: 'live',
         activity: 'working',
-        ownerKind: null
+        ownerKind: null,
+        parentSessionId: null,
+        sessionRole: 'primary'
       }
     ])
   })

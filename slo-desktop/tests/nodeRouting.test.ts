@@ -53,7 +53,15 @@ const SESSION_ID: string = '6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f'
 const UNKNOWN_NODE_ID: string = '7d1e2f30-4a5b-4c6d-8e7f-9a0b1c2d3e4f'
 const SUBSCRIPTION_ID: string = '9b8a7f6e-5d4c-4b3a-8291-0f1e2d3c4b5a'
 const CREATED_AT: Date = new Date('2026-11-29T10:00:00.000Z')
-const SHORT_TIMINGS: RemoteNodeTimings = { probeTimeoutMs: 1_500, sessionPollMs: 100, reconnectDelaysMs: [100, 200] }
+const SHORT_TIMINGS: RemoteNodeTimings = {
+  capabilityProbeTimeoutMs: 5_000,
+  probeTimeoutMs: 1_500,
+  sessionPollMs: 100,
+  reconnectDelaysMs: [100, 200],
+  stableConnectionMs: 60_000,
+  ownStopGraceMs: 10_000,
+  helperReleaseRetryDelayMs: 3_000
+}
 const WAIT_OPTIONS = { timeout: 5_000, interval: 20 }
 const MAIN_FRAME = { routingId: 1, processId: 100 }
 

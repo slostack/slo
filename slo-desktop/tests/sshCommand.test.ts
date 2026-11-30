@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { RemoteNodeRow } from '../src/main/catalog/catalogDatabase'
-import { buildRemoteHelperCommand, defaultSshCommand, formatNodeTarget } from '../src/main/nodes/sshCommand'
+import {
+  buildRemoteCapabilityProbeCommand,
+  buildRemoteHelperCommand,
+  defaultSshCommand,
+  formatNodeTarget
+} from '../src/main/nodes/sshCommand'
 import type { ProcessCommand } from '../src/main/process/lineProcess'
 
 const NODE_ID: string = '4b7e0c52-7d6e-4a8f-9d3e-1c2b3a4f5e60'
@@ -109,6 +114,51 @@ describe('buildRemoteHelperCommand (113.a.2.9 §5.1)', () => {
     }
   ])('$name', ({ overrides }) => {
     expect(() => buildRemoteHelperCommand({ ssh: PLAIN_SSH, node: buildRow(overrides) })).toThrow(
+      'Remote node address is not valid.'
+    )
+  })
+})
+
+describe('buildRemoteCapabilityProbeCommand (113.a.2.11 §5)', () => {
+  it('WHEN the row has only a host THEN the argv is the fixed options, the host, slo and --desktop-helper-protocol', () => {
+    const command: ProcessCommand = buildRemoteCapabilityProbeCommand({ ssh: PLAIN_SSH, node: buildRow() })
+
+    expect(command).toEqual({
+      executable: 'ssh',
+      args: [...FIXED_SSH_OPTIONS, '--', 'devbox.example', 'slo', '--desktop-helper-protocol']
+    })
+  })
+
+  it('WHEN the row has a port, user, identity file and slo path THEN the argv adds the same groups as the helper command', () => {
+    const command: ProcessCommand = buildRemoteCapabilityProbeCommand({
+      ssh: PLAIN_SSH,
+      node: buildRow({
+        sshPort: 2222,
+        sshUser: 'sid',
+        identityFile: '/Users/sid/.ssh/id_ed25519',
+        sloPath: '~/bin/slo'
+      })
+    })
+
+    expect(command.args).toEqual([
+      ...FIXED_SSH_OPTIONS,
+      '-p',
+      '2222',
+      '-l',
+      'sid',
+      '-i',
+      '/Users/sid/.ssh/id_ed25519',
+      '-o',
+      'IdentitiesOnly=yes',
+      '--',
+      'devbox.example',
+      '~/bin/slo',
+      '--desktop-helper-protocol'
+    ])
+  })
+
+  it('WHEN the slo path has a shell operator THEN it throws the address error', () => {
+    expect(() => buildRemoteCapabilityProbeCommand({ ssh: PLAIN_SSH, node: buildRow({ sloPath: 'slo; rm -rf ~' }) })).toThrow(
       'Remote node address is not valid.'
     )
   })

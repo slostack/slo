@@ -150,7 +150,7 @@ Source: `Specifications/projects/slo/specifications/113-desktop/` (overview + 11
 - Helper fields `topic_name`, `short_id` and the settings fields are optional on the wire: older helpers decode to null
   (`shortId` falls back to the first 8 characters of the id).
 - `copyText({text})` is the only clipboard path: preload envelope, IPC `slo:clipboard:copy`, main validates a string of at most
-  4096 UTF-8 bytes, then `clipboard.writeText`. The renderer never gets clipboard permission.
+  `COPY_TEXT_MAX_BYTES` (2 MiB since 113.a.2.10), then `clipboard.writeText`. The renderer never gets clipboard permission.
 - Only settings lines from **live** events acknowledge a pending chip; `applyPage` replays history and hands out none
   (an old matching line would end a new request early).
 - A `running` command entry in a `stopped` session renders as "/x did not finish": nothing runs without an owner.
@@ -229,3 +229,82 @@ Source: `Specifications/projects/slo/specifications/113-desktop/` (overview + 11
   CSS `::details-content` keeps the header visible when collapsed; this relies on Chromium ≥ 131 (Electron 45).
 - Known limits: `listSessions` fails as a whole while the local helper is offline (remote rows go stale); remote start, resume,
   stop, hide and sign-in are not supported; real-ssh e2e and the manual `localhost` journey are not run.
+
+### Mermaid diagrams and diff view (113.a.2.10)
+
+- markdown-it emits a fence token for an **unclosed** fence. `fenceKindOf` needs `isClosed`; an open fence is a code card.
+  Otherwise each streamed piece draws a partial diagram or rebuilds the diff view.
+- `dompurify` is deduped with mermaid (3.5.0, range `^3.5.0`). Mermaid adds global hooks to the default instance, so
+  `renderMarkdown` owns a separate one (`createDOMPurify(window)`). Never add chat hooks to the default import.
+- Mermaid renders **in the page**. The prod CSP blocks its `<style>` and `style` attributes, so labels are measured in the wrong
+  font. `measuringStyles.ts` applies both through CSSOM (constructed stylesheet with unscoped rules dropped; `element.style` for
+  attributes inside the measure element) and the renderer measures twice when the CSS changed. Do not loosen the CSP for this.
+  CSP violation reports still appear in the console and are harmless.
+- Mermaid leaves elements behind after a failure. `suppressErrorRendering: true` stops the error picture, and the renderer's
+  own off-screen `.diagram-measure` element is removed in `finally`.
+- Mermaid keeps global state: one render at a time (`drawQueue`), 10 s timeout, a new svg id after a timeout.
+- Mermaid's SVG has `width="100%"`; as an `<img>` it needs `width`/`height` from the view box or it fills the column.
+- Diagram theme follows the app's `data-theme`, not `prefers-color-scheme`.
+- A large diagram scaled to the 800 px text column is unreadable. A drawn diagram may grow to the transcript width
+  (`.transcript` is a CSS size container), and a click opens `DiagramViewer` (whole window, fit and zoom). Keep both.
+- jsdom has no SVG layout: tests shim `SVGElement.prototype.getBBox` and `getComputedTextLength`. jsdom also has no
+  constructed stylesheets, so `createMeasuringStyles()` is null there and the CSP path is checked only in Electron.
+- The chat column is rebuilt from cached HTML on every change. State the user sets on rendered Markdown (diff Split layout) must
+  be kept by key and re-applied after `render` (`restoreDiffLayouts`); sources travel by key (`SourceRegistry`), not as attributes.
+- `copyText` cap is 2 MiB (`COPY_TEXT_MAX_BYTES`); every Copy button uses the bridge.
+
+### One desktop helper per node (113.a.2.11)
+
+Why: the SSH retry loop started several `slo desktop-helper` processes on a real server and took it down. An old Slo reads
+`desktop-helper` as a workdir, starts a TUI and never answers, and killing the local `ssh -T` does not stop the remote process.
+
+- **Slo side.** The helper takes `flock(LOCK_EX | LOCK_NB)` on `<slo home>/run/desktop-helper.lock` before it builds anything.
+  Only the exit of the **process** frees it (not the end of the serve loop), so there is no stale lock. Exit **75** = another
+  helper runs; exit **73** = the lock cannot be created. Both write one stderr line and nothing to stdout.
+  `slo --desktop-helper-protocol` prints `1` and exits 0; an old Slo rejects the option with exit 2 and starts nothing.
+- **One helper per Slo home.** The lock is in the Slo home, so the app must never vary `SLO_HOME` between helpers of one machine.
+- macOS trap: asyncio cannot watch `/dev/null` as stdin. Python tests of the helper must pass a closed pipe.
+- **Probe first.** `RemoteNodeConnection` runs `ssh … -- <host> <slo> --desktop-helper-protocol` (`CapabilityProbe`, 15 s, then
+  SIGTERM and SIGKILL 1 s later) before every helper. Only exit 0 with stdout exactly `1` starts the helper. Other answers are
+  `helper_unsupported`, no retry. ssh's own outcomes keep their kinds (255 → `unreachable`, auth, host key, 126/127, timeout).
+  Both commands come from `buildRemoteSloCommand`, so the probe passes the same address validation.
+- **One child at a time.** `liveChildren` holds every probe and helper that has not reported its exit;
+  `startWhenNoChildIsAlive` is the only place a child starts. A retry or connect stops live children and awaits their exit.
+- **Cap.** At most `MAX_AUTOMATIC_ATTEMPTS` (5) automatic attempts follow the first one. Only a `connect()` call or a connection
+  that held for `STABLE_CONNECTION_MS` (60 s) sets the count back. Do not reset it on a successful connect alone: a helper that
+  answers once and then dies would be restarted every 2 s without end.
+- **Exit 75 after our own stop.** A helper this connection stopped itself may still hold the lock for a moment. An exit 75
+  within `OWN_STOP_GRACE_MS` (10 s) of that helper's exit gets exactly one retry after 3 s, counted toward the cap. Any other 75
+  is final. A drop that we did not cause (network) is not covered: the node shows "already running" until the old helper exits.
+- Exits 75 and 73 are classified before the "was connected" rule. The local node shows them in its sidebar header (the helper
+  banner only says "stopped"); `desktopRuntime` keeps the local helper's stderr tail for the detail line.
+- Test traps: the fake ssh records a child only once its script runs, so a probe killed at once is missing from the record.
+  Never exec a file the test has just written (spawn fails now and then under parallel workers); use a committed fixture.
+- The app holds `app.requestSingleInstanceLock()` (`src/main/singleInstance.ts`) before building anything; a second launch quits and focuses the first window.
+- Not done: removing a node then adding the same
+  host again within the helper's stop time (new node id, the old helper is still stopping).
+
+### Session hierarchy in the sidebar (113.a.2.12)
+
+- **Wire fields.** `list_sessions` rows carry `parent_session_id` (UUID or null) and `session_role`
+  (`primary` | `headless` | `sub_agent`). `helperContract.ts` maps them to `parentSessionId` / `sessionRole`; both are optional
+  on the wire (older helper → `null` / `primary`, so the list draws flat) and required in `shared/contract.ts`.
+- **Tolerant parse.** Only these two fields are tolerant (zod `.catch`): a non-UUID parent reads as `null`, an unknown role as
+  `primary`. One odd session must not fail the whole list of its node. Main logs the field name once per process, never the
+  value. Every other field stays strict.
+- **Forest** (`sidebar/sessionTree.ts`, pure, one node at a time). A session nests under its parent only when the parent is in
+  the same node's list. Parent not listed (also: hidden by the user) → orphan root with a `parent <short id>` tag.
+- **Cut rule.** Links are decided newest `updatedAt` first; a link that would close a loop is dropped. So the oldest session of
+  a loop becomes the root, with no orphan tag. A self-parent is a root. Every session shows exactly once.
+- **Ordering.** Roots keep the order of the list they arrive in. Main decides it (`sortForSidebar`: live, headless, stopped,
+  each newest first); the renderer must not re-sort roots. Only siblings under one parent sort by `updatedAt` descending. A
+  child follows its parent, so a live sub-agent of a stopped parent sits in the stopped block.
+- **Project groups.** A root goes to its own project's group; its whole subtree draws under it, whatever the children's project.
+- **Collapse.** State is kept per `nodeId:sessionId` (`sessionKeyOf`) in memory. A *new* selection expands its ancestors once
+  (click, restore, notification). The user may then collapse a parent; that row gets `session-row--holds-selection` and the
+  toggle's accessible name says it contains the selected session. Do not force ancestors open on every render: the toggle
+  would stop working.
+- **CSS only.** Indent is a depth class (`session-row--depth-0…5`, capped) and a width-driven `--tree-step`; no inline styles (CSP).
+- The node header count stays "every session the node lists", children included.
+- **Test trap.** `tests/fixtures/scriptedDesktopBridge.ts` imports the DOM app. A node-environment test (`sessionTree.test.ts`)
+  must build its sessions itself; importing that fixture needs `// @vitest-environment jsdom`.

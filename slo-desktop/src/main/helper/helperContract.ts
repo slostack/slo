@@ -23,6 +23,7 @@ import {
   SessionActivitySchema,
   SessionAvailabilitySchema,
   SessionIdSchema,
+  SessionRoleSchema,
   SignInFailureCodeSchema,
   SignInMethodSchema,
   SignInStageSchema,
@@ -44,6 +45,7 @@ import {
   type RequestSessionSettingsInput,
   type SendPromptInput,
   type SessionReferenceInput,
+  type SessionRole,
   type SessionSettings,
   type SettingsReceipt,
   type StartProviderSignInInput,
@@ -116,6 +118,23 @@ export interface HelperRequestFrame {
   readonly payload: Record<string, unknown>
 }
 
+/** Session fields already reported as unreadable. Each is logged once per process, not once per 5 s list refresh. */
+const reportedUnreadableFields: Set<string> = new Set()
+
+/**
+ * Builds the `catch` of a tolerant wire field: it returns the fallback and logs the field name the first time.
+ * The value is never logged, because it comes from a helper this desktop does not control.
+ */
+function fallBackAndReportOnce<TFallback>({ field, fallback }: { readonly field: string; readonly fallback: TFallback }): () => TFallback {
+  return (): TFallback => {
+    if (!reportedUnreadableFields.has(field)) {
+      reportedUnreadableFields.add(field)
+      console.warn(`[slo-desktop] a session's ${field} could not be read; using ${JSON.stringify(fallback)} for such sessions`)
+    }
+    return fallback
+  }
+}
+
 // ── Wire schemas (snake_case, mirroring slo/src/desktop/protocol.py and 113.a.2.1 §4) ──
 
 const WireLocalSessionSummarySchema = z.object({
@@ -130,7 +149,14 @@ const WireLocalSessionSummarySchema = z.object({
   availability: SessionAvailabilitySchema,
   activity: SessionActivitySchema,
   /** Optional on the wire; absent means no owner is recorded (113.a.2.4 §5.2). */
-  owner_kind: OwnerKindSchema.nullable().optional()
+  owner_kind: OwnerKindSchema.nullable().optional(),
+  // Absent from helpers that predate 113.a.2.12: no parent, and a primary session. A value this desktop cannot
+  // read (a parent that is not a UUID, a role it does not know) falls back the same way, so one odd session
+  // never fails the whole list of its node. Valid values keep their strict types.
+  parent_session_id: SessionIdSchema.nullable()
+    .optional()
+    .catch(fallBackAndReportOnce({ field: 'parent_session_id', fallback: null })),
+  session_role: SessionRoleSchema.optional().catch(fallBackAndReportOnce<SessionRole>({ field: 'session_role', fallback: 'primary' }))
 })
 
 const WireHistoryEventSchema = z.object({
@@ -504,7 +530,9 @@ function toLocalSessionSummary(wire: WireLocalSessionSummary): LocalSessionSumma
     updatedAt: wire.updated_at,
     availability: wire.availability,
     activity: wire.activity,
-    ownerKind: wire.owner_kind ?? null
+    ownerKind: wire.owner_kind ?? null,
+    parentSessionId: wire.parent_session_id ?? null,
+    sessionRole: wire.session_role ?? 'primary'
   }
 }
 

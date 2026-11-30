@@ -469,3 +469,108 @@ describe('ChatView header session id (113.a.2.7 §6)', () => {
     expect(view.element.querySelector('.id-chip')).toBeNull()
   })
 })
+
+describe('ChatView code and diff cards (113.a.2.10 §4)', () => {
+  const CODE_TEXT: string = 'const answer = 42'
+  const DIFF_TEXT: string = ['--- a/src/app.ts', '+++ b/src/app.ts', '@@ -1 +1 @@', '-const value = 1', '+const value = 42'].join('\n')
+  const CODE_ANSWER: string = '```ts\n' + CODE_TEXT + '\n```\n'
+  const DIFF_ANSWER: string = '```diff\n' + DIFF_TEXT + '\n```\n'
+
+  function answerTurn({ text }: { readonly text: string }): AssistantChatTurn {
+    return {
+      kind: 'assistant',
+      key: 'turn:cards',
+      turnId: 'cards',
+      state: 'completed',
+      failureMessage: null,
+      blocks: [{ kind: 'answer', key: 'answer:cards', iteration: 1, text }]
+    }
+  }
+
+  function buttonOf({ view, action }: { readonly view: ChatView; readonly action: string }): HTMLButtonElement {
+    return view.element.querySelector<HTMLButtonElement>(`button[data-action="${action}"]`)!
+  }
+
+  function failingCopy(): Promise<void> {
+    return Promise.reject(new Error('denied'))
+  }
+
+  /** Lets the click's copy promise settle. */
+  async function copySettled(): Promise<void> {
+    await new Promise<void>((resolve: () => void): void => void setTimeout(resolve, 0))
+  }
+
+  it('WHEN Copy on a code card is clicked THEN the code goes through the copyText bridge and the button says Copied', async () => {
+    const copied: string[] = []
+    const view: ChatView = new ChatView({ copyText: async ({ text }) => void copied.push(text) })
+    renderEntries({ view, entries: [answerTurn({ text: CODE_ANSWER })] })
+
+    buttonOf({ view, action: 'copy' }).click()
+    await copySettled()
+
+    expect(copied).toEqual([CODE_TEXT + '\n'])
+    expect(buttonOf({ view, action: 'copy' }).textContent).toBe('Copied')
+  })
+
+  it('WHEN the bridge refuses a code copy THEN the button says Copy failed', async () => {
+    const view: ChatView = new ChatView({ copyText: failingCopy })
+    renderEntries({ view, entries: [answerTurn({ text: CODE_ANSWER })] })
+
+    buttonOf({ view, action: 'copy' }).click()
+    await copySettled()
+
+    expect(buttonOf({ view, action: 'copy' }).textContent).toBe('Copy failed')
+  })
+
+  it('WHEN Copy on a diff card is clicked THEN the raw diff goes through the copyText bridge and the button says Copied', async () => {
+    const copied: string[] = []
+    const view: ChatView = new ChatView({ copyText: async ({ text }) => void copied.push(text) })
+    renderEntries({ view, entries: [answerTurn({ text: DIFF_ANSWER })] })
+
+    buttonOf({ view, action: 'copy-diff' }).click()
+    await copySettled()
+
+    expect(copied).toEqual([DIFF_TEXT])
+    expect(buttonOf({ view, action: 'copy-diff' }).textContent).toBe('Copied')
+  })
+
+  it('WHEN the bridge refuses a diff copy THEN the button says Copy failed', async () => {
+    const view: ChatView = new ChatView({ copyText: failingCopy })
+    renderEntries({ view, entries: [answerTurn({ text: DIFF_ANSWER })] })
+
+    buttonOf({ view, action: 'copy-diff' }).click()
+    await copySettled()
+
+    expect(buttonOf({ view, action: 'copy-diff' }).textContent).toBe('Copy failed')
+  })
+
+  it('WHEN the raw diff of a card is no longer kept THEN its Copy button says Copy failed and nothing is copied', async () => {
+    const copied: string[] = []
+    const view: ChatView = new ChatView({ copyText: async ({ text }) => void copied.push(text) })
+    renderEntries({ view, entries: [answerTurn({ text: DIFF_ANSWER })] })
+    view.element.querySelector('.codecard--diff')?.setAttribute('data-diff-key', '0000000000000000')
+
+    buttonOf({ view, action: 'copy-diff' }).click()
+    await copySettled()
+
+    expect(copied).toEqual([])
+    expect(buttonOf({ view, action: 'copy-diff' }).textContent).toBe('Copy failed')
+  })
+
+  it('WHEN Split is clicked THEN the file section shows the split layout and keeps it when the chat renders again (A6)', () => {
+    const view: ChatView = new ChatView()
+    const entries: ChatEntry[] = [answerTurn({ text: DIFF_ANSWER })]
+    renderEntries({ view, entries })
+
+    buttonOf({ view, action: 'diff-layout' }).click()
+
+    expect(view.element.querySelector('.diff-file')?.getAttribute('data-layout')).toBe('split')
+    renderEntries({ view, entries })
+    expect(view.element.querySelector('.diff-file')?.getAttribute('data-layout')).toBe('split')
+    expect(buttonOf({ view, action: 'diff-layout' }).textContent).toBe('Unified')
+
+    buttonOf({ view, action: 'diff-layout' }).click()
+    renderEntries({ view, entries })
+    expect(view.element.querySelector('.diff-file')?.getAttribute('data-layout')).toBe('unified')
+  })
+})

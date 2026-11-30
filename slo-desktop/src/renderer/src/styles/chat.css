@@ -37,7 +37,8 @@
 }
 .id-copy:hover { background: var(--app-hover-strong); color: var(--slo-fg); }
 
-.transcript { flex: 1; min-height: 0; overflow-y: auto; }
+/* A size container, so a wide diagram can grow past the text column up to the transcript's width (diagram.css). */
+.transcript { flex: 1; min-height: 0; overflow-y: auto; container-type: inline-size; }
 .col { max-width: 800px; margin: 0 auto; padding: 30px 32px 24px; }
 
 .chat-notice {

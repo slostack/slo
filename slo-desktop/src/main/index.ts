@@ -16,6 +16,7 @@ import { registerCatalogIpc } from './ipc/registerCatalogIpc'
 import { registerNodeIpc } from './ipc/registerNodeIpc'
 import { registerSessionHostIpc } from './ipc/registerSessionHostIpc'
 import { registerSessionIpc } from './ipc/registerSessionIpc'
+import { guardSingleInstance } from './singleInstance'
 
 /** Services live for the whole app run. Windows come and go on macOS, so they are not tied to one. */
 let helperStatus: HelperStatus = 'offline'
@@ -173,12 +174,19 @@ function withoutFragment(url: string): string | null {
   return parsed.href
 }
 
-// A failed start leaves nothing running, so exit at once rather than quit through before-quit.
-// The error box matters because an app launched from Finder has no visible console.
-app.whenReady().then(startDesktop).catch((error: unknown) => {
-  console.error('[slo-desktop] startup failed', error)
-  dialog.showErrorBox('Slo Desktop could not start', 'The desktop database could not be opened. See the log for details.')
-  app.exit(1)
+// The lock comes before any runtime, helper or window (113.a.2.11 §5.1). A refused lock quits here and starts nothing.
+guardSingleInstance({
+  app,
+  mainWindow: () => mainWindow,
+  startup: () => {
+    // A failed start leaves nothing running, so exit at once rather than quit through before-quit.
+    // The error box matters because an app launched from Finder has no visible console.
+    app.whenReady().then(startDesktop).catch((error: unknown) => {
+      console.error('[slo-desktop] startup failed', error)
+      dialog.showErrorBox('Slo Desktop could not start', 'The desktop database could not be opened. See the log for details.')
+      app.exit(1)
+    })
+  }
 })
 
 // Electron does not await async listeners, so quitting closes the services here and then quits again.

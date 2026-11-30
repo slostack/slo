@@ -1,5 +1,8 @@
 import type { SessionActivity, SidebarSession } from '../../../shared/contract'
 import { buildElement } from '../dom/buildElement'
+import { rawDiffFor, restoreDiffLayouts, toggleDiffLayout } from '../markdown/codeDiff'
+import { DIAGRAM_EXPAND_ACTION, DiagramRenderer } from '../markdown/diagramRenderer'
+import { DiagramViewer } from '../markdown/diagramViewer'
 import { renderMarkdown } from '../markdown/renderMarkdown'
 import { sessionKeyOf } from '../nodes/sessionRef'
 import type {
@@ -86,7 +89,7 @@ const PROMPT_STATE_LABEL: Record<PendingPromptState, string> = {
 }
 
 export interface ChatViewOptions {
-  /** Puts text on the system clipboard (the bridge's `copyText`). Without it the session id button reports a failure. */
+  /** Puts text on the system clipboard (the bridge's `copyText`). Without it every Copy button reports a failure. */
   readonly copyText?: (input: { readonly text: string }) => Promise<void>
 }
 
@@ -105,6 +108,10 @@ export class ChatView {
   /** Open state by `data-key`. Set from user toggles, so it survives rebuilds. */
   private readonly openStateByKey: Map<string, boolean> = new Map()
   private readonly answerHtmlBySource: Map<string, string> = new Map()
+  /** Draws the mermaid slots after each transcript rebuild (113.a.2.10 §3). One instance keeps the drawn-diagram cache. */
+  private readonly diagramRenderer: DiagramRenderer
+  /** Shows a drawn diagram over the whole window when its image or Expand button is clicked. */
+  private readonly diagramViewer: DiagramViewer = new DiagramViewer()
   /** The session key (113.a.2.9 §7.5) of the session last rendered: a session id on another node is another session. */
   private renderedSessionKey: string | null = null
   private renderedSession: SidebarSession | null = null
@@ -115,6 +122,7 @@ export class ChatView {
 
   constructor({ copyText = rejectCopy }: ChatViewOptions = {}) {
     this.copyText = copyText
+    this.diagramRenderer = new DiagramRenderer({ applyLateChange: (change: () => void): void => this.keepTail({ change }) })
     this.headerElement = buildElement({ tagName: 'header', className: 'chat-head drag' })
     this.columnElement = buildElement({ tagName: 'div', className: 'col' })
     this.transcriptElement = buildElement({ tagName: 'div', className: 'transcript', children: [this.columnElement] })
@@ -146,14 +154,30 @@ export class ChatView {
     if (isNewSession) this.clearCopyFeedback()
     this.renderHeader()
     this.columnElement.replaceChildren(...this.buildColumnNodes({ state }))
+    // The rebuilt column starts from cached HTML: put back what the user chose and what was already drawn.
+    restoreDiffLayouts({ root: this.columnElement })
+    this.diagramRenderer.hydrate({ root: this.columnElement })
     this.syncElapsedTicker()
-    if (shouldStickToTail) this.transcriptElement.scrollTop = this.transcriptElement.scrollHeight
+    if (shouldStickToTail) this.scrollToTail()
+  }
+
+  /** Applies a change made between renders, such as a diagram that finished drawing, and stays at the tail if the transcript was there. */
+  private keepTail({ change }: { readonly change: () => void }): void {
+    // Measure before the change: a slot that grows changes scrollHeight.
+    const wasAtTail: boolean = isNearBottom({ element: this.transcriptElement })
+    change()
+    if (wasAtTail) this.scrollToTail()
+  }
+
+  private scrollToTail(): void {
+    this.transcriptElement.scrollTop = this.transcriptElement.scrollHeight
   }
 
   /** Stops the timers. The view is unusable for ticking afterwards, so call it when the window goes away. */
   dispose(): void {
     this.stopElapsedTicker()
     this.clearCopyFeedback()
+    this.diagramViewer.close()
   }
 
   /** The element the prompt composer renders into. It is the same element for the life of the view. */
@@ -418,9 +442,60 @@ export class ChatView {
       void this.copySessionId()
       return
     }
+    const diffLayoutButton: HTMLButtonElement | null = target.closest<HTMLButtonElement>('button[data-action="diff-layout"]')
+    if (diffLayoutButton !== null) {
+      toggleDiffLayout({ button: diffLayoutButton })
+      return
+    }
+    const copyDiffButton: HTMLButtonElement | null = target.closest<HTMLButtonElement>('button[data-action="copy-diff"]')
+    if (copyDiffButton !== null) {
+      void this.copyDiff({ button: copyDiffButton })
+      return
+    }
+    const expandTarget: Element | null = target.closest(`[data-action="${DIAGRAM_EXPAND_ACTION}"]`)
+    if (expandTarget !== null) {
+      this.expandDiagram({ slot: expandTarget.closest('figure.diagram') })
+      return
+    }
     const copyButton: HTMLButtonElement | null = target.closest<HTMLButtonElement>('button[data-action="copy"]')
     if (copyButton === null) return
-    void copyCodeBlock({ button: copyButton })
+    void this.copyCodeBlock({ button: copyButton })
+  }
+
+  /** Opens the drawn image of a diagram slot enlarged over the window. A slot without a drawn image is ignored. */
+  private expandDiagram({ slot }: { readonly slot: Element | null }): void {
+    const image: HTMLImageElement | null = slot?.querySelector<HTMLImageElement>('img.diagram__image') ?? null
+    if (image !== null) this.diagramViewer.open({ image })
+  }
+
+  /** Copies the raw diff of the card that holds the button. A diff that is no longer kept counts as a failed copy. */
+  private async copyDiff({ button }: { readonly button: HTMLButtonElement }): Promise<void> {
+    await this.copyCardText({ button, text: rawDiffFor({ button }) })
+  }
+
+  /** Copies the text of the code card that holds the button. */
+  private async copyCodeBlock({ button }: { readonly button: HTMLButtonElement }): Promise<void> {
+    await this.copyCardText({ button, text: button.closest('.codecard')?.querySelector('code')?.textContent ?? null })
+  }
+
+  /**
+   * Copies a card's text through the bridge, the only clipboard path (113.a.2.7 §6), and shows the outcome on
+   * the card's button. The label lasts until the chat renders again.
+   */
+  private async copyCardText({ button, text }: { readonly button: HTMLButtonElement; readonly text: string | null }): Promise<void> {
+    const copyFeedback: CopyFeedback = await this.copyThroughBridge({ text })
+    button.textContent = copyFeedback
+  }
+
+  /** Sends the text to the clipboard bridge. A card without text, or a refusal by the bridge, is a failed copy. */
+  private async copyThroughBridge({ text }: { readonly text: string | null }): Promise<CopyFeedback> {
+    if (text === null) return COPY_FAILED_LABEL
+    try {
+      await this.copyText({ text })
+      return COPIED_LABEL
+    } catch {
+      return COPY_FAILED_LABEL
+    }
   }
 }
 
@@ -652,15 +727,4 @@ function isEmptyAnswer({ block }: { readonly block: ChatBlock }): boolean {
 
 function isNearBottom({ element }: { readonly element: HTMLElement }): boolean {
   return element.scrollHeight - element.scrollTop - element.clientHeight <= TAIL_TOLERANCE_PX
-}
-
-/** Copies the text of the code card that holds the clicked button. */
-async function copyCodeBlock({ button }: { readonly button: HTMLButtonElement }): Promise<void> {
-  const codeText: string = button.closest('.codecard')?.querySelector('code')?.textContent ?? ''
-  try {
-    await navigator.clipboard.writeText(codeText)
-    button.textContent = COPIED_LABEL
-  } catch {
-    button.textContent = COPY_FAILED_LABEL
-  }
 }

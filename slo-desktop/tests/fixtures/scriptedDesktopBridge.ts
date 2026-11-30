@@ -23,6 +23,7 @@ import {
   type ProviderSignInUpdate,
   type PromptReceipt,
   type RemoteNodeReferenceInput,
+  type SessionRole,
   type RequestSessionSettingsInput,
   type SendPromptInput,
   type SessionAvailability,
@@ -173,6 +174,12 @@ export function buildSidebarSession(input: {
   readonly hostedByThisDesktop?: boolean
   /** Defaults to the local node. */
   readonly nodeId?: NodeId
+  /** Defaults to `null`: a primary session with no parent (113.a.2.12). */
+  readonly parentSessionId?: string | null
+  /** Defaults to `primary`. */
+  readonly sessionRole?: SessionRole
+  /** Defaults to 2026-11-28T10:00:00Z. Sibling order follows it (113.a.2.12 §4). */
+  readonly updatedAt?: string
 }): SidebarSession {
   return {
     sessionId: input.sessionId,
@@ -182,10 +189,12 @@ export function buildSidebarSession(input: {
     shortId: input.sessionId.slice(0, 8),
     projectPath: '/work/slo',
     projectName: 'slo',
-    updatedAt: '2026-11-28T10:00:00Z',
+    updatedAt: input.updatedAt ?? '2026-11-28T10:00:00Z',
     availability: input.availability,
     activity: 'idle',
     ownerKind: input.availability === 'live' ? 'tui' : null,
+    parentSessionId: input.parentSessionId ?? null,
+    sessionRole: input.sessionRole ?? 'primary',
     hidden: false,
     hostedByThisDesktop: input.hostedByThisDesktop ?? false
   }

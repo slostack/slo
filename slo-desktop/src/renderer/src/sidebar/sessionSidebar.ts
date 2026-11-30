@@ -7,17 +7,19 @@ import {
   type RemoteNodeReferenceInput,
   type SessionActivity,
   type SessionRef,
+  type SessionRole,
   type SidebarSession
 } from '../../../shared/contract'
 import { buildElement } from '../dom/buildElement'
-import { isSameSessionRef } from '../nodes/sessionRef'
+import { isSameSessionRef, sessionKeyOf } from '../nodes/sessionRef'
 import { buildNodeHeader } from './nodeSection'
+import { buildSessionForest, listAncestorSessionIds, listVisibleSessionTreeNodes, type SessionTreeNode } from './sessionTree'
 
 /**
  * The sidebar tree (113.a.2.1 §7.2, 113.a.2.9 §7.1): one section per node, then that node's project
- * groups and session rows. It keeps the 113.a.2.3 and 113.a.2.4 controls (a state label per row, **Hide**
- * on local stopped rows, the **Show hidden** list, **New session**, the resizer) and adds the node
- * actions and **Add remote node**.
+ * groups and session rows. A row's child sessions nest under it (113.a.2.12 §4). It keeps the 113.a.2.3 and
+ * 113.a.2.4 controls (a state label per row, **Hide** on local stopped rows, the **Show hidden** list,
+ * **New session**, the resizer) and adds the node actions and **Add remote node**.
  *
  * Pure view: `DesktopApp` owns the data and every decision and passes the state in. The view only
  * reports what the user asked for, through the callbacks in `SessionSidebarOptions`.
@@ -58,7 +60,15 @@ export interface SessionSidebarState {
 interface ProjectGroup {
   readonly projectPath: string
   readonly projectName: string
-  readonly sessions: readonly SidebarSession[]
+  /** The roots whose own session lives in this project. Their children draw under them, whatever their project. */
+  readonly roots: readonly SessionTreeNode[]
+}
+
+/** What the rows of one node need to know about the selection. */
+interface NodeSelection {
+  readonly selectedSession: SessionRef | null
+  /** The ancestors of the selected session on this node. Empty when the selection is a root or on another node. */
+  readonly ancestorSessionIds: ReadonlySet<string>
 }
 
 interface ResizeGesture {
@@ -88,6 +98,15 @@ const ACTIVITY_GLYPH_CLASS: Record<SessionActivity, string> = {
 /** A stopped session is not running, so its glyph is the neutral hollow circle whatever its activity. */
 const STOPPED_GLYPH_CLASS: string = 'st--idle'
 
+/** The muted role tag of a row (113.a.2.12 §4). A primary session has none. */
+const ROLE_TAG_TEXT: Readonly<Partial<Record<SessionRole, string>>> = { headless: 'headless', sub_agent: 'sub-agent' }
+/** Characters of a parent id shown in the orphan hint. Same cut as the helper's `short_id` (113.a.2.7). */
+const SHORT_ID_LENGTH: number = 8
+/** The deepest indent step. Rows deeper than this keep this indent, so the text column keeps its room (113.a.2.12 §4). */
+const MAX_INDENT_DEPTH: number = 5
+/** Marks a collapsed parent row that hides the selected session, so the selection stays findable (113.a.2.12 §4). */
+const HOLDS_SELECTION_CLASS: string = 'session-row--holds-selection'
+
 /** The row label: `stopped`, or the availability with the activity word when the activity is known. */
 export function describeSessionState({ session }: { readonly session: LocalSessionSummary }): string {
   if (session.availability === 'stopped') return 'stopped'
@@ -114,7 +133,12 @@ export class SessionSidebar {
   private readonly resizerElement: HTMLElement
   /** Collapse state survives re-renders. Keys follow `nodeCollapseKeyOf` and `projectCollapseKeyOf`. */
   private readonly collapsedKeys: Set<string> = new Set()
+  /** Parent rows the user collapsed, by `sessionKeyOf`. Kept for the window's life, not persisted (113.a.2.12 §4). */
+  private readonly collapsedSessionKeys: Set<string> = new Set()
+  /** The selection whose ancestors were last expanded, by `sessionKeyOf`. A refresh with the same selection expands nothing. */
+  private revealedSelectionKey: string | null = null
   private renderedSignature: string | null = null
+  private renderedState: SessionSidebarState | null = null
   private currentWidthPx: number = SIDEBAR_WIDTH_DEFAULT_PX
   private resizeGesture: ResizeGesture | null = null
 
@@ -204,13 +228,50 @@ export class SessionSidebar {
     const signature: string = JSON.stringify(state)
     if (signature === this.renderedSignature) return
     this.renderedSignature = signature
-    const focusedControl: string | null = this.focusedScrollControl()
-    this.scrollElement.replaceChildren(...this.buildNodeSections({ state }))
-    this.restoreScrollFocus({ control: focusedControl })
+    this.renderedState = state
+    this.revealNewSelection({ state })
+    this.drawNodeSections({ state })
     this.newSessionButton.disabled = state.isStartingSession
     this.newSessionButton.textContent = state.isStartingSession ? 'Starting…' : 'New session'
     this.showHiddenButton.setAttribute('aria-pressed', String(state.showHidden))
     this.showHiddenButton.classList.toggle('is-on', state.showHidden)
+  }
+
+  /** Replaces the node sections and keeps keyboard focus on the control it had, when that control still exists. */
+  private drawNodeSections({ state }: { readonly state: SessionSidebarState }): void {
+    const focusedControl: string | null = this.focusedScrollControl()
+    this.scrollElement.replaceChildren(...this.buildNodeSections({ state }))
+    this.restoreScrollFocus({ control: focusedControl })
+  }
+
+  /**
+   * Expands every ancestor of a newly selected session, so its row shows however it was selected: a click,
+   * a restored selection or a notification (113.a.2.12 §4). It runs once per selection. A parent the user
+   * collapses afterwards stays collapsed, and its row marks the hidden selection.
+   */
+  private revealNewSelection({ state }: { readonly state: SessionSidebarState }): void {
+    const selectedSession: SessionRef | null = state.selectedSession
+    const selectionKey: string | null = selectedSession === null ? null : sessionKeyOf(selectedSession)
+    if (selectionKey === this.revealedSelectionKey) return
+    this.revealedSelectionKey = selectionKey
+    if (selectedSession === null) return
+    const nodeSessions: SidebarSession[] = sessionsOfNode({ sessions: state.sessions, nodeId: selectedSession.nodeId })
+    const selection: NodeSelection = selectionOnNode({
+      nodeId: selectedSession.nodeId,
+      roots: buildSessionForest({ sessions: nodeSessions }),
+      selectedSession
+    })
+    for (const sessionId of selection.ancestorSessionIds) {
+      this.collapsedSessionKeys.delete(sessionKeyOf({ nodeId: selectedSession.nodeId, sessionId }))
+    }
+  }
+
+  /** Flips one parent row between expanded and collapsed, then draws the list again from the last state. */
+  private toggleChildren({ nodeId, sessionId }: { readonly nodeId: string; readonly sessionId: string }): void {
+    const collapseKey: string = sessionKeyOf({ nodeId, sessionId })
+    if (this.collapsedSessionKeys.has(collapseKey)) this.collapsedSessionKeys.delete(collapseKey)
+    else this.collapsedSessionKeys.add(collapseKey)
+    if (this.renderedState !== null) this.drawNodeSections({ state: this.renderedState })
   }
 
   /** Applies a sidebar width to the app grid. Called from preferences on start and during a drag. */
@@ -243,6 +304,9 @@ export class SessionSidebar {
     switch (button.dataset.control) {
       case 'session':
         if (nodeId !== undefined && sessionId !== undefined) this.options.onSelect({ nodeId, sessionId })
+        return
+      case 'toggle-children':
+        if (nodeId !== undefined && sessionId !== undefined) this.toggleChildren({ nodeId, sessionId })
         return
       case 'hide':
         if (nodeId !== undefined && sessionId !== undefined) this.options.onHide({ nodeId, sessionId })
@@ -299,7 +363,7 @@ export class SessionSidebar {
 
   /** A `details` section: a disclosure row, the node header (its own state, actions and failure), then the node's body. */
   private buildNodeSection({ node, state }: { readonly node: NodeView; readonly state: SessionSidebarState }): HTMLElement {
-    const sessions: SidebarSession[] = state.sessions.filter((session: SidebarSession): boolean => session.nodeId === node.nodeId)
+    const sessions: SidebarSession[] = sessionsOfNode({ sessions: state.sessions, nodeId: node.nodeId })
     return buildElement({
       tagName: 'details',
       className: 'node',
@@ -350,19 +414,21 @@ export class SessionSidebar {
     readonly sessions: readonly SidebarSession[]
     readonly selectedSession: SessionRef | null
   }): HTMLElement[] {
-    return groupSessionsByProject({ sessions }).map(
-      (group: ProjectGroup): HTMLElement => this.buildProjectNode({ nodeId, group, selectedSession })
+    const roots: readonly SessionTreeNode[] = buildSessionForest({ sessions })
+    const selection: NodeSelection = selectionOnNode({ nodeId, roots, selectedSession })
+    return groupRootsByProject({ roots }).map(
+      (group: ProjectGroup): HTMLElement => this.buildProjectNode({ nodeId, group, selection })
     )
   }
 
   private buildProjectNode({
     nodeId,
     group,
-    selectedSession
+    selection
   }: {
     readonly nodeId: string
     readonly group: ProjectGroup
-    readonly selectedSession: SessionRef | null
+    readonly selection: NodeSelection
   }): HTMLElement {
     return buildElement({
       tagName: 'details',
@@ -378,19 +444,61 @@ export class SessionSidebar {
         buildElement({
           tagName: 'ul',
           className: 'sessions',
-          children: group.sessions.map((session: SidebarSession): HTMLElement =>
-            this.buildSessionRow({ session, isSelected: isSameSessionRef({ left: selectedSession, right: session }) })
-          )
+          children: this.buildSessionRows({ roots: group.roots, selection })
         })
       ]
     })
   }
 
   /**
+   * The visible rows of a project group, depth first. A collapsed parent keeps its own row and hides its
+   * descendants (113.a.2.12 §4).
+   */
+  private buildSessionRows({
+    roots,
+    selection
+  }: {
+    readonly roots: readonly SessionTreeNode[]
+    readonly selection: NodeSelection
+  }): HTMLElement[] {
+    return listVisibleSessionTreeNodes({
+      roots,
+      isExpanded: ({ node }: { readonly node: SessionTreeNode }): boolean => this.isSessionExpanded({ session: node.session })
+    }).map((node: SessionTreeNode): HTMLElement => this.buildSessionRow({ node, selection }))
+  }
+
+  /** A parent row shows its children until the user collapses it. Every other row ignores this. */
+  private isSessionExpanded({ session }: { readonly session: SidebarSession }): boolean {
+    return !this.collapsedSessionKeys.has(sessionKeyOf(session))
+  }
+
+  /**
    * A row is a selectable button plus, on local stopped rows only, the **Hide** button in `.row-actions`.
    * A remote stopped row cannot be resumed here, so it has no Hide control either (113.a.2.9 §2.2).
+   * A parent row also gets its disclosure toggle. The toggle follows the button in the DOM, so it paints on top.
+   * Only visible rows are built, so a collapsed ancestor of the selection is the row that hides it, and it is marked.
    */
-  private buildSessionRow({ session, isSelected }: { readonly session: SidebarSession; readonly isSelected: boolean }): HTMLElement {
+  private buildSessionRow({ node, selection }: { readonly node: SessionTreeNode; readonly selection: NodeSelection }): HTMLElement {
+    const session: SidebarSession = node.session
+    const isExpanded: boolean = this.isSessionExpanded({ session })
+    const holdsHiddenSelection: boolean = !isExpanded && selection.ancestorSessionIds.has(session.sessionId)
+    const isSelected: boolean = isSameSessionRef({ left: selection.selectedSession, right: session })
+    const rowNodes: Node[] = [this.buildSessionButton({ node, isSelected })]
+    if (node.children.length > 0) rowNodes.push(this.buildTreeToggle({ node, isExpanded, holdsHiddenSelection }))
+    if (session.availability === 'stopped' && session.nodeId === LOCAL_NODE_ID) {
+      rowNodes.push(buildElement({ tagName: 'span', className: 'row-actions', children: [this.buildHideButton({ session })] }))
+    }
+    return buildElement({
+      tagName: 'li',
+      className: rowClassNameOf({ depth: node.depth, holdsHiddenSelection }),
+      attributes: { 'data-availability': session.availability },
+      children: rowNodes
+    })
+  }
+
+  /** The selectable button of a row: the state glyph, the label, the short id with its tags, and the status chip. */
+  private buildSessionButton({ node, isSelected }: { readonly node: SessionTreeNode; readonly isSelected: boolean }): HTMLButtonElement {
+    const session: SidebarSession = node.session
     const buttonAttributes: Record<string, string> = {
       type: 'button',
       'data-control': 'session',
@@ -400,38 +508,63 @@ export class SessionSidebar {
       title: session.sessionId
     }
     if (isSelected) buttonAttributes['aria-current'] = 'true'
-
-    const rowNodes: Node[] = [
-      buildElement({
-        tagName: 'button',
-        className: 'session',
-        attributes: buttonAttributes,
-        children: [
-          buildElement({
-            tagName: 'span',
-            className: `st ${glyphClassOf({ session })}`,
-            attributes: { 'aria-hidden': 'true' }
-          }),
-          buildElement({
-            tagName: 'span',
-            className: 'session__text',
-            children: [
-              buildElement({ tagName: 'span', className: 'session__title', text: session.label }),
-              buildElement({ tagName: 'span', className: 'session__id', text: session.shortId })
-            ]
-          }),
-          buildElement({ tagName: 'span', className: 'session__state', text: describeSessionState({ session }) })
-        ]
-      })
-    ]
-    if (session.availability === 'stopped' && session.nodeId === LOCAL_NODE_ID) {
-      rowNodes.push(buildElement({ tagName: 'span', className: 'row-actions', children: [this.buildHideButton({ session })] }))
-    }
     return buildElement({
-      tagName: 'li',
-      className: 'session-row',
-      attributes: { 'data-availability': session.availability },
-      children: rowNodes
+      tagName: 'button',
+      className: 'session',
+      attributes: buttonAttributes,
+      children: [
+        buildElement({
+          tagName: 'span',
+          className: `st ${glyphClassOf({ session })}`,
+          attributes: { 'aria-hidden': 'true' }
+        }),
+        buildElement({
+          tagName: 'span',
+          className: 'session__text',
+          children: [
+            buildElement({ tagName: 'span', className: 'session__title', text: session.label }),
+            buildElement({
+              tagName: 'span',
+              className: 'session__meta',
+              children: [
+                buildElement({ tagName: 'span', className: 'session__id', text: session.shortId }),
+                ...rowTagsOf({ node })
+              ]
+            })
+          ]
+        }),
+        buildElement({ tagName: 'span', className: 'session__state', text: describeSessionState({ session }) })
+      ]
+    })
+  }
+
+  /**
+   * `▾ N` while a parent's children show and `▸ N` while they are hidden. N counts the direct children.
+   * The accessible name says the action, the count and, on a collapsed row that hides the selection, that it does.
+   */
+  private buildTreeToggle({
+    node,
+    isExpanded,
+    holdsHiddenSelection
+  }: {
+    readonly node: SessionTreeNode
+    readonly isExpanded: boolean
+    readonly holdsHiddenSelection: boolean
+  }): HTMLButtonElement {
+    const session: SidebarSession = node.session
+    return buildElement({
+      tagName: 'button',
+      className: 'tree-toggle',
+      attributes: {
+        type: 'button',
+        'data-control': 'toggle-children',
+        'data-node-id': session.nodeId,
+        'data-session-id': session.sessionId,
+        'aria-expanded': String(isExpanded),
+        'aria-label': describeTreeToggle({ node, isExpanded, holdsHiddenSelection }),
+        title: isExpanded ? 'Hide child sessions' : 'Show child sessions'
+      },
+      text: `${isExpanded ? '▾' : '▸'} ${node.children.length}`
     })
   }
 
@@ -569,19 +702,83 @@ function buildEmptyState(): HTMLElement {
   })
 }
 
-/** Groups by project path, keeping the order in which the helper listed the sessions. */
-function groupSessionsByProject({ sessions }: { readonly sessions: readonly SidebarSession[] }): ProjectGroup[] {
-  const sessionsByProjectPath: Map<string, SidebarSession[]> = new Map()
-  for (const session of sessions) {
-    const projectSessions: SidebarSession[] = sessionsByProjectPath.get(session.projectPath) ?? []
-    projectSessions.push(session)
-    sessionsByProjectPath.set(session.projectPath, projectSessions)
+/**
+ * Groups the roots by the project of their own session, keeping the order of the roots. A child draws under
+ * its root, so a child in another project still shows under that root (113.a.2.12 §4).
+ */
+function groupRootsByProject({ roots }: { readonly roots: readonly SessionTreeNode[] }): ProjectGroup[] {
+  const rootsByProjectPath: Map<string, SessionTreeNode[]> = new Map()
+  for (const root of roots) {
+    const projectRoots: SessionTreeNode[] = rootsByProjectPath.get(root.session.projectPath) ?? []
+    projectRoots.push(root)
+    rootsByProjectPath.set(root.session.projectPath, projectRoots)
   }
-  return [...sessionsByProjectPath.entries()].map(
-    ([projectPath, projectSessions]: [string, SidebarSession[]]): ProjectGroup => ({
+  return [...rootsByProjectPath.entries()].map(
+    ([projectPath, projectRoots]: [string, SessionTreeNode[]]): ProjectGroup => ({
       projectPath,
-      projectName: projectSessions[0].projectName,
-      sessions: projectSessions
+      projectName: projectRoots[0].session.projectName,
+      roots: projectRoots
     })
+  )
+}
+
+/** The sessions one node lists, in the order of the whole list. */
+function sessionsOfNode({ sessions, nodeId }: { readonly sessions: readonly SidebarSession[]; readonly nodeId: string }): SidebarSession[] {
+  return sessions.filter((session: SidebarSession): boolean => session.nodeId === nodeId)
+}
+
+/** The selection as one node's rows see it. A selection on another node gives this node no ancestors to mark. */
+function selectionOnNode({
+  nodeId,
+  roots,
+  selectedSession
+}: {
+  readonly nodeId: string
+  readonly roots: readonly SessionTreeNode[]
+  readonly selectedSession: SessionRef | null
+}): NodeSelection {
+  if (selectedSession === null || selectedSession.nodeId !== nodeId) return { selectedSession, ancestorSessionIds: new Set() }
+  return { selectedSession, ancestorSessionIds: new Set(listAncestorSessionIds({ roots, sessionId: selectedSession.sessionId })) }
+}
+
+/**
+ * The classes of a row: its indent step, plus the mark of a collapsed parent that hides the selected session.
+ * Rows past `MAX_INDENT_DEPTH` share the deepest step.
+ */
+function rowClassNameOf({ depth, holdsHiddenSelection }: { readonly depth: number; readonly holdsHiddenSelection: boolean }): string {
+  const depthClassName: string = `session-row session-row--depth-${Math.min(depth, MAX_INDENT_DEPTH)}`
+  return holdsHiddenSelection ? `${depthClassName} ${HOLDS_SELECTION_CLASS}` : depthClassName
+}
+
+/** The accessible name of a parent row's toggle, such as `Expand Build, 2 child sessions, contains the selected session`. */
+function describeTreeToggle({
+  node,
+  isExpanded,
+  holdsHiddenSelection
+}: {
+  readonly node: SessionTreeNode
+  readonly isExpanded: boolean
+  readonly holdsHiddenSelection: boolean
+}): string {
+  const childCount: number = node.children.length
+  const nameParts: string[] = [
+    `${isExpanded ? 'Collapse' : 'Expand'} ${node.session.label}`,
+    `${childCount} child ${childCount === 1 ? 'session' : 'sessions'}`
+  ]
+  if (holdsHiddenSelection) nameParts.push('contains the selected session')
+  return nameParts.join(', ')
+}
+
+/**
+ * The muted tags of a row: its role when it is not primary, then the missing parent of an orphan root.
+ * Both are plain text, set through `textContent` by `buildElement`.
+ */
+function rowTagsOf({ node }: { readonly node: SessionTreeNode }): HTMLElement[] {
+  const tagTexts: string[] = []
+  const roleTagText: string | undefined = ROLE_TAG_TEXT[node.session.sessionRole]
+  if (roleTagText !== undefined) tagTexts.push(roleTagText)
+  if (node.orphanParentId !== null) tagTexts.push(`parent ${node.orphanParentId.slice(0, SHORT_ID_LENGTH)}`)
+  return tagTexts.map(
+    (tagText: string): HTMLElement => buildElement({ tagName: 'span', className: 'session__tag', text: tagText })
   )
 }

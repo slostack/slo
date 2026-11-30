@@ -1,4 +1,10 @@
-import type { NodeConnectionState, NodeFailure, NodeView, SidebarSession } from '../../../shared/contract'
+import type {
+  NodeConnectionState,
+  NodeFailure,
+  NodeFailureKind,
+  NodeView,
+  SidebarSession
+} from '../../../shared/contract'
 import { buildElement } from '../dom/buildElement'
 import '../styles/nodes.css'
 
@@ -75,9 +81,25 @@ export function summarizeNodeSessions({ sessions }: { readonly sessions: readonl
 export function buildNodeHeader({ node, sessions }: BuildNodeHeaderOptions): HTMLElement {
   const parts: HTMLElement[] = [buildHeaderRow({ node, sessions })]
   if (node.kind === 'ssh') parts.push(buildActions({ node }))
-  // The helper banner already says why the local node failed and offers Reconnect, so only a remote node explains itself here.
-  if (node.kind === 'ssh' && node.failure !== null) parts.push(buildFailure({ node, failure: node.failure }))
+  if (node.failure !== null && explainsFailureInHeader({ node, failure: node.failure })) {
+    parts.push(buildFailure({ node, failure: node.failure }))
+  }
   return buildElement({ tagName: 'div', className: 'node-header', children: parts })
+}
+
+/** Failure kinds of a helper that refused to start (113.a.2.11 §3). Reconnect alone does not fix them. */
+const HELPER_REFUSAL_KINDS: ReadonlySet<NodeFailureKind> = new Set<NodeFailureKind>([
+  'helper_already_running',
+  'helper_lock_unavailable'
+])
+
+/**
+ * A remote node always explains its failure in its header. The local node does so only when its helper refused
+ * to start (113.a.2.11 §5): the helper banner says the helper stopped and offers Reconnect, but it cannot say
+ * that Reconnect will meet the same refusal again.
+ */
+function explainsFailureInHeader({ node, failure }: { readonly node: NodeView; readonly failure: NodeFailure }): boolean {
+  return node.kind === 'ssh' || HELPER_REFUSAL_KINDS.has(failure.kind)
 }
 
 function describeSessionCount({ count }: { readonly count: number }): string {

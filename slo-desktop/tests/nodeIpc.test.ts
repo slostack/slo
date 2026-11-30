@@ -40,7 +40,15 @@ const FAKE_SSH: ProcessCommand = { executable: process.execPath, args: [fileURLT
 const FAKE_HELPER_PATH: string = fileURLToPath(new URL('./fixtures/fake-helper.mjs', import.meta.url))
 const UNKNOWN_NODE_ID: string = '7d1e2f30-4a5b-4c6d-8e7f-9a0b1c2d3e4f'
 const CREATED_AT: Date = new Date('2026-11-29T10:00:00.000Z')
-const SHORT_TIMINGS: RemoteNodeTimings = { probeTimeoutMs: 1_500, sessionPollMs: 100, reconnectDelaysMs: [100, 200] }
+const SHORT_TIMINGS: RemoteNodeTimings = {
+  capabilityProbeTimeoutMs: 5_000,
+  probeTimeoutMs: 1_500,
+  sessionPollMs: 100,
+  reconnectDelaysMs: [100, 200],
+  stableConnectionMs: 60_000,
+  ownStopGraceMs: 10_000,
+  helperReleaseRetryDelayMs: 3_000
+}
 const MAIN_FRAME = { routingId: 1, processId: 100 }
 
 type Handler = (event: IpcMainInvokeEvent, payload?: unknown) => Promise<BridgeResult<unknown>>

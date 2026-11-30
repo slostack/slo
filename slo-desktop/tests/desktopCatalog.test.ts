@@ -48,7 +48,9 @@ function buildSession(input: {
     updatedAt: input.updatedAt,
     availability: input.availability,
     activity: input.availability === 'stopped' ? 'idle' : 'working',
-    ownerKind: input.availability === 'live' ? 'tui' : null
+    ownerKind: input.availability === 'live' ? 'tui' : null,
+    parentSessionId: null,
+    sessionRole: 'primary'
   }
 }
 

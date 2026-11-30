@@ -33,11 +33,16 @@ afterEach(() => {
 })
 
 describe('CopyTextInputSchema', () => {
-  it('accepts text up to 4 KiB', () => {
+  it('accepts text up to 2 MiB, the size of the largest helper frame', () => {
+    expect(COPY_TEXT_MAX_BYTES).toBe(2_097_152)
     expect(CopyTextInputSchema.safeParse({ text: 'a'.repeat(COPY_TEXT_MAX_BYTES) }).success).toBe(true)
   })
 
-  it('rejects text over 4 KiB, counting UTF-8 bytes rather than characters', () => {
+  it('accepts a code block or a diff of 1 MiB (113.a.2.10 §4)', () => {
+    expect(CopyTextInputSchema.safeParse({ text: 'a'.repeat(1_048_576) }).success).toBe(true)
+  })
+
+  it('rejects text over 2 MiB, counting UTF-8 bytes rather than characters', () => {
     expect(CopyTextInputSchema.safeParse({ text: 'a'.repeat(COPY_TEXT_MAX_BYTES + 1) }).success).toBe(false)
     expect(CopyTextInputSchema.safeParse({ text: 'é'.repeat(COPY_TEXT_MAX_BYTES / 2 + 1) }).success).toBe(false)
   })
@@ -76,7 +81,7 @@ describe('registerSessionIpc copyText handler', () => {
     expect(electronFake.writtenTexts).toEqual(['session-id'])
   })
 
-  it('refuses text over 4 KiB with invalid_request and writes nothing', async () => {
+  it('refuses text over 2 MiB with invalid_request and writes nothing', async () => {
     const { handler, event } = await registerAndGetHandler()
 
     const result = await handler(event, { text: 'a'.repeat(COPY_TEXT_MAX_BYTES + 1) })

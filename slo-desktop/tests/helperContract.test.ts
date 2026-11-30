@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { decodeHelperResult, encodeHelperRequest, parseHelperFrame } from '../src/main/helper/helperContract'
 
 const SESSION_ID: string = '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f61'
@@ -214,6 +214,85 @@ describe('helper contract for command progress, settings lines and topics (113.a
     }) as Array<Record<string, unknown>>
 
     expect(session).toMatchObject({ topicName: null, shortId: SESSION_ID.slice(0, 8) })
+  })
+
+  const PARENT_SESSION_ID: string = '3c2b1a00-9d8e-4f7a-8b6c-5d4e3f2a1b0c'
+
+  it('decodes parent_session_id and session_role into parentSessionId and sessionRole (113.a.2.12 §3)', () => {
+    const [session] = decodeHelperResult({
+      operation: 'list_sessions',
+      payload: { sessions: [{ ...wireSession, parent_session_id: PARENT_SESSION_ID, session_role: 'sub_agent' }] }
+    }) as Array<Record<string, unknown>>
+
+    expect(session).toMatchObject({ parentSessionId: PARENT_SESSION_ID, sessionRole: 'sub_agent' })
+  })
+
+  it('decodes an older helper session to no parent and a primary role (113.a.2.12 §3)', () => {
+    const [session] = decodeHelperResult({
+      operation: 'list_sessions',
+      payload: { sessions: [wireSession] }
+    }) as Array<Record<string, unknown>>
+
+    expect(session).toMatchObject({ parentSessionId: null, sessionRole: 'primary' })
+  })
+
+  it('reads an unknown session_role as primary and keeps the rest of the list (113.a.2.12 §3)', () => {
+    const sessions = decodeHelperResult({
+      operation: 'list_sessions',
+      payload: {
+        sessions: [
+          { ...wireSession, parent_session_id: PARENT_SESSION_ID, session_role: 'leader' },
+          { ...wireSession, session_id: PARENT_SESSION_ID, session_role: 'headless' }
+        ]
+      }
+    }) as Array<Record<string, unknown>>
+
+    expect(sessions).toHaveLength(2)
+    expect(sessions[0]).toMatchObject({ sessionId: SESSION_ID, parentSessionId: PARENT_SESSION_ID, sessionRole: 'primary' })
+    expect(sessions[1]).toMatchObject({ sessionId: PARENT_SESSION_ID, sessionRole: 'headless' })
+  })
+
+  it.each([['a value that is not a UUID', 'not-a-uuid'], ['a number', 42]])(
+    'reads a parent_session_id that is %s as no parent and keeps the role (113.a.2.12 §3)',
+    (_description: string, parentSessionId: unknown) => {
+      const [session] = decodeHelperResult({
+        operation: 'list_sessions',
+        payload: { sessions: [{ ...wireSession, parent_session_id: parentSessionId, session_role: 'sub_agent' }] }
+      }) as Array<Record<string, unknown>>
+
+      expect(session).toMatchObject({ sessionId: SESSION_ID, parentSessionId: null, sessionRole: 'sub_agent' })
+    }
+  )
+
+  it('still refuses a list whose session breaks a strict field (113.a.2.12 §3)', () => {
+    expect(() =>
+      decodeHelperResult({
+        operation: 'list_sessions',
+        payload: { sessions: [{ ...wireSession, availability: 'paused', session_role: 'leader' }] }
+      })
+    ).toThrow()
+  })
+
+  it('logs each unreadable field once, by name and without its value (113.a.2.12 §3)', async () => {
+    vi.resetModules()
+    const warn = vi.spyOn(console, 'warn').mockImplementation((): void => undefined)
+    const freshContract = await import('../src/main/helper/helperContract')
+    const unreadableList = {
+      sessions: [
+        { ...wireSession, parent_session_id: 'not-a-uuid', session_role: 'leader' },
+        { ...wireSession, session_id: PARENT_SESSION_ID, parent_session_id: 'also-bad', session_role: 'chief' }
+      ]
+    }
+
+    freshContract.decodeHelperResult({ operation: 'list_sessions', payload: unreadableList })
+    freshContract.decodeHelperResult({ operation: 'list_sessions', payload: unreadableList })
+
+    const messages: string[] = warn.mock.calls.map((call: unknown[]): string => String(call[0]))
+    warn.mockRestore()
+    expect(messages).toHaveLength(2)
+    expect(messages.filter((message: string): boolean => message.includes('parent_session_id'))).toHaveLength(1)
+    expect(messages.filter((message: string): boolean => message.includes('session_role'))).toHaveLength(1)
+    expect(messages.join(' ')).not.toMatch(/not-a-uuid|also-bad|leader|chief/)
   })
 })
 

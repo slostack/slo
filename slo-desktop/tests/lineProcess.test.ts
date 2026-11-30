@@ -30,6 +30,31 @@ describe('LineProcess.onStderr (113.a.2.9 §11.3)', () => {
   })
 })
 
+describe('LineProcess.onStdout (113.a.2.11 §5)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('WHEN the child writes a banner line and then 1 THEN onStdout receives the raw text, banner included, before any line is parsed', async () => {
+    vi.spyOn(console, 'error').mockImplementation((): void => undefined)
+    const stdoutChunks: string[] = []
+    const lineProcess: LineProcess = new LineProcess({
+      name: 'fake-stdout',
+      command: { executable: process.execPath, args: ['-e', "process.stdout.write('banner\\n1\\n')"] },
+      onMessage: (): void => undefined,
+      onExit: (): void => undefined,
+      onStdout: (chunk: string): void => {
+        stdoutChunks.push(chunk)
+      }
+    })
+    lineProcess.start()
+
+    await lineProcess.stop({ graceMs: 5_000 })
+
+    expect(stdoutChunks.join('')).toBe('banner\n1\n')
+  })
+})
+
 describe('LineProcess.stop', () => {
   it('resolves once the child has exited, even while a stray grandchild keeps its stdout open', async () => {
     const exits: { readonly code: number | null }[] = []

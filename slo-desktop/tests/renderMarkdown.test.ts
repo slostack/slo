@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
+import DOMPurify from 'dompurify'
 import { describe, expect, it } from 'vitest'
-import { renderMarkdown } from '../src/renderer/src/markdown/renderMarkdown'
+import {
+  DIAGRAM_KEY_ATTRIBUTE,
+  diagramSourceFor,
+  fenceKindOf,
+  renderMarkdown
+} from '../src/renderer/src/markdown/renderMarkdown'
 
 /** Parses the sanitized HTML the way chatView does, so assertions read the real DOM. */
 function renderIntoElement({ source }: { readonly source: string }): HTMLElement {
@@ -80,5 +86,205 @@ describe('renderMarkdown safety (113.a.2.1 §7.3, A10)', () => {
 
     expect(container.querySelector('script')).toBeNull()
     expect(container.querySelector('.codecard pre code')?.textContent).toContain('<script>alert(1)</script>')
+  })
+})
+
+/** The sanitized HTML of one assistant block that holds a single mermaid fence with the given source. */
+function diagramFence({ label }: { readonly label: string }): string {
+  return '```mermaid\nflowchart LR\n  ' + label + ' --> Done\n```'
+}
+
+function diagramKeyOf({ container }: { readonly container: HTMLElement }): string | null {
+  return container.querySelector('figure.diagram')?.getAttribute(DIAGRAM_KEY_ATTRIBUTE) ?? null
+}
+
+describe('fenceKindOf (113.a.2.10 §3, §4)', () => {
+  it('WHEN the info string is mermaid in any letter case THEN the fence is a mermaid fence', () => {
+    const content: string = 'flowchart LR\n  A --> B\n'
+
+    expect(fenceKindOf({ info: 'mermaid', content, isClosed: true })).toBe('mermaid')
+    expect(fenceKindOf({ info: 'Mermaid', content, isClosed: true })).toBe('mermaid')
+    expect(fenceKindOf({ info: 'MERMAID', content, isClosed: true })).toBe('mermaid')
+  })
+
+  it('WHEN the info string is diff and the body has a hunk header THEN the fence is a diff fence', () => {
+    expect(fenceKindOf({ info: 'diff', content: '@@ -1 +1 @@\n-a\n+b\n', isClosed: true })).toBe('diff')
+  })
+
+  it('WHEN the info string is patch and the body has change lines THEN the fence is a diff fence', () => {
+    expect(fenceKindOf({ info: 'patch', content: '-old\n+new\n', isClosed: true })).toBe('diff')
+  })
+
+  it('WHEN the diff fence body is plain text THEN the fence is a code fence (A8)', () => {
+    expect(fenceKindOf({ info: 'diff', content: 'Nothing changed here.\n', isClosed: true })).toBe('code')
+  })
+
+  it('WHEN the info string names another language THEN the fence is a code fence even with change lines', () => {
+    expect(fenceKindOf({ info: 'ts', content: '-old\n+new\n', isClosed: true })).toBe('code')
+    expect(fenceKindOf({ info: '', content: '+new\n', isClosed: true })).toBe('code')
+  })
+
+  it('WHEN the diff info string names a second language THEN the first word decides the kind', () => {
+    expect(fenceKindOf({ info: 'diff ts', content: '+new\n', isClosed: true })).toBe('diff')
+  })
+
+  it('WHEN a mermaid or diff fence is still open THEN the fence is a code fence until it closes', () => {
+    expect(fenceKindOf({ info: 'mermaid', content: 'flowchart LR\n  A --> B\n', isClosed: false })).toBe('code')
+    expect(fenceKindOf({ info: 'diff', content: '-old\n+new\n', isClosed: false })).toBe('code')
+  })
+})
+
+describe('open fences while an answer streams (113.a.2.10 §3 "Immediately")', () => {
+  it('WHEN a mermaid fence has no closing line yet THEN it renders as a code card and no slot', () => {
+    const container: HTMLElement = renderIntoElement({ source: 'Intro\n\n```mermaid\nflowchart LR\n  A --> B' })
+
+    expect(container.querySelector('figure.diagram')).toBeNull()
+    expect(container.querySelector('.codecard pre code')?.textContent).toContain('A --> B')
+  })
+
+  it('WHEN a diff fence has no closing line yet THEN it renders as a code card and no diff view', () => {
+    const container: HTMLElement = renderIntoElement({ source: '```diff\n' + GIT_DIFF })
+
+    expect(container.querySelector('.codecard--diff')).toBeNull()
+    expect(container.querySelector('.codecard pre code')?.textContent).toContain('return 2')
+  })
+
+  it('WHEN a four-backtick mermaid fence ends in a three-backtick line THEN it is still open', () => {
+    const container: HTMLElement = renderIntoElement({ source: '````mermaid\nflowchart LR\n  A --> B\n```' })
+
+    expect(container.querySelector('figure.diagram')).toBeNull()
+  })
+
+  it('WHEN a mermaid fence inside a list item or a quote is closed THEN it becomes a slot', () => {
+    const inList: HTMLElement = renderIntoElement({ source: '- item\n\n  ```mermaid\n  flowchart LR\n    A --> B\n  ```\n' })
+    const inQuote: HTMLElement = renderIntoElement({ source: '> ```mermaid\n> flowchart LR\n>   A --> B\n> ```\n' })
+
+    expect(inList.querySelector('figure.diagram')).not.toBeNull()
+    expect(inQuote.querySelector('figure.diagram')).not.toBeNull()
+  })
+
+  it('WHEN a closed mermaid fence uses Windows line endings or tildes THEN it becomes a slot', () => {
+    const windows: HTMLElement = renderIntoElement({ source: '```mermaid\r\nflowchart LR\r\n  A --> B\r\n```\r\n' })
+    const tildes: HTMLElement = renderIntoElement({ source: '~~~mermaid\nflowchart LR\n  A --> B\n~~~' })
+
+    expect(windows.querySelector('figure.diagram')).not.toBeNull()
+    expect(tildes.querySelector('figure.diagram')).not.toBeNull()
+  })
+})
+
+describe('DOMPurify instance of renderMarkdown (mermaid shares the default one)', () => {
+  it('WHEN another library adds a hook to the default DOMPurify THEN a chat link keeps its own rel', () => {
+    DOMPurify.addHook('afterSanitizeAttributes', (node: Element): void => {
+      if (node.tagName === 'A') node.setAttribute('rel', 'noopener')
+    })
+    try {
+      const container: HTMLElement = renderIntoElement({ source: '[site](https://example.com)' })
+
+      expect(container.querySelector('a')?.getAttribute('rel')).toBe('noopener noreferrer')
+    } finally {
+      DOMPurify.removeAllHooks()
+    }
+  })
+
+  it('WHEN another library sanitizes with the default DOMPurify THEN the chat link rule does not strip its fragment links', () => {
+    expect(DOMPurify.sanitize('<a href="#top">top</a>')).toContain('href="#top"')
+  })
+})
+
+describe('mermaid diagram slot (113.a.2.10 §3)', () => {
+  it('WHEN a mermaid fence is rendered THEN it becomes a slot with an empty canvas and the source code card', () => {
+    const container: HTMLElement = renderIntoElement({ source: diagramFence({ label: 'A' }) })
+
+    const slot: Element | null = container.querySelector('figure.diagram')
+    expect(slot?.getAttribute(DIAGRAM_KEY_ATTRIBUTE)).toMatch(/^[0-9a-f]{16}$/)
+    expect(slot?.querySelector('.diagram__canvas')?.childElementCount).toBe(0)
+    expect(slot?.querySelector('.diagram__source .codecard pre code')?.textContent?.trim()).toBe('flowchart LR\n  A --> Done')
+  })
+
+  it('WHEN the same mermaid source is rendered twice THEN both slots carry the same key', () => {
+    const first: string | null = diagramKeyOf({ container: renderIntoElement({ source: diagramFence({ label: 'SameKey' }) }) })
+    const second: string | null = diagramKeyOf({ container: renderIntoElement({ source: diagramFence({ label: 'SameKey' }) }) })
+
+    expect(first).not.toBeNull()
+    expect(second).toBe(first)
+  })
+
+  it('WHEN two different mermaid sources are rendered THEN their keys differ', () => {
+    const first: string | null = diagramKeyOf({ container: renderIntoElement({ source: diagramFence({ label: 'KeyOne' }) }) })
+    const second: string | null = diagramKeyOf({ container: renderIntoElement({ source: diagramFence({ label: 'KeyTwo' }) }) })
+
+    expect(first).not.toBe(second)
+  })
+
+  it('WHEN a slot key is looked up THEN the source registered for it is returned', () => {
+    const key: string | null = diagramKeyOf({ container: renderIntoElement({ source: diagramFence({ label: 'Lookup' }) }) })
+
+    expect(key).not.toBeNull()
+    expect(diagramSourceFor({ key: key ?? '' })).toBe('flowchart LR\n  Lookup --> Done\n')
+  })
+
+  it('WHEN an unknown key is looked up THEN null is returned', () => {
+    expect(diagramSourceFor({ key: 'ffffffffffffffff' })).toBeNull()
+  })
+
+  it('WHEN more than 200 diagram sources are rendered THEN the oldest source is forgotten', () => {
+    const oldestKey: string | null = diagramKeyOf({ container: renderIntoElement({ source: diagramFence({ label: 'Oldest' }) }) })
+    for (let index: number = 0; index < 200; index += 1) {
+      renderIntoElement({ source: diagramFence({ label: `Bulk${index}` }) })
+    }
+
+    expect(diagramSourceFor({ key: oldestKey ?? '' })).toBeNull()
+  })
+
+  it('WHEN a stored source is read before the limit is reached THEN it outlives the unread one', () => {
+    const unreadKey: string | null = diagramKeyOf({ container: renderIntoElement({ source: diagramFence({ label: 'Unread' }) }) })
+    const readKey: string | null = diagramKeyOf({ container: renderIntoElement({ source: diagramFence({ label: 'Read' }) }) })
+    for (let index: number = 0; index < 198; index += 1) {
+      renderIntoElement({ source: diagramFence({ label: `Filler${index}` }) })
+    }
+    // The registry now holds exactly 200 sources. Reading one makes it the most recent.
+    expect(diagramSourceFor({ key: readKey ?? '' })).not.toBeNull()
+
+    renderIntoElement({ source: diagramFence({ label: 'Overflow' }) })
+
+    expect(diagramSourceFor({ key: readKey ?? '' })).not.toBeNull()
+    expect(diagramSourceFor({ key: unreadKey ?? '' })).toBeNull()
+  })
+
+  it('WHEN the mermaid source holds HTML THEN the code card shows it as text and no script is created', () => {
+    const container: HTMLElement = renderIntoElement({ source: '```mermaid\n<script>alert(1)</script>\n```' })
+
+    expect(container.querySelector('script')).toBeNull()
+    expect(container.querySelector('.diagram__source pre code')?.textContent).toContain('<script>alert(1)</script>')
+  })
+})
+
+/** A `git diff` as the /diff command shows it (113.a.2.6): one file, one hunk. */
+const GIT_DIFF: string = [
+  'diff --git a/src/app.py b/src/app.py',
+  'index 3f2a1b0..9c8d7e6 100644',
+  '--- a/src/app.py',
+  '+++ b/src/app.py',
+  '@@ -1,2 +1,2 @@',
+  ' def run():',
+  '-    return 1',
+  '+    return 2'
+].join('\n')
+
+describe('diff fence dispatch (113.a.2.10 A7, A8)', () => {
+  it('WHEN a /diff result is rendered as a diff fence THEN it renders as the diff view (A7)', () => {
+    const container: HTMLElement = renderIntoElement({ source: '```diff\n' + GIT_DIFF + '\n```' })
+
+    expect(container.querySelector('.codecard--diff .diff-file__path')?.textContent).toBe('src/app.py')
+    expect(container.querySelectorAll('tbody.diff-rows--unified tr.diff-line--add')).toHaveLength(1)
+    expect(container.querySelectorAll('tbody.diff-rows--unified tr.diff-line--del')).toHaveLength(1)
+  })
+
+  it('WHEN a diff fence holds plain text THEN it renders as a normal code card (A8)', () => {
+    const container: HTMLElement = renderIntoElement({ source: '```diff\nNothing changed here.\n```' })
+
+    expect(container.querySelector('.codecard')).not.toBeNull()
+    expect(container.querySelector('.codecard--diff')).toBeNull()
+    expect(container.querySelector('.codecard pre code')?.textContent?.trim()).toBe('Nothing changed here.')
   })
 })

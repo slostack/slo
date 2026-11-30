@@ -237,6 +237,55 @@ describe('buildNodeHeader', () => {
     expect(header.querySelector('.node-header__failure')).toBeNull()
   })
 
+  it('WHEN the local node failed because another desktop helper runs THEN the header shows that message, which the banner does not', () => {
+    const header: HTMLElement = mountHeader({
+      node: {
+        nodeId: 'local',
+        kind: 'local',
+        label: 'Local',
+        target: null,
+        state: 'failed',
+        failure: {
+          kind: 'helper_already_running',
+          message: 'A Slo desktop helper is already running on this node.',
+          detail: null,
+          willRetry: false
+        },
+        nextAttemptAt: null,
+        sessionsReadAt: null
+      }
+    })
+
+    expect(header.querySelector('.node-header__state')?.textContent).toBe('failed')
+    expect(header.querySelector('.node-header__failure-message')?.textContent).toBe(
+      'A Slo desktop helper is already running on this node.'
+    )
+    expect(buttonsOf(header)).toEqual([])
+  })
+
+  it('WHEN the local node failed because its helper cannot take the instance lock THEN the header shows the message and the stderr line', () => {
+    const header: HTMLElement = mountHeader({
+      node: {
+        nodeId: 'local',
+        kind: 'local',
+        label: 'Local',
+        target: null,
+        state: 'failed',
+        failure: {
+          kind: 'helper_lock_unavailable',
+          message: 'The Slo desktop helper could not take its instance lock on this node.',
+          detail: 'slo desktop-helper: cannot take the instance lock /home/dev/.slo/run/desktop-helper.lock: Permission denied',
+          willRetry: false
+        },
+        nextAttemptAt: null,
+        sessionsReadAt: null
+      }
+    })
+
+    expect(header.querySelector('.node-header__failure-message')?.textContent).toBe('The Slo desktop helper could not take its instance lock on this node.')
+    expect(header.querySelector('.node-header__failure-detail')?.textContent).toBe('slo desktop-helper: cannot take the instance lock /home/dev/.slo/run/desktop-helper.lock: Permission denied')
+  })
+
   it('WHEN a retry is planned without a next attempt time THEN no retry time is shown', () => {
     const header: HTMLElement = mountHeader({
       node: buildRemoteNodeView({ state: 'failed', failure: UNREACHABLE_FAILURE, nextAttemptAt: null })

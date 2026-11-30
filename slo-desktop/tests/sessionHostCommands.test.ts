@@ -25,7 +25,9 @@ function listedSession(sessionId: string, availability: SessionAvailability): Lo
     updatedAt: '2026-11-28T10:00:00Z',
     availability,
     activity: 'idle',
-    ownerKind: null
+    ownerKind: null,
+    parentSessionId: null,
+    sessionRole: 'primary'
   }
 }
 

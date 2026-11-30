@@ -8,12 +8,13 @@ import { defaultHelperCommand, SloHelperProcess } from './helper/sloHelperProces
 import { CatalogDatabase } from './catalog/catalogDatabase'
 import { DesktopCatalog, type SessionSource } from './catalog/desktopCatalog'
 import { NodeDirectory } from './nodes/nodeDirectory'
+import { classifyLocalHelperExit, LOCAL_HELPER_STOPPED_FAILURE } from './nodes/nodeFailure'
 import { RemoteNodeCatalog } from './nodes/remoteNodeCatalog'
 import { defaultSshCommand } from './nodes/sshCommand'
-import type { RemoteNodeTimings } from './nodes/remoteNodeConnection'
-import type { ProcessCommand } from './process/lineProcess'
+import { STDERR_TAIL_MAX_CHARS, type RemoteNodeTimings } from './nodes/remoteNodeConnection'
+import type { ProcessCommand, ProcessExit } from './process/lineProcess'
 import { defaultSessionHostCommand, SessionHostSupervisor } from './sessionHost/sessionHostSupervisor'
-import type { HelperStatus, HostStoppedNotice, LocalSessionSummary, NodeView } from '../shared/contract'
+import type { HelperStatus, HostStoppedNotice, LocalSessionSummary, NodeFailure, NodeView } from '../shared/contract'
 
 /** Inputs for {@link createDesktopRuntime}. Callbacks deliver events to whichever window is open. */
 export interface DesktopRuntimeOptions {
@@ -56,10 +57,21 @@ export interface DesktopRuntime {
  * @returns {DesktopRuntime} The services, ready to start.
  */
 export function createDesktopRuntime(options: DesktopRuntimeOptions): DesktopRuntime {
+  // The failure of the local node after its helper stopped. A helper that refused to start (exit 75 or 73) says
+  // why in its last stderr line, so the tail of the current run is kept until that run exits (113.a.2.11 §3, §5).
+  let localHelperFailure: NodeFailure = LOCAL_HELPER_STOPPED_FAILURE
+  let localHelperStderrTail: string = ''
   const helper = new SloHelperProcess({
     command: defaultHelperCommand(),
     onEvent: options.onHelperEvent,
-    onExit: options.onHelperExit
+    onExit: (exit: ProcessExit): void => {
+      localHelperFailure = classifyLocalHelperExit({ exitCode: exit.code, stderrTail: localHelperStderrTail })
+      localHelperStderrTail = ''
+      options.onHelperExit(exit)
+    },
+    onStderr: (chunk: string): void => {
+      localHelperStderrTail = `${localHelperStderrTail}${chunk}`.slice(-STDERR_TAIL_MAX_CHARS)
+    }
   })
   const hosts = new SessionHostSupervisor({
     command: defaultSessionHostCommand(),
@@ -76,6 +88,7 @@ export function createDesktopRuntime(options: DesktopRuntimeOptions): DesktopRun
     catalog: new RemoteNodeCatalog({ database, clock: (): Date => new Date() }),
     localHelper: (): SloHelperProcess => helper,
     localStatus: options.localStatus,
+    localFailure: (): NodeFailure => localHelperFailure,
     ssh: options.ssh ?? defaultSshCommand(),
     clock: (): Date => new Date(),
     onNodeStatus: options.onNodeStatus,

@@ -15,6 +15,7 @@ import {
   LOCAL_NODE_ID,
   type AddRemoteNodeInput,
   type HelperStatus,
+  type NodeFailure,
   type NodeId,
   type NodeView,
   type RemoteNodeReferenceInput,
@@ -37,6 +38,11 @@ export interface NodeDirectoryOptions {
   readonly localHelper: () => SloHelperProcess
   /** The local helper's status, which the local node's view follows (§5.5). */
   readonly localStatus: () => HelperStatus
+  /**
+   * The failure the local node shows while its helper is not running. Defaults to the Reconnect failure of §5.5.
+   * The runtime passes the failure of the helper's last exit, such as `helper_already_running` (113.a.2.11 §5).
+   */
+  readonly localFailure?: () => NodeFailure
   /** The ssh executable and leading arguments of every remote node. */
   readonly ssh: ProcessCommand
   readonly clock: () => Date
@@ -54,11 +60,13 @@ export interface NodeDirectoryOptions {
  */
 export class NodeDirectory {
   private readonly options: NodeDirectoryOptions
+  private readonly localFailure: () => NodeFailure
   /** One connection per saved remote node, by node id. A removed node leaves this map before it disconnects. */
   private readonly connections: Map<string, RemoteNodeConnection> = new Map<string, RemoteNodeConnection>()
 
   constructor(options: NodeDirectoryOptions) {
     this.options = options
+    this.localFailure = options.localFailure ?? ((): NodeFailure => LOCAL_HELPER_STOPPED_FAILURE)
     for (const row of options.catalog.list()) {
       this.connections.set(row.nodeId, this.buildConnection({ row }))
     }
@@ -85,7 +93,7 @@ export class NodeDirectory {
       label: LOCAL_NODE_LABEL,
       target: null,
       state: isHelperRunning ? 'connected' : 'failed',
-      failure: isHelperRunning ? null : LOCAL_HELPER_STOPPED_FAILURE,
+      failure: isHelperRunning ? null : this.localFailure(),
       nextAttemptAt: null,
       sessionsReadAt: null
     }

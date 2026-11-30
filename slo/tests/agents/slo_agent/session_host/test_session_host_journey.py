@@ -954,6 +954,7 @@ class TestSessionHostJourney:
         metadata = await FilesystemSessionHistoryStore().read_metadata(session_id=ready.session_id)
         assert metadata.topic_name == "Greeting the assistant"
         assert metadata.session_name is None
+        assert (metadata.session_role, metadata.parent_session_id) == ("primary", None)
 
     async def test_host_runs_a_desktop_slash_command_without_calling_the_model(
         self,

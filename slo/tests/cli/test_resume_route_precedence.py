@@ -26,7 +26,7 @@ from src.agents.slo_agent.history.tree_store import TreeBasedFilesystemSessionHi
 from src.agents.slo_agent.preferences.dao import UserPreferencesDAO
 from src.agents.slo_agent.sessions.dao import SessionConfigDAO
 from src.agents.slo_agent.sessions.service import SloAgentSession
-from src.cli.typer_dispatch import TyperDispatch
+from src.cli.session_config import InteractiveSessionConfig
 
 
 @pytest.mark.parametrize("tree", [False, True])
@@ -42,17 +42,17 @@ def test_resume_restores_persisted_route(tmp_path: Path, tree: bool, explicit: s
         store.ensure_session(session_id="resumed", workdir=root, model_name="openrouter:author/persisted")
     )
     with (
-        patch("src.cli.typer_dispatch.FilesystemSessionHistoryStore", return_value=store),
-        patch("src.cli.typer_dispatch.UserPreferencesStore.load", return_value=UserPreferencesDAO()),
-        patch("src.cli.typer_dispatch.parse_model_pool_config", return_value=None),
+        patch("src.cli.session_config.FilesystemSessionHistoryStore", return_value=store),
+        patch("src.cli.session_config.UserPreferencesStore.load", return_value=UserPreferencesDAO()),
+        patch("src.cli.session_config.parse_model_pool_config", return_value=None),
     ):
-        config = TyperDispatch._build_session_config(
+        config = InteractiveSessionConfig.build(
             workdir=root,
             resume_session_id="resumed",
             resumed_model_name=(
                 None
                 if explicit is not None
-                else TyperDispatch._resolve_resumed_model_name(session_id="resumed")
+                else InteractiveSessionConfig.resolve_resumed_model_name(session_id="resumed")
             ),
             model=explicit,
         )
@@ -83,27 +83,27 @@ def _config_for_resumed_model(*, root: Path, tree: bool, persisted_model: str) -
     store = store_type(root=history)
     asyncio.run(store.ensure_session(session_id="resumed", workdir=root, model_name=persisted_model))
     with (
-        patch(target="src.cli.typer_dispatch.FilesystemSessionHistoryStore", return_value=store),
+        patch(target="src.cli.session_config.FilesystemSessionHistoryStore", return_value=store),
         patch(
-            target="src.cli.typer_dispatch.UserPreferencesStore.load",
+            target="src.cli.session_config.UserPreferencesStore.load",
             return_value=UserPreferencesDAO(default_model_name="gpt-5.4"),
         ),
-        patch(target="src.cli.typer_dispatch.parse_model_pool_config", return_value=None),
+        patch(target="src.cli.session_config.parse_model_pool_config", return_value=None),
     ):
-        return TyperDispatch._build_session_config(
+        return InteractiveSessionConfig.build(
             workdir=root,
             resume_session_id="resumed",
-            resumed_model_name=TyperDispatch._resolve_resumed_model_name(session_id="resumed"),
+            resumed_model_name=InteractiveSessionConfig.resolve_resumed_model_name(session_id="resumed"),
         )
 
 
 @pytest.mark.parametrize(argnames="tree", argvalues=[False, True])
 @pytest.mark.parametrize(argnames="persisted_model", argvalues=["retired-model-x", "claude-retired-x"])
-def test_build_session_config_when_resumed_model_is_unknown_falls_back_with_notice(
+def test_interactive_session_config_when_resumed_model_is_unknown_falls_back_with_notice(
     tmp_path: Path, tree: bool, persisted_model: str
 ) -> None:
     """Unknown saved direct models build ready with fixed notice and exactly one warning."""
-    with patch(target="src.cli.typer_dispatch.log_warning") as warning:
+    with patch(target="src.cli.session_config.log_warning") as warning:
         config = _config_for_resumed_model(
             root=tmp_path.resolve(), tree=tree, persisted_model=persisted_model
         )
@@ -116,19 +116,19 @@ def test_build_session_config_when_resumed_model_is_unknown_falls_back_with_noti
     warning.assert_called_once_with(msg="session_resume_model_unavailable", resumed_model=persisted_model)
 
 
-def test_build_session_config_when_default_is_invalid_keeps_both_notices(
+def test_interactive_session_config_when_default_is_invalid_keeps_both_notices(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Resume fallback retains the existing invalid-default explanation on the same line."""
     monkeypatch.setenv("DEFAULT_MODEL_NAME", "gpt-5.4")
     with (
         patch(
-            target="src.cli.typer_dispatch.UserPreferencesStore.load",
+            target="src.cli.session_config.UserPreferencesStore.load",
             return_value=UserPreferencesDAO(default_model_name="mistral-retired"),
         ),
-        patch(target="src.cli.typer_dispatch.parse_model_pool_config", return_value=None),
+        patch(target="src.cli.session_config.parse_model_pool_config", return_value=None),
     ):
-        config = TyperDispatch._build_session_config(workdir=tmp_path, resumed_model_name="retired-model-x")
+        config = InteractiveSessionConfig.build(workdir=tmp_path, resumed_model_name="retired-model-x")
     assert config.model_name == "gpt-5.4"
     assert config.fallback_notice == (
         _FALLBACK_NOTICE.format(name="retired-model-x")
@@ -138,11 +138,11 @@ def test_build_session_config_when_default_is_invalid_keeps_both_notices(
 
 @pytest.mark.parametrize(argnames="tree", argvalues=[False, True])
 @pytest.mark.parametrize(argnames="persisted_model", argvalues=["claude-sonnet-4-6", "moonshot-k2"])
-def test_build_session_config_when_saved_name_or_alias_is_known_keeps_it(
+def test_interactive_session_config_when_saved_name_or_alias_is_known_keeps_it(
     tmp_path: Path, tree: bool, persisted_model: str
 ) -> None:
     """Catalog entries and aliases stay exact and quiet, with a ready real session."""
-    with patch(target="src.cli.typer_dispatch.log_warning") as warning:
+    with patch(target="src.cli.session_config.log_warning") as warning:
         config = _config_for_resumed_model(root=tmp_path, tree=tree, persisted_model=persisted_model)
     session = SloAgentSession.build(config=config, allow_pending_preparation=True)
     assert config.model_name == persisted_model
@@ -152,9 +152,9 @@ def test_build_session_config_when_saved_name_or_alias_is_known_keeps_it(
     warning.assert_not_called()
 
 
-def test_build_session_config_when_saved_openrouter_route_is_cold_keeps_pending(tmp_path: Path) -> None:
+def test_interactive_session_config_when_saved_openrouter_route_is_cold_keeps_pending(tmp_path: Path) -> None:
     """Unknown OpenRouter routes keep preparation ownership rather than direct fallback."""
-    with patch(target="src.cli.typer_dispatch.log_warning") as warning:
+    with patch(target="src.cli.session_config.log_warning") as warning:
         config = _config_for_resumed_model(
             root=tmp_path, tree=True, persisted_model="openrouter:author/unpublished"
         )
@@ -167,16 +167,16 @@ def test_build_session_config_when_saved_openrouter_route_is_cold_keeps_pending(
 
 @pytest.mark.parametrize(argnames="saved", argvalues=[None, "retired-model-x", "gpt-5.4", "openrouter:a/b"])
 @pytest.mark.parametrize(argnames="explicit", argvalues=[None, "gpt-5.4"])
-def test_build_session_config_when_pool_configured_preserves_precedence(
+def test_interactive_session_config_when_pool_configured_preserves_precedence(
     tmp_path: Path, saved: str | None, explicit: str | None
 ) -> None:
     """Explicit overrides clear pools; otherwise their primary still overrides saved routes."""
     prefs = UserPreferencesDAO(default_model_name="gpt-5.4", default_model_pool="claude-sonnet-4-6,gpt-5.4")
     with (
-        patch(target="src.cli.typer_dispatch.UserPreferencesStore.load", return_value=prefs),
-        patch(target="src.cli.typer_dispatch.log_warning") as warning,
+        patch(target="src.cli.session_config.UserPreferencesStore.load", return_value=prefs),
+        patch(target="src.cli.session_config.log_warning") as warning,
     ):
-        config = TyperDispatch._build_session_config(
+        config = InteractiveSessionConfig.build(
             workdir=tmp_path, resumed_model_name=saved, model=explicit
         )
     session = SloAgentSession.build(config=config, allow_pending_preparation=True)
@@ -200,41 +200,41 @@ def test_build_session_config_when_pool_configured_preserves_precedence(
     ],
 )
 @pytest.mark.parametrize(argnames="saved", argvalues=[None, "retired-model-x"])
-def test_build_session_config_when_default_sources_vary_preserves_order(
+def test_interactive_session_config_when_default_sources_vary_preserves_order(
     tmp_path: Path, preferred: str | None, configured: str | None, expected: str, saved: str | None
 ) -> None:
     """New and fallback resumes both prefer saved defaults, then cfg, then the literal default."""
     with (
         patch(
-            target="src.cli.typer_dispatch.UserPreferencesStore.load",
+            target="src.cli.session_config.UserPreferencesStore.load",
             return_value=UserPreferencesDAO(default_model_name=preferred),
         ),
-        patch(target="src.cli.typer_dispatch.cfg", return_value=configured),
-        patch(target="src.cli.typer_dispatch.parse_model_pool_config", return_value=None),
+        patch(target="src.cli.session_config.cfg", return_value=configured),
+        patch(target="src.cli.session_config.parse_model_pool_config", return_value=None),
     ):
-        config = TyperDispatch._build_session_config(workdir=tmp_path, resumed_model_name=saved)
+        config = InteractiveSessionConfig.build(workdir=tmp_path, resumed_model_name=saved)
     assert config.model_name == expected
     assert config.fallback_notice == (None if saved is None else _FALLBACK_NOTICE.format(name=saved))
 
 
-def test_resolve_resumed_model_name_when_metadata_absent_does_not_create_history(tmp_path: Path) -> None:
+def test_interactive_session_config_resumed_model_lookup_when_metadata_absent_does_not_create_history(tmp_path: Path) -> None:
     """Missing metadata stays the ordinary default path without manufacturing a resume warning."""
     history: Path = tmp_path / "absent-history"
     assert history.resolve().is_relative_to(tmp_path.resolve())
     with patch(
-        target="src.cli.typer_dispatch.FilesystemSessionHistoryStore",
+        target="src.cli.session_config.FilesystemSessionHistoryStore",
         return_value=FilesystemSessionHistoryStore(root=history),
     ):
-        assert TyperDispatch._resolve_resumed_model_name(session_id="missing") is None
-        assert TyperDispatch._resolve_resumed_model_name(session_id=None) is None
+        assert InteractiveSessionConfig.resolve_resumed_model_name(session_id="missing") is None
+        assert InteractiveSessionConfig.resolve_resumed_model_name(session_id=None) is None
     assert not history.exists()
 
 
 @pytest.mark.parametrize(argnames="default_notice", argvalues=[None, "Default also unavailable."])
 def test_resume_fallback_notice_when_composing_text_does_not_log(default_notice: str | None) -> None:
     """The text-only helper never emits the warning owned by config construction."""
-    with patch(target="src.cli.typer_dispatch.log_warning") as warning:
-        notice = TyperDispatch._resume_fallback_notice(
+    with patch(target="src.cli.session_config.log_warning") as warning:
+        notice = InteractiveSessionConfig._resume_fallback_notice(
             resumed_model_name="retired-model-x", default_notice=default_notice
         )
     expected: str = _FALLBACK_NOTICE.format(name="retired-model-x")
@@ -296,11 +296,11 @@ def test_cli_run_when_saved_model_unknown_continues_all_history(
         argv.extend(["--model", explicit])
     with (
         patch(
-            target="src.cli.typer_dispatch.UserPreferencesStore.load",
+            target="src.cli.session_config.UserPreferencesStore.load",
             return_value=UserPreferencesDAO(default_model_name="gpt-5.4"),
         ),
-        patch(target="src.cli.typer_dispatch.parse_model_pool_config", return_value=None),
-        patch(target="src.cli.typer_dispatch.log_warning") as warning,
+        patch(target="src.cli.session_config.parse_model_pool_config", return_value=None),
+        patch(target="src.cli.session_config.log_warning") as warning,
         patch(
             target="src.agents.slo_agent.graph.LLMFactory.create",
             return_value=LLMBuildResult(

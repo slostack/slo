@@ -16,7 +16,7 @@ from src.agents.slo_agent.sessions.dao import SessionConfigDAO
 from src.agents.slo_agent.sessions.service import SloAgentSession
 from src.agents.providers.faux import FauxChatModel
 from src.agents.slo_agent.preferences.dao import UserPreferencesDAO
-from src.cli.typer_dispatch import TyperDispatch
+from src.cli.session_config import InteractiveSessionConfig
 from src.tui.app import SloTUI
 from src.tui.widgets.user_message_block import UserMessageBlock
 from src.tui.widgets.assistant_stream_block import AssistantStreamBlock
@@ -245,12 +245,12 @@ class TestStartupNotice:
         metadata.model_name = "retired-model-x"
         await first.history_store.write_metadata(metadata=metadata)
         with patch(
-            target="src.cli.typer_dispatch.UserPreferencesStore.load",
+            target="src.cli.session_config.UserPreferencesStore.load",
             return_value=UserPreferencesDAO(
                 default_model_name="gpt-5.4", default_model_pool="claude-sonnet-4-6,gpt-5.4"
             ),
         ):
-            config = TyperDispatch._build_session_config(
+            config = InteractiveSessionConfig.build(
                 workdir=tmp_path, resume_session_id="resumed", resumed_model_name=metadata.model_name
             )
         config = config.model_copy(update={"history_root": history})

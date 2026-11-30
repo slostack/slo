@@ -112,7 +112,7 @@ class HeadlessRunner:
 
     Attributes:
         _config (SessionConfigDAO): Fully-resolved session config from
-            ``TyperDispatch._build_session_config``.
+            ``InteractiveSessionConfig.build``.
         _terminal_kind (str): Set by ``_emit`` when a terminal event is seen;
             used by ``invoke`` to derive the exit code after the session ends.
     """

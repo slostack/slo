@@ -130,6 +130,20 @@ class TreeBasedFilesystemSessionHistoryStore:
             model_name=model_name,
         )
 
+    async def update_session_metadata(
+        self,
+        *,
+        session_id: str,
+        topic_name: Optional[str] = None,
+    ) -> None:
+        """Update optional ``session.json`` fields and bump ``updated_at``.
+
+        Args:
+            session_id (str): The session to update.
+            topic_name (Optional[str]): Generated topic to persist.
+        """
+        await self._flat.update_session_metadata(session_id=session_id, topic_name=topic_name)
+
     async def load_events(
         self,
         *,

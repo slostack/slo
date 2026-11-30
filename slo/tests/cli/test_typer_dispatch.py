@@ -12,6 +12,7 @@ import typer
 
 from src.agents.slo_agent.sessions.dao import SessionConfigDAO
 from src.cli.typer_dispatch import TyperDispatch
+from src.cli.session_config import InteractiveSessionConfig
 
 
 class TestTyperDispatchTui:
@@ -152,7 +153,7 @@ class TestTyperDispatchTui:
         )
 
         with patch(
-            "src.cli.typer_dispatch.FilesystemSessionHistoryStore",
+            "src.cli.session_config.FilesystemSessionHistoryStore",
             return_value=fake_store,
         ):
             with pytest.raises(ValueError, match="unknown session reference: release prep"):
@@ -230,7 +231,7 @@ class TestTyperDispatchUpdate:
 
 
 class TestBuildSessionConfigPreferences:
-    """``TyperDispatch._build_session_config`` loads preferences before cfg defaults."""
+    """``InteractiveSessionConfig.build`` loads preferences before cfg defaults."""
 
     def test_uses_model_from_preferences_when_set(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -241,7 +242,7 @@ class TestBuildSessionConfigPreferences:
 
         UserPreferencesStore.upsert(model_name="claude-sonnet-4-5")
 
-        config = TyperDispatch._build_session_config(workdir=tmp_path)
+        config = InteractiveSessionConfig.build(workdir=tmp_path)
 
         assert config.model_name == "claude-sonnet-4-5"
 
@@ -252,11 +253,11 @@ class TestBuildSessionConfigPreferences:
         monkeypatch.setenv("SLO_PREFERENCES_FILE", str(tmp_path / "absent.json"))
         # cfg.py snapshots env at import; patch the function directly.
         monkeypatch.setattr(
-            "src.cli.typer_dispatch.cfg",
+            "src.cli.session_config.cfg",
             lambda key: "gpt-fallback" if key == "DEFAULT_MODEL_NAME" else None,
         )
 
-        config = TyperDispatch._build_session_config(workdir=tmp_path)
+        config = InteractiveSessionConfig.build(workdir=tmp_path)
 
         assert config.model_name == "gpt-fallback"
 
@@ -269,7 +270,7 @@ class TestBuildSessionConfigPreferences:
 
         UserPreferencesStore.upsert(model_name="claude-sonnet-4-5", reasoning_level="high")
 
-        config = TyperDispatch._build_session_config(workdir=tmp_path)
+        config = InteractiveSessionConfig.build(workdir=tmp_path)
 
         assert config.reasoning_level == "high"
 
@@ -279,7 +280,7 @@ class TestBuildSessionConfigPreferences:
         """When no preferences file exists, reasoning_level is None in config."""
         monkeypatch.setenv("SLO_PREFERENCES_FILE", str(tmp_path / "absent.json"))
 
-        config = TyperDispatch._build_session_config(workdir=tmp_path)
+        config = InteractiveSessionConfig.build(workdir=tmp_path)
 
         assert config.reasoning_level is None
 
@@ -296,7 +297,7 @@ class TestBuildSessionConfigPreferences:
 
         UserPreferencesStore.upsert(model_name="mistral-large")
 
-        config = TyperDispatch._build_session_config(workdir=tmp_path)
+        config = InteractiveSessionConfig.build(workdir=tmp_path)
 
         assert config.model_name == fallback_model
         assert config.fallback_notice is not None
@@ -312,7 +313,7 @@ class TestBuildSessionConfigPreferences:
 
         UserPreferencesStore.upsert(model_name="claude-legacy-model")
 
-        config = TyperDispatch._build_session_config(workdir=tmp_path)
+        config = InteractiveSessionConfig.build(workdir=tmp_path)
 
         assert config.model_name == "claude-legacy-model"
         assert config.fallback_notice is not None
@@ -325,11 +326,11 @@ class TestBuildSessionConfigPreferences:
         path = tmp_path / "prefs.json"
         monkeypatch.setenv("SLO_PREFERENCES_FILE", str(path))
         fake_cfg = lambda key: "fallback-model" if key == "DEFAULT_MODEL_NAME" else None
-        monkeypatch.setattr("src.cli.typer_dispatch.cfg", fake_cfg)
+        monkeypatch.setattr("src.cli.session_config.cfg", fake_cfg)
         monkeypatch.setattr("config.ai_model_config.cfg", fake_cfg)
         path.write_text("{corrupt", encoding="utf-8")
 
-        config = TyperDispatch._build_session_config(workdir=tmp_path)
+        config = InteractiveSessionConfig.build(workdir=tmp_path)
 
         assert config.model_name == "fallback-model"
 
@@ -390,7 +391,7 @@ class TestRunHeadlessReasoningOverride:
         with (
             patch("src.cli.typer_dispatch.headless_logging", return_value=nullcontext()),
             patch("src.cli.typer_dispatch.HeadlessRunner", side_effect=_capture_runner),
-            patch.object(TyperDispatch, "_resolve_resumed_model_name", return_value=None),
+            patch.object(InteractiveSessionConfig, "resolve_resumed_model_name", return_value=None),
             patch("src.cli.typer_dispatch.asyncio.run", return_value=0),
         ):
             TyperDispatch.run_headless(prompt="test prompt", **kwargs)
@@ -411,7 +412,7 @@ class TestRunHeadlessReasoningOverride:
         with (
             patch("src.cli.typer_dispatch.headless_logging", return_value=nullcontext()),
             patch("src.cli.typer_dispatch.HeadlessRunner", side_effect=_capture_runner),
-            patch.object(TyperDispatch, "_resolve_resumed_model_name", return_value=None),
+            patch.object(InteractiveSessionConfig, "resolve_resumed_model_name", return_value=None),
             patch("src.cli.typer_dispatch.asyncio.run", return_value=0),
         ):
             TyperDispatch.run_headless(prompt="do it", reasoning="high")
@@ -436,7 +437,7 @@ class TestRunHeadlessReasoningOverride:
         with (
             patch("src.cli.typer_dispatch.headless_logging", return_value=nullcontext()),
             patch("src.cli.typer_dispatch.HeadlessRunner", side_effect=_capture_runner),
-            patch.object(TyperDispatch, "_resolve_resumed_model_name", return_value=None),
+            patch.object(InteractiveSessionConfig, "resolve_resumed_model_name", return_value=None),
             patch("src.cli.typer_dispatch.asyncio.run", return_value=0),
         ):
             TyperDispatch.run_headless(prompt="do it", reasoning=None)
@@ -464,7 +465,7 @@ class TestRunHeadlessResumeImpliesHistory:
         with (
             patch("src.cli.typer_dispatch.headless_logging", return_value=nullcontext()),
             patch("src.cli.typer_dispatch.HeadlessRunner", side_effect=_capture_runner),
-            patch.object(TyperDispatch, "_resolve_resumed_model_name", return_value=None),
+            patch.object(InteractiveSessionConfig, "resolve_resumed_model_name", return_value=None),
             patch("src.cli.typer_dispatch.asyncio.run", return_value=0),
             patch(
                 "src.cli.typer_dispatch.TyperDispatch._resolve_resume_reference",
@@ -493,7 +494,7 @@ class TestRunHeadlessResumeImpliesHistory:
         with (
             patch("src.cli.typer_dispatch.headless_logging", return_value=nullcontext()),
             patch("src.cli.typer_dispatch.HeadlessRunner", side_effect=_capture_runner),
-            patch.object(TyperDispatch, "_resolve_resumed_model_name", return_value=None),
+            patch.object(InteractiveSessionConfig, "resolve_resumed_model_name", return_value=None),
             patch("src.cli.typer_dispatch.asyncio.run", return_value=0),
         ):
             TyperDispatch.run_headless(
@@ -523,7 +524,7 @@ class TestRunHeadlessSessionIdResolution:
         with (
             patch("src.cli.typer_dispatch.headless_logging", return_value=nullcontext()),
             patch("src.cli.typer_dispatch.HeadlessRunner", side_effect=_capture_runner),
-            patch.object(TyperDispatch, "_resolve_resumed_model_name", return_value=None),
+            patch.object(InteractiveSessionConfig, "resolve_resumed_model_name", return_value=None),
             patch("src.cli.typer_dispatch.asyncio.run", return_value=0),
         ):
             TyperDispatch.run_headless(prompt="task", **kwargs)
@@ -568,7 +569,7 @@ class TestRunHeadlessSystemPromptOverrides:
         with (
             patch("src.cli.typer_dispatch.headless_logging", return_value=nullcontext()),
             patch("src.cli.typer_dispatch.HeadlessRunner", side_effect=_capture_runner),
-            patch.object(TyperDispatch, "_resolve_resumed_model_name", return_value=None),
+            patch.object(InteractiveSessionConfig, "resolve_resumed_model_name", return_value=None),
             patch("src.cli.typer_dispatch.asyncio.run", return_value=0),
         ):
             TyperDispatch.run_headless(prompt="task", **kwargs)
@@ -625,7 +626,7 @@ class TestApplySystemPromptB64Override:
         with (
             patch("src.cli.typer_dispatch.headless_logging", return_value=nullcontext()),
             patch("src.cli.typer_dispatch.HeadlessRunner", side_effect=_capture_runner),
-            patch.object(TyperDispatch, "_resolve_resumed_model_name", return_value=None),
+            patch.object(InteractiveSessionConfig, "resolve_resumed_model_name", return_value=None),
             patch("src.cli.typer_dispatch.asyncio.run", return_value=0),
         ):
             TyperDispatch.run_headless(prompt="task", **kwargs)
@@ -690,7 +691,7 @@ class TestRunHeadlessNotifySession:
         with (
             patch("src.cli.typer_dispatch.headless_logging", return_value=nullcontext()),
             patch("src.cli.typer_dispatch.HeadlessRunner", side_effect=_capture_runner),
-            patch.object(TyperDispatch, "_resolve_resumed_model_name", return_value=None),
+            patch.object(InteractiveSessionConfig, "resolve_resumed_model_name", return_value=None),
             patch("src.cli.typer_dispatch.asyncio.run", return_value=0),
         ):
             TyperDispatch.run_headless(

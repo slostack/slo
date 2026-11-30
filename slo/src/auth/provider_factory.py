@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import webbrowser
 from collections.abc import Awaitable, Callable
 from typing import Protocol
 
@@ -47,6 +48,21 @@ class OAuthFactory(Protocol):
 class OAuthFlowFactory:
     """Map a provider and declared capability to a fresh OAuth flow."""
 
+    def __init__(self, *, webbrowser_open: Callable[[str], bool] = webbrowser.open) -> None:
+        """Hold the browser opener that every browser flow built by this factory receives.
+
+        WHAT: The opener is the only seam for opening the authorize page. The desktop helper passes
+            a declining opener, because main opens the page on its own machine.
+        WHO: AuthenticationScreen builds ``OAuthFlowFactory()`` (TUI opens the browser itself); the
+            desktop helper passes its declining opener (113.a.2.8 §2.2).
+        WHEN: Once, when the factory is created. Device flows never receive it.
+
+        Args:
+            webbrowser_open (Callable[[str], bool], optional): Best-effort browser opener, called
+                with the secret-bearing authorize URL. Defaults to ``webbrowser.open``.
+        """
+        self._webbrowser_open: Callable[[str], bool] = webbrowser_open
+
     def __call__(
         self,
         *,
@@ -90,6 +106,7 @@ class OAuthFlowFactory:
                 present_authorization=present_browser_authorization,
                 present_callback_unavailable=present_callback_unavailable,
                 authorization_response_receiver=authorization_response_receiver,
+                webbrowser_open=self._webbrowser_open,
             )
         return DeviceAuthorizationFlow(provider=concrete, present=present_device_authorization)
 

@@ -14,6 +14,7 @@ from langchain_core.messages import AIMessage
 from src.agents.model_catalog.dao import ModelCatalogSnapshotDAO
 from src.agents.model_catalog.seed import SeedModelCatalog
 from src.cli.typer_dispatch import TyperDispatch
+from src.cli.session_config import InteractiveSessionConfig
 from src.agents.model_catalog.service import ModelCatalogService, ModelPreparationRequiredError
 from src.agents.slo_agent.agent import SloAgent
 from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_for_session
@@ -44,7 +45,7 @@ def test_interactive_dispatch_constructs_pending_session(tmp_path: Path) -> None
     config = SessionConfigDAO(workdir=tmp_path, model_name="openrouter:author/cold", enable_history=False)
     with (
         patch("src.cli.typer_dispatch.interactive_logging", return_value=nullcontext()),
-        patch.object(TyperDispatch, "_build_session_config", return_value=config),
+        patch.object(InteractiveSessionConfig, "build", return_value=config),
         patch.object(SloAgentSession, "_load_plugins"),
         patch("src.cli.typer_dispatch.SloTUI") as tui,
     ):

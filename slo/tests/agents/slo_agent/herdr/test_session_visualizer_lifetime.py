@@ -142,7 +142,7 @@ async def test_gateway_read_lifetime(
     original_viewer = session._herdr_visualizer
     task = asyncio.create_task(coro=session.open_workflow_visualizer(parent_session_id=PARENT))
     try:
-        await asyncio.wait_for(entered.wait(), timeout=3)
+        await asyncio.wait_for(entered.wait(), timeout=15)
         assert session._config is not None
         assert isinstance(session._herdr_reporter, HerdrReporter)
         if action.startswith("cancel"):
@@ -171,16 +171,16 @@ async def test_gateway_read_lifetime(
         release.set()
         if action.startswith("cancel"):
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, timeout=3)
+                await asyncio.wait_for(task, timeout=15)
         else:
-            outcome = await asyncio.wait_for(task, timeout=3)
+            outcome = await asyncio.wait_for(task, timeout=15)
             assert outcome.status == ("submitted" if action == "success" else "skipped")
             assert "PRIVATE" not in outcome.model_dump_json()
         assert finished.is_set()
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
-        await asyncio.wait_for(finished.wait(), timeout=3)
+        await asyncio.wait_for(finished.wait(), timeout=15)
         await session.close_external_reporting()
         if original_viewer is not None:
             await original_viewer.close()

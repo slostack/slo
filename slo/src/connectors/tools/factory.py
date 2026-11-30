@@ -172,9 +172,7 @@ class ConnectorToolFactory:
     @staticmethod
     def _tool_name(*, connector_id: str, action_id: str) -> str:
         """Retain canonical built-in action names and namespace custom suffixes."""
-        canonical_prefixes: tuple[str, ...] = _CANONICAL_ACTION_PREFIXES_BY_CONNECTOR.get(
-            connector_id, ()
-        )
+        canonical_prefixes: tuple[str, ...] = _CANONICAL_ACTION_PREFIXES_BY_CONNECTOR.get(connector_id, ())
         if any(action_id.startswith(prefix) for prefix in canonical_prefixes):
             return action_id
         return f"{connector_id}_{action_id}"

@@ -1569,9 +1569,7 @@ async def test_post_dispatch_401_marks_connection_reauth_required_and_audits_kno
     )
     assert rejected_payload["error_type"] == expected_error_type
     assert rejected_payload["error_code"] == "provider_unauthenticated"
-    assert (rejected_payload["verification_hint"] is not None) is (
-        expected_outcome is AuditOutcome.PARTIAL
-    )
+    assert (rejected_payload["verification_hint"] is not None) is (expected_outcome is AuditOutcome.PARTIAL)
     assert rejected_payload["outcome_uncertain"] is False
     assert rejected_payload["reconciliation_ids"] == expected_reconciliation_ids
     assert "journey-secret-token" not in str(rejected_message.content)

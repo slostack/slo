@@ -230,7 +230,9 @@ class TestConnectorPermissionEvaluator:
             granted_scopes=(),
             policies=(allow_policy,),
         )
-        deny_facts: AuthorizationSnapshotFactsDAO = allow_facts.model_copy(update={"policies": (deny_policy,)})
+        deny_facts: AuthorizationSnapshotFactsDAO = allow_facts.model_copy(
+            update={"policies": (deny_policy,)}
+        )
 
         allow_authorization = ConnectorPermissionEvaluator.evaluate(facts=allow_facts)
         deny_authorization = ConnectorPermissionEvaluator.evaluate(facts=deny_facts)

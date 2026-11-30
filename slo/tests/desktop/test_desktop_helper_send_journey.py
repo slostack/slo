@@ -9,6 +9,7 @@ same ``SLO_HOME``, so every prompt crosses a process boundary through ``channels
 from __future__ import annotations
 
 import asyncio
+import getpass
 import socket
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -29,11 +30,14 @@ from src.agents.slo_agent.sessions.ownership import SessionOwnershipLeaseStore
 from src.agents.slo_agent.sessions.service import SloAgentSession
 from src.channels.dao import ChannelMessageDAO
 from src.channels.gateway import ChannelGateway
+from src.desktop.prompts.dao import PromptReceiptDAO
+from src.desktop.prompts.sender import DesktopPromptSender
 from tests.agents.slo_agent.channel_delivery.test_channel_poller import SessionTurnRunner
 from tests.desktop.conftest import (
     HELPER_ARGV,
     DesktopHelperProcess,
     JsonFrame,
+    build_session_finder,
     desktop_helper_process,
     open_live_signals,
     register_session_metadata,
@@ -300,35 +304,58 @@ class TestPromptRunsInLiveSession:
 
     async def test_resend_is_idempotent(
         self,
-        tmp_path: Path,
+        desktop_helper: DesktopHelperProcess,
         live_session: LiveSession,
         channel_gateway: ChannelGateway,
+        session_history_store: FilesystemSessionHistoryStore,
+        lease_store: SessionOwnershipLeaseStore,
     ) -> None:
-        """A2: the same id sent twice, then twice concurrently through two helpers, is one row and one run."""
+        """A2: one id raced by the helper and a second writer, then resent, is one row and one run.
+
+        The second writer is a real DesktopPromptSender in the test process over the same channels.db,
+        the cross-process race that remains possible under the one-helper rule (113.a.2.11). A second
+        helper is refused, so the resends all go through the one helper.
+        """
         client_message_id: str = str(uuid4())
         live_session.poller.pause(reason="test_holds_the_run")
+        second_writer: DesktopPromptSender = await DesktopPromptSender.create(
+            gateway=channel_gateway,
+            finder=build_session_finder(
+                history_store=session_history_store,
+                lease_store=lease_store,
+                gateway=channel_gateway,
+            ),
+            host_name=socket.gethostname(),
+            os_user=getpass.getuser(),
+        )
 
-        async with (
-            desktop_helper_process(argv=HELPER_ARGV, stderr_path=tmp_path / "first.stderr") as first,
-            desktop_helper_process(argv=HELPER_ARGV, stderr_path=tmp_path / "second.stderr") as second,
-        ):
-            concurrent: tuple[JsonFrame, JsonFrame] = await asyncio.gather(
+        try:
+            raced: tuple[JsonFrame, PromptReceiptDAO] = await asyncio.gather(
                 request_send_prompt(
-                    first, session_id=live_session.session_id, client_message_id=client_message_id
+                    desktop_helper, session_id=live_session.session_id, client_message_id=client_message_id
                 ),
-                request_send_prompt(
-                    second, session_id=live_session.session_id, client_message_id=client_message_id
+                second_writer.send_prompt(
+                    session_id=live_session.session_id,
+                    client_message_id=UUID(client_message_id),
+                    text=PROMPT_TEXT,
                 ),
             )
             resent: JsonFrame = await request_send_prompt(
-                first, session_id=live_session.session_id, client_message_id=client_message_id
+                desktop_helper, session_id=live_session.session_id, client_message_id=client_message_id
             )
-            assert all(frame["outcome"] == "ok" for frame in (*concurrent, resent)), concurrent
-            assert concurrent[0]["payload"] == concurrent[1]["payload"] == resent["payload"]
+            helper_frame, writer_receipt = raced
+            writer_payload: JsonFrame = writer_receipt.model_dump(mode="json")
+            assert helper_frame["outcome"] == "ok", helper_frame
+            assert resent["outcome"] == "ok", resent
+            assert helper_frame["payload"] == writer_payload == resent["payload"]
             assert resent["payload"]["state"] == "queued"
 
             live_session.poller.resume()
-            await wait_for_receipt_state(first, client_message_id=client_message_id, state="answered")
+            await wait_for_receipt_state(
+                desktop_helper, client_message_id=client_message_id, state="answered"
+            )
+        finally:
+            await second_writer.close()
 
         assert [
             row.id

@@ -16,6 +16,7 @@ from src.cli.schedule_commands import schedule_app
 from src.cli.session_host_commands import session_host_app
 from src.cli.typer_dispatch import TyperDispatch
 from src.cli.version import resolve_version
+from src.desktop.protocol import DESKTOP_HELPER_PROTOCOL_VERSION
 
 __all__ = ["app", "main"]
 
@@ -127,10 +128,20 @@ def _default(
         help="Print the package version and exit.",
         is_eager=True,
     ),
+    desktop_helper_protocol: bool = typer.Option(
+        False,
+        "--desktop-helper-protocol",
+        help="Print the desktop helper protocol version and exit.",
+        is_eager=True,
+        hidden=True,
+    ),
 ) -> None:
-    """Bare ``slo`` (or ``slo <dir>``) opens the TUI. ``--version`` exits early."""
+    """Bare ``slo`` (or ``slo <dir>``) opens the TUI. ``--version`` and the desktop probe exit early."""
     if version:
         typer.echo(message=resolve_version())
+        raise typer.Exit(code=0)
+    if desktop_helper_protocol:
+        typer.echo(message=str(DESKTOP_HELPER_PROTOCOL_VERSION))
         raise typer.Exit(code=0)
     if ctx.invoked_subcommand is not None:
         if herdr_restore is not None:

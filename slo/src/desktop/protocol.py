@@ -21,6 +21,7 @@ from src.agents.model_catalog.dao import ReasoningLevel
 from src.auth.credential_dao import ProviderName
 
 __all__ = [
+    "DESKTOP_HELPER_PROTOCOL_VERSION",
     "DESKTOP_PROTOCOL_VERSION",
     "MAX_FRAME_BYTES",
     "MAX_SUBSCRIPTIONS",
@@ -49,6 +50,11 @@ __all__ = [
 ]
 
 DESKTOP_PROTOCOL_VERSION: int = 1
+DESKTOP_HELPER_PROTOCOL_VERSION: int = 1
+"""Answer of ``slo --desktop-helper-protocol`` (113.a.2.11 §3): the helper version the desktop app probes.
+
+Separate from ``DESKTOP_PROTOCOL_VERSION``, which versions each frame. The app asks this before any frame
+is exchanged, so a node that cannot run a helper is detected without starting one."""
 MAX_FRAME_BYTES: int = 2 * 1024 * 1024
 MAX_SUBSCRIPTIONS: int = 8
 

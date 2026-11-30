@@ -17,6 +17,7 @@ const PRIMARY_ID: string = '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f01'
 const HEADLESS_ID: string = '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f02'
 const SUB_AGENT_ID: string = '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f03'
 const SECOND_CHILD_ID: string = '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f04'
+const THIRD_CHILD_ID: string = '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f06'
 const ORPHAN_ID: string = '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f05'
 const MISSING_PARENT_ID: string = '9f3e1a20-6b7c-4d8e-8a9b-0c1d2e3f4a5b'
 const REMOTE_NODE_ID: string = '5e1d3f20-7c4b-4a9e-8f6d-2b1a0c9e8d71'
@@ -160,7 +161,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
       stateWith({
         sessions: [
           buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Sub-agent', availability: 'live', parentSessionId: HEADLESS_ID, sessionRole: 'sub_agent', activity: 'working' }),
-          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless' }),
+          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless', activity: 'working' }),
           buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' })
         ]
       })
@@ -193,7 +194,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
       stateWith({
         sessions: [
           buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
-          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless' }),
+          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless', activity: 'working' }),
           buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Sub-agent', availability: 'live', parentSessionId: HEADLESS_ID, sessionRole: 'sub_agent', activity: 'working' })
         ]
       })
@@ -226,7 +227,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
       stateWith({
         sessions: [
           buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
-          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless' }),
+          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless', activity: 'working' }),
           buildSidebarSession({ sessionId: SECOND_CHILD_ID, label: 'Second child', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent', activity: 'working' })
         ]
       })
@@ -246,7 +247,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
       stateWith({
         sessions: [
           buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
-          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless' }),
+          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless', activity: 'working' }),
           buildSidebarSession({ sessionId: SECOND_CHILD_ID, label: 'Second child', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent', activity: 'working' })
         ]
       })
@@ -266,7 +267,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
   it('WHEN the sidebar draws again after another session changed THEN a collapsed parent stays collapsed', () => {
     const { sidebar, element } = mountSidebar()
     const primary: SidebarSession = buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' })
-    const headless: SidebarSession = buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless' })
+    const headless: SidebarSession = buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless', activity: 'working' })
     sidebar.render(stateWith({ sessions: [primary, headless] }))
     toggleOf({ element, sessionId: PRIMARY_ID })?.click()
 
@@ -286,7 +287,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
       stateWith({
         sessions: [
           buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
-          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless' })
+          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless', activity: 'working' })
         ]
       })
     )
@@ -304,7 +305,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
       stateWith({
         sessions: [
           buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
-          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless' })
+          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless', activity: 'working' })
         ]
       })
     )
@@ -320,7 +321,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
       stateWith({
         sessions: [
           buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
-          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless' })
+          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless', activity: 'working' })
         ]
       })
     )
@@ -364,7 +365,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
     sidebar.render(
       stateWith({
         sessions: [
-          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Newer', availability: 'live', parentSessionId: PRIMARY_ID, updatedAt: LATER }),
+          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Newer', availability: 'live', parentSessionId: PRIMARY_ID, updatedAt: LATER, activity: 'working' }),
           buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Older', availability: 'live', parentSessionId: HEADLESS_ID, updatedAt: EARLIER })
         ]
       })
@@ -409,6 +410,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
       })
     )
 
+    toggleOf({ element, sessionId: PRIMARY_ID })?.click()
     expect(sessionRowsOf({ element }).map((row: HTMLElement): string | null => labelOf({ row }))).toEqual([
       'Live, older',
       'Newer child',
@@ -420,7 +422,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
   describe('the selected session under a collapsed parent', () => {
     const nestedSessions: readonly SidebarSession[] = [
       buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
-      buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless' }),
+      buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless', activity: 'working' }),
       buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Sub-agent', availability: 'live', parentSessionId: HEADLESS_ID, sessionRole: 'sub_agent', activity: 'working' })
     ]
     const subAgentRef: SessionRef = { nodeId: LOCAL_NODE_ID, sessionId: SUB_AGENT_ID }
@@ -494,7 +496,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
       stateWith({
         sessions: [
           buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
-          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless' })
+          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless', activity: 'working' })
         ]
       })
     )
@@ -520,6 +522,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
               sessionId,
               label: `Level ${level}`,
               availability: 'live',
+              activity: 'working',
               parentSessionId: level === 0 ? null : chainIds[level - 1]
             })
         )
@@ -531,7 +534,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
   })
 })
 
-/** The **Show finished sub-agents** toggle in the sidebar footer. */
+/** The **Hide finished sub-agents** toggle in the sidebar footer. */
 function finishedToggleOf({ element }: { readonly element: HTMLElement }): HTMLButtonElement {
   const button: HTMLButtonElement | null = element.querySelector<HTMLButtonElement>('button[data-control="toggle-finished-sub-agents"]')
   if (button === null) throw new Error('No finished sub-agents toggle')
@@ -543,8 +546,20 @@ function hiddenHintOf({ row }: { readonly row: HTMLElement }): string | null {
   return row.querySelector('.tree-hidden-hint')?.textContent ?? null
 }
 
+/** The labels of the rows drawn, in DOM order. */
+function labelsOf({ element }: { readonly element: HTMLElement }): (string | null)[] {
+  return sessionRowsOf({ element }).map((row: HTMLElement): string | null => labelOf({ row }))
+}
+
+/** The session ids of every row button drawn, in DOM order. */
+function drawnSessionIdsOf({ element }: { readonly element: HTMLElement }): string[] {
+  return [...element.querySelectorAll<HTMLButtonElement>('button[data-control="session"]')].map(
+    (button: HTMLButtonElement): string => button.dataset.sessionId ?? ''
+  )
+}
+
 describe('SessionSidebar finished sub-agents (113.a.2.12 §4)', () => {
-  it('WHEN a sub-agent is finished THEN its row is hidden, the parent counts visible children and shows the hidden count', () => {
+  it('WHEN a sub-agent is finished THEN it stays in the list by default and the hide toggle reads off', () => {
     const { sidebar, element } = mountSidebar()
 
     sidebar.render(
@@ -557,67 +572,139 @@ describe('SessionSidebar finished sub-agents (113.a.2.12 §4)', () => {
       })
     )
 
-    expect(sessionRowsOf({ element }).map((row: HTMLElement): string | null => labelOf({ row }))).toEqual(['Primary', 'Running'])
-    expect(toggleOf({ element, sessionId: PRIMARY_ID })?.textContent).toBe('▾ 1')
-    expect(hiddenHintOf({ row: rowOf({ element, sessionId: PRIMARY_ID }) })).toBe('+1 hidden')
+    expect(labelsOf({ element })).toEqual(['Primary', 'Finished', 'Running'])
+    expect(toggleOf({ element, sessionId: PRIMARY_ID })?.textContent).toBe('▾ 2')
+    expect(hiddenHintOf({ row: rowOf({ element, sessionId: PRIMARY_ID }) })).toBeNull()
+    expect(finishedToggleOf({ element }).textContent).toBe('Hide finished sub-agents')
     expect(finishedToggleOf({ element }).getAttribute('aria-pressed')).toBe('false')
+    expect(finishedToggleOf({ element }).classList.contains('is-on')).toBe(false)
   })
 
-  it('WHEN the show toggle is pressed THEN every sub-agent shows and the toggle reads pressed, then hides them again', () => {
+  it('WHEN a parent has only finished children THEN it starts collapsed with a count, and pressing it shows the children nested', () => {
+    const { sidebar, element } = mountSidebar()
+    sidebar.render(
+      stateWith({
+        sessions: [
+          buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'stopped' }),
+          buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Finished A', availability: 'stopped', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent' }),
+          buildSidebarSession({ sessionId: SECOND_CHILD_ID, label: 'Finished B', availability: 'stopped', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent' })
+        ]
+      })
+    )
+
+    const toggle: HTMLButtonElement | null = toggleOf({ element, sessionId: PRIMARY_ID })
+    expect(toggle?.getAttribute('aria-expanded')).toBe('false')
+    expect(toggle?.textContent).toBe('▸ 2')
+    expect(labelsOf({ element })).toEqual(['Primary'])
+
+    toggle?.click()
+
+    expect(toggleOf({ element, sessionId: PRIMARY_ID })?.getAttribute('aria-expanded')).toBe('true')
+    expect(labelsOf({ element })).toEqual(['Primary', 'Finished A', 'Finished B'])
+    expect(depthClassOf({ row: rowOf({ element, sessionId: SUB_AGENT_ID }) })).toBe('session-row--depth-1')
+    expect(depthClassOf({ row: rowOf({ element, sessionId: SECOND_CHILD_ID }) })).toBe('session-row--depth-1')
+  })
+
+  it('WHEN a parent has a working child THEN it starts expanded and the child shows', () => {
     const { sidebar, element } = mountSidebar()
     sidebar.render(
       stateWith({
         sessions: [
           buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
-          buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Finished', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent' })
+          buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Running', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent', activity: 'working' })
         ]
+      })
+    )
+
+    expect(toggleOf({ element, sessionId: PRIMARY_ID })?.getAttribute('aria-expanded')).toBe('true')
+    expect(rowButtonOf({ element, sessionId: SUB_AGENT_ID })).not.toBeNull()
+  })
+
+  it('WHEN the user collapses an in-progress parent THEN the collapse sticks across a list refresh', () => {
+    const { sidebar, element } = mountSidebar()
+    const primary: SidebarSession = buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' })
+    const running: SidebarSession = buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Running', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent', activity: 'working' })
+    sidebar.render(stateWith({ sessions: [primary, running] }))
+
+    toggleOf({ element, sessionId: PRIMARY_ID })?.click()
+    sidebar.render(stateWith({ sessions: [primary, running, buildSidebarSession({ sessionId: ORPHAN_ID, label: 'Unrelated', availability: 'stopped' })] }))
+
+    expect(toggleOf({ element, sessionId: PRIMARY_ID })?.getAttribute('aria-expanded')).toBe('false')
+    expect(labelsOf({ element })).toEqual(['Primary', 'Unrelated'])
+  })
+
+  it('WHEN the hide toggle is pressed THEN finished sub-agents go, the selected one stays, and the parent shows the hidden count', () => {
+    const { sidebar, element } = mountSidebar()
+    sidebar.render(
+      stateWith({
+        sessions: [
+          buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
+          buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Finished', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent' }),
+          buildSidebarSession({ sessionId: SECOND_CHILD_ID, label: 'Selected', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent' }),
+          buildSidebarSession({ sessionId: THIRD_CHILD_ID, label: 'Third', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent' })
+        ],
+        selectedSession: { nodeId: LOCAL_NODE_ID, sessionId: SECOND_CHILD_ID }
       })
     )
 
     finishedToggleOf({ element }).click()
 
-    expect(sessionRowsOf({ element }).map((row: HTMLElement): string | null => labelOf({ row }))).toEqual(['Primary', 'Finished'])
+    expect(labelsOf({ element })).toEqual(['Primary', 'Selected'])
     expect(toggleOf({ element, sessionId: PRIMARY_ID })?.textContent).toBe('▾ 1')
-    expect(hiddenHintOf({ row: rowOf({ element, sessionId: PRIMARY_ID }) })).toBeNull()
+    expect(hiddenHintOf({ row: rowOf({ element, sessionId: PRIMARY_ID }) })).toBe('+2 hidden')
+    expect(rowButtonOf({ element, sessionId: SECOND_CHILD_ID }).getAttribute('aria-current')).toBe('true')
     expect(finishedToggleOf({ element }).getAttribute('aria-pressed')).toBe('true')
     expect(finishedToggleOf({ element }).classList.contains('is-on')).toBe(true)
 
     finishedToggleOf({ element }).click()
 
-    expect(sessionRowsOf({ element }).map((row: HTMLElement): string | null => labelOf({ row }))).toEqual(['Primary'])
+    expect(labelsOf({ element })).toEqual(['Primary', 'Finished', 'Selected', 'Third'])
+    expect(hiddenHintOf({ row: rowOf({ element, sessionId: PRIMARY_ID }) })).toBeNull()
     expect(finishedToggleOf({ element }).getAttribute('aria-pressed')).toBe('false')
   })
 
-  it('WHEN a parent has only finished sub-agents THEN it has no child toggle, shows the hidden count and says so in its name', () => {
+  it('WHEN a finished session is selected under parents that start collapsed THEN every ancestor expands and the row shows', () => {
     const { sidebar, element } = mountSidebar()
+
     sidebar.render(
       stateWith({
         sessions: [
-          buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
-          buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Finished', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent' })
-        ]
+          buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'stopped' }),
+          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'stopped', parentSessionId: PRIMARY_ID, sessionRole: 'headless' }),
+          buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Finished', availability: 'stopped', parentSessionId: HEADLESS_ID, sessionRole: 'sub_agent' })
+        ],
+        selectedSession: { nodeId: LOCAL_NODE_ID, sessionId: SUB_AGENT_ID }
       })
     )
 
-    const primaryRow: HTMLElement = rowOf({ element, sessionId: PRIMARY_ID })
-    expect(hiddenHintOf({ row: primaryRow })).toBe('+1 hidden')
-    expect(toggleOf({ element, sessionId: PRIMARY_ID })).toBeNull()
-    expect(primaryRow.querySelector('.tree-toggle')).toBeNull()
+    expect(toggleOf({ element, sessionId: PRIMARY_ID })?.getAttribute('aria-expanded')).toBe('true')
+    expect(toggleOf({ element, sessionId: HEADLESS_ID })?.getAttribute('aria-expanded')).toBe('true')
+    expect(rowButtonOf({ element, sessionId: SUB_AGENT_ID }).getAttribute('aria-current')).toBe('true')
   })
 
-  it('WHEN the selected session is a finished sub-agent THEN it stays visible with its parent', () => {
+  it('WHEN every session is stopped and the hide toggle is off THEN every listed session is reachable by expanding its parents', () => {
     const { sidebar, element } = mountSidebar()
-    sidebar.render({
-      ...stateWith({
-        sessions: [
-          buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
-          buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Finished', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent' })
-        ]
-      }),
-      selectedSession: { nodeId: LOCAL_NODE_ID, sessionId: SUB_AGENT_ID }
-    })
+    const listedSessionIds: string[] = [PRIMARY_ID, SUB_AGENT_ID, SECOND_CHILD_ID, HEADLESS_ID, ORPHAN_ID]
 
-    expect(sessionRowsOf({ element }).map((row: HTMLElement): string | null => labelOf({ row }))).toEqual(['Primary', 'Finished'])
-    expect(rowButtonOf({ element, sessionId: SUB_AGENT_ID }).getAttribute('aria-current')).toBe('true')
+    sidebar.render(
+      stateWith({
+        sessions: [
+          buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'stopped' }),
+          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'stopped', parentSessionId: PRIMARY_ID, sessionRole: 'headless' }),
+          buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Sub-agent', availability: 'stopped', parentSessionId: HEADLESS_ID, sessionRole: 'sub_agent' }),
+          buildSidebarSession({ sessionId: SECOND_CHILD_ID, label: 'Second child', availability: 'stopped', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent' }),
+          buildSidebarSession({ sessionId: ORPHAN_ID, label: 'Stopped root', availability: 'stopped' })
+        ]
+      })
+    )
+    expect(drawnSessionIdsOf({ element })).not.toContain(SUB_AGENT_ID)
+
+    for (let pass: number = 0; pass < listedSessionIds.length; pass += 1) {
+      const collapsedToggle: HTMLButtonElement | null = element.querySelector<HTMLButtonElement>('button.tree-toggle[aria-expanded="false"]')
+      if (collapsedToggle === null) break
+      collapsedToggle.click()
+    }
+
+    expect(drawnSessionIdsOf({ element }).sort()).toEqual([...listedSessionIds].sort())
   })
 })

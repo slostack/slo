@@ -2,8 +2,9 @@ import type { SidebarSession } from '../../../shared/contract'
 import type { SessionTreeNode } from './sessionTree'
 
 /**
- * Which rows of a node's session forest the sidebar shows. By default a finished sub-agent is hidden. Primary
- * and headless sessions always show. The selected session never hides, and neither does the path to it.
+ * Which rows of a node's session forest the sidebar shows. By default every session shows. When the user hides
+ * finished sub-agents, a finished sub-agent is removed. Primary and headless sessions always show. The selected
+ * session never hides, and neither does the path to it.
  *
  * Pure: the sidebar passes the forest of one node and draws the forest it gets back.
  */
@@ -22,26 +23,27 @@ export function isSessionInProgress({ session }: { readonly session: SidebarSess
 /**
  * The forest the sidebar draws for one node.
  *
- * A finished sub-agent is removed with its own descendants, unless one of them is in progress or is the selection.
- * Then the sub-agent stays as the path to it. Each kept node records how many direct children were removed, so the
- * sidebar can say what is hidden. When `showFinishedSubAgents` is true, the forest comes back unchanged.
+ * When the user hides finished sub-agents, a finished sub-agent is removed with its own descendants, unless one of
+ * them is in progress or is the selection. Then the sub-agent stays as the path to it. Each kept node records how
+ * many direct children were removed, so the sidebar can say what is hidden. When `hideFinishedSubAgents` is false,
+ * the forest comes back unchanged.
  *
  * @param {object} input - The forest and the view state.
  * @param {readonly SessionTreeNode[]} input.roots - The roots from `buildSessionForest`. Not changed.
- * @param {boolean} input.showFinishedSubAgents - True when the user chose to show every sub-agent.
+ * @param {boolean} input.hideFinishedSubAgents - True when the user chose to hide finished sub-agents.
  * @param {string | null} input.selectedSessionId - The selected session on this node, or null. It and its ancestors stay visible.
  * @returns {readonly SessionTreeNode[]} The visible roots. Each node's `children` holds only its visible children.
  */
 export function listVisibleSessionForest({
   roots,
-  showFinishedSubAgents,
+  hideFinishedSubAgents,
   selectedSessionId
 }: {
   readonly roots: readonly SessionTreeNode[]
-  readonly showFinishedSubAgents: boolean
+  readonly hideFinishedSubAgents: boolean
   readonly selectedSessionId: string | null
 }): readonly SessionTreeNode[] {
-  if (showFinishedSubAgents) return roots
+  if (!hideFinishedSubAgents) return roots
   return roots.flatMap((root: SessionTreeNode): SessionTreeNode[] => {
     const visibleRoot: SessionTreeNode | null = visibleNodeOf({ node: root, selectedSessionId })
     return visibleRoot === null ? [] : [visibleRoot]
@@ -77,4 +79,32 @@ function keepsOwnRow({
 }): boolean {
   if (session.sessionRole !== 'sub_agent') return true
   return session.sessionId === selectedSessionId || isSessionInProgress({ session })
+}
+
+/**
+ * Tells whether a parent row shows its children when the user has made no choice of its own. It is expanded when
+ * the selection is on its path, or when a descendant at any depth is in progress. Otherwise every descendant is
+ * finished, and the parent starts collapsed so a finished tree does not fill the list.
+ *
+ * Pure: the sidebar passes the forest it draws and the selection state of this node.
+ *
+ * @param {object} input - The parent and the selection state.
+ * @param {SessionTreeNode} input.node - The parent row.
+ * @param {boolean} input.holdsSelection - True when the selected session is a descendant of this row.
+ * @returns {boolean} True when the parent starts expanded.
+ */
+export function isTreeNodeExpandedByDefault({
+  node,
+  holdsSelection
+}: {
+  readonly node: SessionTreeNode
+  readonly holdsSelection: boolean
+}): boolean {
+  return holdsSelection || hasInProgressDescendant({ node })
+}
+
+function hasInProgressDescendant({ node }: { readonly node: SessionTreeNode }): boolean {
+  return node.children.some(
+    (child: SessionTreeNode): boolean => isSessionInProgress({ session: child.session }) || hasInProgressDescendant({ node: child })
+  )
 }

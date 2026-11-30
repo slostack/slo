@@ -14,7 +14,7 @@ import { buildElement } from '../dom/buildElement'
 import { isSameSessionRef, sessionKeyOf } from '../nodes/sessionRef'
 import { buildNodeHeader } from './nodeSection'
 import { buildSessionForest, listAncestorSessionIds, listVisibleSessionTreeNodes, type SessionTreeNode } from './sessionTree'
-import { listVisibleSessionForest } from './sessionVisibility'
+import { isTreeNodeExpandedByDefault, listVisibleSessionForest } from './sessionVisibility'
 
 /**
  * The sidebar tree (113.a.2.1 §7.2, 113.a.2.9 §7.1): one section per node, then that node's project
@@ -131,14 +131,17 @@ export class SessionSidebar {
   private readonly providersButton: HTMLButtonElement
   private readonly addNodeButton: HTMLButtonElement
   private readonly showHiddenButton: HTMLButtonElement
-  private readonly showFinishedSubAgentsButton: HTMLButtonElement
+  private readonly hideFinishedSubAgentsButton: HTMLButtonElement
   private readonly resizerElement: HTMLElement
   /** Collapse state survives re-renders. Keys follow `nodeCollapseKeyOf` and `projectCollapseKeyOf`. */
   private readonly collapsedKeys: Set<string> = new Set()
-  /** Parent rows the user collapsed, by `sessionKeyOf`. Kept for the window's life, not persisted (113.a.2.12 §4). */
-  private readonly collapsedSessionKeys: Set<string> = new Set()
-  /** True when every sub-agent shows, finished ones included. Kept for the window's life, not persisted. */
-  private showFinishedSubAgents: boolean = false
+  /**
+   * The user's expand or collapse choice for a parent row, by `sessionKeyOf`. A choice overrides the default rule
+   * (`isTreeNodeExpandedByDefault`) for the window's life. Not persisted (113.a.2.12 §4).
+   */
+  private readonly treeExpansionBySessionKey: Map<string, boolean> = new Map()
+  /** True when finished sub-agents are hidden. Off by default, so every session shows. Kept for the window's life, not persisted. */
+  private hideFinishedSubAgents: boolean = false
   /** The selection whose ancestors were last expanded, by `sessionKeyOf`. A refresh with the same selection expands nothing. */
   private revealedSelectionKey: string | null = null
   private renderedSignature: string | null = null
@@ -177,11 +180,11 @@ export class SessionSidebar {
       attributes: { type: 'button', 'data-control': 'toggle-hidden', 'aria-pressed': 'false' },
       text: 'Show hidden'
     })
-    this.showFinishedSubAgentsButton = buildElement({
+    this.hideFinishedSubAgentsButton = buildElement({
       tagName: 'button',
       className: 'btn btn--ghost',
       attributes: { type: 'button', 'data-control': 'toggle-finished-sub-agents', 'aria-pressed': 'false' },
-      text: 'Show finished sub-agents'
+      text: 'Hide finished sub-agents'
     })
     this.resizerElement = buildElement({
       tagName: 'div',
@@ -217,7 +220,7 @@ export class SessionSidebar {
         buildElement({
           tagName: 'div',
           className: 'side-foot',
-          children: [this.providersButton, this.addNodeButton, this.showHiddenButton, this.showFinishedSubAgentsButton]
+          children: [this.providersButton, this.addNodeButton, this.showHiddenButton, this.hideFinishedSubAgentsButton]
         }),
         this.resizerElement
       ]
@@ -251,10 +254,10 @@ export class SessionSidebar {
    * Flips the finished sub-agent filter and draws the list again. The button keeps its label and shows the state
    * through `aria-pressed`, as **Show hidden** does.
    */
-  private toggleFinishedSubAgents(): void {
-    this.showFinishedSubAgents = !this.showFinishedSubAgents
-    this.showFinishedSubAgentsButton.setAttribute('aria-pressed', String(this.showFinishedSubAgents))
-    this.showFinishedSubAgentsButton.classList.toggle('is-on', this.showFinishedSubAgents)
+  private toggleHideFinishedSubAgents(): void {
+    this.hideFinishedSubAgents = !this.hideFinishedSubAgents
+    this.hideFinishedSubAgentsButton.setAttribute('aria-pressed', String(this.hideFinishedSubAgents))
+    this.hideFinishedSubAgentsButton.classList.toggle('is-on', this.hideFinishedSubAgents)
     if (this.renderedState !== null) this.drawNodeSections({ state: this.renderedState })
   }
 
@@ -267,8 +270,9 @@ export class SessionSidebar {
 
   /**
    * Expands every ancestor of a newly selected session, so its row shows however it was selected: a click,
-   * a restored selection or a notification (113.a.2.12 §4). It runs once per selection. A parent the user
-   * collapses afterwards stays collapsed, and its row marks the hidden selection.
+   * a restored selection or a notification (113.a.2.12 §4). It runs once per selection: it drops the user's
+   * earlier choice for each ancestor, so the default rule expands them. A parent the user collapses afterwards
+   * stays collapsed, and its row marks the hidden selection.
    */
   private revealNewSelection({ state }: { readonly state: SessionSidebarState }): void {
     const selectedSession: SessionRef | null = state.selectedSession
@@ -283,15 +287,21 @@ export class SessionSidebar {
       selectedSession
     })
     for (const sessionId of selection.ancestorSessionIds) {
-      this.collapsedSessionKeys.delete(sessionKeyOf({ nodeId: selectedSession.nodeId, sessionId }))
+      this.treeExpansionBySessionKey.delete(sessionKeyOf({ nodeId: selectedSession.nodeId, sessionId }))
     }
   }
 
-  /** Flips one parent row between expanded and collapsed, then draws the list again from the last state. */
-  private toggleChildren({ nodeId, sessionId }: { readonly nodeId: string; readonly sessionId: string }): void {
-    const collapseKey: string = sessionKeyOf({ nodeId, sessionId })
-    if (this.collapsedSessionKeys.has(collapseKey)) this.collapsedSessionKeys.delete(collapseKey)
-    else this.collapsedSessionKeys.add(collapseKey)
+  /** Records the opposite of what the parent row shows, then draws the list again from the last state. */
+  private toggleChildren({
+    nodeId,
+    sessionId,
+    isExpanded
+  }: {
+    readonly nodeId: string
+    readonly sessionId: string
+    readonly isExpanded: boolean
+  }): void {
+    this.treeExpansionBySessionKey.set(sessionKeyOf({ nodeId, sessionId }), !isExpanded)
     if (this.renderedState !== null) this.drawNodeSections({ state: this.renderedState })
   }
 
@@ -327,7 +337,9 @@ export class SessionSidebar {
         if (nodeId !== undefined && sessionId !== undefined) this.options.onSelect({ nodeId, sessionId })
         return
       case 'toggle-children':
-        if (nodeId !== undefined && sessionId !== undefined) this.toggleChildren({ nodeId, sessionId })
+        if (nodeId !== undefined && sessionId !== undefined) {
+          this.toggleChildren({ nodeId, sessionId, isExpanded: button.getAttribute('aria-expanded') === 'true' })
+        }
         return
       case 'hide':
         if (nodeId !== undefined && sessionId !== undefined) this.options.onHide({ nodeId, sessionId })
@@ -348,7 +360,7 @@ export class SessionSidebar {
         this.options.onToggleHidden()
         return
       case 'toggle-finished-sub-agents':
-        this.toggleFinishedSubAgents()
+        this.toggleHideFinishedSubAgents()
         return
       case 'new-session':
         this.options.onNewSession()
@@ -441,7 +453,7 @@ export class SessionSidebar {
     const selectedSessionId: string | null = selectedSession?.nodeId === nodeId ? selectedSession.sessionId : null
     const roots: readonly SessionTreeNode[] = listVisibleSessionForest({
       roots: buildSessionForest({ sessions }),
-      showFinishedSubAgents: this.showFinishedSubAgents,
+      hideFinishedSubAgents: this.hideFinishedSubAgents,
       selectedSessionId
     })
     const selection: NodeSelection = selectionOnNode({ nodeId, roots, selectedSession })
@@ -492,13 +504,21 @@ export class SessionSidebar {
   }): HTMLElement[] {
     return listVisibleSessionTreeNodes({
       roots,
-      isExpanded: ({ node }: { readonly node: SessionTreeNode }): boolean => this.isSessionExpanded({ session: node.session })
+      isExpanded: ({ node }: { readonly node: SessionTreeNode }): boolean => this.isTreeNodeExpanded({ node, selection })
     }).map((node: SessionTreeNode): HTMLElement => this.buildSessionRow({ node, selection }))
   }
 
-  /** A parent row shows its children until the user collapses it. Every other row ignores this. */
-  private isSessionExpanded({ session }: { readonly session: SidebarSession }): boolean {
-    return !this.collapsedSessionKeys.has(sessionKeyOf(session))
+  /**
+   * Tells whether a parent row shows its children. The user's choice wins. Without one, the default rule applies:
+   * expanded when the selection is on its path or a descendant is in progress (isTreeNodeExpandedByDefault).
+   */
+  private isTreeNodeExpanded({ node, selection }: { readonly node: SessionTreeNode; readonly selection: NodeSelection }): boolean {
+    const explicitChoice: boolean | undefined = this.treeExpansionBySessionKey.get(sessionKeyOf(node.session))
+    if (explicitChoice !== undefined) return explicitChoice
+    return isTreeNodeExpandedByDefault({
+      node,
+      holdsSelection: selection.ancestorSessionIds.has(node.session.sessionId)
+    })
   }
 
   /**
@@ -509,7 +529,7 @@ export class SessionSidebar {
    */
   private buildSessionRow({ node, selection }: { readonly node: SessionTreeNode; readonly selection: NodeSelection }): HTMLElement {
     const session: SidebarSession = node.session
-    const isExpanded: boolean = this.isSessionExpanded({ session })
+    const isExpanded: boolean = this.isTreeNodeExpanded({ node, selection })
     const holdsHiddenSelection: boolean = !isExpanded && selection.ancestorSessionIds.has(session.sessionId)
     const isSelected: boolean = isSameSessionRef({ left: selection.selectedSession, right: session })
     const rowNodes: Node[] = [this.buildSessionButton({ node, isSelected })]

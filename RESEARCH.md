@@ -323,12 +323,19 @@ A session is in progress when `availability !== 'stopped' && activity !== 'idle'
 
 ### Finished sub-agent filter
 
-- Default: a finished sub-agent (`sub_agent` and not in progress) is hidden with its own finished descendants.
-- Primary and headless sessions always show.
-- The selected session and its ancestors never hide. A finished sub-agent with an in-progress descendant stays as the path to it.
-- The toggle state lives in `SessionSidebar` for the window's life, like collapse state. It is not persisted.
-- The toggle keeps one label and reports state through `aria-pressed`, the same as **Show hidden**.
+- Default: every session shows, finished sub-agents included. Nothing disappears on its own.
+- **Hide finished sub-agents** (footer, `hideFinishedSubAgents`, default off) turns the filter on. It is the existing `listVisibleSessionForest` filter: a finished sub-agent (`sub_agent` and not in progress) is removed with its own finished descendants. Primary and headless sessions always show.
+- The selected session and its ancestors never hide. A finished sub-agent with an in-progress descendant stays as the path to it. Each kept parent shows `+K hidden`.
+- The toggle keeps one label and reports state through `aria-pressed` and the `is-on` class. The state lives in `SessionSidebar` for the window's life, like collapse state. It is not persisted.
+
+### Parent expansion (default rule)
+
+- A parent row's disclosure toggle reads `▸ N` (collapsed) or `▾ N` (expanded). N counts the children in the forest as drawn, so it follows the hide filter.
+- Default (`isTreeNodeExpandedByDefault`, `sessionVisibility.ts`): expanded when the selection is on its path, or when any descendant at any depth is in progress. Otherwise every descendant is finished and the parent starts collapsed. A stopped parent with stopped children is collapsed.
+- A user choice (press the toggle) is kept in `treeExpansionBySessionKey` (keyed by `sessionKeyOf`) for the window's life. A choice overrides the default, including across list refreshes.
+- A new selection drops the user's choice for each of its ancestors, so the default expands them. A later user collapse of an ancestor sticks, and that row marks the hidden selection (`session-row--holds-selection`).
+- A collapsed parent keeps its row, so every listed session stays reachable by expanding its parents. The regression test is in `tests/sessionSidebar.tree.test.ts` (every session stopped, toggle off).
 
 ### Known failure modes
 
-- Test fixtures default to `activity: 'idle'`. A live sub-agent in a fixture is therefore hidden by default. Tests that check sub-agent rows must pass `activity: 'working'` (or show finished sub-agents).
+- Test fixtures default to `activity: 'idle'`. An idle child is finished, so its parent starts collapsed. A test that needs a child row visible must pass `activity: 'working'` on that child, or press the parent's toggle first.

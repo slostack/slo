@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import type { SessionActivity, SessionAvailability, SessionRole, SidebarSession } from '../src/shared/contract'
 import { buildSessionForest, type SessionTreeNode } from '../src/renderer/src/sidebar/sessionTree'
-import { isSessionInProgress, listVisibleSessionForest } from '../src/renderer/src/sidebar/sessionVisibility'
+import { isSessionInProgress, isTreeNodeExpandedByDefault, listVisibleSessionForest } from '../src/renderer/src/sidebar/sessionVisibility'
 
-/** Finished sub-agents are hidden by default; primary and headless sessions always show; the selection and its path never hide. */
+/** Finished sub-agents show by default. When the user hides them, primary and headless sessions still show, and the selection and its path never hide. */
 
 const PRIMARY_ID: string = '11111111-1111-4111-8111-111111111111'
 const HEADLESS_ID: string = '22222222-2222-4222-8222-222222222222'
@@ -48,16 +48,16 @@ function sessionWith({
 
 function visibleForest({
   sessions,
-  showFinishedSubAgents = false,
+  hideFinishedSubAgents = true,
   selectedSessionId = null
 }: {
   readonly sessions: readonly SidebarSession[]
-  readonly showFinishedSubAgents?: boolean
+  readonly hideFinishedSubAgents?: boolean
   readonly selectedSessionId?: string | null
 }): readonly SessionTreeNode[] {
   return listVisibleSessionForest({
     roots: buildSessionForest({ sessions }),
-    showFinishedSubAgents,
+    hideFinishedSubAgents,
     selectedSessionId
   })
 }
@@ -176,13 +176,13 @@ describe('listVisibleSessionForest', () => {
     expect(idsOf({ nodes: forest[0].children[0].children })).toEqual([DEEP_ID])
   })
 
-  it('WHEN finished sub-agents are shown THEN every session is kept and no child is counted as hidden', () => {
+  it('WHEN finished sub-agents are not hidden THEN every session is kept and no child is counted as hidden', () => {
     const forest: readonly SessionTreeNode[] = visibleForest({
       sessions: [
         sessionWith({ sessionId: PRIMARY_ID }),
         sessionWith({ sessionId: SUB_AGENT_ID, sessionRole: 'sub_agent', parentSessionId: PRIMARY_ID })
       ],
-      showFinishedSubAgents: true
+      hideFinishedSubAgents: false
     })
 
     expect(idsOf({ nodes: forest[0].children })).toEqual([SUB_AGENT_ID])
@@ -197,9 +197,45 @@ describe('listVisibleSessionForest', () => {
       ]
     })
 
-    listVisibleSessionForest({ roots, showFinishedSubAgents: false, selectedSessionId: null })
+    listVisibleSessionForest({ roots, hideFinishedSubAgents: true, selectedSessionId: null })
 
     expect(roots[0].children).toHaveLength(1)
     expect(roots[0].hiddenChildCount).toBe(0)
+  })
+})
+
+describe('isTreeNodeExpandedByDefault', () => {
+  it('WHEN every descendant is finished and the selection is elsewhere THEN the parent starts collapsed', () => {
+    const [primary]: readonly SessionTreeNode[] = buildSessionForest({
+      sessions: [
+        sessionWith({ sessionId: PRIMARY_ID, availability: 'stopped' }),
+        sessionWith({ sessionId: SUB_AGENT_ID, availability: 'stopped', sessionRole: 'sub_agent', parentSessionId: PRIMARY_ID })
+      ]
+    })
+
+    expect(isTreeNodeExpandedByDefault({ node: primary, holdsSelection: false })).toBe(false)
+  })
+
+  it('WHEN a descendant at any depth is in progress THEN the parent starts expanded', () => {
+    const [primary]: readonly SessionTreeNode[] = buildSessionForest({
+      sessions: [
+        sessionWith({ sessionId: PRIMARY_ID }),
+        sessionWith({ sessionId: SUB_AGENT_ID, sessionRole: 'sub_agent', parentSessionId: PRIMARY_ID }),
+        sessionWith({ sessionId: DEEP_ID, activity: 'working', sessionRole: 'sub_agent', parentSessionId: SUB_AGENT_ID })
+      ]
+    })
+
+    expect(isTreeNodeExpandedByDefault({ node: primary, holdsSelection: false })).toBe(true)
+  })
+
+  it('WHEN the selection is on the parent path THEN the parent starts expanded, even with finished children only', () => {
+    const [primary]: readonly SessionTreeNode[] = buildSessionForest({
+      sessions: [
+        sessionWith({ sessionId: PRIMARY_ID }),
+        sessionWith({ sessionId: SUB_AGENT_ID, sessionRole: 'sub_agent', parentSessionId: PRIMARY_ID })
+      ]
+    })
+
+    expect(isTreeNodeExpandedByDefault({ node: primary, holdsSelection: true })).toBe(true)
   })
 })

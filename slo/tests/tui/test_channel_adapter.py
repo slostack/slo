@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Optional
 from uuid import UUID, uuid4
 
+import pytest
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
 from langchain_core.messages import AIMessage
 from langchain_core.tools import BaseTool
@@ -382,9 +383,13 @@ class TestAbortPausesAndQueueResumeContinues:
                 assert any(_ABORT_HOLD_NOTICE == content for content, _ in _transcript_lines(app=app))
 
                 release_first_run.set()
-                first_row: ChannelMessageDAO = (
-                    await gateway.repository.list_conversation_messages(agent_session_id=agent_id)
-                )[0]
+                # The log also holds the owner's ``configured`` settings record
+                # (113.a.2.5), so the first prompt is selected by type and text.
+                first_row: ChannelMessageDAO = next(
+                    row
+                    for row in await gateway.repository.list_conversation_messages(agent_session_id=agent_id)
+                    if row.message_type == "prompt" and row.message_contents == "first"
+                )
 
                 async def _first_run_finished_and_held_row_pending() -> bool:
                     conversation: list[ChannelMessageDAO] = (
@@ -981,6 +986,44 @@ class TestAbortEscalationNeverKillsALaterRun:
             await gateway.close()
 
 
+class TestAbortEscalationCancelsAHungChannelRun:
+    """^C during a channel run wedged at the provider: the grace expiry hard-cancels that run."""
+
+    async def test_interrupt_hard_cancels_a_run_that_ignores_the_cooperative_abort(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The model call never returns, so only the escalation can end the run."""
+        monkeypatch.setattr("src.tui.app._ABORT_HARD_CANCEL_GRACE_SECONDS", 0.2)
+        never_released: asyncio.Event = asyncio.Event()
+        model: SequencedGateFauxChatModel = SequencedGateFauxChatModel(
+            responses=[AIMessage(content="never streamed")],
+            call_releases=[never_released],
+        )
+        session: SloAgentSession = _build_session(tmp_path=tmp_path, responses=[], model=model)
+        gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
+        app: SloTUI = SloTUI(session=session, channel_gateway=gateway)
+        try:
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                prompt_input: PromptInputComponent = app.query_one(PromptInputComponent)
+                poller = session.channel_poller
+                assert poller is not None
+                prompt_input.text = "hang"
+                await pilot.press("enter")
+                await pump_until(pilot=pilot, predicate=lambda: poller.busy)
+                run_task: Optional[asyncio.Task] = poller.current_run_task
+                assert run_task is not None
+
+                await pilot.press("ctrl+c")
+                await pump_until(pilot=pilot, predicate=run_task.done, max_cycles=60)
+
+                assert run_task.done()
+                assert not poller.busy
+                assert poller.paused == "aborted"
+        finally:
+            await gateway.close()
+
+
 class TestNotesReachABusyTui:
     """Native half of O1: notes from a running orchestrator reach a busy TUI at once."""
 
@@ -1256,5 +1299,46 @@ class TestObserverFailureNeverRepeatsADisplayedRow:
                     assert sorted(observer.calls) == sorted([note.id, note.id, notice.id, notice.id])
                 finally:
                     await delivered.stop_channel_delivery(reason="test_done")
+        finally:
+            await gateway.close()
+
+
+class TestDesktopCommandsReachATuiOwnedSession:
+    async def test_a_desktop_slash_command_row_is_answered_by_the_tui_owned_delivery(
+        self, tmp_path: Path
+    ) -> None:
+        """113.a.2.6 A10: a ``/help`` row from the desktop is run as a command by the TUI's poller."""
+        session: SloAgentSession = _build_session(tmp_path=tmp_path, responses=[AIMessage(content="unused")])
+        gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
+        app: SloTUI = SloTUI(session=session, channel_gateway=gateway)
+        try:
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                poller = session.channel_poller
+                assert poller is not None
+                desktop_user: ParticipantDAO = await gateway.register_user(
+                    channel_id=(await gateway.register_channel(kind="desktop", name="desktop@test")).id,
+                    name="operator (desktop)",
+                )
+                request: ChannelMessageDAO = await gateway.send(
+                    new=NewMessageDAO(
+                        sender_id=desktop_user.id,
+                        recipient_id=poller.participant_id,
+                        message_contents="/help",
+                    )
+                )
+
+                async def _answered() -> bool:
+                    replies: list[ChannelMessageDAO] = await gateway.list_pending_inbound_messages(
+                        recipient_id=desktop_user.id
+                    )
+                    return any(row.in_reply_to_id == request.id for row in replies)
+
+                await _wait_until_db(predicate=_answered)
+                assert session.history_store is not None
+                events = await session.history_store.load_events(session_id=session.session_id)
+                commands = [event for event in events if event.kind == "slash_command"]
+                assert [event.payload.content for event in commands] == ["/help"]
+                assert [event for event in events if event.kind == "user_message"] == []
         finally:
             await gateway.close()

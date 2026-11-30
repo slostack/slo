@@ -38,7 +38,7 @@ class TestSchemaBootstrap:
         try:
             tables: set[str] = await repository.table_names()
             assert {"channels", "participants", "messages"} <= tables
-            assert await repository.user_version() == 3
+            assert await repository.user_version() == 4
             assert await repository.journal_mode() == "wal"
             db_file: Path = tmp_path / "channels.db"
             assert oct(db_file.stat().st_mode & 0o777) == "0o600"
@@ -221,7 +221,7 @@ class TestSchemaBootstrap:
 
         repository: ChannelRepository = await _open_repository(tmp_path=tmp_path)
         try:
-            assert await repository.user_version() == 3
+            assert await repository.user_version() == 4
             participant_columns: list[tuple[str, str]] = await repository.column_names(table="participants")
             assert "durable_inbox" in {name for name, _kind in participant_columns}
             columns: list[tuple[str, str]] = await repository.column_names(table="messages")

@@ -20,16 +20,7 @@ from src.auth.credential_dao import (
     ProviderName,
 )
 from src.auth.credential_store import CredentialStore
-from src.auth.oauth_errors import (
-    OAuthCallbackPortInUseError,
-    OAuthDeviceAuthorizationDeniedError,
-    OAuthDeviceAuthorizationExpiredError,
-    OAuthDeviceAuthorizationProtocolError,
-    OAuthDeviceAuthorizationUnsupportedError,
-    OAuthStateError,
-    OAuthTimeoutError,
-    OAuthTokenError,
-)
+from src.auth.oauth_failure import OAuthFailureDAO
 from src.auth.openrouter_authentication import OpenRouterAuthenticationService
 from src.auth.oauth_provider import OAuthLoginMethod
 from src.auth.provider_factory import OAuthAuthenticationFlow, OAuthFactory, OAuthFlowFactory
@@ -467,51 +458,25 @@ class AuthenticationScreen(ModalScreen[Optional[CredentialDAO]]):
         asyncio.create_task(self._swap_step(widget=SuccessWidget(subject=cred.subject)))
         self._state = ScreenState.SUCCESS
 
-    _ERROR_MESSAGES: dict[type[BaseException], str] = {
-        OAuthStateError: "Sign-in failed: state mismatch. Use Back to retry.",
-        OAuthCallbackPortInUseError: (
-            "Sign-in failed: Slo could not bind the local callback port. "
-            "Another process may already be using it. Free the port and retry."
-        ),
-        OAuthDeviceAuthorizationUnsupportedError: (
-            "Device sign-in is not available for this provider. Use browser sign-in."
-        ),
-        OAuthDeviceAuthorizationExpiredError: "Device sign-in expired. Use Back to start a new attempt.",
-        OAuthDeviceAuthorizationDeniedError: "Device sign-in was denied. Use Back to retry.",
-        OAuthDeviceAuthorizationProtocolError: "Device sign-in failed. Use Back to retry.",
-        OAuthTokenError: "Sign-in failed. Use Back to retry.",
-    }
-    """Lookup table mapping OAuth exception classes to fixed safe user-facing strings.
-
-    Unknown exception types fall through to the default branch in
-    :meth:`_render_oauth_error`.
-    """
-
     def _render_oauth_error(self, *, exc: BaseException) -> None:
-        """Update the OAuthStatus widget's error region.
+        """Show the safe copy for a failed sign-in task in the OAuth status region.
+
+        WHAT: Shows the §5 copy from ``OAuthFailureDAO``. Logs only the exception type, and only for
+            an unmapped failure, so a known failure never reaches the log.
+        WHO: ``_on_begin_oauth_done`` and ``_on_oauth_done`` call this when a sign-in task fails.
+        WHEN: Once, after the failed task has finished, while the modal is still mounted.
 
         Args:
             exc (BaseException): The exception the task raised.
         """
         status: OAuthStatusWidget = self.query_one(OAuthStatusWidget)
-        if isinstance(exc, OAuthTimeoutError):
-            status.set_error(message=self._timeout_message(exc=exc))
-            return
-        message: str | None = self._ERROR_MESSAGES.get(type(exc))
-        if message is not None:
-            status.set_error(message=message)
-            return
-        log_error(
-            msg=f"AuthenticationScreen unexpected OAuth exception type={type(exc).__name__}", e=Exception()
-        )
-        status.set_error(message="Sign-in failed. Use Back to retry.")
-
-    @staticmethod
-    def _timeout_message(*, exc: OAuthTimeoutError) -> str:
-        """Map the two safe deadline kinds to distinguishable screen copy."""
-        if exc.kind == "attempt":
-            return "Sign-in was not completed in time. Use Back to start a new attempt."
-        return "Sign-in timed out. Use Back to retry."
+        failure: OAuthFailureDAO = OAuthFailureDAO.from_error(error=exc)
+        if failure.code == "sign_in_failed":
+            log_error(
+                msg=f"AuthenticationScreen unexpected OAuth exception type={type(exc).__name__}",
+                e=Exception(),
+            )
+        status.set_error(message=failure.message)
 
     async def _cancel_oauth_if_running(self) -> None:
         """Cancel the OAuth task if alive; await its termination."""

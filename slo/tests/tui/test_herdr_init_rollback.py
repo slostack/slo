@@ -132,11 +132,16 @@ async def test_init_rollback_never_stops_successor_timers(
         return timer
 
     async def acquire(
-        self: SessionOwnershipLeaseStore, *, session_id: str, owner_id: str, ttl_seconds: float
+        self: SessionOwnershipLeaseStore,
+        *,
+        session_id: str,
+        owner_id: str,
+        ttl_seconds: float,
+        owner_kind: str,
     ) -> SessionOwnershipLeaseDAO:
         """Complete the real acquisition before simulating a changed binding."""
         lease = await original_acquire(
-            self, session_id=session_id, owner_id=owner_id, ttl_seconds=ttl_seconds
+            self, session_id=session_id, owner_id=owner_id, ttl_seconds=ttl_seconds, owner_kind=owner_kind
         )
         if phase == "acquire":
             displace()
@@ -302,11 +307,16 @@ async def test_mount_setup_failure_rolls_back(tmp_path: Path, failure: str) -> N
         return original_timer(interval=interval, callback=callback, name=name, repeat=repeat, pause=pause)
 
     async def acquire(
-        self: SessionOwnershipLeaseStore, *, session_id: str, owner_id: str, ttl_seconds: float
+        self: SessionOwnershipLeaseStore,
+        *,
+        session_id: str,
+        owner_id: str,
+        ttl_seconds: float,
+        owner_kind: str,
     ) -> SessionOwnershipLeaseDAO:
         """Persist the real lease before injecting the initialization failure."""
         lease = await original_acquire(
-            self, session_id=session_id, owner_id=owner_id, ttl_seconds=ttl_seconds
+            self, session_id=session_id, owner_id=owner_id, ttl_seconds=ttl_seconds, owner_kind=owner_kind
         )
         if failure == "after_acquire":
             raise RuntimeError("injected post-acquisition failure")
@@ -343,13 +353,20 @@ async def test_rollback_closes_captured_observation_owner(tmp_path: Path) -> Non
     original_acquire = SessionOwnershipLeaseStore.acquire
 
     async def acquire(
-        self: SessionOwnershipLeaseStore, *, session_id: str, owner_id: str, ttl_seconds: float
+        self: SessionOwnershipLeaseStore,
+        *,
+        session_id: str,
+        owner_id: str,
+        ttl_seconds: float,
+        owner_kind: str,
     ) -> SessionOwnershipLeaseDAO:
         """Capture the real observation owner, then fail right after the real acquisition."""
         captured["service"] = app._workflow_app_service
         captured["coordinator"] = app._workflow_progress_coordinator
         captured["sink"] = app._workflow_progress_updates_adapter
-        await original_acquire(self, session_id=session_id, owner_id=owner_id, ttl_seconds=ttl_seconds)
+        await original_acquire(
+            self, session_id=session_id, owner_id=owner_id, ttl_seconds=ttl_seconds, owner_kind=owner_kind
+        )
         raise RuntimeError("injected post-acquisition failure")
 
     with (

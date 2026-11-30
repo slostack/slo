@@ -29,8 +29,12 @@ __all__ = [
     "SessionHistoryEventPayloadDAO",
     "SessionHistoryEventDAO",
     "SessionHistoryMetadataDAO",
+    "SlashCommandStatus",
 ]
 
+
+SlashCommandStatus = Literal["completed", "refused", "failed"]
+"""Outcome of a desktop slash command, stored in a ``slash_command`` event's metadata (113.a.2.6 §5)."""
 
 HistoryEventKind = Literal[
     "session_started",
@@ -54,6 +58,8 @@ HistoryEventKind = Literal[
     "run_aborted",
     "run_failed",
     "slash_command",
+    "slash_command_started",  # a session command began (113.a.2.7); display-only
+    "session_settings_changed",  # the owner switched model and/or reasoning (113.a.2.7); display-only
     # Orchestrator / sub-agent lifecycle (sub-spec 01-sub-agents 01.f):
     "orchestrator_started",  # a spawn_sub_agents batch began
     "sub_agent_spawned",  # one child session was created
@@ -149,6 +155,8 @@ class SessionHistoryMetadataDAO(BaseModel):
             ``run_completed`` turn id, when known.
         startup_notice_shown_at (Optional[datetime]): UTC timestamp when
             the one-time startup notice was first rendered.
+        topic_name (Optional[str]): Generated short topic (113.a.2.7); never a
+            ``session_name``, not unique, shown only when no name exists.
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -160,6 +168,7 @@ class SessionHistoryMetadataDAO(BaseModel):
     workspace_file: Optional[Path] = None
     session_name: Optional[str] = None
     session_name_key: Optional[str] = None
+    topic_name: Optional[str] = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     latest_sequence: int = 0

@@ -42,6 +42,28 @@ class ReplyWriter:
         """
         return uuid5(NAMESPACE_URL, f"slo-channel-reply:{request_id}")
 
+    @classmethod
+    def refusal_for(cls, *, request: ChannelMessageDAO, outcome_message: str) -> NewMessageDAO:
+        """Build the reply row that explains why a request was refused.
+
+        Args:
+            request (ChannelMessageDAO): The pending settings request being refused.
+            outcome_message (str): Slo's reason, shown to the requester.
+
+        Returns:
+            NewMessageDAO: A ``reply`` row with the request's stable reply id, from the
+                request's recipient back to its sender, on the same channel.
+        """
+        return NewMessageDAO(
+            id=cls.reply_id_for(request_id=request.id),
+            sender_id=request.recipient_id,
+            recipient_id=request.sender_id,
+            message_contents=outcome_message[:_MAX_REPLY_CHARS] or "(refused)",
+            message_type="reply",
+            in_reply_to_id=request.id,
+            channel_id=request.channel_id,
+        )
+
     async def write(self, *, request: ChannelMessageDAO, outcome: TurnOutcomeDAO) -> None:
         """Insert the reply row for one finished turn.
 

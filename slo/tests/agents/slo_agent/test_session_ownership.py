@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from src.agents.slo_agent.sessions.ownership import SessionOwnershipLeaseStore
 
 
@@ -31,6 +33,7 @@ class TestSessionOwnershipLeaseStore:
             session_id="session-1",
             owner_id="tui-owner-1",
             ttl_seconds=30.0,
+            owner_kind="tui",
         )
 
         assert lease.session_id == "session-1"
@@ -44,12 +47,14 @@ class TestSessionOwnershipLeaseStore:
             session_id="session-1",
             owner_id="tui-owner-1",
             ttl_seconds=30.0,
+            owner_kind="tui",
         )
 
         renewed = await store.renew(
             session_id="session-1",
             owner_id="tui-owner-1",
             ttl_seconds=30.0,
+            owner_kind="tui",
         )
 
         assert renewed.acquired_at == first.acquired_at
@@ -62,6 +67,7 @@ class TestSessionOwnershipLeaseStore:
             session_id="session-1",
             owner_id="tui-owner-1",
             ttl_seconds=1.0,
+            owner_kind="tui",
         )
 
         is_active: bool = await store.is_active(
@@ -78,6 +84,7 @@ class TestSessionOwnershipLeaseStore:
             session_id="session-1",
             owner_id="tui-owner-1",
             ttl_seconds=30.0,
+            owner_kind="tui",
         )
 
         released: bool = await store.release(session_id="session-1", owner_id="tui-owner-1")
@@ -92,6 +99,7 @@ class TestSessionOwnershipLeaseStore:
             session_id="session-1",
             owner_id="tui-owner-1",
             ttl_seconds=30.0,
+            owner_kind="tui",
         )
 
         released: bool = await store.release(session_id="session-1", owner_id="tui-owner-2")
@@ -112,7 +120,7 @@ while not go_file.exists():
 async def _claim() -> int:
     store = SessionOwnershipLeaseStore(history_root=history_root)
     try:
-        await store.acquire(session_id="shared-session", owner_id=owner_id, ttl_seconds=60.0)
+        await store.acquire(session_id="shared-session", owner_id=owner_id, ttl_seconds=60.0, owner_kind="tui")
     except SessionOwnedElsewhereError:
         return 3
     return 0
@@ -130,12 +138,18 @@ class TestExclusiveOwnership:
 
         first_store: SessionOwnershipLeaseStore = _build_store(tmp_path=tmp_path)
         second_store: SessionOwnershipLeaseStore = _build_store(tmp_path=tmp_path)
-        lease = await first_store.acquire(session_id="session-1", owner_id="tui-a", ttl_seconds=30.0)
+        lease = await first_store.acquire(
+            session_id="session-1", owner_id="tui-a", ttl_seconds=30.0, owner_kind="tui"
+        )
 
         with pytest.raises(SessionOwnedElsewhereError):
-            await second_store.acquire(session_id="session-1", owner_id="tui-b", ttl_seconds=30.0)
+            await second_store.acquire(
+                session_id="session-1", owner_id="tui-b", ttl_seconds=30.0, owner_kind="tui"
+            )
         with pytest.raises(SessionOwnedElsewhereError):
-            await second_store.renew(session_id="session-1", owner_id="tui-b", ttl_seconds=30.0)
+            await second_store.renew(
+                session_id="session-1", owner_id="tui-b", ttl_seconds=30.0, owner_kind="tui"
+            )
 
         assert await first_store.read(session_id="session-1") == lease
 
@@ -147,14 +161,16 @@ class TestExclusiveOwnership:
         import pytest
 
         store: SessionOwnershipLeaseStore = _build_store(tmp_path=tmp_path)
-        await store.acquire(session_id="session-1", owner_id="tui-a", ttl_seconds=0.05)
+        await store.acquire(session_id="session-1", owner_id="tui-a", ttl_seconds=0.05, owner_kind="tui")
         await asyncio.sleep(0.1)
 
-        taken = await store.acquire(session_id="session-1", owner_id="tui-b", ttl_seconds=30.0)
+        taken = await store.acquire(
+            session_id="session-1", owner_id="tui-b", ttl_seconds=30.0, owner_kind="tui"
+        )
 
         assert taken.owner_id == "tui-b"
         with pytest.raises(SessionOwnedElsewhereError):
-            await store.renew(session_id="session-1", owner_id="tui-a", ttl_seconds=30.0)
+            await store.renew(session_id="session-1", owner_id="tui-a", ttl_seconds=30.0, owner_kind="tui")
 
     async def test_four_processes_racing_for_one_session_produce_exactly_one_owner(
         self, tmp_path: Path
@@ -181,3 +197,102 @@ class TestExclusiveOwnership:
         winner: str = f"tui-{exit_codes.index(0)}"
         lease = await _build_store(tmp_path=tmp_path).read(session_id="shared-session")
         assert lease is not None and lease.owner_id == winner
+
+
+class TestDesktopOwnerKind:
+    """A lease records which kind of Slo window owns it (113.a.2.4 §5.1)."""
+
+    async def test_desktop_owner_kind_round_trips_through_the_lease_file(self, tmp_path: Path) -> None:
+        """A lease acquired as a desktop owner is read back with owner_kind "desktop"."""
+        store: SessionOwnershipLeaseStore = _build_store(tmp_path=tmp_path)
+        owner_id: str = SessionOwnershipLeaseStore.default_owner_id(owner_kind="desktop")
+
+        acquired = await store.acquire(
+            session_id="session-1",
+            owner_id=owner_id,
+            ttl_seconds=30.0,
+            owner_kind="desktop",
+        )
+
+        read_back = await store.read(session_id="session-1")
+        assert owner_id.startswith("desktop-")
+        assert acquired.owner_kind == "desktop"
+        assert read_back is not None and read_back.owner_kind == "desktop"
+
+    async def test_renew_keeps_the_desktop_owner_kind_in_the_lease_file(self, tmp_path: Path) -> None:
+        """A desktop host's heartbeat renewal must not rewrite its lease as a TUI lease."""
+        store: SessionOwnershipLeaseStore = _build_store(tmp_path=tmp_path)
+        owner_id: str = SessionOwnershipLeaseStore.default_owner_id(owner_kind="desktop")
+        await store.acquire(
+            session_id="session-1",
+            owner_id=owner_id,
+            ttl_seconds=30.0,
+            owner_kind="desktop",
+        )
+
+        renewed = await store.renew(
+            session_id="session-1",
+            owner_id=owner_id,
+            ttl_seconds=30.0,
+            owner_kind="desktop",
+        )
+
+        read_back = await store.read(session_id="session-1")
+        assert renewed.owner_kind == "desktop"
+        assert read_back is not None and read_back.owner_kind == "desktop"
+
+    async def test_acquire_refuses_a_call_without_an_explicit_owner_kind(self, tmp_path: Path) -> None:
+        """A caller that omits owner_kind fails at the call; no lease is written under a guessed kind."""
+        store: SessionOwnershipLeaseStore = _build_store(tmp_path=tmp_path)
+
+        with pytest.raises(TypeError):
+            await store.acquire(
+                session_id="session-1",
+                owner_id=SessionOwnershipLeaseStore.default_owner_id(),
+                ttl_seconds=30.0,
+            )
+        assert await store.read(session_id="session-1") is None
+
+    async def test_renew_refuses_a_call_without_an_explicit_owner_kind(self, tmp_path: Path) -> None:
+        """A desktop heartbeat that forgets owner_kind cannot rewrite its lease as a TUI lease."""
+        store: SessionOwnershipLeaseStore = _build_store(tmp_path=tmp_path)
+        owner_id: str = SessionOwnershipLeaseStore.default_owner_id(owner_kind="desktop")
+        await store.acquire(session_id="session-1", owner_id=owner_id, ttl_seconds=30.0, owner_kind="desktop")
+
+        with pytest.raises(TypeError):
+            await store.renew(session_id="session-1", owner_id=owner_id, ttl_seconds=30.0)
+        read_back = await store.read(session_id="session-1")
+        assert read_back is not None and read_back.owner_kind == "desktop"
+
+
+class TestListLiveLeases:
+    """Live-lease listing is a read-only scan that keeps only unexpired, parseable leases."""
+
+    async def test_lists_only_unexpired_parseable_leases(self, tmp_path: Path) -> None:
+        """An expired lease and an unparseable owner.json are left out of the live list."""
+        store: SessionOwnershipLeaseStore = _build_store(tmp_path=tmp_path)
+        live = await store.acquire(
+            session_id="live-session", owner_id="tui-a", ttl_seconds=30.0, owner_kind="tui"
+        )
+        expired = await store.acquire(
+            session_id="expired-session", owner_id="tui-b", ttl_seconds=1.0, owner_kind="tui"
+        )
+        corrupt_dir: Path = tmp_path / "history" / "corrupt-session"
+        corrupt_dir.mkdir(parents=True)
+        (corrupt_dir / "owner.json").write_text("{not json", encoding="utf-8")
+
+        listed = store.list_live_leases(now=expired.expires_at + timedelta(seconds=1))
+
+        assert [lease.session_id for lease in listed] == ["live-session"]
+        assert listed[0] == live
+
+    async def test_expiry_is_judged_against_the_supplied_clock(self, tmp_path: Path) -> None:
+        """The same lease is live at one instant and expired at a later one."""
+        store: SessionOwnershipLeaseStore = _build_store(tmp_path=tmp_path)
+        lease = await store.acquire(
+            session_id="session-1", owner_id="tui-a", ttl_seconds=30.0, owner_kind="tui"
+        )
+
+        listed_before_expiry = store.list_live_leases(now=lease.expires_at - timedelta(seconds=1))
+        assert [item.session_id for item in listed_before_expiry] == ["session-1"]
+        assert store.list_live_leases(now=lease.expires_at + timedelta(seconds=1)) == []

@@ -29,6 +29,7 @@ from src.auth.credential_store import CredentialStore
 from src.tui.app import SloTUI
 from src.cli.headless import HeadlessRunner
 from src.cli.typer_dispatch import TyperDispatch
+from src.cli.session_config import InteractiveSessionConfig
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from tests.agents.providers.feature89_responses import answer_frames, tool_frames
 from tests.conftest import isolated_catalog
@@ -180,7 +181,7 @@ async def test_feature89_headless_routes_use_shared_admission(
                 model, level = task.model, task.reasoning_level
             else:
                 level = "max"
-            config = TyperDispatch._build_session_config(workdir=root, model=model)
+            config = InteractiveSessionConfig.build(workdir=root, model=model)
             config = TyperDispatch._apply_reasoning_override(config=config, reasoning=level)
             runner = HeadlessRunner(
                 config=config.model_copy(
@@ -927,11 +928,11 @@ async def test_mounted_prepared_jev_tool_cycle_and_resume(
             ):
                 clock.now.return_value = later
                 with patch(
-                    "src.cli.typer_dispatch.FilesystemSessionHistoryStore",
+                    "src.cli.session_config.FilesystemSessionHistoryStore",
                     return_value=FilesystemSessionHistoryStore(root=root / "history"),
                 ):
-                    resumed_name = await TyperDispatch._read_resumed_model(session_id="jev89")
-                resumed_config = TyperDispatch._build_session_config(
+                    resumed_name = await InteractiveSessionConfig._read_resumed_model(session_id="jev89")
+                resumed_config = InteractiveSessionConfig.build(
                     workdir=root, resume_session_id="jev89", resumed_model_name=resumed_name
                 ).model_copy(update={"history_root": root / "history", "extra_tools": [echo_tool]})
                 assert resumed_config.model_name == ROUTE
@@ -1095,11 +1096,11 @@ async def test_mounted_gpt6_tool_cycle_and_resume(
                     await pilot.pause()
                     assert "complete-89" in app.query_one(ChatTranscriptComponent).logical_copy_text()
                 with patch(
-                    "src.cli.typer_dispatch.FilesystemSessionHistoryStore",
+                    "src.cli.session_config.FilesystemSessionHistoryStore",
                     return_value=FilesystemSessionHistoryStore(root=root / "history"),
                 ):
-                    resumed_name = await TyperDispatch._read_resumed_model(session_id="feature89-mounted")
-                resumed_config = TyperDispatch._build_session_config(
+                    resumed_name = await InteractiveSessionConfig._read_resumed_model(session_id="feature89-mounted")
+                resumed_config = InteractiveSessionConfig.build(
                     workdir=root, resume_session_id="feature89-mounted", resumed_model_name=resumed_name
                 ).model_copy(update={"history_root": root / "history", "extra_tools": [echo_tool]})
                 assert resumed_config.model_name == model_name

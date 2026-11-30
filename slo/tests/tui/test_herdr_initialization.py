@@ -21,10 +21,17 @@ async def test_mount_initialization_is_joined_before_shutdown(tmp_path: Path) ->
     original = SessionOwnershipLeaseStore.acquire
 
     async def acquire(
-        self: SessionOwnershipLeaseStore, *, session_id: str, owner_id: str, ttl_seconds: float
+        self: SessionOwnershipLeaseStore,
+        *,
+        session_id: str,
+        owner_id: str,
+        ttl_seconds: float,
+        owner_kind: str,
     ) -> SessionOwnershipLeaseDAO:
         """Hold the real persisted acquisition before returning to its caller."""
-        lease = await original(self, session_id=session_id, owner_id=owner_id, ttl_seconds=ttl_seconds)
+        lease = await original(
+            self, session_id=session_id, owner_id=owner_id, ttl_seconds=ttl_seconds, owner_kind=owner_kind
+        )
         entered.set()
         await release.wait()
         return lease

@@ -8,19 +8,16 @@ from textual.message import Message
 from textual.widgets import Button, RadioButton, RadioSet, Static
 
 from src.auth.credential_dao import ProviderName
+from src.auth.provider_directory import PROVIDER_DISPLAY_NAMES
 
 __all__ = ["ProviderSelectWidget"]
 
 
 class ProviderSelectWidget(Vertical):
-    """Pick Anthropic or OpenAI; emit ``Chosen`` when Continue is clicked."""
+    """Pick a provider from the shared directory; emit ``Chosen`` when Continue is clicked."""
 
-    PROVIDERS: tuple[tuple[ProviderName, str], ...] = (
-        (ProviderName.ANTHROPIC, "Anthropic (Claude / Claude Code)"),
-        (ProviderName.OPENAI, "OpenAI (ChatGPT)"),
-        (ProviderName.KIMI_FOR_CODING, "Kimi For Coding"),
-        (ProviderName.OPENROUTER, "OpenRouter"),
-    )
+    PROVIDERS: tuple[tuple[ProviderName, str], ...] = PROVIDER_DISPLAY_NAMES
+    """Alias of ``PROVIDER_DISPLAY_NAMES``, kept because an existing test reads it from here."""
 
     class Chosen(Message):
         """Posted when the user clicks Continue with a provider selected."""

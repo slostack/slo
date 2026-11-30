@@ -145,7 +145,7 @@ async def test_new_failed_release_disables_successor_delivery(tmp_path: Path, fa
             # A live lease is exclusive (1081-R01): another owner takes over
             # only after the captured lease is gone, as after its expiry.
             await store.release(session_id=old.session_id)
-            await store.acquire(session_id=old.session_id, owner_id="other", ttl_seconds=60)
+            await store.acquire(session_id=old.session_id, owner_id="other", ttl_seconds=60, owner_kind="tui")
         original_release = store.release
 
         async def release(*, session_id: str, owner_id: str | None = None) -> bool:

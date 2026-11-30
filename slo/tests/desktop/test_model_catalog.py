@@ -37,7 +37,7 @@ def _sign_in_only_anthropic(*, monkeypatch: pytest.MonkeyPatch) -> None:
     """
     for name in PROVIDER_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-key")
+    monkeypatch.setenv(name="ANTHROPIC_API_KEY", value="sk-ant-test-key")
 
 
 class TestListModels:
@@ -60,7 +60,7 @@ class TestListModels:
     def test_sorted_by_provider_then_display_name(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """WHEN several models are listed THEN they are sorted by provider, then display name."""
         _sign_in_only_anthropic(monkeypatch=monkeypatch)
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-test-key")
+        monkeypatch.setenv(name="OPENAI_API_KEY", value="sk-openai-test-key")
 
         options: list[ModelOptionDAO] = DesktopModelCatalog().list_models().models
 
@@ -74,7 +74,7 @@ class TestListModels:
         catalog: DesktopModelCatalog = DesktopModelCatalog()
         before: ModelListDAO = catalog.list_models()
 
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-test-key")
+        monkeypatch.setenv(name="OPENAI_API_KEY", value="sk-openai-test-key")
         signed_in: ModelListDAO = catalog.list_models()
         monkeypatch.delenv("OPENAI_API_KEY")
         signed_out: ModelListDAO = catalog.list_models()

@@ -12,7 +12,11 @@ from collections.abc import AsyncGenerator
 from typing import Optional
 
 from config.logger import log_error
-from src.agents.slo_agent.history.dao import HistoryObservationWindowDAO, SessionHistoryEventDAO
+from src.agents.slo_agent.history.dao import (
+    HistoryObservationWindowDAO,
+    SessionHistoryEventDAO,
+    SessionHistoryMetadataDAO,
+)
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.desktop.history.dao import (
     HistoryEventViewDAO,
@@ -23,7 +27,12 @@ from src.desktop.history.dao import (
 from src.desktop.protocol import DesktopErrorDAO, DesktopRequestError
 from src.desktop.sessions.dao import is_canonical_session_id
 
-__all__ = ["HISTORY_WINDOW_MAX_BYTES", "HISTORY_WINDOW_MAX_EVENTS", "SessionHistoryReader"]
+__all__ = [
+    "HISTORY_WINDOW_MAX_BYTES",
+    "HISTORY_WINDOW_MAX_EVENTS",
+    "SessionHistoryReader",
+    "read_readable_metadata",
+]
 
 HISTORY_WINDOW_MAX_BYTES: int = 1_048_576
 HISTORY_WINDOW_MAX_EVENTS: int = 1_000
@@ -51,7 +60,7 @@ class SessionHistoryReader:
 
         Args:
             history_store (FilesystemSessionHistoryStore): Store whose windows are read.
-            poll_seconds (float): Delay between follow ticks, in seconds.
+            poll_seconds (float, optional): Delay between follow ticks, in seconds. Defaults to 0.25.
         """
         self._history_store: FilesystemSessionHistoryStore = history_store
         self._poll_seconds: float = poll_seconds
@@ -67,16 +76,7 @@ class SessionHistoryReader:
                 ``session_not_found`` when session.json is missing, and
                 ``history_unavailable`` when it cannot be read or parsed.
         """
-        if not is_canonical_session_id(session_id=session_id):
-            raise DesktopRequestError(code="invalid_request", message="session_id must be a canonical UUID.")
-        try:
-            await self._history_store.read_metadata(session_id=session_id)
-        except FileNotFoundError as error:
-            raise DesktopRequestError(code="session_not_found", message="No session has that id.") from error
-        except (OSError, ValueError) as error:
-            raise DesktopRequestError(
-                code="history_unavailable", message="The session's metadata cannot be read."
-            ) from error
+        await read_readable_metadata(history_store=self._history_store, session_id=session_id)
 
     async def read_page(self, *, session_id: str, after_sequence: int) -> HistoryPageDAO:
         """Return the events newer than ``after_sequence`` from the newest bounded window.
@@ -169,9 +169,7 @@ class SessionHistoryReader:
                     )
                 )
                 return
-            except (
-                Exception
-            ) as error:  # noqa: BLE001 — a follow ends with one follow_failed event, never raises
+            except Exception as error:  # noqa: BLE001 — a follow ends with one follow_failed, never raises
                 log_error(msg="desktop history follow failed", e=error)
                 yield HistoryFollowUpdateDAO.failed(
                     error=DesktopErrorDAO(
@@ -218,7 +216,7 @@ class SessionHistoryReader:
         if window.availability == "unavailable":
             return None
         rewritten: bool = cursor.observe_generation(revision=window.revision)
-        if rewritten or _has_gap(window=window, cursor=cursor):
+        if rewritten or cursor.misses_events_before(window=window):
             full_page: HistoryPageDAO = self._page_after(
                 session_id=session_id, window=window, after_sequence=0
             )
@@ -312,6 +310,20 @@ class _FollowCursor:
         """
         self.sequence = max(self.sequence, sequence)
 
+    def misses_events_before(self, *, window: HistoryObservationWindowDAO) -> bool:
+        """Return whether the window starts after the event the renderer needs next.
+
+        A truncated window that begins beyond ``sequence + 1`` hides events the renderer never
+        saw, so the follow must reset rather than append.
+
+        Args:
+            window (HistoryObservationWindowDAO): Window observed on this tick.
+
+        Returns:
+            bool: True when events between this cursor and the window are missing.
+        """
+        return window.truncated and bool(window.events) and window.events[0].sequence > self.sequence + 1
+
     def reset_to(self, *, sequence: int) -> None:
         """Set the cursor to the sequence of a freshly applied full page.
 
@@ -333,17 +345,38 @@ def _generation_of(*, revision: str) -> str:
     return ":".join(revision.split(":")[:2])
 
 
-def _has_gap(*, window: HistoryObservationWindowDAO, cursor: _FollowCursor) -> bool:
-    """Return whether the window starts after the event the renderer needs next.
+async def read_readable_metadata(
+    *,
+    history_store: FilesystemSessionHistoryStore,
+    session_id: str,
+) -> SessionHistoryMetadataDAO:
+    """Read a session's session.json, naming each failure with a desktop wire error code.
 
-    A truncated window that begins beyond ``cursor + 1`` hides events the renderer never
-    saw, so the follow must reset rather than append.
+    WHAT: The one place a desktop request id is checked and its metadata read. A non-canonical
+        id, a missing file and an unreadable file each map to their own stable code.
+    WHO: SessionHistoryReader.ensure_readable, before every page read and follow, and
+        DesktopSettingsSender, before it builds a settings view.
+    WHEN: Once per request that names a session.
 
     Args:
-        window (HistoryObservationWindowDAO): Window observed on this tick.
-        cursor (_FollowCursor): Position of the follow.
+        history_store (FilesystemSessionHistoryStore): Store that owns session.json.
+        session_id (str): Requested session id.
 
     Returns:
-        bool: True when events between the cursor and the window are missing.
+        SessionHistoryMetadataDAO: The saved metadata.
+
+    Raises:
+        DesktopRequestError: ``invalid_request`` for a non-canonical id,
+            ``session_not_found`` when session.json is missing, and
+            ``history_unavailable`` when it cannot be read or parsed.
     """
-    return window.truncated and bool(window.events) and window.events[0].sequence > cursor.sequence + 1
+    if not is_canonical_session_id(session_id=session_id):
+        raise DesktopRequestError(code="invalid_request", message="session_id must be a canonical UUID.")
+    try:
+        return await history_store.read_metadata(session_id=session_id)
+    except FileNotFoundError as error:
+        raise DesktopRequestError(code="session_not_found", message="No session has that id.") from error
+    except (OSError, ValueError) as error:
+        raise DesktopRequestError(
+            code="history_unavailable", message="The session's metadata cannot be read."
+        ) from error

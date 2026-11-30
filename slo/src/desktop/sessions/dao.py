@@ -9,10 +9,17 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from src.agents.slo_agent.history.dao import SessionHistoryMetadataDAO
+from src.agents.slo_agent.history.dao import SessionHistoryMetadataDAO, SessionRole
+from src.agents.slo_agent.sessions.lineage import SessionLineageDAO
+from src.agents.slo_agent.sessions.ownership import OwnerKind
 from src.desktop.history.dao import SessionActivity
 
-__all__ = ["LocalSessionSummaryDAO", "SessionAvailability", "is_canonical_session_id"]
+__all__ = [
+    "LocalSessionSummaryDAO",
+    "SessionAvailability",
+    "SessionRole",
+    "is_canonical_session_id",
+]
 
 SessionAvailability = Literal["live", "headless", "stopped"]
 """Who, if anyone, is running a session right now (113.a.2.3 §2.1). LiveSessionFinder decides it."""
@@ -48,7 +55,9 @@ class LocalSessionSummaryDAO(BaseModel):
     topic_name: Optional[str] = Field(
         default=None, description="Generated short topic (113.a.2.7); None until the first answer."
     )
-    short_id: str = Field(min_length=1, description="First 8 characters of session_id, shown under the label.")
+    short_id: str = Field(
+        min_length=1, description="First 8 characters of session_id, shown under the label."
+    )
     project_path: str = Field(description="Absolute project folder of the session.")
     project_name: str = Field(description="Last path segment of project_path.")
     updated_at: datetime = Field(description="UTC time of the latest history write.")
@@ -60,9 +69,20 @@ class LocalSessionSummaryDAO(BaseModel):
         ),
     )
     activity: SessionActivity = Field(description="working, idle, or unknown when history is unavailable.")
-    owner_kind: Optional[Literal["tui", "desktop"]] = Field(
+    owner_kind: Optional[OwnerKind] = Field(
         default=None,
         description="Kind of window holding the live lease; None when the session is not live.",
+    )
+    parent_session_id: Optional[str] = Field(
+        default=None,
+        description=(
+            "Canonical UUID of the session that launched this one (113.a.2.12); None for a root "
+            "or when the parent is not canonical."
+        ),
+    )
+    session_role: SessionRole = Field(
+        default="primary",
+        description="primary, headless or sub_agent (113.a.2.12). Stored, or derived for older sessions.",
     )
 
     @field_validator("session_id")
@@ -83,6 +103,24 @@ class LocalSessionSummaryDAO(BaseModel):
             raise ValueError("session_id must be a canonical UUID")
         return value
 
+    @field_validator("parent_session_id")
+    @classmethod
+    def validate_canonical_parent_session_id(cls, value: Optional[str]) -> Optional[str]:
+        """Reject a parent the desktop could not match to a listed session.
+
+        Args:
+            value (Optional[str]): Parent session id being validated, or None.
+
+        Returns:
+            Optional[str]: The unchanged value.
+
+        Raises:
+            ValueError: When a parent is given and is not a canonical UUID.
+        """
+        if value is not None and not is_canonical_session_id(session_id=value):
+            raise ValueError("parent_session_id must be a canonical UUID or None")
+        return value
+
     @classmethod
     def from_metadata(
         cls,
@@ -90,7 +128,8 @@ class LocalSessionSummaryDAO(BaseModel):
         metadata: SessionHistoryMetadataDAO,
         availability: SessionAvailability,
         activity: SessionActivity,
-        owner_kind: Optional[Literal["tui", "desktop"]],
+        owner_kind: Optional[OwnerKind],
+        lineage: SessionLineageDAO,
     ) -> LocalSessionSummaryDAO:
         """Build the summary of a session from its persisted metadata.
 
@@ -98,7 +137,8 @@ class LocalSessionSummaryDAO(BaseModel):
             metadata (SessionHistoryMetadataDAO): The session's ``session.json`` contents.
             availability (SessionAvailability): Availability the caller established.
             activity (SessionActivity): Activity derived from the session's history.
-            owner_kind (Optional[Literal["tui", "desktop"]]): Kind of the live lease's owner, if any.
+            owner_kind (Optional[OwnerKind]): Kind of the live lease's owner, if any.
+            lineage (SessionLineageDAO): The launch lineage the caller resolved for this session.
 
         Returns:
             LocalSessionSummaryDAO: The sidebar summary.
@@ -120,4 +160,6 @@ class LocalSessionSummaryDAO(BaseModel):
             availability=availability,
             activity=activity,
             owner_kind=owner_kind,
+            parent_session_id=lineage.parent_session_id,
+            session_role=lineage.session_role,
         )

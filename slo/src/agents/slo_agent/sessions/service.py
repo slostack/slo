@@ -161,6 +161,7 @@ from src.agents.reasoning_capabilities import (
     clamp_reasoning_level,
     default_reasoning_level_for_model,
     resolve_reasoning_config,
+    supported_reasoning_levels_for_model,
 )
 from src.agents.slo_agent.graph.service import default_tools_for_model
 from src.agents.tools.bundles import create_extended_tools
@@ -197,7 +198,7 @@ from src.agents.slo_agent.plugins.dispatcher import PluginDispatcher
 from src.agents.slo_agent.plugins.registry import PluginRegistry
 from src.agents.slo_agent.plugins.trust import PluginTrustStore
 
-__all__ = ["SloAgentSession"]
+__all__ = ["ReasoningLevelSwitchOutcomeDAO", "SloAgentSession"]
 
 
 _DISPATCH_AUDIT_KEYS: tuple[str, ...] = ("dispatch_id", "dispatch_sequence", "execution_id")
@@ -595,6 +596,18 @@ class ReconnectRecoveryEpisodeDAO(BaseModel):
     reconnect_attempts_used: int = Field(default=0, ge=0, le=30)
 
 
+class ReasoningLevelSwitchOutcomeDAO(BaseModel):
+    """Whether a requested reasoning level was applied, and the level in force afterwards."""
+
+    model_config = ConfigDict(frozen=True)
+
+    applied: bool = Field(description="True when the session now runs with the requested level.")
+    reasoning_level: ReasoningLevel = Field(description="Reasoning level in force after the request.")
+    refusal_reason: Optional[str] = Field(
+        default=None, description="User-safe reason the level was refused; None when applied."
+    )
+
+
 class SloAgentSession:
     """One ``SloAgent`` per process, one in-flight prompt at a time."""
 
@@ -780,11 +793,9 @@ class SloAgentSession:
         # message ids whose workflow_update event is already persisted. Seeded
         # lazily from the event log on the first record call.
         self._workflow_message_ids_seen: Optional[set[str]] = None
-        # Idempotency cache for record_slash_command (113.a.2.6 §5): channel
-        # message ids whose slash_command event is already persisted.
-        self._slash_command_message_ids_seen: Optional[set[str]] = None
-        # Idempotency caches for the 113.a.2.7 display events, keyed by event kind: the
-        # channel message ids (starts) or request ids (settings lines) already persisted.
+        # Idempotency caches for the display-only events (113.a.2.6 §5, 113.a.2.7), keyed by
+        # event kind: the channel message ids (slash commands and their starts) or request ids
+        # (settings lines) already persisted.
         self._display_event_keys_seen: dict[str, set[str]] = {}
         self._channel_poller: Optional["ChannelPoller"] = None
         # The session's boundary inbox is the agent's own when an externally
@@ -1846,9 +1857,7 @@ class SloAgentSession:
             note_display=note_display,
             settings_applier=settings_applier,
             topic_namer=(
-                SessionTopicNamer(session=self)
-                if handle_slash_commands and topic_naming_enabled()
-                else None
+                SessionTopicNamer(session=self) if handle_slash_commands and topic_naming_enabled() else None
             ),
         )
         if handle_slash_commands:
@@ -2546,31 +2555,20 @@ class SloAgentSession:
             bool: ``True`` when a new event was persisted, ``False`` on a duplicate
                 ``channel_message_id`` or when history is disabled.
         """
-        if not self._enable_history or self._history_store is None:
-            return False
-        await self._ensure_history_session()
-        seen_message_ids: set[str] = await self._seen_slash_command_message_ids()
-        if channel_message_id in seen_message_ids:
-            return False
         metadata: dict[str, Any] = {
             "channel_message_id": channel_message_id,
             "command_status": status,
         }
         if restore_draft is not None:
             metadata["restore_draft"] = restore_draft
-        event: SessionHistoryEventDAO = SessionHistoryEventDAO(
-            session_id=self._session_id,
-            turn_id=str(uuid4()),
+        return await self._append_display_event_once(
             kind="slash_command",
-            payload=SessionHistoryEventPayloadDAO(
-                content=command_line,
-                message=result_text,
-                metadata=metadata,
-            ),
+            key_name="channel_message_id",
+            key=channel_message_id,
+            content=command_line,
+            message=result_text,
+            metadata=metadata,
         )
-        await self._history_store.append_event(event=event)
-        seen_message_ids.add(channel_message_id)
-        return True
 
     async def record_slash_command_started(self, *, command_line: str, channel_message_id: str) -> bool:
         """Persist that the owner began one session command (113.a.2.7 §3).
@@ -2639,6 +2637,7 @@ class SloAgentSession:
         key: str,
         content: Optional[str],
         metadata: dict[str, Any],
+        message: Optional[str] = None,
     ) -> bool:
         """Append one display-only event in a fresh turn unless ``key`` was already recorded for ``kind``.
 
@@ -2648,6 +2647,8 @@ class SloAgentSession:
             key (str): Idempotency key of this event.
             content (Optional[str]): Payload content, if the kind has any.
             metadata (dict[str, Any]): Payload metadata; includes ``key_name``.
+            message (Optional[str], optional): Payload message, such as a slash command's
+                result text. Defaults to None.
 
         Returns:
             bool: ``True`` when persisted, ``False`` on a duplicate or when history is disabled.
@@ -2663,7 +2664,7 @@ class SloAgentSession:
                 session_id=self._session_id,
                 turn_id=str(uuid4()),
                 kind=kind,
-                payload=SessionHistoryEventPayloadDAO(content=content, metadata=metadata),
+                payload=SessionHistoryEventPayloadDAO(content=content, message=message, metadata=metadata),
             )
         )
         seen_keys.add(key)
@@ -2694,27 +2695,6 @@ class SloAgentSession:
         }
         self._display_event_keys_seen[kind] = seeded
         return seeded
-
-    async def _seen_slash_command_message_ids(self) -> set[str]:
-        """Return the persisted slash command channel message ids, seeding the cache once.
-
-        Returns:
-            set[str]: Mutable cache of already-recorded channel message ids.
-        """
-        if self._slash_command_message_ids_seen is not None:
-            return self._slash_command_message_ids_seen
-        if self._history_store is None:
-            self._slash_command_message_ids_seen = set()
-            return self._slash_command_message_ids_seen
-        events: list[SessionHistoryEventDAO] = await self._history_store.load_events(
-            session_id=self._session_id,
-        )
-        self._slash_command_message_ids_seen = {
-            str(event.payload.metadata["channel_message_id"])
-            for event in events
-            if event.kind == "slash_command" and event.payload.metadata.get("channel_message_id")
-        }
-        return self._slash_command_message_ids_seen
 
     def subscribe(self, *, handler: AgentEventSubscriber) -> None:
         """Register an async event handler."""
@@ -4143,6 +4123,50 @@ class SloAgentSession:
         # compaction check on the next turn.
         self._context_window_dirty = True
         self._rebuild_usage_snapshot()
+
+    def current_settings(self) -> SessionSettingsDAO:
+        """Return the model and reasoning level the next turn runs with.
+
+        WHO: ``SessionSettingsApplier`` publishes this value as the session's ``configured`` row.
+        WHEN: Any time; it reads in-memory state only.
+
+        Returns:
+            SessionSettingsDAO: The active model name and reasoning level.
+        """
+        from src.channels.dao import SessionSettingsDAO
+
+        return SessionSettingsDAO(
+            model_name=self.active_model_name, reasoning_level=self.active_reasoning_level
+        )
+
+    def apply_reasoning_level(self, *, reasoning_level: ReasoningLevel) -> ReasoningLevelSwitchOutcomeDAO:
+        """Switch to ``reasoning_level`` when the active model supports it; otherwise refuse.
+
+        WHO: ``SessionSettingsApplier`` for a settings request that names a reasoning level.
+        WHEN: Between turns, after any model change in the same request has been applied.
+
+        Args:
+            reasoning_level (ReasoningLevel): Requested canonical reasoning level.
+
+        Returns:
+            ReasoningLevelSwitchOutcomeDAO: Applied with the clamped level now in force, or
+                refused with the unchanged level and a user-safe reason.
+
+        Raises:
+            RuntimeError: If this session wraps a pre-built agent (see ``switch_reasoning_level``).
+        """
+        supported: list[ReasoningLevel] = supported_reasoning_levels_for_model(
+            model_name=self.active_model_name, snapshot=self.catalog_snapshot
+        )
+        if reasoning_level not in supported:
+            return ReasoningLevelSwitchOutcomeDAO(
+                applied=False,
+                reasoning_level=self.active_reasoning_level,
+                refusal_reason=f"{reasoning_level} is not supported by {self.active_model_name}.",
+            )
+        return ReasoningLevelSwitchOutcomeDAO(
+            applied=True, reasoning_level=self.switch_reasoning_level(reasoning_level=reasoning_level)
+        )
 
     def switch_reasoning_level(
         self,
@@ -6651,6 +6675,8 @@ class SloAgentSession:
             workdir=self._workdir,
             model_name=self.active_model_name,
             workspace_file=(self._config.workspace_file if self._config is not None else None),
+            parent_session_id=(self._config.parent_session_id if self._config is not None else None),
+            session_role=(self._config.session_role if self._config is not None else "primary"),
         )
         self._history_session_ensured = True
         self._adopt_herdr_capture(capture=self._capture_herdr_restore())

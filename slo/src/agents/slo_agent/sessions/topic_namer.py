@@ -10,7 +10,11 @@ import asyncio
 import os
 from typing import Optional, Protocol
 
-from src.agents.slo_agent.history.dao import SessionHistoryEventDAO, SessionHistoryMetadataDAO
+from src.agents.slo_agent.history.dao import (
+    HistoryEventKind,
+    SessionHistoryEventDAO,
+    SessionHistoryMetadataDAO,
+)
 from src.agents.slo_agent.history.store_protocol import SessionHistoryStoreProtocol
 from config.logger import log_warning
 
@@ -148,22 +152,34 @@ class SessionTopicNamer:
         if store is None:
             return
         try:
-            metadata: SessionHistoryMetadataDAO = await store.read_metadata(session_id=self._session.session_id)
-            if metadata.session_name is not None or metadata.topic_name is not None:
-                return
-            events: list[SessionHistoryEventDAO] = await store.load_events(session_id=self._session.session_id)
-            question: str = self._first_content(events=events, kind="user_message")
-            answer: str = self._first_content(events=events, kind="assistant_message")
-            if not question:
-                return
-            topic: str = await self._ask_model(question=question, answer=answer)
-            topic = topic or fallback_topic(first_user_message=question)
+            topic: str = await self._build_topic(store=store)
             if topic:
                 await self._store_topic(store=store, topic=topic)
         except asyncio.CancelledError:
             raise
         except Exception as error:  # noqa: BLE001 -- naming is best effort and must never reach the run
             log_warning(msg=f"session topic naming failed: {type(error).__name__}")
+
+    async def _build_topic(self, *, store: SessionHistoryStoreProtocol) -> str:
+        """Build the topic from the first question and answer; empty when naming is not needed.
+
+        Args:
+            store (SessionHistoryStoreProtocol): The session's history store.
+
+        Returns:
+            str: The model's topic or the fallback; empty when the session already has a name
+                or a topic, or has no question yet.
+        """
+        metadata: SessionHistoryMetadataDAO = await store.read_metadata(session_id=self._session.session_id)
+        if metadata.session_name is not None or metadata.topic_name is not None:
+            return ""
+        events: list[SessionHistoryEventDAO] = await store.load_events(session_id=self._session.session_id)
+        question: str = self._first_content(events=events, kind="user_message")
+        if not question:
+            return ""
+        answer: str = self._first_content(events=events, kind="assistant_message")
+        topic: str = await self._ask_model(question=question, answer=answer)
+        return topic or fallback_topic(first_user_message=question)
 
     async def _store_topic(self, *, store: SessionHistoryStoreProtocol, topic: str) -> None:
         """Write the topic; a write in flight is finished even when naming is cancelled.
@@ -210,12 +226,12 @@ class SessionTopicNamer:
         return clean_topic(text=raw)
 
     @staticmethod
-    def _first_content(*, events: list[SessionHistoryEventDAO], kind: str) -> str:
+    def _first_content(*, events: list[SessionHistoryEventDAO], kind: HistoryEventKind) -> str:
         """Return the first event of ``kind``'s text, cut to 2,000 characters.
 
         Args:
             events (list[SessionHistoryEventDAO]): Session history.
-            kind (str): Event kind to look for.
+            kind (HistoryEventKind): Event kind to look for.
 
         Returns:
             str: The text, or empty when there is none.

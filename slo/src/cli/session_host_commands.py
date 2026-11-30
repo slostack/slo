@@ -23,6 +23,7 @@ from src.agents.slo_agent.session_host.protocol import (
     HostFrameWriter,
     HostOwnedElsewhereFrameDAO,
     HostReadyFrameDAO,
+    SessionHostStartOutcome,
 )
 from src.agents.slo_agent.sessions.dao import SessionConfigDAO
 from src.agents.slo_agent.sessions.ownership import SessionOwnershipLeaseStore
@@ -141,7 +142,7 @@ async def run_session_host(*, host: SessionHost, reader: asyncio.StreamReader) -
         int: The exit code for the outcome: 0 after a stop, 1 when the start failed, 3 when
             another window owns the session.
     """
-    outcome = await host.start()
+    outcome: SessionHostStartOutcome = await host.start()
     match outcome:
         case HostReadyFrameDAO():
             return await _serve_until_stopped(host=host, reader=reader)

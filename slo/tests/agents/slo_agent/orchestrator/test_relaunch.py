@@ -43,8 +43,8 @@ async def test_resume_does_not_restore_initial_reasoning(tmp_path: Path) -> None
     """Initial high is not a durable handle field or a reconstructed resume flag."""
     from src.agents.slo_agent.orchestrator.relaunch import WorkflowRelauncher
     from src.agents.slo_agent.preferences.service import UserPreferencesStore
-    from src.cli.typer_dispatch import TyperDispatch
     from src.cli.session_config import InteractiveSessionConfig
+    from src.cli.typer_dispatch import TyperDispatch
     from tests.agents.slo_agent.orchestrator.test_launch_tool import _build_tool, _FakeSpawn
 
     spawn = _FakeSpawn()

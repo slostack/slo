@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 from config.logger import log_error
 from src.auth.credential_dao import (
     AuthenticationFileDAO,
+    CredentialDAO,
     CredentialSource,
     ProviderName,
+    ResolvedCredentialDAO,
 )
 from src.auth.credential_resolver import CredentialResolver
 from src.auth.credential_store import CredentialStore, CredentialStoreCorruptError
@@ -136,33 +140,81 @@ class ProviderAuthenticationReader:
             state="signed_out",
         )
         try:
-            resolved = CredentialResolver.resolve_with_source(provider=provider)
+            resolved: Optional[ResolvedCredentialDAO] = CredentialResolver.resolve_with_source(
+                provider=provider
+            )
         except ValueError as error:
-            if provider is not ProviderName.OPENROUTER:
-                # A malformed source (for example a legacy Claude file with a non-text token) is no
-                # credential. Only the type is logged: the error text can quote the stored value.
-                log_error(
-                    msg="Provider credential source is unreadable.",
-                    stack_trace=False,
-                    provider=provider.value,
-                    error_type=type(error).__name__,
-                )
-                return signed_out
-            # For OpenRouter the resolver raises ValueError for a blank SLO_OPENROUTER_API_KEY.
+            return self._unresolvable_source_status(signed_out=signed_out, error=error)
+        if resolved is not None:
+            return self._signed_in_status(signed_out=signed_out, resolved=resolved)
+        return self._stored_row_status(signed_out=signed_out, stored=envelope.providers.get(provider))
+
+    @staticmethod
+    def _unresolvable_source_status(
+        *, signed_out: ProviderAuthenticationDAO, error: ValueError
+    ) -> ProviderAuthenticationDAO:
+        """Build the row for a provider whose credential source the resolver refused.
+
+        WHEN: The resolver raised ValueError for this provider. For OpenRouter that means a blank
+            SLO_OPENROUTER_API_KEY. For any other provider it means a malformed source (for example a
+            legacy Claude file with a non-text token), which is no credential.
+
+        Args:
+            signed_out (ProviderAuthenticationDAO): The provider's signed_out row.
+            error (ValueError): The resolver's error. Only its type is logged: its text can quote the
+                stored value.
+
+        Returns:
+            ProviderAuthenticationDAO: signed_out, with the blank-key notice for OpenRouter.
+        """
+        if signed_out.provider is ProviderName.OPENROUTER:
             return signed_out.model_copy(
                 update={"source": CredentialSource.ENVIRONMENT, "notice": _BLANK_OPENROUTER_NOTICE}
             )
-        if resolved is not None:
-            return signed_out.model_copy(
-                update={
-                    "state": "signed_in",
-                    "source": resolved.source,
-                    "auth_type": resolved.credential.auth_type,
-                    "subject": resolved.credential.subject,
-                    "expires_at": resolved.credential.expires_at,
-                }
-            )
-        stored = envelope.providers.get(provider)
+        log_error(
+            msg="Provider credential source is unreadable.",
+            stack_trace=False,
+            provider=signed_out.provider.value,
+            error_type=type(error).__name__,
+        )
+        return signed_out
+
+    @staticmethod
+    def _signed_in_status(
+        *, signed_out: ProviderAuthenticationDAO, resolved: ResolvedCredentialDAO
+    ) -> ProviderAuthenticationDAO:
+        """Build the signed_in row from the credential the resolver returned. Never copies the secret.
+
+        Args:
+            signed_out (ProviderAuthenticationDAO): The provider's signed_out row.
+            resolved (ResolvedCredentialDAO): The winning credential and its source.
+
+        Returns:
+            ProviderAuthenticationDAO: signed_in, with source, auth type, subject and expiry.
+        """
+        return signed_out.model_copy(
+            update={
+                "state": "signed_in",
+                "source": resolved.source,
+                "auth_type": resolved.credential.auth_type,
+                "subject": resolved.credential.subject,
+                "expires_at": resolved.credential.expires_at,
+            }
+        )
+
+    @staticmethod
+    def _stored_row_status(
+        *, signed_out: ProviderAuthenticationDAO, stored: Optional[CredentialDAO]
+    ) -> ProviderAuthenticationDAO:
+        """Build the row when no source resolved: expired for an expired stored row, else signed_out.
+
+        Args:
+            signed_out (ProviderAuthenticationDAO): The provider's signed_out row.
+            stored (Optional[CredentialDAO]): The provider's stored row, if any. Secret; never copied.
+
+        Returns:
+            ProviderAuthenticationDAO: expired with the stored row's metadata, or signed_out.
+        """
         if stored is None or not stored.is_expired:
             return signed_out
         return signed_out.model_copy(

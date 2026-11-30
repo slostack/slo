@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Optional
 from uuid import UUID, uuid4
 
+import pytest
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
 from langchain_core.messages import AIMessage
 from langchain_core.tools import BaseTool
@@ -981,6 +982,44 @@ class TestAbortEscalationNeverKillsALaterRun:
                     return len(replies) == 1 and replies[0].message_contents == "resumed answer"
 
                 await _wait_until_db(predicate=_resumed_reply_completed, timeout_seconds=10.0)
+        finally:
+            await gateway.close()
+
+
+class TestAbortEscalationCancelsAHungChannelRun:
+    """^C during a channel run wedged at the provider: the grace expiry hard-cancels that run."""
+
+    async def test_interrupt_hard_cancels_a_run_that_ignores_the_cooperative_abort(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The model call never returns, so only the escalation can end the run."""
+        monkeypatch.setattr("src.tui.app._ABORT_HARD_CANCEL_GRACE_SECONDS", 0.2)
+        never_released: asyncio.Event = asyncio.Event()
+        model: SequencedGateFauxChatModel = SequencedGateFauxChatModel(
+            responses=[AIMessage(content="never streamed")],
+            call_releases=[never_released],
+        )
+        session: SloAgentSession = _build_session(tmp_path=tmp_path, responses=[], model=model)
+        gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
+        app: SloTUI = SloTUI(session=session, channel_gateway=gateway)
+        try:
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                prompt_input: PromptInputComponent = app.query_one(PromptInputComponent)
+                poller = session.channel_poller
+                assert poller is not None
+                prompt_input.text = "hang"
+                await pilot.press("enter")
+                await pump_until(pilot=pilot, predicate=lambda: poller.busy)
+                run_task: Optional[asyncio.Task] = poller.current_run_task
+                assert run_task is not None
+
+                await pilot.press("ctrl+c")
+                await pump_until(pilot=pilot, predicate=run_task.done, max_cycles=60)
+
+                assert run_task.done()
+                assert not poller.busy
+                assert poller.paused == "aborted"
         finally:
             await gateway.close()
 

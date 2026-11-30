@@ -223,5 +223,7 @@ async def connect_stdin() -> asyncio.StreamReader:
     """
     loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
     reader: asyncio.StreamReader = asyncio.StreamReader()
-    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+    await loop.connect_read_pipe(
+        protocol_factory=lambda: asyncio.StreamReaderProtocol(reader), pipe=sys.stdin
+    )
     return reader

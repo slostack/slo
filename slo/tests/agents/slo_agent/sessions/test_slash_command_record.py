@@ -70,7 +70,8 @@ class TestRecordSlashCommand:
         assert event.payload.content == "/model gpt-5"
         assert event.payload.message == "Model set."
         recorded: dict[str, object] = {
-            key: event.payload.metadata[key] for key in ("channel_message_id", "command_status", "restore_draft")
+            key: event.payload.metadata[key]
+            for key in ("channel_message_id", "command_status", "restore_draft")
         }
         assert recorded == {
             "channel_message_id": "row-1",
@@ -192,8 +193,12 @@ class TestRecordSlashCommandStarted:
     async def test_is_idempotent_also_after_a_restart(self, tmp_path: Path) -> None:
         """A re-run of an unrecorded command writes no second start."""
         session: SloAgentSession = _build_session(tmp_path=tmp_path)
-        first: bool = await session.record_slash_command_started(command_line="/compact", channel_message_id="row-1")
-        again: bool = await session.record_slash_command_started(command_line="/compact", channel_message_id="row-1")
+        first: bool = await session.record_slash_command_started(
+            command_line="/compact", channel_message_id="row-1"
+        )
+        again: bool = await session.record_slash_command_started(
+            command_line="/compact", channel_message_id="row-1"
+        )
 
         resumed: SloAgentSession = _build_session(tmp_path=tmp_path, session_id=session.session_id)
         after_restart: bool = await resumed.record_slash_command_started(
@@ -296,7 +301,9 @@ class TestRecordSettingsChanged:
     async def test_never_reaches_model_context(self, tmp_path: Path) -> None:
         """A8: the projector skips the settings line."""
         session: SloAgentSession = _build_session(tmp_path=tmp_path)
-        await session.record_settings_changed(previous=self._PREVIOUS, current=self._CURRENT, request_id="req-1")
+        await session.record_settings_changed(
+            previous=self._PREVIOUS, current=self._CURRENT, request_id="req-1"
+        )
         assert session.history_store is not None
         events: list[SessionHistoryEventDAO] = await session.history_store.load_events(
             session_id=session.session_id

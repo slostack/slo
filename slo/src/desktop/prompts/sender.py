@@ -17,6 +17,7 @@ from src.channels.dao import ChannelDAO, ChannelMessageDAO, NewMessageDAO, Parti
 from src.channels.errors import RecipientClosedError, UnknownParticipantError
 from src.channels.gateway import ChannelGateway
 from src.desktop.prompts.dao import MAX_PROMPT_CHARS, PromptReceiptDAO, PromptTextDAO
+from src.desktop.prompts.identity import DesktopIdentityDAO
 from src.desktop.protocol import DesktopRequestError
 from src.desktop.sessions.dao import LocalSessionSummaryDAO
 from src.desktop.sessions.finder import LiveSessionFinder
@@ -67,8 +68,9 @@ class DesktopPromptSender:
     ) -> "DesktopPromptSender":
         """Register this machine's desktop channel and this OS login's desktop user, then build the sender.
 
-        WHAT: Registers the channel under its stable id, so every helper on this machine shares it,
-            and registers the user by its OS login, so a restarted helper keeps the same identity.
+        WHAT: Registers the shared desktop identity (DesktopIdentityDAO.register): the channel under its
+            stable id, so every helper on this machine shares it, and the user by its OS login, so a
+            restarted helper keeps the same identity.
         WHO: run_default_helper (src/cli/desktop_commands.py), once per helper start.
         WHEN: Before the helper serves its first request.
 
@@ -81,22 +83,14 @@ class DesktopPromptSender:
         Returns:
             DesktopPromptSender: The sender with its identity registered.
         """
-        channel_name: str = f"desktop@{host_name}"
-        desktop_channel: ChannelDAO = await gateway.register_channel(
-            kind="desktop",
-            name=channel_name,
-            channel_id=ChannelGateway.stable_channel_id(kind="desktop", name=channel_name),
-        )
-        desktop_user: ParticipantDAO = await gateway.register_user(
-            channel_id=desktop_channel.id,
-            name=f"{os_user} (desktop)",
-            external_ref=os_user,
+        identity: DesktopIdentityDAO = await DesktopIdentityDAO.register(
+            gateway=gateway, host_name=host_name, os_user=os_user
         )
         return cls(
             gateway=gateway,
             finder=finder,
-            desktop_channel=desktop_channel,
-            desktop_user=desktop_user,
+            desktop_channel=identity.channel,
+            desktop_user=identity.user,
         )
 
     async def send_prompt(self, *, session_id: str, client_message_id: UUID, text: str) -> PromptReceiptDAO:

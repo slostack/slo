@@ -20,7 +20,6 @@ from uuid import UUID, uuid4
 from config.logger import log_error, log_warning
 
 from src.agents.model_catalog.dao import ReasoningLevel
-from src.agents.reasoning_capabilities import supported_reasoning_levels_for_model
 from src.agents.slo_agent.channel_delivery.reply_writer import ReplyWriter
 from src.channels.dao import (
     ChannelMessageDAO,
@@ -32,7 +31,7 @@ from src.channels.errors import RecipientClosedError
 from src.channels.gateway import ChannelGateway
 
 if TYPE_CHECKING:
-    from src.agents.slo_agent.sessions.service import SloAgentSession
+    from src.agents.slo_agent.sessions.service import ReasoningLevelSwitchOutcomeDAO, SloAgentSession
 
 __all__ = ["SessionSettingsApplier"]
 
@@ -88,7 +87,7 @@ class SessionSettingsApplier:
         """
         try:
             async with self._publish_lock:
-                current: SessionSettingsDAO = self._active_settings()
+                current: SessionSettingsDAO = self._session.current_settings()
                 previous: Optional[SessionSettingsDAO] = await self._recorded_settings()
                 if current == previous:
                     return
@@ -108,19 +107,26 @@ class SessionSettingsApplier:
         Args:
             request (ChannelMessageDAO): A pending ``configure`` row.
         """
-        settings_before: SessionSettingsDAO = self._active_settings()
+        settings_before: SessionSettingsDAO = self._session.current_settings()
         refusal_message: Optional[str] = await self._change_session_settings(request=request)
         if refusal_message is None:
             await self._settle_as_applied(request=request)
         else:
             await self._settle_as_refused(request=request, refusal_message=refusal_message)
-        if self._active_settings() != settings_before:
+        if self._session.current_settings() != settings_before:
             self._notify_settings_changed()
 
     # ------------------------------------------------------------------ decisions
 
     async def _change_session_settings(self, *, request: ChannelMessageDAO) -> Optional[str]:
-        """Change the session as asked; return Slo's reason when it cannot be done, else ``None``."""
+        """Change the session as asked; return Slo's reason when it cannot be done, else ``None``.
+
+        Args:
+            request (ChannelMessageDAO): A pending ``configure`` row.
+
+        Returns:
+            Optional[str]: The refusal message, or ``None`` when every asked change took effect.
+        """
         change: Optional[SessionSettingsChangeDAO] = self._readable_change(request=request)
         if change is None:
             return _UNREADABLE_REQUEST_MESSAGE
@@ -133,15 +139,31 @@ class SessionSettingsApplier:
             log_error(msg=f"session settings request {request.id} failed: {exc}")
             return _SESSION_FAILURE_MESSAGE
 
-    def _readable_change(self, *, request: ChannelMessageDAO) -> Optional[SessionSettingsChangeDAO]:
-        """Return the request's change, or ``None`` when its body cannot be read."""
+    @staticmethod
+    def _readable_change(*, request: ChannelMessageDAO) -> Optional[SessionSettingsChangeDAO]:
+        """Return the request's change, or ``None`` when its body cannot be read.
+
+        Args:
+            request (ChannelMessageDAO): A pending ``configure`` row.
+
+        Returns:
+            Optional[SessionSettingsChangeDAO]: The parsed change, or ``None`` for an unreadable body.
+        """
         try:
             return SessionSettingsChangeDAO.from_message(message=request)
         except ValueError:
             return None
 
     async def _switch_model(self, *, change: SessionSettingsChangeDAO) -> Optional[str]:
-        """Switch the model when asked; return the session's message when the switch did not happen."""
+        """Switch the model when asked; return the session's message when the switch did not happen.
+
+        Args:
+            change (SessionSettingsChangeDAO): The requested change.
+
+        Returns:
+            Optional[str]: The session's outcome message when the model did not change as asked,
+                else ``None`` (also when no model was asked for or it is already active).
+        """
         requested: Optional[str] = change.model_name
         if requested is None or requested == self._session.active_model_name:
             return None
@@ -151,18 +173,21 @@ class SessionSettingsApplier:
         return outcome_message
 
     def _switch_reasoning_level(self, *, change: SessionSettingsChangeDAO) -> Optional[str]:
-        """Switch the level when asked; return a reason when the active model does not support it."""
+        """Switch the level when asked; return a reason when the active model does not support it.
+
+        Args:
+            change (SessionSettingsChangeDAO): The requested change.
+
+        Returns:
+            Optional[str]: The refusal message for an unsupported level, else ``None``.
+        """
         requested_level: Optional[ReasoningLevel] = change.reasoning_level
         if requested_level is None:
             return None
-        model_name: str = self._session.active_model_name
-        supported: list[ReasoningLevel] = supported_reasoning_levels_for_model(
-            model_name=model_name, snapshot=self._session.catalog_snapshot
+        outcome: ReasoningLevelSwitchOutcomeDAO = self._session.apply_reasoning_level(
+            reasoning_level=requested_level
         )
-        if requested_level not in supported:
-            return f"{requested_level} is not supported by {model_name}."
-        self._session.switch_reasoning_level(reasoning_level=requested_level)
-        return None
+        return None if outcome.applied else outcome.refusal_reason
 
     # ------------------------------------------------------------------ settlement
 
@@ -172,9 +197,12 @@ class SessionSettingsApplier:
         A request superseded or cancelled while the session prepared the change
         writes nothing; the settings already changed in memory are then left for
         ``record_if_changed`` to publish, so the log never falls behind the session.
+
+        Args:
+            request (ChannelMessageDAO): The ``configure`` row that was applied.
         """
         async with self._publish_lock:
-            current: SessionSettingsDAO = self._active_settings()
+            current: SessionSettingsDAO = self._session.current_settings()
             previous: Optional[SessionSettingsDAO] = await self._recorded_settings()
             if await self._gateway.apply_settings_request(request_id=request.id, settings=current):
                 self._remember_recorded(settings=current)
@@ -189,11 +217,18 @@ class SessionSettingsApplier:
 
         Nothing is written without a previous value (the first record at poller start). A failed
         write is logged and never undoes the published settings.
+
+        Args:
+            previous (Optional[SessionSettingsDAO]): The settings published before this change.
+            current (SessionSettingsDAO): The settings just published.
+            request_id (str): Idempotency key of the line (the request or command row id).
         """
         if previous is None:
             return
         try:
-            await self._session.record_settings_changed(previous=previous, current=current, request_id=request_id)
+            await self._session.record_settings_changed(
+                previous=previous, current=current, request_id=request_id
+            )
         except Exception as exc:  # noqa: BLE001 -- the line is display-only; settings are already published
             log_warning(msg=f"settings line record failed: {exc}")
 
@@ -202,6 +237,10 @@ class SessionSettingsApplier:
 
         A requester that closed meanwhile cannot receive the reply; the request
         is then cancelled alone so the poller never retries it.
+
+        Args:
+            request (ChannelMessageDAO): The ``configure`` row being refused.
+            refusal_message (str): Slo's reason, stored as the reply.
         """
         refusal: NewMessageDAO = ReplyWriter.refusal_for(request=request, outcome_message=refusal_message)
         try:
@@ -211,15 +250,12 @@ class SessionSettingsApplier:
 
     # ------------------------------------------------------------------ state
 
-    def _active_settings(self) -> SessionSettingsDAO:
-        """Read the session's in-memory settings."""
-        return SessionSettingsDAO(
-            model_name=self._session.active_model_name,
-            reasoning_level=self._session.active_reasoning_level,
-        )
-
     async def _recorded_settings(self) -> Optional[SessionSettingsDAO]:
-        """Return the last settings written; the first call reads the log."""
+        """Return the last settings written; the first call reads the log.
+
+        Returns:
+            Optional[SessionSettingsDAO]: The last published settings, or ``None`` when none exist.
+        """
         if not self._last_recorded_known:
             self._remember_recorded(
                 settings=await self._gateway.latest_session_settings(session_id=self._participant_id)
@@ -227,7 +263,11 @@ class SessionSettingsApplier:
         return self._last_recorded
 
     def _remember_recorded(self, *, settings: Optional[SessionSettingsDAO]) -> None:
-        """Remember the value last known to be in the log."""
+        """Remember the value last known to be in the log.
+
+        Args:
+            settings (Optional[SessionSettingsDAO]): The settings now in the log, or ``None``.
+        """
         self._last_recorded = settings
         self._last_recorded_known = True
 

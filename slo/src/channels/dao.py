@@ -337,7 +337,14 @@ class SessionSettingsChangeDAO(BaseModel):
 
     @model_validator(mode="after")
     def _require_a_change(self) -> "SessionSettingsChangeDAO":
-        """Reject a request that changes nothing, so no empty row is ever written."""
+        """Reject a request that changes nothing, so no empty row is ever written.
+
+        Returns:
+            SessionSettingsChangeDAO: This change, unchanged.
+
+        Raises:
+            ValueError: Neither ``model_name`` nor ``reasoning_level`` is set.
+        """
         if self.model_name is None and self.reasoning_level is None:
             raise ValueError("A settings change must set model_name, reasoning_level or both.")
         return self

@@ -332,7 +332,9 @@ class TestCommandProgressAndSettingsLineView:
             history_store=history_store,
             session_id=session_id,
             kind="slash_command_started",
-            payload=SessionHistoryEventPayloadDAO(content="/compact", metadata={"channel_message_id": "row-1"}),
+            payload=SessionHistoryEventPayloadDAO(
+                content="/compact", metadata={"channel_message_id": "row-1"}
+            ),
         )
 
         page: HistoryPageDAO = await SessionHistoryReader(history_store=history_store).read_page(
@@ -340,7 +342,11 @@ class TestCommandProgressAndSettingsLineView:
         )
 
         (view,) = page.events
-        assert (view.kind, view.text, view.channel_message_id) == ("slash_command_started", "/compact", "row-1")
+        assert (view.kind, view.text, view.channel_message_id) == (
+            "slash_command_started",
+            "/compact",
+            "row-1",
+        )
         assert (view.result_text, view.command_status) == (None, None)
         assert (view.model_name, view.reasoning_level) == (None, None)
 

@@ -45,7 +45,7 @@ from src.channels.dao import ChannelMessageDAO
 from src.channels.gateway import ChannelGateway
 from src.tui.channel.adapter import TuiChannelAdapter, TuiDisplaySink
 from src.tui.components.agent_composer.component import AgentComposerComponent
-from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_for_session
+from src.agents.slo_agent.channel_delivery.poller import ChannelPoller, channel_participant_id_for_session
 from src.agents.slo_agent.channel_delivery.turn_runner import format_turn_error
 from src.tui.channel.runner import TuiTurnRunner
 from src.tui.keyboard_capability import ctrl_enter_hint_line
@@ -716,9 +716,7 @@ class SloTUI(App):
 
         If the current theme is neither of the two, switches to slo-dark.
         """
-        next_theme: str = (
-            SLO_DEFAULT_THEME.name if self.theme == SLO_DARK_THEME.name else SLO_DARK_THEME.name
-        )
+        next_theme: str = SLO_DEFAULT_THEME.name if self.theme == SLO_DARK_THEME.name else SLO_DARK_THEME.name
         self.theme = next_theme
         if self._chat_transcript is not None:
             await self._chat_transcript.handle(
@@ -1426,8 +1424,9 @@ class SloTUI(App):
         The ownership lease (``owner.json``) and the durable workflow handles
         live in the session's history tree, so only a session with BOTH
         ``history_enabled`` set to ``True`` AND an on-disk ``Path`` history
-        root holds a lease the scheduler can see, or gets durable workflow
-        launch effects. Channel delivery itself does not depend on history.
+        root holds a lease that marks its owning TUI window, or gets durable
+        workflow launch effects. Channel delivery itself does not depend on
+        history.
 
         Returns:
             bool: True when history is enabled and rooted on disk.
@@ -1884,8 +1883,8 @@ class SloTUI(App):
             exclusive ``owner.json`` lease and published its heartbeat, so two
             TUIs never run the same row; a session another live TUI owns starts
             no poller. When the poller fails to start, the lease claim is
-            unwound (heartbeat stopped, lease released) so the scheduler stops
-            treating this window as the session's live queue owner.
+            unwound (heartbeat stopped, lease released) so the session is not
+            left owned by a TUI window that runs no queue.
         WHO: ``_finish_replacement_runtime``, for the initial mount and every
             replacement, after session delivery initialization.
 
@@ -2116,9 +2115,9 @@ class SloTUI(App):
         The exact task is captured now and bound into the timer callback, so
         a run that aborts cooperatively and is replaced by a fresh prompt
         within the grace window is never cancelled by this escalation. A
-        channel-poller run is bound the same way (108.2 §6: an aborted run's
-        escalation must never kill a later run, e.g. one started by
-        ``/queue resume``).
+        channel-poller run is escalated by its owner, the poller, which binds
+        the run in flight now (108.2 §6: an aborted run's escalation must never
+        kill a later run, e.g. one started by ``/queue resume``).
         """
         task: Optional[asyncio.Task[None]] = self._in_flight_task
         if task is not None:
@@ -2127,28 +2126,9 @@ class SloTUI(App):
                 lambda: self._hard_cancel_task(task=task),
             )
             return
-        poller = self._session.channel_poller
-        channel_run_task: Optional[asyncio.Task] = poller.current_run_task if poller is not None else None
-        if channel_run_task is None:
-            return
-        self.set_timer(
-            _ABORT_HARD_CANCEL_GRACE_SECONDS,
-            lambda: self._hard_cancel_channel_run_task(task=channel_run_task),
-        )
-
-    def _hard_cancel_channel_run_task(self, *, task: asyncio.Task) -> None:
-        """Hard-cancel the exact channel run captured at abort time (108.2 §6).
-
-        Fired by the abort-grace timer. Cancels only the task that was in
-        flight when the abort was requested; a run started later (for example
-        by ``/queue resume`` after a cooperative abort) is never cancelled.
-
-        Args:
-            task (asyncio.Task): The channel run task captured at abort time.
-        """
-        if task.done():
-            return
-        task.cancel()
+        poller: Optional[ChannelPoller] = self._session.channel_poller
+        if poller is not None:
+            poller.cancel_current_after(grace_seconds=_ABORT_HARD_CANCEL_GRACE_SECONDS)
 
     def _hard_cancel_task(self, *, task: asyncio.Task[None]) -> None:
         """Cancel a specific in-flight task when its cooperative abort did not land.

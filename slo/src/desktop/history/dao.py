@@ -19,7 +19,12 @@ from typing import Any, Literal, Optional, TypeGuard, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.agents.slo_agent.history.dao import HistoryEventKind, SessionHistoryEventDAO, SlashCommandStatus
+from src.agents.slo_agent.history.dao import (
+    HistoryEventKind,
+    SessionHistoryEventDAO,
+    SessionHistoryEventPayloadDAO,
+    SlashCommandStatus,
+)
 from src.desktop.protocol import DesktopErrorDAO
 
 __all__ = [
@@ -63,6 +68,7 @@ TOOL_OUTPUT_TRUNCATED_SUFFIX: str = "…[truncated]"
 """Appended after a tool output cut at TOOL_OUTPUT_MAX_CHARS; the cut text is not marked otherwise."""
 
 _TOOL_OUTPUT_KINDS: frozenset[str] = frozenset({"tool_result", "tool_output_update"})
+_SLASH_COMMAND_STATUSES: frozenset[str] = frozenset(get_args(SlashCommandStatus))
 
 
 class HistoryEventViewDAO(BaseModel):
@@ -128,7 +134,7 @@ class HistoryEventViewDAO(BaseModel):
         kind: HistoryEventKind = event.kind
         if not _is_desktop_event_kind(kind):
             return None
-        payload = event.payload
+        payload: SessionHistoryEventPayloadDAO = event.payload
         return cls(
             event_id=event.event_id,
             sequence=event.sequence,
@@ -148,7 +154,9 @@ class HistoryEventViewDAO(BaseModel):
             result_text=payload.message if kind == "slash_command" else None,
             command_status=_command_status(metadata=payload.metadata),
             restore_draft=_metadata_text(metadata=payload.metadata, key="restore_draft"),
-            previous_model_name=_settings_line_text(kind=kind, metadata=payload.metadata, key="previous_model_name"),
+            previous_model_name=_settings_line_text(
+                kind=kind, metadata=payload.metadata, key="previous_model_name"
+            ),
             previous_reasoning_level=_settings_line_text(
                 kind=kind, metadata=payload.metadata, key="previous_reasoning_level"
             ),
@@ -347,4 +355,20 @@ def _command_status(*, metadata: dict[str, Any]) -> Optional[SlashCommandStatus]
         Optional[SlashCommandStatus]: The status, or None when absent or unrecognised.
     """
     value: Optional[str] = _metadata_text(metadata=metadata, key="command_status")
-    return value if value in get_args(SlashCommandStatus) else None  # type: ignore[return-value]
+    if value is None or not _is_slash_command_status(value):
+        return None
+    return value
+
+
+def _is_slash_command_status(value: str, /) -> TypeGuard[SlashCommandStatus]:
+    """Return whether a stored status is one of the known slash command outcomes.
+
+    The parameter is positional-only for the same reason as ``_is_desktop_event_kind``.
+
+    Args:
+        value (str): Status text read from metadata.
+
+    Returns:
+        TypeGuard[SlashCommandStatus]: True narrows ``value`` to a known status.
+    """
+    return value in _SLASH_COMMAND_STATUSES

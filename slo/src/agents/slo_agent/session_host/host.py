@@ -11,12 +11,13 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Optional, TypeAlias
+from typing import TYPE_CHECKING, Optional, Protocol
 
 from config.logger import log_error, log_warning
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.session_host.protocol import (
     HostCommandFrameDAO,
+    HostCommandOutcome,
     HostCommandResultFrameDAO,
     HostFrameWriter,
     HostStopReason,
@@ -25,7 +26,7 @@ from src.agents.slo_agent.session_host.protocol import (
     parse_shutdown_frame,
 )
 from src.agents.slo_agent.session_host.runner import HostTurnRunner
-from src.agents.slo_agent.sessions.dao import SessionConfigDAO
+from src.agents.slo_agent.sessions.dao import ManualCompactionResultDAO, SessionConfigDAO
 from src.agents.slo_agent.sessions.ownership import (
     SESSION_LEASE_HEARTBEAT_SECONDS,
     SESSION_LEASE_TTL_SECONDS,
@@ -35,15 +36,47 @@ from src.agents.slo_agent.sessions.ownership import (
 from src.agents.slo_agent.sessions.service import SloAgentSession
 from src.channels.gateway import ChannelGateway
 
-__all__ = ["SessionConfigBuilder", "SessionHost", "build_strict_session"]
+if TYPE_CHECKING:
+    from src.agents.slo_agent.channel_delivery.poller import ChannelPoller
 
-SessionConfigBuilder: TypeAlias = Callable[..., Awaitable[SessionConfigDAO]]
-"""Builds a session's config from the keyword arguments ``workdir`` and ``resume_session_id``.
+__all__ = ["SessionBuilder", "SessionConfigBuilder", "SessionHost", "build_strict_session"]
 
-Production passes ``build_host_session_config`` (src/cli/session_host_commands.py). The CLI
-layer depends on this layer, not the reverse, so the host receives the builder instead of
-importing it.
-"""
+
+class SessionConfigBuilder(Protocol):
+    """Builds a session's config for one folder and resume reference.
+
+    Production passes ``build_host_session_config`` (src/cli/session_host_commands.py). The CLI
+    layer depends on this layer, not the reverse, so the host receives the builder instead of
+    importing it.
+    """
+
+    def __call__(self, *, workdir: Path, resume_session_id: Optional[str]) -> Awaitable[SessionConfigDAO]:
+        """Build the config the host's session is built from.
+
+        Args:
+            workdir (Path): Project folder the session runs in.
+            resume_session_id (Optional[str]): Canonical id to resume, or ``None`` for a new session.
+
+        Returns:
+            Awaitable[SessionConfigDAO]: Resolves to the session's config.
+        """
+        ...
+
+
+class SessionBuilder(Protocol):
+    """Builds the session a host serves from its config. Production passes ``build_strict_session``."""
+
+    def __call__(self, *, config: SessionConfigDAO) -> SloAgentSession:
+        """Build the session.
+
+        Args:
+            config (SessionConfigDAO): Config the host built for its folder and session.
+
+        Returns:
+            SloAgentSession: A lazily initialized session.
+        """
+        ...
+
 
 LEASE_RENEWAL_FAILURE_LIMIT: int = 2
 """Consecutive failed renewals after which the host gives the session up as ``lease_lost``."""
@@ -92,7 +125,7 @@ class SessionHost:
         lease_store: SessionOwnershipLeaseStore,
         config_builder: SessionConfigBuilder,
         gateway_factory: Callable[[], ChannelGateway] = ChannelGateway.at_default_path,
-        session_builder: Callable[..., SloAgentSession] = build_strict_session,
+        session_builder: SessionBuilder = build_strict_session,
         frame_writer: HostFrameWriter,
         heartbeat_seconds: float = SESSION_LEASE_HEARTBEAT_SECONDS,
         ttl_seconds: float = SESSION_LEASE_TTL_SECONDS,
@@ -107,8 +140,8 @@ class SessionHost:
                 and ``resume_session_id``. Production passes ``build_host_session_config``.
             gateway_factory (Callable[[], ChannelGateway], optional): Builds the unopened
                 gateway. Defaults to the gateway at ``$SLO_HOME/channels/channels.db``.
-            session_builder (Callable[..., SloAgentSession], optional): Called as
-                ``session_builder(config=...)``. Defaults to the strict production build.
+            session_builder (SessionBuilder, optional): Called as ``session_builder(config=...)``.
+                Defaults to the strict production build.
             frame_writer (HostFrameWriter): Writes every control frame to the protocol stdout.
             heartbeat_seconds (float, optional): Interval between lease renewals. Defaults to
                 SESSION_LEASE_HEARTBEAT_SECONDS; tests pass a short interval.
@@ -120,7 +153,7 @@ class SessionHost:
         self._lease_store: SessionOwnershipLeaseStore = lease_store
         self._config_builder: SessionConfigBuilder = config_builder
         self._gateway_factory: Callable[[], ChannelGateway] = gateway_factory
-        self._session_builder: Callable[..., SloAgentSession] = session_builder
+        self._session_builder: SessionBuilder = session_builder
         self._frame_writer: HostFrameWriter = frame_writer
         self._heartbeat_seconds: float = heartbeat_seconds
         self._ttl_seconds: float = ttl_seconds
@@ -132,6 +165,8 @@ class SessionHost:
         self._heartbeat_stop: asyncio.Event = asyncio.Event()
         self._lease_lost_shutdown: Optional[asyncio.Task[None]] = None
         self._shutdown_started: bool = False
+        self._start_settled: asyncio.Event = asyncio.Event()
+        self._start_settled.set()
         self._shutdown_finished: asyncio.Event = asyncio.Event()
         self._stop_reason: Optional[HostStopReason] = None
         self._command_results_by_id: dict[str, HostCommandResultFrameDAO] = {}
@@ -146,6 +181,24 @@ class SessionHost:
         WHO: ``run_session_host`` calls it once, before it reads any prompt.
         WHEN: First. The desktop sends prompts only after ``ready``: a closed durable
             inbox refuses operator prompts, so a prompt sent earlier would be refused.
+
+        Returns:
+            SessionHostStartOutcome: The ``ready``, ``owned_elsewhere`` or ``failed`` frame
+                that was written.
+
+        Raises:
+            BaseException: Whatever stopped the write of ``ready``, after the start was undone.
+        """
+        # A shutdown requested meanwhile (a lost lease) waits for this to settle, so ``stopped``
+        # is always the last frame and never races the queue start.
+        self._start_settled.clear()
+        try:
+            return await self._build_claim_and_start()
+        finally:
+            self._start_settled.set()
+
+    async def _build_claim_and_start(self) -> SessionHostStartOutcome:
+        """Check the request, build the session, then claim it and start its queue.
 
         Returns:
             SessionHostStartOutcome: The ``ready``, ``owned_elsewhere`` or ``failed`` frame
@@ -214,7 +267,9 @@ class SessionHost:
             releases this host's lease. 4) Closes the gateway. 5) Writes ``stopped{reason}``.
         WHO: ``serve_until_shutdown`` (stdin), the CLI's SIGTERM handler, and the heartbeat
             when the lease is lost.
-        WHEN: Once per host, after ``ready``.
+        WHEN: Once per host, after ``ready``. A shutdown requested while ``start`` is still
+            running (the heartbeat runs from the claim on) first waits for ``start`` to settle.
+            Stopping a poller that is still starting would leave its loop on a closed gateway.
 
         Args:
             reason (HostStopReason): Why the host stops; reported in the ``stopped`` frame.
@@ -225,6 +280,7 @@ class SessionHost:
         self._shutdown_started = True
         self._stop_reason = reason
         try:
+            await self._start_settled.wait()
             await self._stop_session_delivery(close_participant=reason != "lease_lost")
             await self._frame_writer.write_stopped(reason=reason)
         finally:
@@ -383,7 +439,7 @@ class SessionHost:
         Args:
             session (SloAgentSession): The session whose poller may be running a turn.
         """
-        poller = session.channel_poller
+        poller: Optional[ChannelPoller] = session.channel_poller
         if poller is not None:
             poller.cancel_current()
 
@@ -493,34 +549,50 @@ class SessionHost:
         """
         session: Optional[SloAgentSession] = self._session
         if session is None:
-            return await self._frame_writer.write_command_result(
-                command_id=command.command_id,
-                command=command.command,
-                outcome="failed",
-                message="The session host is not ready.",
+            return await self._write_command_result(
+                command=command, outcome="failed", message="The session host is not ready."
             )
         if self._is_session_busy(session=session):
-            return await self._frame_writer.write_command_result(
-                command_id=command.command_id,
-                command=command.command,
+            return await self._write_command_result(
+                command=command,
                 outcome="unavailable",
                 message="Cannot compact while a prompt is running. Wait for it to finish.",
             )
         try:
-            result = await session.compact_context()
+            result: ManualCompactionResultDAO = await session.compact_context()
         except Exception as error:  # noqa: BLE001 — command failures must stay on the control channel
             log_error(msg="session host could not compact context", e=error)
-            return await self._frame_writer.write_command_result(
-                command_id=command.command_id,
-                command=command.command,
-                outcome="failed",
-                message="Context compaction failed.",
+            return await self._write_command_result(
+                command=command, outcome="failed", message="Context compaction failed."
             )
+        return await self._write_command_result(
+            command=command,
+            outcome="unavailable" if result.status == "unavailable" else "completed",
+            message=result.detail or self._compaction_message(status=result.status),
+        )
+
+    async def _write_command_result(
+        self,
+        *,
+        command: HostCommandFrameDAO,
+        outcome: HostCommandOutcome,
+        message: str,
+    ) -> HostCommandResultFrameDAO:
+        """Write the terminal result frame for ``command``.
+
+        Args:
+            command (HostCommandFrameDAO): The request the result answers.
+            outcome (HostCommandOutcome): Completed, unavailable, or failed.
+            message (str): User-safe feedback.
+
+        Returns:
+            HostCommandResultFrameDAO: The frame that was written.
+        """
         return await self._frame_writer.write_command_result(
             command_id=command.command_id,
             command=command.command,
-            outcome="completed" if result.status != "unavailable" else "unavailable",
-            message=result.detail or self._compaction_message(status=result.status),
+            outcome=outcome,
+            message=message,
         )
 
     @staticmethod
@@ -533,8 +605,8 @@ class SessionHost:
         Returns:
             bool: True when the session or its poller has an active run.
         """
-        poller = session.channel_poller
-        return session.is_running or (poller is not None and poller.current_run_task is not None and not poller.current_run_task.done())
+        poller: Optional[ChannelPoller] = session.channel_poller
+        return session.is_running or (poller is not None and poller.busy)
 
     @staticmethod
     def _compaction_message(*, status: str) -> str:
@@ -547,30 +619,6 @@ class SessionHost:
             str: User-safe completion message.
         """
         return "Context compacted." if status == "compacted" else "Nothing to compact."
-
-    @staticmethod
-    async def _read_stop_request(*, reader: asyncio.StreamReader) -> HostStopReason:
-        """Return the reason for the first stop request on stdin.
-
-        An oversized line is dropped and reading continues. Other lines that are not a shutdown
-        frame are ignored.
-
-        Args:
-            reader (asyncio.StreamReader): Stream connected to the host's stdin.
-
-        Returns:
-            HostStopReason: ``shutdown_requested`` for a shutdown frame, ``stdin_closed`` at end of input.
-        """
-        while True:
-            try:
-                line: bytes = await reader.readline()
-            except ValueError:
-                log_warning(msg="session host dropped an oversized control line")
-                continue
-            if not line:
-                return "stdin_closed"
-            if parse_shutdown_frame(line=line) is not None:
-                return "shutdown_requested"
 
     async def _renew_lease_until_stopped(self, *, session_id: str, owner_id: str) -> None:
         """Renew the lease each heartbeat interval until a stop is requested.

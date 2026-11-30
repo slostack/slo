@@ -21,6 +21,7 @@ from src.agents.model_catalog.dao import ReasoningLevel
 from src.auth.credential_dao import ProviderName
 
 __all__ = [
+    "DESKTOP_HELPER_PROTOCOL_VERSION",
     "DESKTOP_PROTOCOL_VERSION",
     "MAX_FRAME_BYTES",
     "MAX_SUBSCRIPTIONS",
@@ -37,6 +38,7 @@ __all__ = [
     "GetPromptReceiptPayloadDAO",
     "GetSessionSettingsPayloadDAO",
     "GetSettingsReceiptPayloadDAO",
+    "JsonObject",
     "ReadSessionHistoryPayloadDAO",
     "RequestSessionSettingsPayloadDAO",
     "SendPromptPayloadDAO",
@@ -48,8 +50,17 @@ __all__ = [
 ]
 
 DESKTOP_PROTOCOL_VERSION: int = 1
+DESKTOP_HELPER_PROTOCOL_VERSION: int = 1
+"""Answer of ``slo --desktop-helper-protocol`` (113.a.2.11 §3): the helper version the desktop app probes.
+
+Separate from ``DESKTOP_PROTOCOL_VERSION``, which versions each frame. The app asks this before any frame
+is exchanged, so a node that cannot run a helper is detected without starting one."""
 MAX_FRAME_BYTES: int = 2 * 1024 * 1024
 MAX_SUBSCRIPTIONS: int = 8
+
+JsonObject = dict[str, Any]
+"""One decoded JSON object on the wire. ``Any`` is deliberate: a frame's payload holds heterogeneous
+JSON values, and each operation validates its own payload DAO before any value is used."""
 
 DesktopOperation = Literal[
     "list_sessions",
@@ -124,9 +135,7 @@ class DesktopRequestDAO(BaseModel):
     protocol_version: int = Field(description="Must equal DESKTOP_PROTOCOL_VERSION.")
     request_id: UUID = Field(description="Correlates the response with this request.")
     operation: str = Field(description="One of DesktopOperation.")
-    payload: dict[str, Any] = Field(
-        default_factory=dict, description="Operation payload, parsed by the router."
-    )
+    payload: JsonObject = Field(default_factory=dict, description="Operation payload, parsed by the router.")
 
 
 class DesktopResponseDAO(BaseModel):
@@ -137,7 +146,7 @@ class DesktopResponseDAO(BaseModel):
     protocol_version: int = Field(default=DESKTOP_PROTOCOL_VERSION, description="Wire version.")
     request_id: Optional[UUID] = Field(description="Request this answers; None when it was unreadable.")
     outcome: Literal["ok", "error"] = Field(description="Whether the operation succeeded.")
-    payload: Optional[dict[str, Any]] = Field(default=None, description="Result body when outcome is ok.")
+    payload: Optional[JsonObject] = Field(default=None, description="Result body when outcome is ok.")
     error: Optional[DesktopErrorDAO] = Field(default=None, description="Error body when outcome is error.")
 
 
@@ -151,7 +160,7 @@ class DesktopEventFrameDAO(BaseModel):
     event: Literal["history_events", "history_reset", "follow_failed", "authentication_update"] = Field(
         description="Event kind."
     )
-    payload: dict[str, Any] = Field(description="HistoryFollowUpdateDAO or SignInUpdateDAO body as JSON.")
+    payload: JsonObject = Field(description="HistoryFollowUpdateDAO or SignInUpdateDAO body as JSON.")
 
 
 # ── Operation payloads ────────────────────────────────────────────────────────
@@ -350,6 +359,4 @@ class SessionListDAO(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    sessions: list[dict[str, Any]] = Field(
-        description="LocalSessionSummaryDAO.model_dump(mode='json') items."
-    )
+    sessions: list[JsonObject] = Field(description="LocalSessionSummaryDAO.model_dump(mode='json') items.")

@@ -107,15 +107,19 @@ class TestCleaning:
     """Model output becomes a short single-line topic."""
 
     def test_strips_quotes_trailing_punctuation_and_extra_spaces(self) -> None:
+        """Surrounding quotes, trailing punctuation and repeated spaces are removed."""
         assert clean_topic(text='  "Desktop   table rendering fix."\n') == "Desktop table rendering fix"
 
     def test_keeps_only_the_first_line_and_at_most_sixty_characters(self) -> None:
+        """Only the first line survives, cut to the 60-character cap."""
         assert clean_topic(text="word " * 30 + "\nsecond") == ("word " * 12).strip()
 
     def test_blank_text_cleans_to_empty(self) -> None:
+        """Whitespace-only model output yields no topic."""
         assert clean_topic(text=" \n ") == ""
 
     def test_fallback_is_the_first_line_cut_to_six_words(self) -> None:
+        """The fallback topic is the question's first six words."""
         assert fallback_topic(first_user_message=QUESTION) == "Why do the markdown tables in"
 
 
@@ -124,6 +128,7 @@ class TestNaming:
 
     @pytest.mark.asyncio
     async def test_stores_the_cleaned_model_topic(self, tmp_path: Path) -> None:
+        """The model's answer is cleaned and stored as ``topic_name``; ``session_name`` stays unset."""
         session: SloAgentSession = await _session_with_first_turn(
             tmp_path=tmp_path, topic_responses=[AIMessage(content='"Desktop table rendering fix."')]
         )
@@ -145,6 +150,7 @@ class TestNaming:
 
     @pytest.mark.asyncio
     async def test_falls_back_when_the_model_answers_nothing_usable(self, tmp_path: Path) -> None:
+        """An answer that cleans to empty selects the first-words fallback."""
         session: SloAgentSession = await _session_with_first_turn(
             tmp_path=tmp_path, topic_responses=[AIMessage(content='""')]
         )
@@ -170,6 +176,7 @@ class TestNaming:
 
     @pytest.mark.asyncio
     async def test_an_existing_topic_is_not_replaced(self, tmp_path: Path) -> None:
+        """A session that already has a topic keeps it."""
         session: SloAgentSession = await _session_with_first_turn(
             tmp_path=tmp_path, topic_responses=[AIMessage(content="Second topic")]
         )
@@ -271,6 +278,7 @@ class TestMetadataUpdate:
 
     @pytest.mark.asyncio
     async def test_unknown_topic_field_is_read_back_and_other_fields_survive(self, tmp_path: Path) -> None:
+        """A topic update is read back and leaves the other metadata fields unchanged."""
         session: SloAgentSession = await _session_with_first_turn(tmp_path=tmp_path, topic_responses=[])
         assert session.history_store is not None
         before: SessionHistoryMetadataDAO = await _metadata(session=session)
@@ -288,6 +296,7 @@ class TestSwitch:
     """``SLO_TOPIC_NAMING=off`` stops owners from naming sessions."""
 
     def test_on_by_default_and_off_by_switch(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Naming is on without the switch and off when it is set to ``off``."""
         monkeypatch.delenv("SLO_TOPIC_NAMING", raising=False)
         assert topic_naming_enabled() is True
         monkeypatch.setenv("SLO_TOPIC_NAMING", "off")

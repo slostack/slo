@@ -8,7 +8,7 @@ from typing import Optional
 from uuid import UUID
 
 from config.logger import log_error
-from src.auth.credential_dao import AuthType, CredentialDAO, ProviderName
+from src.auth.credential_dao import AuthType, CredentialDAO, OpenRouterAuthenticationResultDAO, ProviderName
 from src.auth.credential_store import CredentialStore, CredentialStoreCorruptError
 from src.auth.oauth_failure import OAuthFailureDAO
 from src.auth.oauth_flow import AuthorizationPresentationDAO
@@ -135,25 +135,6 @@ class SignInAttempt:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _run_sign_in(self) -> None:
-        """Run the selected mechanism and report any failure as a failed update.
-
-        WHO: The run task created by start.
-        WHEN: Once per attempt. Cancellation is not an Exception, so it propagates and nothing is published.
-        """
-        try:
-            await self._run_selected_method()
-        except Exception as error:
-            failure: OAuthFailureDAO = OAuthFailureDAO.from_error(error=error)
-            if failure.code == "sign_in_failed":
-                log_error(
-                    msg="Desktop sign-in failed.",
-                    stack_trace=False,
-                    provider=self._provider.value,
-                    error_type=type(error).__name__,
-                )
-            self._fail(failure_code=failure.code, message=failure.message)
-
     def accept_authorization_response(self, *, authorization_response: str) -> None:
         """Hand one pasted browser response to the waiting flow, at most once per attempt.
 
@@ -177,6 +158,25 @@ class SignInAttempt:
             )
         self._response_submitted = True
         self._authorization_responses.put_nowait(authorization_response)
+
+    async def _run_sign_in(self) -> None:
+        """Run the selected mechanism and report any failure as a failed update.
+
+        WHO: The run task created by start.
+        WHEN: Once per attempt. Cancellation is not an Exception, so it propagates and nothing is published.
+        """
+        try:
+            await self._run_selected_method()
+        except Exception as error:
+            failure: OAuthFailureDAO = OAuthFailureDAO.from_error(error=error)
+            if failure.code == "sign_in_failed":
+                log_error(
+                    msg="Desktop sign-in failed.",
+                    stack_trace=False,
+                    provider=self._provider.value,
+                    error_type=type(error).__name__,
+                )
+            self._fail(failure_code=failure.code, message=failure.message)
 
     async def _run_selected_method(self) -> None:
         """Route the attempt to the mechanism its method names.
@@ -304,7 +304,9 @@ class SignInAttempt:
             )
         )
         openrouter_service: OpenRouterAuthenticationService = self._openrouter_factory()
-        result = await openrouter_service.invoke(submitted_key=self._required_api_key())
+        result: OpenRouterAuthenticationResultDAO = await openrouter_service.invoke(
+            submitted_key=self._required_api_key()
+        )
         if result.key_verified:
             self._succeed(subject=None, message=result.safe_message)
             return
@@ -313,7 +315,7 @@ class SignInAttempt:
     def _save_and_succeed(self, *, credential: CredentialDAO, message: str) -> None:
         """Persist a credential, then publish succeeded, or failed when the store refuses the write.
 
-        WHO: Every path that produced a credential: direct API key and, later, the OAuth completion.
+        WHO: Every path that produced a credential: the direct API key and the OAuth completion.
         WHEN: Once, after the mechanism produced the credential and before any other terminal update.
 
         Args:

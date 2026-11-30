@@ -9,17 +9,21 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from config.cfg import cfg
 from config.logger import log_info, log_warning
 from config.model_pool_config import parse_model_pool_config
 from src.agents.model_catalog.service import ModelCatalogService
+from src.agents.slo_agent.history.dao import SessionHistoryMetadataDAO
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.preferences.dao import UserPreferencesDAO, UserPreferencesStoreCorruptError
 from src.agents.slo_agent.preferences.service import UserPreferencesStore
 from src.agents.slo_agent.sessions.dao import SessionConfigDAO
 from src.auth.provider_for_model import OPENROUTER_PREFIX
+
+if TYPE_CHECKING:
+    from src.agents.providers.model_pool import ModelPoolDAO
 
 __all__ = ["InteractiveSessionConfig"]
 
@@ -73,13 +77,7 @@ class InteractiveSessionConfig:
         Returns:
             SessionConfigDAO: A validated session-config DAO.
         """
-        prefs: UserPreferencesDAO
-        try:
-            prefs = UserPreferencesStore.load()
-        except UserPreferencesStoreCorruptError:
-            log_info(msg="preferences_file_corrupt_falling_back_to_defaults")
-            prefs = UserPreferencesDAO()
-
+        prefs: UserPreferencesDAO = cls._load_preferences()
         if model is not None:
             return cls._apply_model_override(
                 config=SessionConfigDAO(
@@ -92,29 +90,15 @@ class InteractiveSessionConfig:
                 model=model,
             )
 
-        from config.ai_model_config import resolve_model_name_with_fallback
-
-        model_pool_dao = parse_model_pool_config(preference_value=prefs.default_model_pool)
+        model_pool_dao: Optional[ModelPoolDAO] = parse_model_pool_config(
+            preference_value=prefs.default_model_pool
+        )
         default_model_name: str = prefs.default_model_name or cfg("DEFAULT_MODEL_NAME") or "gpt-5.4"
-        resumable_model_name: Optional[str] = cls._resumable_model_name(resumed_model_name=resumed_model_name)
         resolved_model_name: str
         fallback_notice: Optional[str]
-        if resumable_model_name is not None:
-            resolved_model_name, fallback_notice = resumable_model_name, None
-        elif resumed_model_name is not None:
-            default_notice: Optional[str]
-            resolved_model_name, default_notice = resolve_model_name_with_fallback(
-                model_name=default_model_name
-            )
-            log_warning(msg="session_resume_model_unavailable", resumed_model=resumed_model_name)
-            fallback_notice = cls._resume_fallback_notice(
-                resumed_model_name=resumed_model_name, default_notice=default_notice
-            )
-        else:
-            resolved_model_name, fallback_notice = resolve_model_name_with_fallback(
-                model_name=default_model_name
-            )
-
+        resolved_model_name, fallback_notice = cls._resolve_model_name(
+            resumed_model_name=resumed_model_name, default_model_name=default_model_name
+        )
         return SessionConfigDAO(
             workdir=workdir,
             workspace_file=workspace_file,
@@ -124,6 +108,49 @@ class InteractiveSessionConfig:
             session_id=resume_session_id,
             fallback_notice=fallback_notice,
             plugin_paths=list(plugin_paths or []),
+        )
+
+    @staticmethod
+    def _load_preferences() -> UserPreferencesDAO:
+        """Load the saved preferences, treating a corrupt file as absent.
+
+        Returns:
+            UserPreferencesDAO: The saved preferences, or the defaults when the file is corrupt.
+        """
+        try:
+            return UserPreferencesStore.load()
+        except UserPreferencesStoreCorruptError:
+            log_info(msg="preferences_file_corrupt_falling_back_to_defaults")
+            return UserPreferencesDAO()
+
+    @classmethod
+    def _resolve_model_name(
+        cls, *, resumed_model_name: Optional[str], default_model_name: str
+    ) -> tuple[str, Optional[str]]:
+        """Choose the session's model: a usable resumed route, otherwise the default.
+
+        A resumed route this version cannot use is logged and explained in the notice.
+
+        Args:
+            resumed_model_name (Optional[str]): Saved route of the resumed session, or ``None``.
+            default_model_name (str): Preferred or configured default model.
+
+        Returns:
+            tuple[str, Optional[str]]: The model name and the startup notice explaining any fallback.
+        """
+        from config.ai_model_config import resolve_model_name_with_fallback
+
+        resumable_model_name: Optional[str] = cls._resumable_model_name(resumed_model_name=resumed_model_name)
+        if resumable_model_name is not None:
+            return resumable_model_name, None
+        resolved_model_name: str
+        default_notice: Optional[str]
+        resolved_model_name, default_notice = resolve_model_name_with_fallback(model_name=default_model_name)
+        if resumed_model_name is None:
+            return resolved_model_name, default_notice
+        log_warning(msg="session_resume_model_unavailable", resumed_model=resumed_model_name)
+        return resolved_model_name, cls._resume_fallback_notice(
+            resumed_model_name=resumed_model_name, default_notice=default_notice
         )
 
     @classmethod
@@ -227,10 +254,10 @@ class InteractiveSessionConfig:
         Returns:
             Optional[str]: Persisted exact route, or None for a new identity.
         """
-        store = FilesystemSessionHistoryStore()
+        store: FilesystemSessionHistoryStore = FilesystemSessionHistoryStore()
         if not await store.session_exists(session_id=session_id):
             return None
-        metadata = await store.read_metadata(session_id=session_id)
+        metadata: SessionHistoryMetadataDAO = await store.read_metadata(session_id=session_id)
         return metadata.model_name
 
     @classmethod

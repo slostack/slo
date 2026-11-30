@@ -56,9 +56,8 @@ _WINDOW_COMMAND_TEXT: str = "/{name} works in the desktop window"
 class PollerControls(Protocol):
     """The queue surface of the poller that command effects need."""
 
-    @property
-    def current_run_task(self) -> Optional["asyncio.Task[TurnOutcomeDAO]"]:
-        """Return the in-flight run task, or ``None``."""
+    def cancel_current_after(self, *, grace_seconds: float) -> None:
+        """Cancel the run in flight after ``grace_seconds`` unless it ended by itself."""
         ...
 
     async def pending_prompts(self) -> list[ChannelMessageDAO]:
@@ -116,7 +115,6 @@ class ChannelCommandRunner:
         self._editor_launcher: EditorLauncher = editor_launcher
         self._settings_applier: Optional["SessionSettingsApplier"] = settings_applier
         self._registry: SlashCommandRegistry = build_default_registry()
-        self._hard_cancel_timers: set[asyncio.TimerHandle] = set()
 
     async def is_command(self, *, row: ChannelMessageDAO) -> bool:
         """Return whether a row is a command line: an operator's prompt that starts with ``/``.
@@ -184,7 +182,15 @@ class ChannelCommandRunner:
     # ------------------------------------------------------------------ dispatch
 
     async def _result_of(self, *, row: ChannelMessageDAO, line: str) -> CommandResultDAO:
-        """Dispatch the line and apply its effects, turning errors into a failed result."""
+        """Dispatch the line and apply its effects, turning errors into a failed result.
+
+        Args:
+            row (ChannelMessageDAO): The command row.
+            line (str): The row's stripped command line.
+
+        Returns:
+            CommandResultDAO: The command's result; ``failed`` when the command raised.
+        """
         try:
             return await self._dispatch_and_apply(row=row, line=line)
         except asyncio.CancelledError:
@@ -194,7 +200,16 @@ class ChannelCommandRunner:
             return CommandResultDAO(text=format_turn_error(error=error), status="failed")
 
     async def _dispatch_and_apply(self, *, row: ChannelMessageDAO, line: str) -> CommandResultDAO:
-        """Admit, dispatch and apply one command line."""
+        """Admit, dispatch and apply one command line, then publish any settings it changed.
+
+        Args:
+            row (ChannelMessageDAO): The command row.
+            line (str): The row's stripped command line.
+
+        Returns:
+            CommandResultDAO: ``refused`` before the model is ready or for an unknown command,
+                otherwise the applied result.
+        """
         admission: SlashCommandAdmissionDAO = SlashRouter.admit(
             line=line, preparation_status=self._session.preparation_status
         )
@@ -210,7 +225,14 @@ class ChannelCommandRunner:
         return applied
 
     def _spec_for(self, *, line: str) -> Optional[SlashCommandSpecDAO]:
-        """Resolve the command a line names, aliases included."""
+        """Resolve the command a line names, aliases included.
+
+        Args:
+            line (str): A command line starting with ``/``.
+
+        Returns:
+            Optional[SlashCommandSpecDAO]: The registered command, or ``None`` when unknown.
+        """
         words: list[str] = line.strip()[1:].split(maxsplit=1)
         return self._registry.resolve(token=words[0]) if words else None
 
@@ -219,7 +241,16 @@ class ChannelCommandRunner:
     async def _apply(
         self, *, row: ChannelMessageDAO, spec: SlashCommandSpecDAO, result: SlashCommandResultDAO
     ) -> CommandResultDAO:
-        """Apply the router result's session-side effects and return the text to show."""
+        """Apply the router result's session-side effects and return the text to show.
+
+        Args:
+            row (ChannelMessageDAO): The command row.
+            spec (SlashCommandSpecDAO): The command the row names.
+            result (SlashCommandResultDAO): What the router decided.
+
+        Returns:
+            CommandResultDAO: The text (and status) the chat shows for the command.
+        """
         if self._is_window_command_result(result=result):
             return CommandResultDAO(text=_WINDOW_COMMAND_TEXT.format(name=spec.name), status="refused")
         if isinstance(result.code_path, str):
@@ -230,7 +261,7 @@ class ChannelCommandRunner:
             await self._session.rename_session(session_name=result.rename_current_session_to)
             return CommandResultDAO(text=f"session renamed to {result.rename_current_session_to}")
         if result.abort_run:
-            self._schedule_hard_cancel()
+            self._poller_controls.cancel_current_after(grace_seconds=_ABORT_HARD_CANCEL_GRACE_SECONDS)
         if result.forced_prompt_text is not None:
             await self._send_forced_prompt(row=row, text=result.forced_prompt_text)
         if result.render_tree is not None:
@@ -242,7 +273,14 @@ class ChannelCommandRunner:
 
     @staticmethod
     def _is_window_command_result(*, result: SlashCommandResultDAO) -> bool:
-        """Return whether the result asks the window (not the session) to act."""
+        """Return whether the result asks the window (not the session) to act.
+
+        Args:
+            result (SlashCommandResultDAO): What the router decided.
+
+        Returns:
+            bool: ``True`` for clear, exit, session replace, theme, auth and visibility results.
+        """
         return (
             result.should_clear
             or result.should_exit
@@ -253,26 +291,47 @@ class ChannelCommandRunner:
         )
 
     async def _queue_or_rendered(self, *, result: SlashCommandResultDAO) -> CommandResultDAO:
-        """Apply queue intent when asked, otherwise return the router's text."""
-        if (
-            result.queue_cancel_all
-            or result.queue_cancel_position is not None
-            or result.queue_edit_position is not None
-        ):
-            return await self._cancel_pending(result=result)
+        """Apply queue intent when asked, otherwise return the router's text.
+
+        Args:
+            result (SlashCommandResultDAO): What the router decided.
+
+        Returns:
+            CommandResultDAO: The queue edit's outcome, or the router's rendered text.
+        """
+        if result.queue_cancel_all:
+            return await self._cancel_all_pending()
+        if result.queue_edit_position is not None:
+            return await self._cancel_pending_at(position=result.queue_edit_position, editing=True)
+        if result.queue_cancel_position is not None:
+            return await self._cancel_pending_at(position=result.queue_cancel_position, editing=False)
         return CommandResultDAO(text=result.rendered or _NOTHING_TO_SHOW_TEXT)
 
-    async def _cancel_pending(self, *, result: SlashCommandResultDAO) -> CommandResultDAO:
-        """Cancel the selected queued prompt(s); ``/queue edit`` returns the text as the draft."""
+    async def _cancel_all_pending(self) -> CommandResultDAO:
+        """Cancel every queued prompt that is still queued (``/queue cancel all``).
+
+        Returns:
+            CommandResultDAO: How many prompts were cancelled.
+        """
         pending: list[ChannelMessageDAO] = await self._poller_controls.pending_prompts()
-        if result.queue_cancel_all:
-            cancelled: int = 0
-            for queued in pending:
-                if await self._poller_controls.cancel_queued(message_id=queued.id):
-                    cancelled += 1
-            return CommandResultDAO(text=f"(cancelled {cancelled} queued prompt(s))")
-        editing: bool = result.queue_edit_position is not None
-        position: int = result.queue_edit_position if editing else result.queue_cancel_position  # type: ignore[assignment]
+        cancelled: int = 0
+        for queued in pending:
+            if await self._poller_controls.cancel_queued(message_id=queued.id):
+                cancelled += 1
+        return CommandResultDAO(text=f"(cancelled {cancelled} queued prompt(s))")
+
+    async def _cancel_pending_at(self, *, position: int, editing: bool) -> CommandResultDAO:
+        """Cancel the queued prompt at a 1-based position; ``/queue edit`` returns it as the draft.
+
+        Args:
+            position (int): 1-based position in the queue listing.
+            editing (bool): ``True`` for ``/queue edit``, which refills the composer.
+
+        Returns:
+            CommandResultDAO: The cancellation (with the draft when editing), or a notice that
+                the row is already running or gone.
+        """
+        pending: list[ChannelMessageDAO] = await self._poller_controls.pending_prompts()
         gone: CommandResultDAO = CommandResultDAO(text=_QUEUE_ROW_GONE_TEXT.format(position=position))
         if position < 1 or position > len(pending):
             return gone
@@ -286,7 +345,12 @@ class ChannelCommandRunner:
         return CommandResultDAO(text=f"(row {position} cancelled)")
 
     async def _send_forced_prompt(self, *, row: ChannelMessageDAO, text: str) -> None:
-        """Insert the forced row ``/steer`` asks for, from the command row's own sender."""
+        """Insert the forced row ``/steer`` asks for, from the command row's own sender.
+
+        Args:
+            row (ChannelMessageDAO): The command row; its sender, recipient and channel are reused.
+            text (str): The forced prompt's text.
+        """
         await self._gateway.send(
             new=NewMessageDAO(
                 sender_id=row.sender_id,
@@ -297,34 +361,29 @@ class ChannelCommandRunner:
             )
         )
 
-    def _schedule_hard_cancel(self) -> None:
-        """Cancel the run in flight after the abort grace unless it wound down by itself.
-
-        The exact task is captured now, so a later run is never cancelled by this timer.
-        """
-        task: Optional["asyncio.Task[TurnOutcomeDAO]"] = self._poller_controls.current_run_task
-        if task is None:
-            return
-        loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
-        timer: Optional[asyncio.TimerHandle] = None
-
-        def cancel_if_still_running() -> None:
-            self._hard_cancel_timers.discard(timer)  # type: ignore[arg-type]
-            if not task.done():
-                task.cancel()
-
-        timer = loop.call_later(_ABORT_HARD_CANCEL_GRACE_SECONDS, cancel_if_still_running)
-        self._hard_cancel_timers.add(timer)
-
     @staticmethod
     def _tree_markdown(*, tree: object) -> str:
-        """Render the session tree as Markdown, the one format a chat shows."""
+        """Render the session tree as Markdown, the one format a chat shows.
+
+        Args:
+            tree (object): The router's ``render_tree`` value.
+
+        Returns:
+            str: The tree as Markdown, or the nothing-to-show text for a non-tree value.
+        """
         if not isinstance(tree, SessionTreeNode):
             return _NOTHING_TO_SHOW_TEXT
         return TreeMarkdownExporter.export(tree=tree)
 
     async def _diff_of(self, *, path: str) -> CommandResultDAO:
-        """Return the HEAD-versus-worktree diff of one file as a fenced ``diff`` block."""
+        """Return the HEAD-versus-worktree diff of one file as a fenced ``diff`` block.
+
+        Args:
+            path (str): The file ``/diff`` names, relative to the session's workdir.
+
+        Returns:
+            CommandResultDAO: The fenced diff, or ``failed`` with the operator message.
+        """
         try:
             content: GitDiffContentDAO = await GitDiffContentService.invoke(
                 requested_path=path, workdir=self._session.workdir
@@ -343,7 +402,11 @@ class ChannelCommandRunner:
         return CommandResultDAO(text=f"```diff\n{body}```")
 
     async def _refresh_session(self, *, result: SlashCommandResultDAO) -> None:
-        """Refresh the session snapshots the result asks for; nothing is shown."""
+        """Refresh the session snapshots the result asks for; nothing is shown.
+
+        Args:
+            result (SlashCommandResultDAO): What the router decided.
+        """
         if result.refresh_title:
             self._session.refresh_usage_snapshot()
             await self._session.refresh_context_window_snapshot()
@@ -353,14 +416,27 @@ class ChannelCommandRunner:
     # ------------------------------------------------------------------ record
 
     async def _record_started(self, *, row: ChannelMessageDAO, line: str) -> None:
-        """Write the command start; a failed write is logged and never stops the command."""
+        """Write the command start; a failed write is logged and never stops the command.
+
+        Args:
+            row (ChannelMessageDAO): The command row.
+            line (str): The row's stripped command line.
+        """
         try:
-            await self._session.record_slash_command_started(command_line=line, channel_message_id=str(row.id))
+            await self._session.record_slash_command_started(
+                command_line=line, channel_message_id=str(row.id)
+            )
         except Exception as error:  # noqa: BLE001 -- progress is display-only; the command must still run
             log_error(msg=f"slash command start record failed: {error!r}")
 
     async def _record(self, *, row: ChannelMessageDAO, line: str, result: CommandResultDAO) -> None:
-        """Write the command record; a failed write is logged and never hides the reply."""
+        """Write the command record; a failed write is logged and never hides the reply.
+
+        Args:
+            row (ChannelMessageDAO): The command row.
+            line (str): The row's stripped command line.
+            result (CommandResultDAO): What the command produced.
+        """
         try:
             await self._session.record_slash_command(
                 command_line=line,

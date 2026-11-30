@@ -24,7 +24,7 @@ from src.channels.dao import SessionSettingsChangeDAO
 from src.channels.gateway import ChannelGateway
 from src.desktop.auth.dao import SignInUpdateDAO
 from src.desktop.auth.service import DesktopAuthenticationService
-from src.desktop.history.dao import HistoryFollowUpdateDAO
+from src.desktop.history.dao import HistoryFollowUpdateDAO, HistoryPageDAO
 from src.desktop.history.reader import SessionHistoryReader
 from src.desktop.prompts.dao import PromptReceiptDAO
 from src.desktop.prompts.sender import DesktopPromptSender
@@ -43,6 +43,7 @@ from src.desktop.protocol import (
     GetPromptReceiptPayloadDAO,
     GetSessionSettingsPayloadDAO,
     GetSettingsReceiptPayloadDAO,
+    JsonObject,
     ReadSessionHistoryPayloadDAO,
     RequestSessionSettingsPayloadDAO,
     SendPromptPayloadDAO,
@@ -51,13 +52,14 @@ from src.desktop.protocol import (
     StopFollowingPayloadDAO,
     SubmitAuthorizationResponsePayloadDAO,
 )
+from src.desktop.sessions.dao import LocalSessionSummaryDAO
 from src.desktop.sessions.finder import LiveSessionFinder
 from src.desktop.settings.catalog import DesktopModelCatalog
 from src.desktop.settings.dao import SessionSettingsViewDAO, SettingsReceiptDAO
 from src.desktop.settings.sender import DesktopSettingsSender
-from src.utils.json_line_stdio import FrameLineReader, FrameWriter, JsonLineTooLargeError, connect_stdin
+from src.utils.json_line_stdio import FrameLineReader, FrameWriter, JsonLineTooLargeError
 
-__all__ = ["DesktopHelper", "FrameWriter", "connect_stdin"]
+__all__ = ["DesktopHelper"]
 
 REPLY_SWEEP_INTERVAL_SECONDS: float = 2.0
 """How often the helper accepts the replies that runs wrote for the desktop user (113.a.2.2 §5.5)."""
@@ -210,7 +212,7 @@ class DesktopHelper:
         Returns:
             DesktopResponseDAO: The response to write for this line.
         """
-        envelope: Optional[dict[str, Any]] = _parse_envelope(line=line)
+        envelope: Optional[JsonObject] = _parse_envelope(line=line)
         if envelope is None:
             return _error_response(
                 request_id=None,
@@ -232,7 +234,7 @@ class DesktopHelper:
                 ),
             )
         try:
-            payload: dict[str, Any] = await self._dispatch(request=request, writer=writer)
+            payload: JsonObject = await self._dispatch(request=request, writer=writer)
         except DesktopRequestError as error:
             return _error_response(request_id=request_id, error=error.error)
         except Exception as error:  # noqa: BLE001 — every failure becomes one generic internal_error response
@@ -245,7 +247,7 @@ class DesktopHelper:
             )
         return DesktopResponseDAO(request_id=request_id, outcome="ok", payload=payload)
 
-    async def _dispatch(self, *, request: DesktopRequestDAO, writer: FrameWriter) -> dict[str, Any]:
+    async def _dispatch(self, *, request: DesktopRequestDAO, writer: FrameWriter) -> JsonObject:
         """Route one valid request to its operation.
 
         To add an operation, add one case here and inject its collaborator in the constructor.
@@ -255,7 +257,7 @@ class DesktopHelper:
             writer (FrameWriter): Writer that follow subscriptions use.
 
         Returns:
-            dict[str, Any]: The operation's response payload.
+            JsonObject: The operation's response payload.
 
         Raises:
             DesktopRequestError: ``unknown_operation`` for operations this helper does not serve yet.
@@ -318,27 +320,27 @@ class DesktopHelper:
                     code="unknown_operation", message="This helper does not serve that operation."
                 )
 
-    async def _list_sessions(self) -> dict[str, Any]:
+    async def _list_sessions(self) -> JsonObject:
         """Serve list_sessions with every local session and its state.
 
         Returns:
-            dict[str, Any]: ``{ sessions: [...] }`` with snake_case summary bodies.
+            JsonObject: ``{ sessions: [...] }`` with snake_case summary bodies.
         """
-        sessions = await self._finder.list_sessions()
+        sessions: list[LocalSessionSummaryDAO] = await self._finder.list_sessions()
         return SessionListDAO(sessions=[session.model_dump(mode="json") for session in sessions]).model_dump(
             mode="json"
         )
 
-    async def _read_session_history(self, *, payload: ReadSessionHistoryPayloadDAO) -> dict[str, Any]:
+    async def _read_session_history(self, *, payload: ReadSessionHistoryPayloadDAO) -> JsonObject:
         """Serve read_session_history with one page.
 
         Args:
             payload (ReadSessionHistoryPayloadDAO): Session and cursor.
 
         Returns:
-            dict[str, Any]: HistoryPageDAO as JSON.
+            JsonObject: HistoryPageDAO as JSON.
         """
-        page = await self._reader.read_page(
+        page: HistoryPageDAO = await self._reader.read_page(
             session_id=payload.session_id, after_sequence=payload.after_sequence
         )
         return page.model_dump(mode="json")
@@ -348,7 +350,7 @@ class DesktopHelper:
         *,
         payload: FollowSessionHistoryPayloadDAO,
         writer: FrameWriter,
-    ) -> dict[str, Any]:
+    ) -> JsonObject:
         """Start one follow subscription after checking the session and the subscription limit.
 
         Args:
@@ -356,7 +358,7 @@ class DesktopHelper:
             writer (FrameWriter): Writer for the subscription's event frames.
 
         Returns:
-            dict[str, Any]: ``{ subscription_id }``.
+            JsonObject: ``{ subscription_id }``.
 
         Raises:
             DesktopRequestError: ``too_many_subscriptions`` when MAX_SUBSCRIPTIONS are running.
@@ -430,26 +432,26 @@ class DesktopHelper:
         )
         await _write_frame(writer=writer, frame=frame)
 
-    def _stop_following(self, *, payload: StopFollowingPayloadDAO) -> dict[str, Any]:
+    def _stop_following(self, *, payload: StopFollowingPayloadDAO) -> JsonObject:
         """Cancel one follow subscription.
 
         Args:
             payload (StopFollowingPayloadDAO): Subscription to cancel.
 
         Returns:
-            dict[str, Any]: An empty payload; an unknown id is a no-op.
+            JsonObject: An empty payload; an unknown id is a no-op.
         """
         self._subscriptions.stop(subscription_id=payload.subscription_id)
         return {}
 
-    async def _send_prompt(self, *, payload: SendPromptPayloadDAO) -> dict[str, Any]:
+    async def _send_prompt(self, *, payload: SendPromptPayloadDAO) -> JsonObject:
         """Serve send_prompt by queuing the prompt through the prompt sender.
 
         Args:
             payload (SendPromptPayloadDAO): Session, client message id and text.
 
         Returns:
-            dict[str, Any]: The PromptReceiptDAO as JSON.
+            JsonObject: The PromptReceiptDAO as JSON.
         """
         receipt: PromptReceiptDAO = await self._prompts.send_prompt(
             session_id=payload.session_id,
@@ -458,42 +460,42 @@ class DesktopHelper:
         )
         return receipt.model_dump(mode="json")
 
-    async def _get_prompt_receipt(self, *, payload: GetPromptReceiptPayloadDAO) -> dict[str, Any]:
+    async def _get_prompt_receipt(self, *, payload: GetPromptReceiptPayloadDAO) -> JsonObject:
         """Serve get_prompt_receipt by reading one prompt's receipt through the prompt sender.
 
         Args:
             payload (GetPromptReceiptPayloadDAO): Id of the prompt.
 
         Returns:
-            dict[str, Any]: The PromptReceiptDAO as JSON.
+            JsonObject: The PromptReceiptDAO as JSON.
         """
         receipt: PromptReceiptDAO = await self._prompts.get_prompt_receipt(
             client_message_id=payload.client_message_id
         )
         return receipt.model_dump(mode="json")
 
-    async def _get_session_settings(self, *, payload: GetSessionSettingsPayloadDAO) -> dict[str, Any]:
+    async def _get_session_settings(self, *, payload: GetSessionSettingsPayloadDAO) -> JsonObject:
         """Serve get_session_settings through the settings sender.
 
         Args:
             payload (GetSessionSettingsPayloadDAO): Session id.
 
         Returns:
-            dict[str, Any]: The SessionSettingsViewDAO as JSON.
+            JsonObject: The SessionSettingsViewDAO as JSON.
         """
         view: SessionSettingsViewDAO = await self._settings.get_session_settings(
             session_id=payload.session_id
         )
         return view.model_dump(mode="json")
 
-    async def _request_session_settings(self, *, payload: RequestSessionSettingsPayloadDAO) -> dict[str, Any]:
+    async def _request_session_settings(self, *, payload: RequestSessionSettingsPayloadDAO) -> JsonObject:
         """Serve request_session_settings by queuing the change through the settings sender.
 
         Args:
             payload (RequestSessionSettingsPayloadDAO): Session, client request id and the change.
 
         Returns:
-            dict[str, Any]: The SettingsReceiptDAO as JSON.
+            JsonObject: The SettingsReceiptDAO as JSON.
 
         Raises:
             DesktopRequestError: ``invalid_request`` when the payload names neither a model nor a level.
@@ -511,14 +513,14 @@ class DesktopHelper:
         )
         return receipt.model_dump(mode="json")
 
-    async def _get_settings_receipt(self, *, payload: GetSettingsReceiptPayloadDAO) -> dict[str, Any]:
+    async def _get_settings_receipt(self, *, payload: GetSettingsReceiptPayloadDAO) -> JsonObject:
         """Serve get_settings_receipt through the settings sender.
 
         Args:
             payload (GetSettingsReceiptPayloadDAO): Id of the settings request.
 
         Returns:
-            dict[str, Any]: The SettingsReceiptDAO as JSON.
+            JsonObject: The SettingsReceiptDAO as JSON.
         """
         receipt: SettingsReceiptDAO = await self._settings.get_settings_receipt(
             client_request_id=payload.client_request_id
@@ -530,7 +532,7 @@ class DesktopHelper:
         *,
         payload: StartProviderSignInPayloadDAO,
         writer: FrameWriter,
-    ) -> dict[str, Any]:
+    ) -> JsonObject:
         """Start one sign-in attempt. It answers at once; its updates follow as authentication_update events.
 
         Args:
@@ -538,7 +540,7 @@ class DesktopHelper:
             writer (FrameWriter): Writer for the attempt's event frames.
 
         Returns:
-            dict[str, Any]: An empty payload.
+            JsonObject: An empty payload.
 
         Raises:
             DesktopRequestError: sign_in_in_progress or sign_in_method_unsupported, from the service.
@@ -556,14 +558,14 @@ class DesktopHelper:
         self,
         *,
         payload: SubmitAuthorizationResponsePayloadDAO,
-    ) -> dict[str, Any]:
+    ) -> JsonObject:
         """Hand a pasted browser response to the running attempt.
 
         Args:
             payload (SubmitAuthorizationResponsePayloadDAO): Attempt id and the pasted response.
 
         Returns:
-            dict[str, Any]: An empty payload.
+            JsonObject: An empty payload.
 
         Raises:
             DesktopRequestError: sign_in_not_found or authorization_response_already_submitted.
@@ -574,14 +576,14 @@ class DesktopHelper:
         )
         return {}
 
-    async def _cancel_provider_sign_in(self, *, payload: CancelProviderSignInPayloadDAO) -> dict[str, Any]:
+    async def _cancel_provider_sign_in(self, *, payload: CancelProviderSignInPayloadDAO) -> JsonObject:
         """Cancel the running attempt when the id names it.
 
         Args:
             payload (CancelProviderSignInPayloadDAO): Attempt id to cancel.
 
         Returns:
-            dict[str, Any]: An empty payload; an unknown id is a no-op.
+            JsonObject: An empty payload; an unknown id is a no-op.
         """
         await self._authentication.cancel(attempt_id=payload.attempt_id)
         return {}
@@ -702,14 +704,14 @@ def _error_response(*, request_id: Optional[UUID], error: DesktopErrorDAO) -> De
     return DesktopResponseDAO(request_id=request_id, outcome="error", error=error)
 
 
-def _parse_envelope(*, line: bytes) -> Optional[dict[str, Any]]:
+def _parse_envelope(*, line: bytes) -> Optional[JsonObject]:
     """Decode one request line into a JSON object.
 
     Args:
         line (bytes): Request line without its newline.
 
     Returns:
-        Optional[dict[str, Any]]: The decoded object, or None for invalid JSON or a non-object.
+        Optional[JsonObject]: The decoded object, or None for invalid JSON or a non-object.
     """
     try:
         decoded: Any = json.loads(line)
@@ -718,11 +720,11 @@ def _parse_envelope(*, line: bytes) -> Optional[dict[str, Any]]:
     return decoded if isinstance(decoded, dict) else None
 
 
-def _readable_request_id(*, envelope: dict[str, Any]) -> Optional[UUID]:
+def _readable_request_id(*, envelope: JsonObject) -> Optional[UUID]:
     """Return the request id of an envelope when it is a UUID, even if the rest is invalid.
 
     Args:
-        envelope (dict[str, Any]): Decoded request object.
+        envelope (JsonObject): Decoded request object.
 
     Returns:
         Optional[UUID]: The request id, or None.

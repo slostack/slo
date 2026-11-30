@@ -1461,6 +1461,7 @@ class TestPollerTopicNaming:
     """113.a.2.7 §5/§7: naming follows a completed run, never blocks it, and ends with ``stop``."""
 
     async def test_completed_run_schedules_topic_naming_and_stop_closes_it(self, tmp_path: Path) -> None:
+        """A completed run schedules naming once; ``stop`` closes the namer once."""
         gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
         session_id: UUID = uuid4()
         channel, user, agent = await _register_tui_participants(gateway=gateway, session_id=session_id)
@@ -1488,6 +1489,7 @@ class TestPollerTopicNaming:
         assert namer.closed == 1
 
     async def test_aborted_run_does_not_schedule_topic_naming(self, tmp_path: Path) -> None:
+        """An aborted run never schedules naming."""
         gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
         session_id: UUID = uuid4()
         channel, user, agent = await _register_tui_participants(gateway=gateway, session_id=session_id)
@@ -1515,3 +1517,96 @@ class TestPollerTopicNaming:
             await gateway.close()
 
         assert namer.scheduled == 0
+
+
+class HeldRegistrationGateway(ChannelGateway):
+    """Real gateway whose agent registration waits at a gate, holding ``ChannelPoller.start`` mid-flight."""
+
+    def __init__(self, *, repository: ChannelRepository) -> None:
+        """Wrap the repository with a closed gate."""
+        super().__init__(repository=repository)
+        self.registration_entered: asyncio.Event = asyncio.Event()
+        self.release_registration: asyncio.Event = asyncio.Event()
+
+    async def register_agent(
+        self, *, session_id: UUID, name: str, durable_inbox: bool = False
+    ) -> ParticipantDAO:
+        """Signal the registration, wait for the gate, then register for real."""
+        self.registration_entered.set()
+        await self.release_registration.wait()
+        return await super().register_agent(session_id=session_id, name=name, durable_inbox=durable_inbox)
+
+
+def _poller_loop_tasks() -> list["asyncio.Task[object]"]:
+    """Return every live task running a poller loop."""
+    return [
+        task
+        for task in asyncio.all_tasks()
+        if not task.done() and getattr(task.get_coro(), "__qualname__", "") == "ChannelPoller._loop"
+    ]
+
+
+class TestPollerStopDuringStart:
+    """A stop requested while ``start`` is still in flight wins: no loop is left running."""
+
+    async def test_stop_during_start_leaves_no_loop_and_closes_the_agent(self, tmp_path: Path) -> None:
+        """Stop while start waits on registration; start then never creates the loop and stop closes the agent."""
+        repository: ChannelRepository = ChannelRepository(db_path=tmp_path / "channels.db")
+        await repository.open()
+        gateway: HeldRegistrationGateway = HeldRegistrationGateway(repository=repository)
+        session_id: UUID = uuid4()
+        session: SloAgentSession = _build_session(tmp_path=tmp_path, session_id=str(session_id), responses=[])
+        poller: ChannelPoller = _build_poller(gateway=gateway, session=session, runner=RecordingTurnRunner())
+        try:
+            async with asyncio.timeout(10.0):
+                start: asyncio.Task[None] = asyncio.create_task(poller.start())
+                await gateway.registration_entered.wait()
+                stop: asyncio.Task[None] = asyncio.create_task(poller.stop(reason="test_done"))
+                gateway.release_registration.set()
+                await asyncio.gather(start, stop)
+            orphan_loops: list[asyncio.Task[object]] = _poller_loop_tasks()
+            open_agent_ids: set[UUID] = {agent.id for agent in await gateway.list_agents(open_only=True)}
+        finally:
+            for task in _poller_loop_tasks():
+                task.cancel()
+            await gateway.close()
+
+        assert orphan_loops == []
+        assert poller.participant_id not in open_agent_ids
+
+    async def test_a_poller_stopped_during_start_can_be_started_again(self, tmp_path: Path) -> None:
+        """After a stop that won over start, a fresh start runs the loop and delivers a prompt."""
+        repository: ChannelRepository = ChannelRepository(db_path=tmp_path / "channels.db")
+        await repository.open()
+        gateway: HeldRegistrationGateway = HeldRegistrationGateway(repository=repository)
+        session_id: UUID = uuid4()
+        session: SloAgentSession = _build_session(tmp_path=tmp_path, session_id=str(session_id), responses=[])
+        runner: RecordingTurnRunner = RecordingTurnRunner()
+        poller: ChannelPoller = _build_poller(gateway=gateway, session=session, runner=runner)
+        try:
+            async with asyncio.timeout(10.0):
+                start: asyncio.Task[None] = asyncio.create_task(poller.start())
+                await gateway.registration_entered.wait()
+                stop: asyncio.Task[None] = asyncio.create_task(poller.stop(reason="test_done"))
+                gateway.release_registration.set()
+                await asyncio.gather(start, stop)
+                await poller.start()
+                channel: ChannelDAO = await gateway.register_channel(kind="tui", name="tui@testhost")
+                user: ParticipantDAO = await gateway.register_user(channel_id=channel.id, name="tester (tui)")
+                await gateway.send(
+                    new=NewMessageDAO(
+                        sender_id=user.id,
+                        recipient_id=poller.participant_id,
+                        message_contents="hi",
+                        channel_id=channel.id,
+                    )
+                )
+            await _wait_until(predicate=lambda: len(runner.ran) == 1)
+            loops_while_started: int = len(_poller_loop_tasks())
+        finally:
+            await poller.stop(reason="test_done")
+            for task in _poller_loop_tasks():
+                task.cancel()
+            await gateway.close()
+
+        assert loops_while_started == 1

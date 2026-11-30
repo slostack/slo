@@ -1,9 +1,9 @@
 """Session ownership lease: which TUI process currently owns a session (108.6).
 
 The lease is a small ``owner.json`` file inside the session's history
-directory. It moved here from the retired file-inbox package: the scheduler
-still uses it to choose between "queue for the open TUI" (a channel prompt)
-and "run fresh headless", and the TUI still renews it while mounted.
+directory. It moved here from the retired file-inbox package: the mounted
+TUI renews it for the life of the app, so exactly one TUI runs the session's
+channel poller and receives scheduled prompts through the channel queue.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 __all__ = [
+    "OwnerKind",
     "SESSION_LEASE_HEARTBEAT_SECONDS",
     "SESSION_LEASE_TTL_SECONDS",
     "SessionOwnedElsewhereError",
@@ -28,6 +29,9 @@ __all__ = [
     "SessionOwnershipLeaseStore",
 ]
 
+
+OwnerKind = Literal["tui", "desktop"]
+"""Kind of Slo window that can hold a session lease: a terminal UI or the desktop app."""
 
 SESSION_LEASE_TTL_SECONDS: float = 30.0
 """Lease time-to-live. Every owner (the TUI and the session host) renews with this value."""
@@ -60,7 +64,7 @@ class SessionOwnershipLeaseDAO(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     session_id: str = Field(description="Session currently owned by the TUI.")
-    owner_kind: Literal["tui", "desktop"] = Field(
+    owner_kind: OwnerKind = Field(
         default="tui",
         description="Kind of Slo window that holds the lease: a terminal UI or the desktop app.",
     )
@@ -87,8 +91,8 @@ class SessionOwnershipLeaseStore:
         receives scheduled prompts through the channel queue (108.6).
     WHO: the mounted ``SloTUI`` acquires the lease at startup, renews it on a
         heartbeat interval for the life of the app, and releases it on
-        shutdown. The scheduler uses ``is_active`` to choose between queueing
-        a channel prompt for the open TUI and running a fresh headless turn.
+        shutdown, so a session with a live lease runs its queue in exactly
+        one window.
     WHEN/EXPIRY: each lease carries an ``expires_at`` (now + TTL). A TUI that
         crashes without releasing simply stops heartbeating, so its lease
         goes stale and expires — at which point another TUI may acquire the
@@ -106,11 +110,11 @@ class SessionOwnershipLeaseStore:
         self._lock: asyncio.Lock = asyncio.Lock()
 
     @staticmethod
-    def default_owner_id(*, owner_kind: Literal["tui", "desktop"] = "tui") -> str:
+    def default_owner_id(*, owner_kind: OwnerKind = "tui") -> str:
         """Return a stable-ish owner id for the current process lifetime.
 
         Args:
-            owner_kind (Literal["tui", "desktop"], optional): Kind prefix of the id.
+            owner_kind (OwnerKind, optional): Kind prefix of the id.
                 Defaults to "tui".
 
         Returns:
@@ -124,7 +128,7 @@ class SessionOwnershipLeaseStore:
         session_id: str,
         owner_id: str,
         ttl_seconds: float,
-        owner_kind: Literal["tui", "desktop"],
+        owner_kind: OwnerKind,
     ) -> SessionOwnershipLeaseDAO:
         """Acquire (or refresh) the exclusive lease for ``session_id``.
 
@@ -137,7 +141,7 @@ class SessionOwnershipLeaseStore:
             session_id (str): Session the TUI is actively owning.
             owner_id (str): Stable owner identifier for the TUI process.
             ttl_seconds (float): Lease time-to-live in seconds.
-            owner_kind (Literal["tui", "desktop"]): Kind of Slo window taking the
+            owner_kind (OwnerKind): Kind of Slo window taking the
                 lease, written into the lease file. Required: a lease written
                 under a guessed kind would mislabel the owner's window.
 
@@ -162,7 +166,7 @@ class SessionOwnershipLeaseStore:
         session_id: str,
         owner_id: str,
         ttl_seconds: float,
-        owner_kind: Literal["tui", "desktop"],
+        owner_kind: OwnerKind,
     ) -> SessionOwnershipLeaseDAO:
         """Refresh an existing lease, or acquire it if missing or expired.
 
@@ -170,7 +174,7 @@ class SessionOwnershipLeaseStore:
             session_id (str): Session the TUI is actively owning.
             owner_id (str): Stable owner identifier for the TUI process.
             ttl_seconds (float): Lease time-to-live in seconds.
-            owner_kind (Literal["tui", "desktop"]): Kind of Slo window renewing the
+            owner_kind (OwnerKind): Kind of Slo window renewing the
                 lease. Required: a desktop host that omitted it would rewrite its
                 lease as a TUI lease.
 
@@ -315,7 +319,7 @@ class SessionOwnershipLeaseStore:
         session_id: str,
         owner_id: str,
         ttl_seconds: float,
-        owner_kind: Literal["tui", "desktop"],
+        owner_kind: OwnerKind,
     ) -> SessionOwnershipLeaseDAO:
         """Synchronously create or refresh a lease under the cross-process lock.
 
@@ -323,7 +327,7 @@ class SessionOwnershipLeaseStore:
             session_id (str): Session the TUI owns.
             owner_id (str): Stable owner identifier.
             ttl_seconds (float): Lease time-to-live in seconds.
-            owner_kind (Literal["tui", "desktop"]): Kind of Slo window taking the lease.
+            owner_kind (OwnerKind): Kind of Slo window taking the lease.
 
         Returns:
             SessionOwnershipLeaseDAO: Persisted lease.
@@ -351,7 +355,7 @@ class SessionOwnershipLeaseStore:
         session_id: str,
         owner_id: str,
         ttl_seconds: float,
-        owner_kind: Literal["tui", "desktop"],
+        owner_kind: OwnerKind,
     ) -> SessionOwnershipLeaseDAO:
         """Write the lease unless a different live owner holds it (caller holds ``owner.lock``).
 
@@ -359,7 +363,7 @@ class SessionOwnershipLeaseStore:
             session_id (str): Session the TUI owns.
             owner_id (str): Stable owner identifier.
             ttl_seconds (float): Lease time-to-live in seconds.
-            owner_kind (Literal["tui", "desktop"]): Kind of Slo window taking the lease.
+            owner_kind (OwnerKind): Kind of Slo window taking the lease.
 
         Returns:
             SessionOwnershipLeaseDAO: Persisted lease.

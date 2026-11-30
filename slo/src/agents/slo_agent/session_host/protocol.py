@@ -14,7 +14,6 @@ from typing import Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from config.logger import log_warning
 from src.utils.json_line_stdio import FrameWriter
 
 __all__ = [
@@ -156,7 +155,8 @@ class HostFrameWriter:
     WHO: ``SessionHost`` writes every frame through it; the CLI builds the one instance
         for the process at startup. Tests bind it to a file descriptor instead.
     WHEN: ``write_ready``, ``write_owned_elsewhere`` and ``write_failed`` during ``start``;
-        ``write_stopped`` during ``shutdown``.
+        ``write_command_result`` once per command frame after ``ready``; ``write_stopped``
+        during ``shutdown``.
     """
 
     def __init__(self, *, frame_writer: FrameWriter) -> None:

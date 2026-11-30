@@ -56,7 +56,7 @@ def only_anthropic_signed_in(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     for name in ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "KIMI_FOR_CODING_API_KEY"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-key")
+    monkeypatch.setenv(name="ANTHROPIC_API_KEY", value="sk-ant-test-key")
 
 
 @pytest.fixture

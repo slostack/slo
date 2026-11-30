@@ -22,6 +22,8 @@ from src.channels.dao import (
 )
 from src.channels.errors import RecipientClosedError, UnknownParticipantError
 from src.channels.gateway import ChannelGateway
+from src.desktop.history.reader import read_readable_metadata
+from src.desktop.prompts.identity import DesktopIdentityDAO
 from src.desktop.protocol import DesktopRequestError
 from src.desktop.sessions.dao import LocalSessionSummaryDAO, is_canonical_session_id
 from src.desktop.sessions.finder import LiveSessionFinder
@@ -84,9 +86,9 @@ class DesktopSettingsSender:
     ) -> "DesktopSettingsSender":
         """Register this machine's desktop channel and this OS login's desktop user, then build the sender.
 
-        WHAT: Registers the same channel and user as DesktopPromptSender.create, under the same
-            stable ids, so registering twice yields one identity. This sender never closes the user;
-            DesktopPromptSender owns the user's presence.
+        WHAT: Registers the same identity as DesktopPromptSender.create, through
+            DesktopIdentityDAO.register, so registering twice yields one identity. This sender never
+            closes the user; DesktopPromptSender owns the user's presence.
         WHO: run_default_helper (src/cli/desktop_commands.py), once per helper start.
         WHEN: Before the helper serves its first request.
 
@@ -101,24 +103,16 @@ class DesktopSettingsSender:
         Returns:
             DesktopSettingsSender: The sender with its identity registered.
         """
-        channel_name: str = f"desktop@{host_name}"
-        desktop_channel: ChannelDAO = await gateway.register_channel(
-            kind="desktop",
-            name=channel_name,
-            channel_id=ChannelGateway.stable_channel_id(kind="desktop", name=channel_name),
-        )
-        desktop_user: ParticipantDAO = await gateway.register_user(
-            channel_id=desktop_channel.id,
-            name=f"{os_user} (desktop)",
-            external_ref=os_user,
+        identity: DesktopIdentityDAO = await DesktopIdentityDAO.register(
+            gateway=gateway, host_name=host_name, os_user=os_user
         )
         return cls(
             gateway=gateway,
             finder=finder,
             history_store=history_store,
             catalog=catalog,
-            desktop_channel=desktop_channel,
-            desktop_user=desktop_user,
+            desktop_channel=identity.channel,
+            desktop_user=identity.user,
         )
 
     async def get_session_settings(self, *, session_id: str) -> SessionSettingsViewDAO:
@@ -140,7 +134,9 @@ class DesktopSettingsSender:
                 ``session_not_found`` when the session has no session.json;
                 ``history_unavailable`` when it cannot be read.
         """
-        metadata: SessionHistoryMetadataDAO = await self._read_metadata(session_id=session_id)
+        metadata: SessionHistoryMetadataDAO = await read_readable_metadata(
+            history_store=self._history_store, session_id=session_id
+        )
         is_live: bool = await self._finder.find_live_session(session_id=session_id) is not None
         recorded: Optional[SessionSettingsDAO] = (
             await self._gateway.latest_session_settings(session_id=UUID(session_id)) if is_live else None
@@ -228,29 +224,6 @@ class DesktopSettingsSender:
                 message="No settings request with that id was sent from this desktop.",
             )
         return await self._build_receipt(request=request)
-
-    async def _read_metadata(self, *, session_id: str) -> SessionHistoryMetadataDAO:
-        """Read session.json, naming each failure with a wire error code.
-
-        Args:
-            session_id (str): Requested session id.
-
-        Returns:
-            SessionHistoryMetadataDAO: The saved metadata.
-
-        Raises:
-            DesktopRequestError: ``invalid_request``, ``session_not_found`` or ``history_unavailable``.
-        """
-        if not is_canonical_session_id(session_id=session_id):
-            raise DesktopRequestError(code="invalid_request", message="session_id must be a canonical UUID.")
-        try:
-            return await self._history_store.read_metadata(session_id=session_id)
-        except FileNotFoundError as error:
-            raise DesktopRequestError(code="session_not_found", message="No session has that id.") from error
-        except (OSError, ValueError) as error:
-            raise DesktopRequestError(
-                code="history_unavailable", message="The session's metadata cannot be read."
-            ) from error
 
     async def _ensure_session_live(self, *, session_id: str) -> None:
         """Raise session_unavailable unless the session is live now.

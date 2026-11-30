@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-from pathlib import Path
 from typing import Optional, TYPE_CHECKING
 from uuid import UUID, NAMESPACE_URL, uuid5
 
@@ -170,6 +169,8 @@ class ChannelPoller:
         self._paused_reason: Optional[str] = None
         self._stopping: bool = False
         self._started: bool = False
+        self._start_settled: asyncio.Event = asyncio.Event()
+        self._start_settled.set()
         self._display: Optional[ChannelDisplaySink] = display
         self._auto_run: bool = auto_run
         self._settings_applier: Optional[SessionSettingsApplier] = settings_applier if auto_run else None
@@ -243,52 +244,36 @@ class ChannelPoller:
         closed) never pause it (108.3 §6) — the same operator rule that
         admission and closure apply.
 
-        Then, before the first poll, a legacy file inbox left in the session's
-        history directory is imported once (108.6 section 5). It runs after
-        recovery, so the items it re-delivers (owed by the retired inbox,
-        never started by this session) never pause the poller.
+        A ``stop`` requested while this start is still awaiting wins: ``stop``
+        waits for the start to settle, and the start then returns without
+        creating the loop, so no loop can outlive the stop.
         """
         if self._started:
             return
         self._started = True
-        await self._gateway.register_agent(
-            session_id=self._participant_id,
-            name=self._participant_name,
-            durable_inbox=self._durable_inbox,
-        )
-        await self._recover_on_start()
-        await self._import_legacy_inbox()
-        await self._record_settings_if_changed()
         self._stopping = False
-        self._task = asyncio.create_task(self._loop())
-
-    async def _import_legacy_inbox(self) -> None:
-        """Import the session's retired ``inbox/`` into the queue, when it has one (108.6).
-
-        Only a history-backed session has a session directory the retired
-        inbox could live in. An import failure is logged and never blocks the
-        poller: the importer is idempotent, so the next start retries it.
-        """
-        history_root: Optional[Path] = self._session.history_root
-        if not self._session.history_enabled or history_root is None:
-            return
-        # Imported here, not at module load: the importer reaches the
-        # scheduler's sender identity, whose package imports this module.
-        from src.channels.inbox_import import InboxImporter  # noqa: PLC0415
-
+        self._start_settled.clear()
         try:
-            await InboxImporter(
-                session_dir=history_root / self._session.session_id,
-                gateway=self._gateway,
-                agent_id=self._participant_id,
-            ).run()
-        except Exception as exc:  # noqa: BLE001 -- a legacy import must not block delivery
-            log_warning(msg=f"legacy inbox import failed; it is retried on the next start: {exc}")
+            await self._gateway.register_agent(
+                session_id=self._participant_id,
+                name=self._participant_name,
+                durable_inbox=self._durable_inbox,
+            )
+            await self._recover_on_start()
+            await self._record_settings_if_changed()
+            if self._stopping:
+                return
+            self._task = asyncio.create_task(self._loop())
+        finally:
+            self._start_settled.set()
 
     async def stop(self, *, reason: str, close_participant: bool = True) -> None:
         """Finish the current run, settle it, stop the loop, and by default close the agent.
 
-        The loop task is cancelled first, so the in-flight run (if any) is
+        A ``start`` still in flight is waited for first; it sees the stop and
+        returns without creating the loop.
+
+        The loop task is cancelled next, so the in-flight run (if any) is
         awaited and settled here: its reply is written exactly once (the
         reply id is stable, so a settlement the cancelled loop had already
         begun is not duplicated) and the model is never run again. A
@@ -307,6 +292,8 @@ class ChannelPoller:
                 pending rows are kept. Defaults to True.
         """
         self._stopping = True
+        # A start still in flight sees ``_stopping`` and never creates the loop.
+        await self._start_settled.wait()
         try:
             await self._finish_loop_and_last_run()
         finally:
@@ -439,7 +426,8 @@ class ChannelPoller:
         """Return the in-flight run task, or ``None`` (abort-escalation identity).
 
         Callers bind a hard-cancel timer to the exact task captured at abort
-        time so a later run is never cancelled by a stale escalation.
+        time so a later run is never cancelled by a stale escalation;
+        ``cancel_current_after`` does that for the command runner.
 
         Returns:
             Optional[asyncio.Task[TurnOutcomeDAO]]: The run task in flight.
@@ -456,6 +444,27 @@ class ChannelPoller:
             return False
         self._run_task.cancel()
         return True
+
+    def cancel_current_after(self, *, grace_seconds: float) -> None:
+        """Hard-cancel the run in flight after a grace period unless it ended by itself.
+
+        WHAT: Captures the exact run task now and cancels it when the grace expires and it is
+            still running, so a later run is never cancelled by a stale escalation.
+        WHO: ``ChannelCommandRunner`` after ``/abort`` asked the run to stop cooperatively.
+        WHEN: Any time; with no run in flight nothing is scheduled.
+
+        Args:
+            grace_seconds (float): Time the cooperative abort gets before the cancel.
+        """
+        run_task: Optional["asyncio.Task[TurnOutcomeDAO]"] = self._run_task
+        if run_task is None:
+            return
+
+        def cancel_if_still_running() -> None:
+            if not run_task.done():
+                run_task.cancel()
+
+        asyncio.get_running_loop().call_later(grace_seconds, cancel_if_still_running)
 
     async def _recover_on_start(self) -> None:
         """Accept rows already in history; pause when other rows remain."""
@@ -748,7 +757,10 @@ class ChannelPoller:
         )
 
     async def _record_settings_if_changed(self) -> None:
-        """Let the settings applier publish the session's settings, when one is wired."""
+        """Let the settings applier publish the session's settings, when one is wired.
+
+        Runs once on ``start`` and on every tick; the applier never raises.
+        """
         if self._settings_applier is not None:
             await self._settings_applier.record_if_changed()
 
@@ -767,7 +779,9 @@ class ChannelPoller:
         rows: list[ChannelMessageDAO] = await self._gateway.list_pending_inbound_messages(
             recipient_id=self._participant_id,
         )
-        return [row for row in rows if row.message_type in ("prompt", "configure") and row.id not in taken_ids]
+        return [
+            row for row in rows if row.message_type in ("prompt", "configure") and row.id not in taken_ids
+        ]
 
     async def _take_next_pending_row(self) -> bool:
         """Take the first pending prompt or settings request (forced first, then FIFO).
@@ -794,11 +808,25 @@ class ChannelPoller:
         return True
 
     async def _is_command_row(self, *, row: ChannelMessageDAO) -> bool:
-        """Return whether the attached command runner takes this row as a command line."""
+        """Return whether the attached command runner takes this row as a command line.
+
+        Args:
+            row (ChannelMessageDAO): A pending row.
+
+        Returns:
+            bool: ``True`` only when a command runner is attached and accepts the row.
+        """
         return self._command_runner is not None and await self._command_runner.is_command(row=row)
 
     async def _is_immediate_command_row(self, *, row: ChannelMessageDAO) -> bool:
-        """Return whether a row is a command line that runs at once, beside any run."""
+        """Return whether a row is a command line that runs at once, beside any run.
+
+        Args:
+            row (ChannelMessageDAO): A pending row.
+
+        Returns:
+            bool: ``True`` for a command row the runner does not queue behind the run slot.
+        """
         return (
             self._command_runner is not None
             and await self._command_runner.is_command(row=row)
@@ -819,13 +847,7 @@ class ChannelPoller:
             return
         try:
             async with self._queue_admission_lock:
-                taken: list[ChannelMessageDAO] = []
-                pending: list[ChannelMessageDAO] = await self._read_pending_prompts()
-                for row in sorted(pending, key=lambda candidate: candidate.message_index):
-                    if await self._is_immediate_command_row(row=row):
-                        self._command_row_ids_in_flight.add(row.id)
-                        self._boundary_inbox.reserve(message_id=row.id)
-                        taken.append(row)
+                taken: list[ChannelMessageDAO] = await self._reserve_immediate_commands()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 -- the loop must survive a bad read
@@ -836,8 +858,27 @@ class ChannelPoller:
             self._command_tasks.add(task)
             task.add_done_callback(self._forget_command_task)
 
+    async def _reserve_immediate_commands(self) -> list[ChannelMessageDAO]:
+        """Mark every pending immediate command row as taken, oldest first (admission lock held).
+
+        Returns:
+            list[ChannelMessageDAO]: The rows now held in flight and reserved from the boundary.
+        """
+        pending: list[ChannelMessageDAO] = await self._read_pending_prompts()
+        taken: list[ChannelMessageDAO] = []
+        for row in sorted(pending, key=lambda candidate: candidate.message_index):
+            if await self._is_immediate_command_row(row=row):
+                self._command_row_ids_in_flight.add(row.id)
+                self._boundary_inbox.reserve(message_id=row.id)
+                taken.append(row)
+        return taken
+
     def _forget_command_task(self, task: "asyncio.Task[None]") -> None:
-        """Drop a finished command task and wake the loop."""
+        """Drop a finished command task and wake the loop (the task's done callback).
+
+        Args:
+            task (asyncio.Task[None]): The command task that just finished.
+        """
         self._command_tasks.discard(task)
         self._gateway.local_wake(recipient_id=self._participant_id).set()
 
@@ -849,7 +890,11 @@ class ChannelPoller:
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _run_immediate_command(self, *, row: ChannelMessageDAO) -> None:
-        """Run one taken immediate command, write its reply row, then accept it."""
+        """Run one taken immediate command, write its reply row, then accept it.
+
+        Args:
+            row (ChannelMessageDAO): A row ``_reserve_immediate_commands`` took.
+        """
         try:
             await self._answer_immediate_command(row=row)
             await self._gateway.accept(message_id=row.id)
@@ -862,7 +907,11 @@ class ChannelPoller:
             self._boundary_inbox.release(message_id=row.id)
 
     async def _answer_immediate_command(self, *, row: ChannelMessageDAO) -> None:
-        """Run one immediate command (which records it) and write its reply row."""
+        """Run one immediate command (which records it) and write its reply row.
+
+        Args:
+            row (ChannelMessageDAO): The taken command row.
+        """
         runner: Optional["ChannelCommandRunner"] = self._command_runner
         if runner is None:
             return
@@ -887,6 +936,15 @@ class ChannelPoller:
         so a crash in between leaves a pending row recovery reconciles with the record.
         A cancelled command was recorded as failed by the runner (113.a.2.7), so its row is
         accepted too: it settles as an aborted run and is never run again.
+
+        Args:
+            row (ChannelMessageDAO): The command row holding the run slot.
+
+        Returns:
+            TurnOutcomeDAO: The command's outcome, settled like a run's.
+
+        Raises:
+            RuntimeError: No command runner is attached.
         """
         runner: Optional["ChannelCommandRunner"] = self._command_runner
         if runner is None:

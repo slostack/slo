@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.auth.oauth_errors import (
     OAuthCallbackPortInUseError,
@@ -72,8 +72,8 @@ class OAuthFailureDAO(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    code: OAuthFailureCode
-    message: str
+    code: OAuthFailureCode = Field(description="Stable §5 failure code callers branch on.")
+    message: str = Field(description="Fixed, safe copy for the person. Never exception text or a secret.")
 
     @classmethod
     def from_error(cls, *, error: BaseException) -> "OAuthFailureDAO":
@@ -82,7 +82,8 @@ class OAuthFailureDAO(BaseModel):
         WHAT: Resolves the code by type. An ``OAuthTimeoutError`` is resolved by its ``kind`` first;
             every other error is matched by exact type. Pure: it logs nothing, so the caller decides
             whether an unknown failure is worth a log line.
-        WHO: AuthenticationScreen._render_oauth_error calls this for every failed sign-in task.
+        WHO: AuthenticationScreen._render_oauth_error for every failed TUI sign-in task, and
+            SignInAttempt._run_sign_in for every failed desktop sign-in attempt.
         WHEN: After a sign-in task has raised, before its failure is shown to the operator.
 
         Args:
@@ -97,7 +98,14 @@ class OAuthFailureDAO(BaseModel):
 
     @classmethod
     def _code_for(cls, *, error: BaseException) -> OAuthFailureCode:
-        """Choose the failure code for one exception, deadline kind first."""
+        """Choose the failure code for one exception, deadline kind first.
+
+        Args:
+            error (BaseException): The exception the sign-in task raised.
+
+        Returns:
+            OAuthFailureCode: The kind-specific timeout code, the exact-type code, or ``sign_in_failed``.
+        """
         if isinstance(error, OAuthTimeoutError):
             return "attempt_expired" if error.kind == "attempt" else "timed_out"
         return _FAILURE_CODE_BY_ERROR_TYPE.get(type(error), "sign_in_failed")

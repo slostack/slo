@@ -13,7 +13,7 @@ network. ``RecordingTurnRunner`` is a small real ``TurnRunner`` implementation
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Optional
 from uuid import UUID, uuid4
@@ -198,7 +198,7 @@ def _signed_in_anthropic_only() -> None:
 
 
 @pytest.fixture
-async def desk(tmp_path: Path):
+async def desk(tmp_path: Path) -> AsyncIterator[SettingsDesk]:
     """A fresh channels.db with one desktop-like requester."""
     repository: ChannelRepository = ChannelRepository(db_path=tmp_path / "channels.db")
     await repository.open()
@@ -547,7 +547,10 @@ class TestSettingsLine:
             _START_MODEL,
             previous_level,
         )
-        assert (metadata["model_name"], metadata["reasoning_level"]) == (_OTHER_MODEL, _OTHER_MODEL_ONLY_LEVEL)
+        assert (metadata["model_name"], metadata["reasoning_level"]) == (
+            _OTHER_MODEL,
+            _OTHER_MODEL_ONLY_LEVEL,
+        )
 
     async def test_request_that_changes_nothing_writes_no_line(self, desk: SettingsDesk) -> None:
         """Asking for the model already in force is accepted but not a change."""
@@ -618,7 +621,9 @@ class TestSettingsLine:
         assert line.payload.metadata["previous_model_name"] == _START_MODEL
         assert line.payload.metadata["model_name"] == _OTHER_MODEL
 
-    async def test_two_publishers_of_one_change_write_one_record_and_one_line(self, desk: SettingsDesk) -> None:
+    async def test_two_publishers_of_one_change_write_one_record_and_one_line(
+        self, desk: SettingsDesk
+    ) -> None:
         """A ``/model`` command and a poller tick that meet the same change publish it once."""
         session: SloAgentSession = desk.build_session()
         await desk.gateway.register_agent(session_id=desk.session_id, name="slo test")

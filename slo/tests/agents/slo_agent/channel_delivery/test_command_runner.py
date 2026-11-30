@@ -15,7 +15,8 @@ from typing import Optional
 from uuid import UUID, uuid4
 
 import pytest
-from langchain_core.messages import AIMessage, AIMessageChunk
+from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk
 
 from src.agents.providers.faux import FauxChatModel
@@ -23,7 +24,7 @@ from src.agents.slo_agent.agent import SloAgent
 from src.agents.slo_agent.channel_delivery.command_runner import ChannelCommandRunner
 from src.agents.slo_agent.channel_delivery.poller import ChannelPoller
 from src.agents.slo_agent.channel_delivery.turn_runner import TurnOutcomeDAO
-from src.agents.slo_agent.history.dao import SessionHistoryEventDAO
+from src.agents.slo_agent.history.dao import SessionHistoryEventDAO, SessionHistoryMetadataDAO
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.session_host.runner import HostTurnRunner
 from src.agents.slo_agent.sessions.dao import ManualCompactionResultDAO
@@ -174,7 +175,9 @@ async def journey(tmp_path: Path) -> AsyncIterator[Journey]:
     await started.stop()
 
 
-QueueSeeder = Callable[[ChannelGateway, SloAgentSession, ParticipantDAO, ParticipantDAO, ChannelDAO], Awaitable[None]]
+QueueSeeder = Callable[
+    [ChannelGateway, SloAgentSession, ParticipantDAO, ParticipantDAO, ChannelDAO], Awaitable[None]
+]
 """Writes rows or history before the poller starts: (gateway, session, user, agent, channel)."""
 
 
@@ -354,7 +357,9 @@ class TestQueuedCommands:
             ("/nope", True),
         ],
     )
-    async def test_the_command_decides_not_the_caller(self, journey: Journey, line: str, immediate: bool) -> None:
+    async def test_the_command_decides_not_the_caller(
+        self, journey: Journey, line: str, immediate: bool
+    ) -> None:
         """§4.1: only the named commands queue; aliases resolve first."""
         command_runner: ChannelCommandRunner = ChannelCommandRunner(
             session=journey.session,
@@ -434,7 +439,9 @@ class TestImmediateCommandsMidRun:
             assert stored is not None and stored.cancelled_at is not None
         assert reply.message_contents == "(cancelled 2 queued prompt(s))"
 
-    async def test_queue_edit_cancels_the_row_and_returns_its_text_as_the_draft(self, journey: Journey) -> None:
+    async def test_queue_edit_cancels_the_row_and_returns_its_text_as_the_draft(
+        self, journey: Journey
+    ) -> None:
         """A4: ``/queue edit 1`` records the cancelled prompt's text as ``restore_draft``."""
         await journey.run_blocking_prompt()
         waiting: ChannelMessageDAO = await journey.send(text="fix the typo")
@@ -542,7 +549,13 @@ def _git(folder: Path, *arguments: str) -> None:
 class StallingChatModel(FauxChatModel):
     """Real faux model whose stream starts, then stalls until the run is cancelled."""
 
-    async def _astream(self, messages, stop=None, run_manager=None, **kwargs):  # type: ignore[no-untyped-def, override]
+    async def _astream(  # type: ignore[override]
+        self,
+        messages: list[BaseMessage],
+        stop: Optional[list[str]] = None,
+        run_manager: Optional[AsyncCallbackManagerForLLMRun] = None,
+        **kwargs: object,
+    ) -> AsyncIterator[ChatGenerationChunk]:
         """Yield one chunk so the turn starts, then wait forever."""
         yield ChatGenerationChunk(message=AIMessageChunk(content="thinking"))
         await asyncio.Event().wait()
@@ -554,7 +567,7 @@ class SlowRenameSession(SloAgentSession):
     rename_gate: asyncio.Event
     rename_started: asyncio.Event
 
-    async def rename_session(self, *, session_name: str):  # type: ignore[no-untyped-def, override]
+    async def rename_session(self, *, session_name: str) -> SessionHistoryMetadataDAO:
         """Announce the rename, wait for the gate, then rename for real."""
         self.rename_started.set()
         await self.rename_gate.wait()
@@ -597,7 +610,10 @@ class TestCrashRecovery:
                 )
             )
             await session.record_slash_command(
-                command_line="/help", result_text="help text", status="completed", channel_message_id=str(row.id)
+                command_line="/help",
+                result_text="help text",
+                status="completed",
+                channel_message_id=str(row.id),
             )
             seeded.append(row)
 
@@ -614,7 +630,9 @@ class TestCrashRecovery:
         finally:
             await started.stop()
 
-    async def test_an_unrecorded_command_left_pending_runs_on_start_without_a_pause(self, tmp_path: Path) -> None:
+    async def test_an_unrecorded_command_left_pending_runs_on_start_without_a_pause(
+        self, tmp_path: Path
+    ) -> None:
         """A command that never got its record runs on start and does not pause the queue."""
         seeded: list[ChannelMessageDAO] = []
 
@@ -628,7 +646,10 @@ class TestCrashRecovery:
             seeded.append(
                 await gateway.send(
                     new=NewMessageDAO(
-                        sender_id=user.id, recipient_id=agent.id, message_contents="/help", channel_id=channel.id
+                        sender_id=user.id,
+                        recipient_id=agent.id,
+                        message_contents="/help",
+                        channel_id=channel.id,
                     )
                 )
             )

@@ -14,6 +14,7 @@ import { buildElement } from '../dom/buildElement'
 import { isSameSessionRef, sessionKeyOf } from '../nodes/sessionRef'
 import { buildNodeHeader } from './nodeSection'
 import { buildSessionForest, listAncestorSessionIds, listVisibleSessionTreeNodes, type SessionTreeNode } from './sessionTree'
+import { listVisibleSessionForest } from './sessionVisibility'
 
 /**
  * The sidebar tree (113.a.2.1 §7.2, 113.a.2.9 §7.1): one section per node, then that node's project
@@ -130,11 +131,14 @@ export class SessionSidebar {
   private readonly providersButton: HTMLButtonElement
   private readonly addNodeButton: HTMLButtonElement
   private readonly showHiddenButton: HTMLButtonElement
+  private readonly showFinishedSubAgentsButton: HTMLButtonElement
   private readonly resizerElement: HTMLElement
   /** Collapse state survives re-renders. Keys follow `nodeCollapseKeyOf` and `projectCollapseKeyOf`. */
   private readonly collapsedKeys: Set<string> = new Set()
   /** Parent rows the user collapsed, by `sessionKeyOf`. Kept for the window's life, not persisted (113.a.2.12 §4). */
   private readonly collapsedSessionKeys: Set<string> = new Set()
+  /** True when every sub-agent shows, finished ones included. Kept for the window's life, not persisted. */
+  private showFinishedSubAgents: boolean = false
   /** The selection whose ancestors were last expanded, by `sessionKeyOf`. A refresh with the same selection expands nothing. */
   private revealedSelectionKey: string | null = null
   private renderedSignature: string | null = null
@@ -173,6 +177,12 @@ export class SessionSidebar {
       attributes: { type: 'button', 'data-control': 'toggle-hidden', 'aria-pressed': 'false' },
       text: 'Show hidden'
     })
+    this.showFinishedSubAgentsButton = buildElement({
+      tagName: 'button',
+      className: 'btn btn--ghost',
+      attributes: { type: 'button', 'data-control': 'toggle-finished-sub-agents', 'aria-pressed': 'false' },
+      text: 'Show finished sub-agents'
+    })
     this.resizerElement = buildElement({
       tagName: 'div',
       className: 'resizer',
@@ -207,7 +217,7 @@ export class SessionSidebar {
         buildElement({
           tagName: 'div',
           className: 'side-foot',
-          children: [this.providersButton, this.addNodeButton, this.showHiddenButton]
+          children: [this.providersButton, this.addNodeButton, this.showHiddenButton, this.showFinishedSubAgentsButton]
         }),
         this.resizerElement
       ]
@@ -235,6 +245,17 @@ export class SessionSidebar {
     this.newSessionButton.textContent = state.isStartingSession ? 'Starting…' : 'New session'
     this.showHiddenButton.setAttribute('aria-pressed', String(state.showHidden))
     this.showHiddenButton.classList.toggle('is-on', state.showHidden)
+  }
+
+  /**
+   * Flips the finished sub-agent filter and draws the list again. The button keeps its label and shows the state
+   * through `aria-pressed`, as **Show hidden** does.
+   */
+  private toggleFinishedSubAgents(): void {
+    this.showFinishedSubAgents = !this.showFinishedSubAgents
+    this.showFinishedSubAgentsButton.setAttribute('aria-pressed', String(this.showFinishedSubAgents))
+    this.showFinishedSubAgentsButton.classList.toggle('is-on', this.showFinishedSubAgents)
+    if (this.renderedState !== null) this.drawNodeSections({ state: this.renderedState })
   }
 
   /** Replaces the node sections and keeps keyboard focus on the control it had, when that control still exists. */
@@ -326,6 +347,9 @@ export class SessionSidebar {
       case 'toggle-hidden':
         this.options.onToggleHidden()
         return
+      case 'toggle-finished-sub-agents':
+        this.toggleFinishedSubAgents()
+        return
       case 'new-session':
         this.options.onNewSession()
         return
@@ -414,7 +438,12 @@ export class SessionSidebar {
     readonly sessions: readonly SidebarSession[]
     readonly selectedSession: SessionRef | null
   }): HTMLElement[] {
-    const roots: readonly SessionTreeNode[] = buildSessionForest({ sessions })
+    const selectedSessionId: string | null = selectedSession?.nodeId === nodeId ? selectedSession.sessionId : null
+    const roots: readonly SessionTreeNode[] = listVisibleSessionForest({
+      roots: buildSessionForest({ sessions }),
+      showFinishedSubAgents: this.showFinishedSubAgents,
+      selectedSessionId
+    })
     const selection: NodeSelection = selectionOnNode({ nodeId, roots, selectedSession })
     return groupRootsByProject({ roots }).map(
       (group: ProjectGroup): HTMLElement => this.buildProjectNode({ nodeId, group, selection })
@@ -528,7 +557,8 @@ export class SessionSidebar {
               className: 'session__meta',
               children: [
                 buildElement({ tagName: 'span', className: 'session__id', text: session.shortId }),
-                ...rowTagsOf({ node })
+                ...rowTagsOf({ node }),
+                ...hiddenChildHintOf({ node })
               ]
             })
           ]
@@ -750,7 +780,16 @@ function rowClassNameOf({ depth, holdsHiddenSelection }: { readonly depth: numbe
   return holdsHiddenSelection ? `${depthClassName} ${HOLDS_SELECTION_CLASS}` : depthClassName
 }
 
-/** The accessible name of a parent row's toggle, such as `Expand Build, 2 child sessions, contains the selected session`. */
+/**
+ * The muted `+K hidden` hint of a parent whose finished sub-agents are filtered out. Empty when none are hidden.
+ * It stays on a parent with no visible children, so the parent still says that something is hidden.
+ */
+function hiddenChildHintOf({ node }: { readonly node: SessionTreeNode }): HTMLElement[] {
+  if (node.hiddenChildCount === 0) return []
+  return [buildElement({ tagName: 'span', className: 'tree-hidden-hint', text: `+${node.hiddenChildCount} hidden` })]
+}
+
+/** The accessible name of a parent row's toggle, such as `Expand Build, 2 child sessions, 1 hidden, contains the selected session`. */
 function describeTreeToggle({
   node,
   isExpanded,
@@ -765,6 +804,7 @@ function describeTreeToggle({
     `${isExpanded ? 'Collapse' : 'Expand'} ${node.session.label}`,
     `${childCount} child ${childCount === 1 ? 'session' : 'sessions'}`
   ]
+  if (node.hiddenChildCount > 0) nameParts.push(`${node.hiddenChildCount} hidden`)
   if (holdsHiddenSelection) nameParts.push('contains the selected session')
   return nameParts.join(', ')
 }

@@ -102,6 +102,10 @@ summary::-webkit-details-marker { display: none; }
   flex: 0 1 auto; min-width: 0; padding: 0 4px; border: 1px solid var(--app-rule); border-radius: 4px;
   font: 10px var(--slo-font-mono); color: var(--app-text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+/* The count of finished sub-agents hidden under a parent. Never shrinks, so it stays readable beside the tags. */
+.tree-hidden-hint {
+  flex: none; font: 10px var(--slo-font-mono); color: var(--app-text-dim); white-space: nowrap;
+}
 .tree-toggle {
   position: absolute; top: 50%; left: calc(4px + var(--tree-indent)); z-index: 1; transform: translateY(-50%);
   height: 20px; padding: 0 2px; border: 0; border-radius: 5px; background: none;

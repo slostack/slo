@@ -26,6 +26,7 @@ import {
   type SessionRole,
   type RequestSessionSettingsInput,
   type SendPromptInput,
+  type SessionActivity,
   type SessionAvailability,
   type SessionReferenceInput,
   type SessionSettings,
@@ -171,6 +172,8 @@ export function buildSidebarSession(input: {
   readonly sessionId: string
   readonly label: string
   readonly availability: SessionAvailability
+  /** Defaults to `idle`. A live idle sub-agent is finished, so the sidebar hides it by default (113.a.2.12 §4). */
+  readonly activity?: SessionActivity
   readonly hostedByThisDesktop?: boolean
   /** Defaults to the local node. */
   readonly nodeId?: NodeId
@@ -191,7 +194,7 @@ export function buildSidebarSession(input: {
     projectName: 'slo',
     updatedAt: input.updatedAt ?? '2026-11-28T10:00:00Z',
     availability: input.availability,
-    activity: 'idle',
+    activity: input.activity ?? 'idle',
     ownerKind: input.availability === 'live' ? 'tui' : null,
     parentSessionId: input.parentSessionId ?? null,
     sessionRole: input.sessionRole ?? 'primary',

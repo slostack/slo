@@ -308,3 +308,27 @@ Why: the SSH retry loop started several `slo desktop-helper` processes on a real
 - The node header count stays "every session the node lists", children included.
 - **Test trap.** `tests/fixtures/scriptedDesktopBridge.ts` imports the DOM app. A node-environment test (`sessionTree.test.ts`)
   must build its sessions itself; importing that fixture needs `// @vitest-environment jsdom`.
+
+## Desktop sidebar: finished sub-agent filter (113.a.2.12 follow-up)
+
+### Session states
+
+- `availability`: `live` (a TUI or session host owns it), `headless` (a `slo run` process), `stopped` (not running).
+- `activity`: `working`, `idle`, `unknown`.
+- `sessionRole`: `primary`, `headless`, `sub_agent`. A missing role reads as `primary`.
+
+### In progress (sidebar visibility)
+
+A session is in progress when `availability !== 'stopped' && activity !== 'idle'`. `unknown` counts as in progress, so a session the helper cannot read stays visible. Implemented in `src/renderer/src/sidebar/sessionVisibility.ts` (`isSessionInProgress`).
+
+### Finished sub-agent filter
+
+- Default: a finished sub-agent (`sub_agent` and not in progress) is hidden with its own finished descendants.
+- Primary and headless sessions always show.
+- The selected session and its ancestors never hide. A finished sub-agent with an in-progress descendant stays as the path to it.
+- The toggle state lives in `SessionSidebar` for the window's life, like collapse state. It is not persisted.
+- The toggle keeps one label and reports state through `aria-pressed`, the same as **Show hidden**.
+
+### Known failure modes
+
+- Test fixtures default to `activity: 'idle'`. A live sub-agent in a fixture is therefore hidden by default. Tests that check sub-agent rows must pass `activity: 'working'` (or show finished sub-agents).

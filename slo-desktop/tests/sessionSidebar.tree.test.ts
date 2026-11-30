@@ -159,7 +159,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
     sidebar.render(
       stateWith({
         sessions: [
-          buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Sub-agent', availability: 'live', parentSessionId: HEADLESS_ID, sessionRole: 'sub_agent' }),
+          buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Sub-agent', availability: 'live', parentSessionId: HEADLESS_ID, sessionRole: 'sub_agent', activity: 'working' }),
           buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless' }),
           buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' })
         ]
@@ -194,7 +194,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
         sessions: [
           buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
           buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless' }),
-          buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Sub-agent', availability: 'live', parentSessionId: HEADLESS_ID, sessionRole: 'sub_agent' })
+          buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Sub-agent', availability: 'live', parentSessionId: HEADLESS_ID, sessionRole: 'sub_agent', activity: 'working' })
         ]
       })
     )
@@ -210,7 +210,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
     sidebar.render(
       stateWith({
         sessions: [
-          buildSidebarSession({ sessionId: ORPHAN_ID, label: 'Orphan', availability: 'live', parentSessionId: MISSING_PARENT_ID, sessionRole: 'sub_agent' })
+          buildSidebarSession({ sessionId: ORPHAN_ID, label: 'Orphan', availability: 'live', parentSessionId: MISSING_PARENT_ID, sessionRole: 'sub_agent', activity: 'working' })
         ]
       })
     )
@@ -227,7 +227,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
         sessions: [
           buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
           buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless' }),
-          buildSidebarSession({ sessionId: SECOND_CHILD_ID, label: 'Second child', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent' })
+          buildSidebarSession({ sessionId: SECOND_CHILD_ID, label: 'Second child', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent', activity: 'working' })
         ]
       })
     )
@@ -247,7 +247,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
         sessions: [
           buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
           buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless' }),
-          buildSidebarSession({ sessionId: SECOND_CHILD_ID, label: 'Second child', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent' })
+          buildSidebarSession({ sessionId: SECOND_CHILD_ID, label: 'Second child', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent', activity: 'working' })
         ]
       })
     )
@@ -344,7 +344,8 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
             availability: 'live',
             nodeId: REMOTE_NODE_ID,
             parentSessionId: REMOTE_PARENT_ID,
-            sessionRole: 'sub_agent'
+            sessionRole: 'sub_agent',
+            activity: 'working'
           })
         ]
       })
@@ -420,7 +421,7 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
     const nestedSessions: readonly SidebarSession[] = [
       buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
       buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Headless run', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'headless' }),
-      buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Sub-agent', availability: 'live', parentSessionId: HEADLESS_ID, sessionRole: 'sub_agent' })
+      buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Sub-agent', availability: 'live', parentSessionId: HEADLESS_ID, sessionRole: 'sub_agent', activity: 'working' })
     ]
     const subAgentRef: SessionRef = { nodeId: LOCAL_NODE_ID, sessionId: SUB_AGENT_ID }
 
@@ -527,5 +528,96 @@ describe('SessionSidebar session tree (113.a.2.12 §4)', () => {
 
     expect(depthClassOf({ row: rowOf({ element, sessionId: chainIds[6] }) })).toBe('session-row--depth-5')
     expect(element.querySelector('[style]')).toBeNull()
+  })
+})
+
+/** The **Show finished sub-agents** toggle in the sidebar footer. */
+function finishedToggleOf({ element }: { readonly element: HTMLElement }): HTMLButtonElement {
+  const button: HTMLButtonElement | null = element.querySelector<HTMLButtonElement>('button[data-control="toggle-finished-sub-agents"]')
+  if (button === null) throw new Error('No finished sub-agents toggle')
+  return button
+}
+
+/** The muted `+K hidden` hint of a row, or null when the row hides nothing. */
+function hiddenHintOf({ row }: { readonly row: HTMLElement }): string | null {
+  return row.querySelector('.tree-hidden-hint')?.textContent ?? null
+}
+
+describe('SessionSidebar finished sub-agents (113.a.2.12 §4)', () => {
+  it('WHEN a sub-agent is finished THEN its row is hidden, the parent counts visible children and shows the hidden count', () => {
+    const { sidebar, element } = mountSidebar()
+
+    sidebar.render(
+      stateWith({
+        sessions: [
+          buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
+          buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Finished', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent' }),
+          buildSidebarSession({ sessionId: SECOND_CHILD_ID, label: 'Running', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent', activity: 'working' })
+        ]
+      })
+    )
+
+    expect(sessionRowsOf({ element }).map((row: HTMLElement): string | null => labelOf({ row }))).toEqual(['Primary', 'Running'])
+    expect(toggleOf({ element, sessionId: PRIMARY_ID })?.textContent).toBe('▾ 1')
+    expect(hiddenHintOf({ row: rowOf({ element, sessionId: PRIMARY_ID }) })).toBe('+1 hidden')
+    expect(finishedToggleOf({ element }).getAttribute('aria-pressed')).toBe('false')
+  })
+
+  it('WHEN the show toggle is pressed THEN every sub-agent shows and the toggle reads pressed, then hides them again', () => {
+    const { sidebar, element } = mountSidebar()
+    sidebar.render(
+      stateWith({
+        sessions: [
+          buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
+          buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Finished', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent' })
+        ]
+      })
+    )
+
+    finishedToggleOf({ element }).click()
+
+    expect(sessionRowsOf({ element }).map((row: HTMLElement): string | null => labelOf({ row }))).toEqual(['Primary', 'Finished'])
+    expect(toggleOf({ element, sessionId: PRIMARY_ID })?.textContent).toBe('▾ 1')
+    expect(hiddenHintOf({ row: rowOf({ element, sessionId: PRIMARY_ID }) })).toBeNull()
+    expect(finishedToggleOf({ element }).getAttribute('aria-pressed')).toBe('true')
+    expect(finishedToggleOf({ element }).classList.contains('is-on')).toBe(true)
+
+    finishedToggleOf({ element }).click()
+
+    expect(sessionRowsOf({ element }).map((row: HTMLElement): string | null => labelOf({ row }))).toEqual(['Primary'])
+    expect(finishedToggleOf({ element }).getAttribute('aria-pressed')).toBe('false')
+  })
+
+  it('WHEN a parent has only finished sub-agents THEN it has no child toggle, shows the hidden count and says so in its name', () => {
+    const { sidebar, element } = mountSidebar()
+    sidebar.render(
+      stateWith({
+        sessions: [
+          buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
+          buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Finished', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent' })
+        ]
+      })
+    )
+
+    const primaryRow: HTMLElement = rowOf({ element, sessionId: PRIMARY_ID })
+    expect(hiddenHintOf({ row: primaryRow })).toBe('+1 hidden')
+    expect(toggleOf({ element, sessionId: PRIMARY_ID })).toBeNull()
+    expect(primaryRow.querySelector('.tree-toggle')).toBeNull()
+  })
+
+  it('WHEN the selected session is a finished sub-agent THEN it stays visible with its parent', () => {
+    const { sidebar, element } = mountSidebar()
+    sidebar.render({
+      ...stateWith({
+        sessions: [
+          buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Primary', availability: 'live' }),
+          buildSidebarSession({ sessionId: SUB_AGENT_ID, label: 'Finished', availability: 'live', parentSessionId: PRIMARY_ID, sessionRole: 'sub_agent' })
+        ]
+      }),
+      selectedSession: { nodeId: LOCAL_NODE_ID, sessionId: SUB_AGENT_ID }
+    })
+
+    expect(sessionRowsOf({ element }).map((row: HTMLElement): string | null => labelOf({ row }))).toEqual(['Primary', 'Finished'])
+    expect(rowButtonOf({ element, sessionId: SUB_AGENT_ID }).getAttribute('aria-current')).toBe('true')
   })
 })

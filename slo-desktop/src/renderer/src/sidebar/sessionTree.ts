@@ -21,6 +21,8 @@ export interface SessionTreeNode {
   readonly orphanParentId: string | null
   /** Children in display order: newest `updatedAt` first. */
   readonly children: readonly SessionTreeNode[]
+  /** Direct children the finished sub-agent filter removed (sessionVisibility.ts). Always 0 from `buildSessionForest`. */
+  readonly hiddenChildCount: number
 }
 
 /**
@@ -222,6 +224,7 @@ function buildTreeNode({
     session,
     depth,
     orphanParentId,
+    hiddenChildCount: 0,
     children: childSessions.map(
       (child: SidebarSession): SessionTreeNode =>
         buildTreeNode({ session: child, depth: depth + 1, orphanParentId: null, childSessionsByParentId })

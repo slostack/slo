@@ -20,6 +20,7 @@ from src.agents.slo_agent.preferences.dao import UserPreferencesDAO
 from src.agents.slo_agent.sessions.dao import SessionConfigDAO
 from src.auth.credential_dao import ProviderName
 from src.cli.typer_dispatch import TyperDispatch
+from src.cli.session_config import InteractiveSessionConfig
 from src.agents.slo_agent.orchestrator.spawn_env import build_headless_child_env
 
 
@@ -27,12 +28,12 @@ from src.agents.slo_agent.orchestrator.spawn_env import build_headless_child_env
 def test_explicit_model_bypasses_invalid_pool(tmp_path: Path, model: str) -> None:
     """Explicit selection bypasses both pool parsing and stale-default resolution."""
     with (
-        patch("src.cli.typer_dispatch.UserPreferencesStore.load", return_value=UserPreferencesDAO()),
+        patch("src.cli.session_config.UserPreferencesStore.load", return_value=UserPreferencesDAO()),
         patch(
-            "src.cli.typer_dispatch.parse_model_pool_config", side_effect=ValueError("invalid pool")
+            "src.cli.session_config.parse_model_pool_config", side_effect=ValueError("invalid pool")
         ) as pool,
     ):
-        config = TyperDispatch._build_session_config(workdir=tmp_path, model=model)
+        config = InteractiveSessionConfig.build(workdir=tmp_path, model=model)
     assert config.model_name == model
     assert config.model_pool_dao is None
     assert config.fallback_notice is None
@@ -51,8 +52,8 @@ def test_override_clears_pool_and_notice(tmp_path: Path) -> None:
         ),
         fallback_notice="stale default",
     )
-    assert TyperDispatch._apply_model_override(config=config, model=None) is config
-    updated = TyperDispatch._apply_model_override(config=config, model="openrouter:author/model")
+    assert InteractiveSessionConfig._apply_model_override(config=config, model=None) is config
+    updated = InteractiveSessionConfig._apply_model_override(config=config, model="openrouter:author/model")
     assert updated.model_name == "openrouter:author/model"
     assert updated.model_pool_dao is None
     assert updated.fallback_notice is None
@@ -84,7 +85,7 @@ def test_headless_preparation_failure_has_one_identity(
 
     asyncio.run(_register_owner())
     with (
-        patch("src.cli.typer_dispatch.UserPreferencesStore.load", return_value=UserPreferencesDAO()),
+        patch("src.cli.session_config.UserPreferencesStore.load", return_value=UserPreferencesDAO()),
         patch("src.cli.typer_dispatch.headless_logging", return_value=nullcontext()),
         patch("src.cli.headless.default_history_root", return_value=root),
         patch(

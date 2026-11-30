@@ -21,6 +21,7 @@ from src.agents.slo_agent.history.dao import (
     HistoryObservationWindowDAO,
     SessionHistoryEventDAO,
     SessionHistoryMetadataDAO,
+    SessionRole,
 )
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.compaction.compacter import CompactionResult
@@ -71,6 +72,8 @@ class TreeBasedFilesystemSessionHistoryStore:
         workdir: Path,
         model_name: Optional[str],
         workspace_file: Optional[Path] = None,
+        parent_session_id: Optional[str] = None,
+        session_role: SessionRole = "primary",
     ) -> SessionHistoryMetadataDAO:
         """Create or verify a session directory and write initial metadata.
 
@@ -79,6 +82,8 @@ class TreeBasedFilesystemSessionHistoryStore:
             workdir (Path): Workdir captured at session creation.
             model_name (Optional[str]): Active model name.
             workspace_file (Optional[Path]): Optional workspace file.
+            parent_session_id (Optional[str]): Canonical UUID of the launching session, or None.
+            session_role (SessionRole): Who launched the session. Defaults to ``primary``.
 
         Returns:
             SessionHistoryMetadataDAO: The persisted metadata.
@@ -88,6 +93,8 @@ class TreeBasedFilesystemSessionHistoryStore:
             workdir=workdir,
             model_name=model_name,
             workspace_file=workspace_file,
+            parent_session_id=parent_session_id,
+            session_role=session_role,
         )
 
     async def read_metadata(
@@ -129,6 +136,20 @@ class TreeBasedFilesystemSessionHistoryStore:
             session_id=session_id,
             model_name=model_name,
         )
+
+    async def update_session_metadata(
+        self,
+        *,
+        session_id: str,
+        topic_name: Optional[str] = None,
+    ) -> None:
+        """Update optional ``session.json`` fields and bump ``updated_at``.
+
+        Args:
+            session_id (str): The session to update.
+            topic_name (Optional[str]): Generated topic to persist.
+        """
+        await self._flat.update_session_metadata(session_id=session_id, topic_name=topic_name)
 
     async def load_events(
         self,

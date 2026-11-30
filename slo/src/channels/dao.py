@@ -6,10 +6,12 @@ Every attribute of every model carries ``Field(..., description="…")``.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Literal, Optional
+from typing import Final, Literal, Optional
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from src.agents.model_catalog.dao import ReasoningLevel
 
 __all__ = [
     "AttachmentDAO",
@@ -22,6 +24,9 @@ __all__ = [
     "NewMessageDAO",
     "ParticipantDAO",
     "ParticipantKind",
+    "SETTINGS_COALESCE_KEY",
+    "SessionSettingsChangeDAO",
+    "SessionSettingsDAO",
     "utc_now",
 ]
 
@@ -31,8 +36,15 @@ ChannelKind = Literal["tui", "cli", "telegram", "desktop", "http", "scheduler", 
 ParticipantKind = Literal["user", "agent", "system"]
 """Who sends or receives: a human through one channel, one Slo session, or a system sender."""
 
-MessageType = Literal["prompt", "note", "notice", "reply"]
-"""What the recipient should do with a message (overview §3.2)."""
+MessageType = Literal["prompt", "note", "notice", "reply", "configure", "configured"]
+"""What the recipient should do with a message (overview §3.2).
+
+``configure`` is a settings request from the desktop; ``configured`` is the
+owner's settings record (113.a.2.5 §2.5). Agents never send either.
+"""
+
+SETTINGS_COALESCE_KEY: Final[str] = "settings"
+"""Coalesce key of settings requests: a newer pending request supersedes an older one."""
 
 
 def utc_now() -> datetime:
@@ -282,3 +294,94 @@ class ChannelMessageDAO(BaseModel):
             bool: ``True`` when the actor is this row's sender or recipient.
         """
         return participant_id in (self.sender_id, self.recipient_id)
+
+
+class SessionSettingsDAO(BaseModel):
+    """The settings a session runs its next turn with. Body of a ``configured`` row (113.a.2.5 §4.2)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    model_name: str = Field(min_length=1, description="Canonical model name, e.g. 'claude-opus-5-5'.")
+    reasoning_level: ReasoningLevel = Field(description="Active reasoning level after clamping.")
+
+    def to_message_contents(self) -> str:
+        """Return this value as the JSON text stored in a ``configured`` row.
+
+        Returns:
+            str: JSON object with ``model_name`` and ``reasoning_level``.
+        """
+        return self.model_dump_json()
+
+    @classmethod
+    def from_message(cls, *, message: ChannelMessageDAO) -> "SessionSettingsDAO":
+        """Read the settings out of a ``configured`` row.
+
+        Args:
+            message (ChannelMessageDAO): The stored settings record.
+
+        Returns:
+            SessionSettingsDAO: The settings the record states.
+        """
+        return cls.model_validate_json(message.message_contents)
+
+
+class SessionSettingsChangeDAO(BaseModel):
+    """What the user asked to change. Body of a ``configure`` row; ``None`` keeps the current value."""
+
+    model_config = ConfigDict(frozen=True)
+
+    model_name: Optional[str] = Field(default=None, min_length=1, description="Model to switch to, if any.")
+    reasoning_level: Optional[ReasoningLevel] = Field(
+        default=None, description="Reasoning level to switch to, if any."
+    )
+
+    @model_validator(mode="after")
+    def _require_a_change(self) -> "SessionSettingsChangeDAO":
+        """Reject a request that changes nothing, so no empty row is ever written.
+
+        Returns:
+            SessionSettingsChangeDAO: This change, unchanged.
+
+        Raises:
+            ValueError: Neither ``model_name`` nor ``reasoning_level`` is set.
+        """
+        if self.model_name is None and self.reasoning_level is None:
+            raise ValueError("A settings change must set model_name, reasoning_level or both.")
+        return self
+
+    def to_new_message(
+        self, *, request_id: UUID, sender_id: UUID, recipient_id: UUID, channel_id: UUID
+    ) -> NewMessageDAO:
+        """Build the pending ``configure`` row that carries this change.
+
+        Args:
+            request_id (UUID): Stable id of the request, so a retry stores one row.
+            sender_id (UUID): The desktop user asking.
+            recipient_id (UUID): The session's agent participant.
+            channel_id (UUID): Channel the request came through.
+
+        Returns:
+            NewMessageDAO: Non-forced row coalesced under ``SETTINGS_COALESCE_KEY``.
+        """
+        return NewMessageDAO(
+            id=request_id,
+            sender_id=sender_id,
+            recipient_id=recipient_id,
+            message_contents=self.model_dump_json(exclude_none=True),
+            message_type="configure",
+            channel_id=channel_id,
+            force=False,
+            coalesce_key=SETTINGS_COALESCE_KEY,
+        )
+
+    @classmethod
+    def from_message(cls, *, message: ChannelMessageDAO) -> "SessionSettingsChangeDAO":
+        """Read the requested change out of a ``configure`` row.
+
+        Args:
+            message (ChannelMessageDAO): The stored settings request.
+
+        Returns:
+            SessionSettingsChangeDAO: The change the user asked for.
+        """
+        return cls.model_validate_json(message.message_contents)

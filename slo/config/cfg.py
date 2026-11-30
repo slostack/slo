@@ -42,6 +42,7 @@ def is_staging() -> bool:
 APP_NAME = os.environ.get("SLO_APP_NAME", "slo")
 APP_DIR = os.environ.get("SLO_APP_DIR", None)
 LOG_FORMAT = os.environ.get("SLO_LOG_FORMAT", "json")
+LOG_LEVEL: str = os.environ.get("SLO_LOG_LEVEL", "INFO").strip().upper()
 
 # Provider keys
 ANTHROPIC_API_KEY = os.environ.get("SLO_ANTHROPIC_API_KEY", None)
@@ -99,7 +100,8 @@ PREFERENCES_FILE: Optional[str] = os.environ.get("SLO_PREFERENCES_FILE")
 PYENV_ROOT: Optional[str] = os.environ.get("PYENV_ROOT")
 PYTHON_VERSION: Optional[str] = os.environ.get("SLO_PYTHON_VERSION")
 
-# Schedules store root override
+# Schedules store root override. Since the V2 scheduler (111) the directory holds
+# the single `schedules.db` database; the name is kept for continuity.
 SCHEDULES_DIR: Optional[str] = os.environ.get("SLO_SCHEDULES_DIR")
 
 # Model catalog override file path override
@@ -357,6 +359,7 @@ __cfg__: dict[str, str | None] = {
     "MODEL_CATALOG_OVERRIDES_FILE": MODEL_CATALOG_OVERRIDES_FILE,
     "MAX_DETACHED_WORKFLOWS": str(MAX_DETACHED_WORKFLOWS),
     "LOG_FORMAT": LOG_FORMAT,
+    "LOG_LEVEL": LOG_LEVEL,
     "OAUTH_CALLBACK_HOST": OAUTH_CALLBACK_HOST,
     "OPENAI_API_KEY": OPENAI_API_KEY,
     "OPENROUTER_API_KEY": OPENROUTER_API_KEY,

@@ -27,6 +27,8 @@ from src.agents.slo_agent.herdr.dao import HerdrReporterCloseOutcomeDAO, Visuali
 from src.agents.slo_agent.herdr.service import HerdrTaskJoin
 from src.agents.slo_agent.orchestrator.workflow_registry import WorkflowHandleStore, WorkflowResumeLauncher
 from src.agents.slo_agent.sessions.ownership import (
+    SESSION_LEASE_HEARTBEAT_SECONDS,
+    SESSION_LEASE_TTL_SECONDS,
     SessionOwnedElsewhereError,
     SessionOwnershipLeaseDAO,
     SessionOwnershipLeaseStore,
@@ -46,7 +48,8 @@ from src.connectors.permissions.confirmation import ActionConfirmationRequestDAO
 from src.tui.connectors.confirmation_screen import ConnectorActionConfirmationScreen, TuiConfirmationGate
 from src.tui.channel.adapter import TuiChannelAdapter, TuiDisplaySink
 from src.tui.components.agent_composer.component import AgentComposerComponent
-from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_for_session
+from src.agents.slo_agent.channel_delivery.poller import ChannelPoller, channel_participant_id_for_session
+from src.agents.slo_agent.channel_delivery.turn_runner import format_turn_error
 from src.tui.channel.runner import TuiTurnRunner
 from src.tui.keyboard_capability import ctrl_enter_hint_line
 from src.tui.components.chat_transcript.component import ChatTranscriptComponent
@@ -202,9 +205,6 @@ The cooperative abort flag is only observed between agent graph stream items,
 so a run blocked inside a single hung tool call would otherwise never abort.
 After this grace, the TUI cancels the asyncio task outright, raising
 ``CancelledError`` into the blocked ``await`` and tearing the run down."""
-
-_SESSION_LEASE_TTL_SECONDS: float = 30.0
-_SESSION_LEASE_HEARTBEAT_SECONDS: float = 10.0
 
 _SUB_AGENT_NOTICE_STATUSES: dict[str, str] = {
     "sub_agent_spawned": "spawned",
@@ -1148,7 +1148,7 @@ class SloTUI(App):
             )
             await self._write_lifecycle_notice(
                 content=(
-                    "Session is open in another TUI; this window does not run its queue."
+                    "Session is open in another Slo window; this window does not run its queue."
                     if isinstance(exc, SessionOwnedElsewhereError)
                     else "Session lease unavailable; local prompts remain available."
                 ),
@@ -1299,7 +1299,7 @@ class SloTUI(App):
         """
         self._require_initialization_binding(binding=binding)
         for slot, interval, callback in (
-            ("_lease_timer", _SESSION_LEASE_HEARTBEAT_SECONDS, self._renew_session_lease),
+            ("_lease_timer", SESSION_LEASE_HEARTBEAT_SECONDS, self._renew_session_lease),
         ):
             timer = self.set_interval(interval=interval, callback=callback)
             timers.append(timer)
@@ -1505,8 +1505,9 @@ class SloTUI(App):
         The ownership lease (``owner.json``) and the durable workflow handles
         live in the session's history tree, so only a session with BOTH
         ``history_enabled`` set to ``True`` AND an on-disk ``Path`` history
-        root holds a lease the scheduler can see, or gets durable workflow
-        launch effects. Channel delivery itself does not depend on history.
+        root holds a lease that marks its owning TUI window, or gets durable
+        workflow launch effects. Channel delivery itself does not depend on
+        history.
 
         Returns:
             bool: True when history is enabled and rooted on disk.
@@ -1535,7 +1536,8 @@ class SloTUI(App):
         return await self._lease_store.acquire(
             session_id=session.session_id,
             owner_id=owner_id,
-            ttl_seconds=_SESSION_LEASE_TTL_SECONDS,
+            ttl_seconds=SESSION_LEASE_TTL_SECONDS,
+            owner_kind="tui",
         )
 
     async def _renew_session_lease(self) -> None:
@@ -1546,7 +1548,8 @@ class SloTUI(App):
             await self._lease_store.renew(
                 session_id=self._session.session_id,
                 owner_id=self._session_owner_id,
-                ttl_seconds=_SESSION_LEASE_TTL_SECONDS,
+                ttl_seconds=SESSION_LEASE_TTL_SECONDS,
+                owner_kind="tui",
             )
 
     async def _release_session_lease(self) -> None:
@@ -1961,8 +1964,8 @@ class SloTUI(App):
             exclusive ``owner.json`` lease and published its heartbeat, so two
             TUIs never run the same row; a session another live TUI owns starts
             no poller. When the poller fails to start, the lease claim is
-            unwound (heartbeat stopped, lease released) so the scheduler stops
-            treating this window as the session's live queue owner.
+            unwound (heartbeat stopped, lease released) so the session is not
+            left owned by a TUI window that runs no queue.
         WHO: ``_finish_replacement_runtime``, for the initial mount and every
             replacement, after session delivery initialization.
 
@@ -1984,6 +1987,9 @@ class SloTUI(App):
                     transcript=self._chat_transcript, observer=self._advance_workflow_lifecycle
                 ),
                 durable_inbox=True,
+                on_settings_changed=self._refresh_title_bar,
+                handle_slash_commands=True,
+                editor_launcher=self._editor_launcher,
             )
         except Exception as exc:  # noqa: BLE001 — a broken queue must not block the TUI
             log_error(msg=f"channel delivery startup failed: {exc}")
@@ -2192,9 +2198,9 @@ class SloTUI(App):
         The exact task is captured now and bound into the timer callback, so
         a run that aborts cooperatively and is replaced by a fresh prompt
         within the grace window is never cancelled by this escalation. A
-        channel-poller run is bound the same way (108.2 §6: an aborted run's
-        escalation must never kill a later run, e.g. one started by
-        ``/queue resume``).
+        channel-poller run is escalated by its owner, the poller, which binds
+        the run in flight now (108.2 §6: an aborted run's escalation must never
+        kill a later run, e.g. one started by ``/queue resume``).
         """
         task: Optional[asyncio.Task[None]] = self._in_flight_task
         if task is not None:
@@ -2203,28 +2209,9 @@ class SloTUI(App):
                 lambda: self._hard_cancel_task(task=task),
             )
             return
-        poller = self._session.channel_poller
-        channel_run_task: Optional[asyncio.Task] = poller.current_run_task if poller is not None else None
-        if channel_run_task is None:
-            return
-        self.set_timer(
-            _ABORT_HARD_CANCEL_GRACE_SECONDS,
-            lambda: self._hard_cancel_channel_run_task(task=channel_run_task),
-        )
-
-    def _hard_cancel_channel_run_task(self, *, task: asyncio.Task) -> None:
-        """Hard-cancel the exact channel run captured at abort time (108.2 §6).
-
-        Fired by the abort-grace timer. Cancels only the task that was in
-        flight when the abort was requested; a run started later (for example
-        by ``/queue resume`` after a cooperative abort) is never cancelled.
-
-        Args:
-            task (asyncio.Task): The channel run task captured at abort time.
-        """
-        if task.done():
-            return
-        task.cancel()
+        poller: Optional[ChannelPoller] = self._session.channel_poller
+        if poller is not None:
+            poller.cancel_current_after(grace_seconds=_ABORT_HARD_CANCEL_GRACE_SECONDS)
 
     def _hard_cancel_task(self, *, task: asyncio.Task[None]) -> None:
         """Cancel a specific in-flight task when its cooperative abort did not land.
@@ -3708,49 +3695,19 @@ class SloTUI(App):
     def _format_exception_for_transcript(*, exc: BaseException) -> str:
         """Format ``exc`` for a single transcript line.
 
-        Specialises ``openai.RateLimitError`` so the body is shown
-        without the noisy ``<ExcType>:`` prefix — the message body is
-        already user-friendly (plan-aware quota copy from OpenAI) and
-        the prefix adds visual clutter on the only failure mode users
-        hit regularly when their ChatGPT plan resets (feature 07).
+        The line is the same one channel replies carry, so it comes from
+        ``format_turn_error``: a rate-limit error shows its user-ready body
+        without the ``<ExcType>:`` prefix, and other errors show the type
+        and the first line, capped in length.
 
         Args:
-            exc (BaseException): The exception to format.
+            exc (BaseException): The exception to format. Configuration ValueErrors never
+                reach this path; ``_run_prompt`` reports them first.
 
         Returns:
-            str: ``"<ExcType>: <body>"`` for generic exceptions, or just
-                ``"<body>"`` for the specialised ones, truncated to a
-                readable cap in either case.
+            str: The single error line for the transcript.
         """
-        body: str = str(exc) or repr(exc)
-        first_line: str = body.split(sep="\n", maxsplit=1)[0]
-        cap: int = 300
-        if len(first_line) > cap:
-            first_line = f"{first_line[:cap]}…"
-        if SloTUI._is_user_friendly_provider_error(exc=exc):
-            return first_line
-        return f"{type(exc).__name__}: {first_line}"
-
-    @staticmethod
-    def _is_user_friendly_provider_error(*, exc: BaseException) -> bool:
-        """Return ``True`` for provider errors whose body is user-ready.
-
-        Lazy-imports ``openai.RateLimitError`` so the TUI module remains
-        buildable in any future configuration that strips the ``openai``
-        dependency.
-
-        Args:
-            exc (BaseException): The exception under inspection.
-
-        Returns:
-            bool: ``True`` when the exception class is known to carry a
-                self-contained, user-readable message.
-        """
-        try:
-            from openai import RateLimitError
-        except ImportError:
-            return False
-        return isinstance(exc, RateLimitError)
+        return format_turn_error(error=exc)
 
     async def _render_event(self, event: AgentStreamEventDAO) -> None:
         """Deliver presentation while retaining app-owned routing and usage lifetime.

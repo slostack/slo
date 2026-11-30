@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, ModelWrapValidatorHandler, Va
 
 from src.agents.hooks import Hook, ShouldStopAfterTurnHook
 from src.agents.providers.model_pool import ModelPoolDAO
+from src.agents.slo_agent.history.dao import SessionRole
 from src.agents.slo_agent.history.filesystem_store import default_history_root
 from src.agents.slo_agent.compaction.context_window import ContextWindowSnapshotDAO
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
@@ -128,6 +129,14 @@ class SessionConfigDAO(BaseModel):
     """
     plugin_paths: list[Path] = Field(default_factory=list)
     """Explicit trusted plugin paths supplied in repeatable CLI argument order."""
+    session_role: SessionRole = "primary"
+    """Who launches this session (113.a.2.12). Persisted only when its metadata is first created.
+
+    The default ``primary`` covers the TUI, ``/new`` and the session host, which have no launcher.
+    A headless run or a pool child sets it explicitly.
+    """
+    parent_session_id: Optional[str] = None
+    """Canonical UUID of the launching session (113.a.2.12); ``None`` when there is none."""
 
     @model_validator(mode="after")
     def _align_model_name_with_pool_primary(self) -> "SessionConfigDAO":

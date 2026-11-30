@@ -131,10 +131,12 @@ async def test_rollback_preserves_successor_after_release(tmp_path: Path) -> Non
     acquire = store.acquire
 
     async def acquire_then_fail(
-        *, session_id: str, owner_id: str, ttl_seconds: float
+        *, session_id: str, owner_id: str, ttl_seconds: float, owner_kind: str
     ) -> SessionOwnershipLeaseDAO:
         """Persist the real lease, then fail the setup step that follows acquisition."""
-        await acquire(session_id=session_id, owner_id=owner_id, ttl_seconds=ttl_seconds)
+        await acquire(
+            session_id=session_id, owner_id=owner_id, ttl_seconds=ttl_seconds, owner_kind=owner_kind
+        )
         raise RuntimeError("setup failure")
 
     async def blocked_release(*, session_id: str, owner_id: str) -> bool:
@@ -193,7 +195,9 @@ async def test_captured_absent_store_does_not_release_successor(tmp_path: Path) 
     service = app._build_workflow_service()
     app._lease_store = None
     successor = SessionOwnershipLeaseStore(history_root=tmp_path / "successor")
-    await successor.acquire(session_id=session.session_id, owner_id=app._session_owner_id, ttl_seconds=60)
+    await successor.acquire(
+        session_id=session.session_id, owner_id=app._session_owner_id, ttl_seconds=60, owner_kind="tui"
+    )
     original = service.reconcile_snapshot
 
     async def reconcile() -> None:
@@ -275,11 +279,18 @@ async def test_repeated_unmount_cancel_joins_actual_acquire_thread(tmp_path: Pat
     original = SessionOwnershipLeaseStore._acquire_sync
 
     def acquire(
-        self: SessionOwnershipLeaseStore, *, session_id: str, owner_id: str, ttl_seconds: float
+        self: SessionOwnershipLeaseStore,
+        *,
+        session_id: str,
+        owner_id: str,
+        ttl_seconds: float,
+        owner_kind: str,
     ) -> SessionOwnershipLeaseDAO:
         """Hold the actual off-loop operation after its real write."""
         assert self._history_root.resolve().is_relative_to(tmp_path.resolve())
-        lease = original(self, session_id=session_id, owner_id=owner_id, ttl_seconds=ttl_seconds)
+        lease = original(
+            self, session_id=session_id, owner_id=owner_id, ttl_seconds=ttl_seconds, owner_kind=owner_kind
+        )
         loop.call_soon_threadsafe(entered.set)
         assert release.wait(timeout=10)
         return lease
@@ -536,14 +547,23 @@ async def test_initialization_rollback_uses_acquired_store(tmp_path: Path) -> No
     successor_store = SessionOwnershipLeaseStore(history_root=tmp_path / "successor")
     app._lease_store = original_store
     owner = app._session_owner_id
-    await successor_store.acquire(session_id=session.session_id, owner_id=owner, ttl_seconds=60)
+    await successor_store.acquire(
+        session_id=session.session_id, owner_id=owner, ttl_seconds=60, owner_kind="tui"
+    )
     original = SessionOwnershipLeaseStore.acquire
 
     async def acquire(
-        self: SessionOwnershipLeaseStore, *, session_id: str, owner_id: str, ttl_seconds: float
+        self: SessionOwnershipLeaseStore,
+        *,
+        session_id: str,
+        owner_id: str,
+        ttl_seconds: float,
+        owner_kind: str,
     ) -> SessionOwnershipLeaseDAO:
         """Swap stores only after the original lease really exists, then fail setup."""
-        await original(self, session_id=session_id, owner_id=owner_id, ttl_seconds=ttl_seconds)
+        await original(
+            self, session_id=session_id, owner_id=owner_id, ttl_seconds=ttl_seconds, owner_kind=owner_kind
+        )
         app._lease_store = successor_store
         raise RuntimeError("injected setup failure")
 
@@ -574,16 +594,25 @@ async def test_rollback_releases_captured_owner(tmp_path: Path, replace_record: 
     original = SessionOwnershipLeaseStore.acquire
 
     async def acquire(
-        self: SessionOwnershipLeaseStore, *, session_id: str, owner_id: str, ttl_seconds: float
+        self: SessionOwnershipLeaseStore,
+        *,
+        session_id: str,
+        owner_id: str,
+        ttl_seconds: float,
+        owner_kind: str,
     ) -> SessionOwnershipLeaseDAO:
         """Fail after the real acquisition and a competing owner mutation."""
-        await original(self, session_id=session_id, owner_id=owner_id, ttl_seconds=ttl_seconds)
+        await original(
+            self, session_id=session_id, owner_id=owner_id, ttl_seconds=ttl_seconds, owner_kind=owner_kind
+        )
         app._session_owner_id = "successor-owner"
         if replace_record:
             # A live lease is exclusive (1081-R01): the successor can only take
             # over once the captured lease is gone, as after its expiry.
             await self.release(session_id=session_id, owner_id=owner_id)
-            await original(self, session_id=session_id, owner_id="successor-owner", ttl_seconds=60)
+            await original(
+                self, session_id=session_id, owner_id="successor-owner", ttl_seconds=60, owner_kind="tui"
+            )
         raise RuntimeError("injected setup failure")
 
     with (
@@ -618,7 +647,12 @@ async def test_mount_rejects_mismatched_acquisition(tmp_path: Path, mismatch: st
     foreign_owner = "foreign-owner"
 
     async def acquire(
-        self: SessionOwnershipLeaseStore, *, session_id: str, owner_id: str, ttl_seconds: float
+        self: SessionOwnershipLeaseStore,
+        *,
+        session_id: str,
+        owner_id: str,
+        ttl_seconds: float,
+        owner_kind: str,
     ) -> SessionOwnershipLeaseDAO:
         """Persist the mismatched result through the real store, not a loose mock."""
         return await original(
@@ -626,6 +660,7 @@ async def test_mount_rejects_mismatched_acquisition(tmp_path: Path, mismatch: st
             session_id=foreign_id if mismatch == "session_id" else session_id,
             owner_id=foreign_owner if mismatch == "owner_id" else owner_id,
             ttl_seconds=ttl_seconds,
+            owner_kind=owner_kind,
         )
 
     with (

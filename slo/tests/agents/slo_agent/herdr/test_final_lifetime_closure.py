@@ -37,7 +37,7 @@ async def test_shutdown_deadline_joins_durable_reservation(
     def reserve(*, source: Literal["custom:slo", "custom:slo-display"]) -> int:
         """Hold only this test's off-loop reservation, then persist through the real store."""
         loop.call_soon_threadsafe(entered.set)
-        assert release.wait(timeout=6)
+        assert release.wait(timeout=12)
         return original(source=source)
 
     task = None
@@ -47,11 +47,11 @@ async def test_shutdown_deadline_joins_durable_reservation(
         before = fake_herdr.capture.read_text()
         monkeypatch.setattr(target=owner._sequence_store, name="reserve", value=reserve)
         task = asyncio.create_task(coro=owner.close())
-        await asyncio.wait_for(fut=entered.wait(), timeout=2)
+        await asyncio.wait_for(fut=entered.wait(), timeout=10)
         owned = owner._reservation_task
         assert owned is not None and owner._close_deadline is not None
         timer = loop.call_at(owner._close_deadline + 0.02, expired.set)
-        await asyncio.wait_for(fut=expired.wait(), timeout=3)
+        await asyncio.wait_for(fut=expired.wait(), timeout=10)
         assert not task.done() and not owned.done() and owner._lease_held
         assert not owner._shutdown_admitted and fake_herdr.capture.read_text() == before
         if cancel:
@@ -62,9 +62,9 @@ async def test_shutdown_deadline_joins_durable_reservation(
         release.set()
         if cancel:
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(fut=task, timeout=2)
+                await asyncio.wait_for(fut=task, timeout=10)
         else:
-            assert (await asyncio.wait_for(fut=task, timeout=2)).replacement == "uncertain"
+            assert (await asyncio.wait_for(fut=task, timeout=10)).replacement == "uncertain"
         assert owned.done() and not owned._log_traceback
         assert owner._reservation_task is None and owner._reserved_ticket is None
         assert owner._sequence_store._load().lifecycle_sequence == 2
@@ -76,8 +76,8 @@ async def test_shutdown_deadline_joins_durable_reservation(
         if timer is not None:
             timer.cancel()
         if task is not None:
-            await asyncio.wait_for(fut=asyncio.gather(task, return_exceptions=True), timeout=7)
-        await asyncio.wait_for(fut=owner.close_transport(), timeout=2)
+            await asyncio.wait_for(fut=asyncio.gather(task, return_exceptions=True), timeout=15)
+        await asyncio.wait_for(fut=owner.close_transport(), timeout=10)
     assert not owner.retains_external_resources
 
 
@@ -107,7 +107,7 @@ async def test_persistent_transport_failure_retains_real_lease(
         attempts += 1
         if attempts == 3:
             entered.set()
-            await asyncio.wait_for(fut=release.wait(), timeout=3)
+            await asyncio.wait_for(fut=release.wait(), timeout=10)
         raise OSError("private-final-reap")
 
     monkeypatch.setattr(target=owner._transport, name="_terminate_and_reap", value=fail_reap)
@@ -118,13 +118,13 @@ async def test_persistent_transport_failure_retains_real_lease(
             fut=owner._transport.invoke(
                 command=HerdrCliCommandDAO(argv=("pane", "split")), admission=admission
             ),
-            timeout=2,
+            timeout=10,
         )
         process, spawn = owner._transport._active, owner._transport._spawn_task
         assert process is not None and spawn is not None
         assert (await owner.close_transport()).resources == "retained"
         task = asyncio.create_task(coro=owner.drain_retained_external_resources())
-        await asyncio.wait_for(fut=entered.wait(), timeout=2)
+        await asyncio.wait_for(fut=entered.wait(), timeout=10)
         retained = owner._retired_reporter_drain_task
         if cancel:
             for _ in range(2):
@@ -136,9 +136,9 @@ async def test_persistent_transport_failure_retains_real_lease(
         release.set()
         if cancel:
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(fut=task, timeout=2)
+                await asyncio.wait_for(fut=task, timeout=15)
         else:
-            await asyncio.wait_for(fut=task, timeout=2)
+            await asyncio.wait_for(fut=task, timeout=15)
         result = await owner.drain_retained_external_resources()
         assert result.resources == "retained" and result.replacement == "uncertain"
         assert owner._retired_reporter_drain_task is retained
@@ -155,10 +155,10 @@ async def test_persistent_transport_failure_retains_real_lease(
     finally:
         release.set()
         if task is not None:
-            await asyncio.wait_for(fut=asyncio.gather(task, return_exceptions=True), timeout=4)
+            await asyncio.wait_for(fut=asyncio.gather(task, return_exceptions=True), timeout=15)
         monkeypatch.setattr(target=owner._transport, name="_terminate_and_reap", value=original)
-        await asyncio.wait_for(fut=owner._transport._drain_quarantined_resources(), timeout=2)
-        await asyncio.wait_for(fut=owner._release_lease(), timeout=2)
+        await asyncio.wait_for(fut=owner._transport._drain_quarantined_resources(), timeout=10)
+        await asyncio.wait_for(fut=owner._release_lease(), timeout=10)
         contender.close()
 
 

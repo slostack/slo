@@ -1,9 +1,9 @@
 """Session ownership lease: which TUI process currently owns a session (108.6).
 
 The lease is a small ``owner.json`` file inside the session's history
-directory. It moved here from the retired file-inbox package: the scheduler
-still uses it to choose between "queue for the open TUI" (a channel prompt)
-and "run fresh headless", and the TUI still renews it while mounted.
+directory. It moved here from the retired file-inbox package: the mounted
+TUI renews it for the life of the app, so exactly one TUI runs the session's
+channel poller and receives scheduled prompts through the channel queue.
 """
 
 from __future__ import annotations
@@ -20,8 +20,24 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-__all__ = ["SessionOwnedElsewhereError", "SessionOwnershipLeaseDAO", "SessionOwnershipLeaseStore"]
+__all__ = [
+    "OwnerKind",
+    "SESSION_LEASE_HEARTBEAT_SECONDS",
+    "SESSION_LEASE_TTL_SECONDS",
+    "SessionOwnedElsewhereError",
+    "SessionOwnershipLeaseDAO",
+    "SessionOwnershipLeaseStore",
+]
 
+
+OwnerKind = Literal["tui", "desktop"]
+"""Kind of Slo window that can hold a session lease: a terminal UI or the desktop app."""
+
+SESSION_LEASE_TTL_SECONDS: float = 30.0
+"""Lease time-to-live. Every owner (the TUI and the session host) renews with this value."""
+
+SESSION_LEASE_HEARTBEAT_SECONDS: float = 10.0
+"""Interval between lease renewals. Must stay well under SESSION_LEASE_TTL_SECONDS."""
 
 _DIR_MODE: int = 0o700
 _FILE_MODE: int = 0o600
@@ -37,7 +53,7 @@ class SessionOwnedElsewhereError(RuntimeError):
             session_id (str): Session whose lease was refused.
             owner_id (str): Owner currently holding the unexpired lease.
         """
-        super().__init__(f"Session {session_id} is owned by another live TUI ({owner_id}).")
+        super().__init__(f"Session {session_id} is owned by another live Slo window ({owner_id}).")
         self.session_id: str = session_id
         self.owner_id: str = owner_id
 
@@ -48,7 +64,10 @@ class SessionOwnershipLeaseDAO(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     session_id: str = Field(description="Session currently owned by the TUI.")
-    owner_kind: Literal["tui"] = Field(default="tui", description="The only supported owner kind in v1.")
+    owner_kind: OwnerKind = Field(
+        default="tui",
+        description="Kind of Slo window that holds the lease: a terminal UI or the desktop app.",
+    )
     owner_id: str = Field(description="Stable owner identifier for this TUI process.")
     pid: int = Field(description="Owning process id.")
     host: str = Field(description="Owning hostname.")
@@ -72,8 +91,8 @@ class SessionOwnershipLeaseStore:
         receives scheduled prompts through the channel queue (108.6).
     WHO: the mounted ``SloTUI`` acquires the lease at startup, renews it on a
         heartbeat interval for the life of the app, and releases it on
-        shutdown. The scheduler uses ``is_active`` to choose between queueing
-        a channel prompt for the open TUI and running a fresh headless turn.
+        shutdown, so a session with a live lease runs its queue in exactly
+        one window.
     WHEN/EXPIRY: each lease carries an ``expires_at`` (now + TTL). A TUI that
         crashes without releasing simply stops heartbeating, so its lease
         goes stale and expires — at which point another TUI may acquire the
@@ -91,13 +110,17 @@ class SessionOwnershipLeaseStore:
         self._lock: asyncio.Lock = asyncio.Lock()
 
     @staticmethod
-    def default_owner_id() -> str:
+    def default_owner_id(*, owner_kind: OwnerKind = "tui") -> str:
         """Return a stable-ish owner id for the current process lifetime.
 
+        Args:
+            owner_kind (OwnerKind, optional): Kind prefix of the id.
+                Defaults to "tui".
+
         Returns:
-            str: A process-scoped owner identifier.
+            str: A process-scoped owner identifier, ``<owner_kind>-<uuid4>``.
         """
-        return f"tui-{uuid4()}"
+        return f"{owner_kind}-{uuid4()}"
 
     async def acquire(
         self,
@@ -105,6 +128,7 @@ class SessionOwnershipLeaseStore:
         session_id: str,
         owner_id: str,
         ttl_seconds: float,
+        owner_kind: OwnerKind,
     ) -> SessionOwnershipLeaseDAO:
         """Acquire (or refresh) the exclusive lease for ``session_id``.
 
@@ -117,6 +141,9 @@ class SessionOwnershipLeaseStore:
             session_id (str): Session the TUI is actively owning.
             owner_id (str): Stable owner identifier for the TUI process.
             ttl_seconds (float): Lease time-to-live in seconds.
+            owner_kind (OwnerKind): Kind of Slo window taking the
+                lease, written into the lease file. Required: a lease written
+                under a guessed kind would mislabel the owner's window.
 
         Returns:
             SessionOwnershipLeaseDAO: The persisted lease.
@@ -130,6 +157,7 @@ class SessionOwnershipLeaseStore:
                 session_id=session_id,
                 owner_id=owner_id,
                 ttl_seconds=ttl_seconds,
+                owner_kind=owner_kind,
             )
 
     async def renew(
@@ -138,6 +166,7 @@ class SessionOwnershipLeaseStore:
         session_id: str,
         owner_id: str,
         ttl_seconds: float,
+        owner_kind: OwnerKind,
     ) -> SessionOwnershipLeaseDAO:
         """Refresh an existing lease, or acquire it if missing or expired.
 
@@ -145,6 +174,9 @@ class SessionOwnershipLeaseStore:
             session_id (str): Session the TUI is actively owning.
             owner_id (str): Stable owner identifier for the TUI process.
             ttl_seconds (float): Lease time-to-live in seconds.
+            owner_kind (OwnerKind): Kind of Slo window renewing the
+                lease. Required: a desktop host that omitted it would rewrite its
+                lease as a TUI lease.
 
         Returns:
             SessionOwnershipLeaseDAO: The renewed lease.
@@ -157,6 +189,7 @@ class SessionOwnershipLeaseStore:
             session_id=session_id,
             owner_id=owner_id,
             ttl_seconds=ttl_seconds,
+            owner_kind=owner_kind,
         )
 
     async def read(self, *, session_id: str) -> Optional[SessionOwnershipLeaseDAO]:
@@ -173,6 +206,31 @@ class SessionOwnershipLeaseStore:
                 self._read_sync,
                 session_id=session_id,
             )
+
+    def list_live_leases(self, *, now: datetime) -> list[SessionOwnershipLeaseDAO]:
+        """Return every unexpired, parseable lease under the history root.
+
+        WHAT: Scans ``<history_root>/*/owner.json`` and keeps leases whose
+            ``expires_at`` is after ``now``. Missing, unreadable, corrupt and
+            expired files are skipped without repair.
+        WHO: Called by LiveSessionFinder to find candidate live sessions.
+        WHEN: On demand, from any process; it never takes the per-session lock.
+            The result is a snapshot: a lease may change right after the scan.
+
+        Args:
+            now (datetime): Reference instant; leases expiring at or before it are excluded.
+
+        Returns:
+            list[SessionOwnershipLeaseDAO]: Live leases in directory-name order.
+        """
+        if not self._history_root.is_dir():
+            return []
+        live: list[SessionOwnershipLeaseDAO] = []
+        for lease_path in sorted(self._history_root.glob("*/owner.json")):
+            lease: Optional[SessionOwnershipLeaseDAO] = self._parse_lease_file(path=lease_path)
+            if lease is not None and lease.expires_at > now:
+                live.append(lease)
+        return live
 
     async def is_active(self, *, session_id: str, now: Optional[datetime] = None) -> bool:
         """Return whether ``session_id`` currently has a valid lease.
@@ -261,6 +319,7 @@ class SessionOwnershipLeaseStore:
         session_id: str,
         owner_id: str,
         ttl_seconds: float,
+        owner_kind: OwnerKind,
     ) -> SessionOwnershipLeaseDAO:
         """Synchronously create or refresh a lease under the cross-process lock.
 
@@ -268,6 +327,7 @@ class SessionOwnershipLeaseStore:
             session_id (str): Session the TUI owns.
             owner_id (str): Stable owner identifier.
             ttl_seconds (float): Lease time-to-live in seconds.
+            owner_kind (OwnerKind): Kind of Slo window taking the lease.
 
         Returns:
             SessionOwnershipLeaseDAO: Persisted lease.
@@ -281,7 +341,10 @@ class SessionOwnershipLeaseStore:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             return self._write_exclusive_lease_sync(
-                session_id=session_id, owner_id=owner_id, ttl_seconds=ttl_seconds
+                session_id=session_id,
+                owner_id=owner_id,
+                ttl_seconds=ttl_seconds,
+                owner_kind=owner_kind,
             )
         finally:
             os.close(lock_fd)
@@ -292,6 +355,7 @@ class SessionOwnershipLeaseStore:
         session_id: str,
         owner_id: str,
         ttl_seconds: float,
+        owner_kind: OwnerKind,
     ) -> SessionOwnershipLeaseDAO:
         """Write the lease unless a different live owner holds it (caller holds ``owner.lock``).
 
@@ -299,6 +363,7 @@ class SessionOwnershipLeaseStore:
             session_id (str): Session the TUI owns.
             owner_id (str): Stable owner identifier.
             ttl_seconds (float): Lease time-to-live in seconds.
+            owner_kind (OwnerKind): Kind of Slo window taking the lease.
 
         Returns:
             SessionOwnershipLeaseDAO: Persisted lease.
@@ -321,6 +386,7 @@ class SessionOwnershipLeaseStore:
         )
         lease: SessionOwnershipLeaseDAO = SessionOwnershipLeaseDAO(
             session_id=session_id,
+            owner_kind=owner_kind,
             owner_id=owner_id,
             pid=os.getpid(),
             host=socket.gethostname(),
@@ -343,7 +409,18 @@ class SessionOwnershipLeaseStore:
         Returns:
             Optional[SessionOwnershipLeaseDAO]: Parsed lease or ``None``.
         """
-        path: Path = self._lease_path(session_id=session_id)
+        return self._parse_lease_file(path=self._lease_path(session_id=session_id))
+
+    @staticmethod
+    def _parse_lease_file(*, path: Path) -> Optional[SessionOwnershipLeaseDAO]:
+        """Parse one ``owner.json``; a missing, unreadable or invalid file yields None.
+
+        Args:
+            path (Path): Lease file to parse.
+
+        Returns:
+            Optional[SessionOwnershipLeaseDAO]: Parsed lease or ``None``.
+        """
         if not path.exists():
             return None
         try:

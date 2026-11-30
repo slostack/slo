@@ -24,7 +24,7 @@ from collections import deque
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO, Iterator, Optional
+from typing import Any, BinaryIO, Iterator, Optional
 
 from pydantic import ValidationError
 
@@ -40,6 +40,7 @@ from src.agents.slo_agent.history.dao import (
     SessionHistoryEventDAO,
     SessionHistoryEventPayloadDAO,
     SessionHistoryMetadataDAO,
+    SessionRole,
 )
 
 # ``history`` owns persistence and accepts ``CompactionResult`` as a command
@@ -303,11 +304,14 @@ class FilesystemSessionHistoryStore:
         workdir: Path,
         model_name: Optional[str],
         workspace_file: Optional[Path] = None,
+        parent_session_id: Optional[str] = None,
+        session_role: SessionRole = "primary",
     ) -> SessionHistoryMetadataDAO:
         """Create the per-session directory and metadata file if needed.
 
         Idempotent: when the session already exists the persisted
-        metadata is returned unchanged.
+        metadata is returned unchanged, so a resume keeps the lineage
+        written at creation (113.a.2.12).
 
         Args:
             session_id (str): The session identifier.
@@ -315,6 +319,10 @@ class FilesystemSessionHistoryStore:
             model_name (Optional[str]): Active model name.
             workspace_file (Optional[Path]): Optional workspace file to persist
                 for resume-time context reconstruction.
+            parent_session_id (Optional[str]): Canonical UUID of the launching
+                session, or None. Persisted only when the metadata is created.
+            session_role (SessionRole): Who launched the session. Defaults to
+                ``primary``. Persisted only when the metadata is created.
 
         Returns:
             SessionHistoryMetadataDAO: The persisted (or newly created)
@@ -327,6 +335,8 @@ class FilesystemSessionHistoryStore:
                 workdir=workdir,
                 model_name=model_name,
                 workspace_file=workspace_file,
+                parent_session_id=parent_session_id,
+                session_role=session_role,
             )
 
     async def read_metadata(self, *, session_id: str) -> SessionHistoryMetadataDAO:
@@ -345,6 +355,33 @@ class FilesystemSessionHistoryStore:
             return await asyncio.to_thread(
                 self._read_metadata_sync,
                 session_id=session_id,
+            )
+
+    async def list_session_metadata(self, *, limit: int) -> list[SessionHistoryMetadataDAO]:
+        """Return the metadata of the most recently updated sessions, newest first.
+
+        WHAT: Reads every ``session.json`` under the history root, skips a file that is missing,
+            unreadable or invalid (logged, never repaired), sorts by ``updated_at`` and keeps at
+            most ``limit`` records. One bad file never hides the other sessions.
+        WHO: LiveSessionFinder.list_sessions builds the desktop sidebar from it. Use read_metadata
+            for one session; resolve_session_reference keeps its strict loader.
+        WHEN: On demand. Each call rescans the root, so a session created since the last call is included.
+
+        Args:
+            limit (int): Maximum number of records to return. Must be at least 1.
+
+        Returns:
+            list[SessionHistoryMetadataDAO]: At most ``limit`` records, newest ``updated_at`` first.
+
+        Raises:
+            ValueError: When ``limit`` is less than 1.
+        """
+        if limit < 1:
+            raise ValueError("limit must be a positive integer")
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._list_session_metadata_sync,
+                limit=limit,
             )
 
     async def write_metadata(self, *, metadata: SessionHistoryMetadataDAO) -> None:
@@ -380,6 +417,28 @@ class FilesystemSessionHistoryStore:
                 self._update_metadata_model_name_sync,
                 session_id=session_id,
                 model_name=model_name,
+            )
+
+    async def update_session_metadata(
+        self,
+        *,
+        session_id: str,
+        topic_name: Optional[str] = None,
+    ) -> None:
+        """Update optional ``session.json`` fields and bump ``updated_at``.
+
+        Only the fields passed (not ``None``) change; the read-modify-write runs
+        under the store lock so it cannot lose a concurrent metadata write.
+
+        Args:
+            session_id (str): The session whose metadata to update.
+            topic_name (Optional[str]): Generated topic to persist (113.a.2.7).
+        """
+        async with self._lock:
+            await asyncio.to_thread(
+                self._update_session_metadata_sync,
+                session_id=session_id,
+                topic_name=topic_name,
             )
 
     async def append_event(
@@ -713,8 +772,13 @@ class FilesystemSessionHistoryStore:
         workdir: Path,
         model_name: Optional[str],
         workspace_file: Optional[Path],
+        parent_session_id: Optional[str],
+        session_role: SessionRole,
     ) -> SessionHistoryMetadataDAO:
-        """Synchronously ensure the per-session directory + metadata."""
+        """Synchronously ensure the per-session directory + metadata.
+
+        The lineage arguments are written only into a newly created ``session.json``.
+        """
         self._ensure_root()
         session_dir: Path = self._session_dir(session_id=session_id)
         self._ensure_session_dir(path=session_dir)
@@ -726,6 +790,8 @@ class FilesystemSessionHistoryStore:
             workdir=workdir,
             model_name=model_name,
             workspace_file=workspace_file,
+            parent_session_id=parent_session_id,
+            session_role=session_role,
         )
         self._write_metadata_sync(metadata=metadata)
         events_path: Path = self._events_path(session_id=session_id)
@@ -1086,11 +1152,42 @@ class FilesystemSessionHistoryStore:
         Returns:
             list[SessionHistoryMetadataDAO]: Parsed metadata records.
         """
-        metadata_items: list[SessionHistoryMetadataDAO] = []
+        return [self._read_metadata_file_sync(path=path) for path in self._iter_metadata_paths()]
+
+    def _list_session_metadata_sync(self, *, limit: int) -> list[SessionHistoryMetadataDAO]:
+        """Synchronously read the readable metadata records and keep the newest ``limit``.
+
+        Args:
+            limit (int): Maximum number of records to return.
+
+        Returns:
+            list[SessionHistoryMetadataDAO]: At most ``limit`` records, newest ``updated_at`` first.
+        """
+        readable_metadata: list[SessionHistoryMetadataDAO] = []
         for path in self._iter_metadata_paths():
-            payload: dict = json.loads(path.read_text(encoding="utf-8"))
-            metadata_items.append(SessionHistoryMetadataDAO.model_validate(payload))
-        return metadata_items
+            try:
+                readable_metadata.append(self._read_metadata_file_sync(path=path))
+            except (OSError, ValueError):
+                log_warning(msg="session_metadata_skipped", path=str(path))
+        readable_metadata.sort(key=lambda metadata: metadata.updated_at, reverse=True)
+        return readable_metadata[:limit]
+
+    @staticmethod
+    def _read_metadata_file_sync(*, path: Path) -> SessionHistoryMetadataDAO:
+        """Parse one ``session.json`` strictly; invalid content raises instead of being skipped.
+
+        Args:
+            path (Path): The session's ``session.json``.
+
+        Returns:
+            SessionHistoryMetadataDAO: The parsed metadata.
+
+        Raises:
+            OSError: When the file cannot be read.
+            ValueError: When the content is not valid JSON or not valid metadata.
+        """
+        payload: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        return SessionHistoryMetadataDAO.model_validate(payload)
 
     def _resolve_session_reference_sync(self, *, reference: str) -> str:
         """Synchronously resolve a session id or normalized name.
@@ -1206,6 +1303,24 @@ class FilesystemSessionHistoryStore:
         """Synchronously set ``model_name`` on persisted metadata and rewrite."""
         metadata: SessionHistoryMetadataDAO = self._read_metadata_sync(session_id=session_id)
         metadata.model_name = model_name
+        metadata.updated_at = datetime.now(timezone.utc)
+        self._write_metadata_sync(metadata=metadata)
+
+    def _update_session_metadata_sync(
+        self,
+        *,
+        session_id: str,
+        topic_name: Optional[str],
+    ) -> None:
+        """Synchronously set the given optional fields on persisted metadata and rewrite.
+
+        Args:
+            session_id (str): The session whose metadata to update.
+            topic_name (Optional[str]): Generated topic to persist; ``None`` keeps the stored value.
+        """
+        metadata: SessionHistoryMetadataDAO = self._read_metadata_sync(session_id=session_id)
+        if topic_name is not None:
+            metadata.topic_name = topic_name
         metadata.updated_at = datetime.now(timezone.utc)
         self._write_metadata_sync(metadata=metadata)
 

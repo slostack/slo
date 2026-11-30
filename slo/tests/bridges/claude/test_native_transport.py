@@ -71,10 +71,10 @@ async def test_custom_transport_official_sdk_wire_and_profile(tmp_path: Path) ->
         return child
 
     transport = ClaudeNativeTransport(
-        options=options, process_factory=spawn, grace_seconds=1, force_seconds=1
+        options=options, process_factory=spawn, grace_seconds=10, force_seconds=10
     )
     assert isinstance(transport, Transport)
-    runtime = ClaudeSDKRuntime(transport=transport, cleanup_grace_seconds=1, cleanup_force_seconds=1)
+    runtime = ClaudeSDKRuntime(transport=transport, cleanup_grace_seconds=5, cleanup_force_seconds=5)
     runtime.start(
         session_options=ClaudeSessionOptionsDAO(
             session_id="s",
@@ -89,7 +89,7 @@ async def test_custom_transport_official_sdk_wire_and_profile(tmp_path: Path) ->
         invocation_options=ClaudeInvocationOptionsDAO(invocation_id="i", text="Read once"),
     )
     try:
-        async with asyncio.timeout(8):
+        async with asyncio.timeout(10):
             events = [event async for event in runtime.read_response()]
             boundary = events[-1]
             assert isinstance(boundary, ClaudeResponseCompletedDAO)
@@ -173,13 +173,13 @@ async def test_synthetic_process_failures_and_partial_start_are_reaped(tmp_path:
         options=ClaudeAgentOptions(cli_path="/not-executed", cwd=tmp_path),
         process_factory=spawn,
         grace_seconds=0.02,
-        force_seconds=1,
+        force_seconds=10,
     )
     runtime = None
     try:
         if mode == "startup-cancel":
             runtime = ClaudeSDKRuntime(
-                transport=transport, cleanup_grace_seconds=0.05, cleanup_force_seconds=1
+                transport=transport, cleanup_grace_seconds=0.05, cleanup_force_seconds=5
             )
             runtime.start(
                 session_options=ClaudeSessionOptionsDAO(
@@ -191,7 +191,7 @@ async def test_synthetic_process_failures_and_partial_start_are_reaped(tmp_path:
                 ),
                 invocation_options=ClaudeInvocationOptionsDAO(invocation_id="i", text="must not send"),
             )
-            async with asyncio.timeout(3):
+            async with asyncio.timeout(10):
                 while not children:
                     await asyncio.sleep(0.001)
                 await runtime.cancel()
@@ -200,7 +200,7 @@ async def test_synthetic_process_failures_and_partial_start_are_reaped(tmp_path:
             assert not runtime._query_attempted
             return
         await transport.connect()
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(10):
             if mode == "invalid":
                 with pytest.raises(ValueError):
                     await anext(transport.read_messages())

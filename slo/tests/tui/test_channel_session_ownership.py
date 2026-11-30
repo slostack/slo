@@ -116,7 +116,10 @@ class TestOnlyTheLeaseOwnerRunsTheQueue:
             await sender_gateway.close()
 
         assert poller_b_started is False
-        assert any("open in another TUI" in line for line in b_notices)
+        assert any(
+            "Session is open in another Slo window; this window does not run its queue." in line
+            for line in b_notices
+        )
         assert [(reply.in_reply_to_id, reply.message_contents) for reply in replies] == [
             (request.id, "answer from A")
         ]

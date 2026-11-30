@@ -33,6 +33,7 @@ from config.timeout_resolver import positive_float_env
 from src.agents.model_catalog.service import ModelCatalogService
 from src.agents.slo_agent.sessions.service import SloAgentSession
 from src.agents.slo_agent.sessions.dao import SessionConfigDAO
+from src.agents.slo_agent.sessions.lineage import SessionLineageDAO
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
 from src.agents.slo_agent.history.atomic_io import AtomicFileWriter
 from src.agents.slo_agent.history.filesystem_store import default_history_root
@@ -51,7 +52,11 @@ from src.agents.slo_agent.orchestrator.layout import OrchestrationLayout
 from src.agents.slo_agent.orchestrator.status_store import OrchestratorStatusStore
 from src.agents.slo_agent.orchestrator.notifier import WorkflowNotifier
 from src.agents.slo_agent.orchestrator.process_probe import ProcessProbe
-from src.agents.slo_agent.orchestrator.spawn_env import CHANNEL_PARENT_ID_ENV, CHANNEL_PARTICIPANT_NAME_ENV
+from src.agents.slo_agent.orchestrator.spawn_env import (
+    CHANNEL_PARENT_ID_ENV,
+    CHANNEL_PARTICIPANT_NAME_ENV,
+    PARENT_SESSION_ID_ENV,
+)
 from src.agents.slo_agent.orchestrator.reaper import (
     FleetReaper,
     IdentityVerificationOutcome,
@@ -112,7 +117,7 @@ class HeadlessRunner:
 
     Attributes:
         _config (SessionConfigDAO): Fully-resolved session config from
-            ``TyperDispatch._build_session_config``.
+            ``InteractiveSessionConfig.build``.
         _terminal_kind (str): Set by ``_emit`` when a terminal event is seen;
             used by ``invoke`` to derive the exit code after the session ends.
     """
@@ -161,7 +166,17 @@ class HeadlessRunner:
         self._session_preparer = session_preparer
         self._bridge_adapter_class = bridge_adapter_class
         self._session_id: str = config.session_id or str(uuid4())
-        self._config: SessionConfigDAO = config.model_copy(update={"session_id": self._session_id})
+        lineage: SessionLineageDAO = SessionLineageDAO.for_headless_run(
+            notify_session_id=notify_session_id,
+            pool_parent_session_id=self._consume_pool_parent_session_id_from_env(),
+        )
+        self._config: SessionConfigDAO = config.model_copy(
+            update={
+                "session_id": self._session_id,
+                "session_role": lineage.session_role,
+                "parent_session_id": lineage.parent_session_id,
+            }
+        )
         self._orchestrator_mode: bool = orchestrator_mode
         self._notify_session_id: Optional[str] = notify_session_id
         self._injected_notifier: Optional[WorkflowNotifier] = notifier
@@ -1185,6 +1200,19 @@ class HeadlessRunner:
         )
         send_tool: BaseTool = SendMessageTool.build(gateway=gateway, policy=policy, self_id=self_id)
         return self._config.model_copy(update={"extra_tools": [*(self._config.extra_tools or []), send_tool]})
+
+    @staticmethod
+    def _consume_pool_parent_session_id_from_env() -> Optional[str]:
+        """Read and remove the orchestrator session id a pool child was given.
+
+        The variable is removed from ``os.environ`` so that processes this run starts (for example its own
+        ``slo run`` through the bash tool) do not inherit it and get filed under the orchestrator.
+        The value is passed through unchecked; SessionLineageDAO decides whether it is a canonical UUID.
+
+        Returns:
+            Optional[str]: The orchestrator session id, or ``None`` for any other run.
+        """
+        return os.environ.pop(PARENT_SESSION_ID_ENV, None) or None
 
     @staticmethod
     def _channel_parent_id_from_env() -> Optional[UUID]:

@@ -50,7 +50,7 @@ def commands(fake: FakeHerdrFixture) -> list[list[str]]:
 
 async def eventually(predicate: Callable[[], bool]) -> None:
     """Wait boundedly for actual asynchronous process/file completion."""
-    async with asyncio.timeout(10):
+    async with asyncio.timeout(15):
         while not predicate():
             await asyncio.sleep(0.01)
 

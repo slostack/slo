@@ -9,6 +9,7 @@ from typing import Optional
 from unittest.mock import patch
 
 from tests.state_isolation import (
+    INHERITED_RUNTIME_OVERRIDES,
     INHERITED_STATE_OVERRIDES,
     FakeHerdrFixture,
     FakeHerdrSpawnGuard,
@@ -192,6 +193,8 @@ def isolated_slo_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pyt
     monkeypatch.setenv(name="HOME", value=str(root / "home"))
     for name in INHERITED_STATE_OVERRIDES:
         monkeypatch.delenv(name=name, raising=False)
+    for name in INHERITED_RUNTIME_OVERRIDES:
+        monkeypatch.delenv(name=name, raising=False)
     for module_name, attribute in SLO_HOME_BINDINGS:
         monkeypatch.setattr(target=importlib.import_module(module_name), name=attribute, value=root)
     _isolate_config_defaults(root=root, monkeypatch=monkeypatch)
@@ -262,6 +265,18 @@ def _enable_test_local_plugins(monkeypatch: pytest.MonkeyPatch) -> None:
     WHEN: Restored by pytest's monkeypatch teardown before the next test.
     """
     monkeypatch.delenv("SLO_PLUGINS_DISABLED", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _disable_topic_naming_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep generated session topics off unless a test turns them on.
+
+    WHAT: Sets ``SLO_TOPIC_NAMING=off``; naming costs one extra model call after
+        the first answer, which would consume scripted provider responses.
+    WHO: Every test; topic tests call ``monkeypatch.setenv("SLO_TOPIC_NAMING", "on")``.
+    WHEN: Restored by pytest's monkeypatch teardown.
+    """
+    monkeypatch.setenv("SLO_TOPIC_NAMING", "off")
 
 
 @pytest.fixture(autouse=True)

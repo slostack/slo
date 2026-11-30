@@ -1,5 +1,6 @@
 """Tests for capability-selected OAuthFlowFactory contracts."""
 
+import webbrowser
 from collections.abc import Awaitable, Callable
 
 import pytest
@@ -18,6 +19,11 @@ def _browser_presentation(_: AuthorizationPresentationDAO) -> None:
 
 def _device_presentation(_: DeviceAuthorizationPresentationDAO) -> None:
     """Consume test device instructions without retaining hidden device IDs."""
+
+
+def _declining_browser_opener(url: str) -> bool:
+    """Decline every browser open, as the desktop helper does; the URL is never retained."""
+    return False
 
 
 class TestOAuthFlowFactoryCall:
@@ -98,3 +104,49 @@ class TestOAuthFlowFactoryCall:
                 present_device_authorization=_device_presentation,
                 authorization_response_receiver=None,
             )
+
+
+class TestOAuthFlowFactoryBrowserOpener:
+    """The factory hands its injected browser opener to browser flows and keeps today's default."""
+
+    def test_browser_flow_holds_injected_opener_when_factory_is_built_with_one(self) -> None:
+        """WHEN the factory is built with a declining opener THEN the browser flow it builds uses that opener."""
+        flow: OAuthAuthenticationFlow = OAuthFlowFactory(webbrowser_open=_declining_browser_opener)(
+            provider=ProviderName.ANTHROPIC,
+            login_method=OAuthLoginMethod.BROWSER_AUTHORIZATION,
+            present_browser_authorization=_browser_presentation,
+            present_device_authorization=_device_presentation,
+            authorization_response_receiver=None,
+        )
+
+        assert isinstance(flow, OAuthFlow)
+        assert flow._open is _declining_browser_opener
+
+    def test_browser_flow_uses_webbrowser_open_when_factory_is_built_without_arguments(self) -> None:
+        """WHEN OAuthFlowFactory() is built with no arguments THEN the browser flow uses webbrowser.open."""
+        flow: OAuthAuthenticationFlow = OAuthFlowFactory()(
+            provider=ProviderName.OPENAI,
+            login_method=OAuthLoginMethod.BROWSER_AUTHORIZATION,
+            present_browser_authorization=_browser_presentation,
+            present_device_authorization=_device_presentation,
+            authorization_response_receiver=None,
+        )
+
+        assert isinstance(flow, OAuthFlow)
+        assert flow._open is webbrowser.open
+
+    def test_device_flow_is_built_when_factory_holds_an_injected_opener(self) -> None:
+        """WHEN the factory holds an injected opener and device login is selected THEN a device flow is built.
+
+        Device authorization has no browser step, so the injected opener is not forwarded to it.
+        """
+        flow: OAuthAuthenticationFlow = OAuthFlowFactory(webbrowser_open=_declining_browser_opener)(
+            provider=ProviderName.OPENAI,
+            login_method=OAuthLoginMethod.DEVICE_AUTHORIZATION,
+            present_browser_authorization=_browser_presentation,
+            present_device_authorization=_device_presentation,
+            authorization_response_receiver=None,
+        )
+
+        assert isinstance(flow, DeviceAuthorizationFlow)
+        assert isinstance(flow._provider, OpenAICodexOAuthProvider)

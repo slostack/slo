@@ -19,6 +19,7 @@ from src.agents.slo_agent.herdr.restore import HerdrRestoreStore
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.cli.app import app
 from src.cli.typer_dispatch import TyperDispatch
+from src.cli.session_config import InteractiveSessionConfig
 
 import src.cli.typer_dispatch as dispatch_module
 
@@ -107,7 +108,7 @@ def test_exact_single_restore_bypasses_preferences() -> None:
     """The actual parser loads private policy without ambient config assembly."""
     saved, reference = save_revision()
     with (
-        patch.object(TyperDispatch, "_build_session_config", side_effect=AssertionError("ambient")),
+        patch.object(InteractiveSessionConfig, "build", side_effect=AssertionError("ambient")),
         patch("src.cli.typer_dispatch.interactive_logging", return_value=nullcontext()),
         patch("src.cli.typer_dispatch.SloAgentSession.build") as build,
         patch("src.cli.typer_dispatch.SloTUI") as tui,
@@ -177,7 +178,7 @@ def test_pool_reconstruction_validates_new_mutable_entries(invalid_provider: boo
         patch("src.cli.typer_dispatch.interactive_logging", return_value=nullcontext()),
         patch("src.cli.typer_dispatch.SloAgentSession.build") as build,
         patch("src.cli.typer_dispatch.SloTUI"),
-        patch("src.cli.typer_dispatch.UserPreferencesStore.load", side_effect=AssertionError("preferences")),
+        patch("src.cli.session_config.UserPreferencesStore.load", side_effect=AssertionError("preferences")),
     ):
         result = CliRunner().invoke(app=app, args=["--resume", SESSION_ID, "--herdr-restore", reference])
     if invalid_provider:
@@ -263,7 +264,7 @@ def test_workspace_plugins_exact_and_old_reference_retained() -> None:
         patch("src.cli.typer_dispatch.interactive_logging", return_value=nullcontext()),
         patch("src.cli.typer_dispatch.SloAgentSession.build") as build,
         patch("src.cli.typer_dispatch.SloTUI"),
-        patch("src.cli.typer_dispatch.UserPreferencesStore.load", side_effect=AssertionError("ambient")),
+        patch("src.cli.session_config.UserPreferencesStore.load", side_effect=AssertionError("ambient")),
     ):
         for token, expected in [(reference, changed), (old_reference, saved)]:
             TyperDispatch.tui(

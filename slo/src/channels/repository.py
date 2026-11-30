@@ -26,10 +26,19 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
-from typing import Callable, Optional, TypeVar
+from typing import Callable, Optional, TypeVar, get_args
 from uuid import UUID, uuid4
 
-from src.channels.dao import ChannelDAO, ChannelMessageDAO, NewMessageDAO, ParticipantDAO, utc_now
+from config.logger import log_warning
+from src.channels.dao import (
+    ChannelDAO,
+    ChannelMessageDAO,
+    MessageType,
+    NewMessageDAO,
+    ParticipantDAO,
+    SessionSettingsDAO,
+    utc_now,
+)
 from src.channels.errors import RecipientClosedError, UnknownParticipantError
 from src.channels.schema import migrate
 
@@ -47,6 +56,9 @@ _MESSAGE_COLUMNS: str = (
     "message_contents, created_at, message_index, forced_at, message_type, in_reply_to_id, channel_id, "
     "cancelled_at, cancel_reason, coalesce_key"
 )
+_KNOWN_MESSAGE_TYPES: frozenset[str] = frozenset(get_args(MessageType))
+_WARNED_UNKNOWN_MESSAGE_IDS: set[str] = set()
+"""Row ids already reported as having an unknown type, so a poll loop logs each once."""
 _VALID_TABLE_NAMES: frozenset[str] = frozenset({"channels", "participants", "messages"})
 
 
@@ -441,61 +453,274 @@ class ChannelRepository:
         def _write(connection: sqlite3.Connection) -> ChannelMessageDAO:
             connection.execute("BEGIN IMMEDIATE")
             try:
-                stored_message: Optional[ChannelMessageDAO] = self._find_message_sync(
-                    connection=connection, message_id=new_message.id
+                channel_message: ChannelMessageDAO = self._admit_message_sync(
+                    connection=connection, new_message=new_message
                 )
-                if stored_message is not None:
-                    connection.commit()
-                    return stored_message
-
-                sender: Optional[ParticipantDAO] = self._find_participant_sync(
-                    connection=connection, participant_id=new_message.sender_id
-                )
-                if sender is None:
-                    raise UnknownParticipantError(participant_id=new_message.sender_id)
-                recipient: Optional[ParticipantDAO] = self._find_participant_sync(
-                    connection=connection, participant_id=new_message.recipient_id
-                )
-                if recipient is None:
-                    raise UnknownParticipantError(participant_id=new_message.recipient_id)
-                if not recipient.admits_message_from(sender=sender):
-                    raise RecipientClosedError(participant_id=new_message.recipient_id)
-
-                agent_session_id: UUID = recipient.conversation_session_id(sender=sender)
-                next_message_index: int = self._next_message_index(
-                    connection=connection, agent_session_id=agent_session_id
-                )
-                created_at: datetime = utc_now()
-                self._supersede_pending_message(
-                    connection=connection,
-                    new_message=new_message,
-                    recipient=recipient,
-                    sender=sender,
-                    created_at=created_at,
-                )
-                channel_message: ChannelMessageDAO = ChannelMessageDAO(
-                    id=new_message.id,
-                    agent_session_id=agent_session_id,
-                    sender_id=sender.id,
-                    sender_name=sender.name,
-                    recipient_id=recipient.id,
-                    recipient_name=recipient.name,
-                    sent_at=new_message.sent_at,
-                    accepted_at=None,
-                    message_contents=new_message.message_contents,
-                    created_at=created_at,
-                    message_index=next_message_index,
-                    forced_at=created_at if new_message.force else None,
-                    message_type=new_message.message_type,
-                    in_reply_to_id=new_message.in_reply_to_id,
-                    channel_id=new_message.channel_id,
-                    cancelled_at=None,
-                    cancel_reason=None,
-                    coalesce_key=new_message.coalesce_key,
-                )
-                self._insert_message_row(connection=connection, channel_message=channel_message)
                 connection.commit()
                 return channel_message
+            except BaseException:
+                connection.rollback()
+                raise
+
+        return await self._execute_database_operation(_write)
+
+    def _admit_message_sync(
+        self, *, connection: sqlite3.Connection, new_message: NewMessageDAO
+    ) -> ChannelMessageDAO:
+        """Admit one message inside the caller's ``BEGIN IMMEDIATE`` transaction.
+
+        Validates the participants, allocates the index, supersedes a coalesced
+        predecessor and inserts the row. The caller commits or rolls back, so
+        several writes can share one transaction.
+
+        Args:
+            connection (sqlite3.Connection): Connection with an open write transaction.
+            new_message (NewMessageDAO): Sender-supplied message data.
+
+        Returns:
+            ChannelMessageDAO: The stored row (the existing one on an id retry).
+
+        Raises:
+            UnknownParticipantError: The recipient (or sender) is unknown.
+            RecipientClosedError: The recipient does not admit this sender.
+        """
+        stored_message: Optional[ChannelMessageDAO] = self._find_message_sync(
+            connection=connection, message_id=new_message.id
+        )
+        if stored_message is not None:
+            return stored_message
+
+        sender: Optional[ParticipantDAO] = self._find_participant_sync(
+            connection=connection, participant_id=new_message.sender_id
+        )
+        if sender is None:
+            raise UnknownParticipantError(participant_id=new_message.sender_id)
+        recipient: Optional[ParticipantDAO] = self._find_participant_sync(
+            connection=connection, participant_id=new_message.recipient_id
+        )
+        if recipient is None:
+            raise UnknownParticipantError(participant_id=new_message.recipient_id)
+        if not recipient.admits_message_from(sender=sender):
+            raise RecipientClosedError(participant_id=new_message.recipient_id)
+
+        agent_session_id: UUID = recipient.conversation_session_id(sender=sender)
+        next_message_index: int = self._next_message_index(
+            connection=connection, agent_session_id=agent_session_id
+        )
+        created_at: datetime = utc_now()
+        self._supersede_pending_message(
+            connection=connection,
+            new_message=new_message,
+            recipient=recipient,
+            sender=sender,
+            created_at=created_at,
+        )
+        channel_message: ChannelMessageDAO = ChannelMessageDAO(
+            id=new_message.id,
+            agent_session_id=agent_session_id,
+            sender_id=sender.id,
+            sender_name=sender.name,
+            recipient_id=recipient.id,
+            recipient_name=recipient.name,
+            sent_at=new_message.sent_at,
+            accepted_at=None,
+            message_contents=new_message.message_contents,
+            created_at=created_at,
+            message_index=next_message_index,
+            forced_at=created_at if new_message.force else None,
+            message_type=new_message.message_type,
+            in_reply_to_id=new_message.in_reply_to_id,
+            channel_id=new_message.channel_id,
+            cancelled_at=None,
+            cancel_reason=None,
+            coalesce_key=new_message.coalesce_key,
+        )
+        self._insert_message_row(connection=connection, channel_message=channel_message)
+        return channel_message
+
+    def _insert_settings_record_sync(
+        self,
+        *,
+        connection: sqlite3.Connection,
+        session_id: UUID,
+        settings: SessionSettingsDAO,
+        in_reply_to_id: Optional[UUID],
+    ) -> ChannelMessageDAO:
+        """Insert one already-accepted ``configured`` row inside the caller's transaction.
+
+        Sender and recipient are both the session's agent participant, whose id
+        is also the id of the session's conversation, and no channel is set, so
+        no adapter ever delivers the row (113.a.2.5 §4.2).
+
+        Args:
+            connection (sqlite3.Connection): Connection with an open write transaction.
+            session_id (UUID): The session's agent participant and conversation id.
+            settings (SessionSettingsDAO): The settings the record states.
+            in_reply_to_id (Optional[UUID]): The settings request it answers, if any.
+
+        Returns:
+            ChannelMessageDAO: The stored record.
+
+        Raises:
+            UnknownParticipantError: ``session_id`` names no registered participant.
+        """
+        participant: Optional[ParticipantDAO] = self._find_participant_sync(
+            connection=connection, participant_id=session_id
+        )
+        if participant is None:
+            raise UnknownParticipantError(participant_id=session_id)
+        now: datetime = utc_now()
+        record: ChannelMessageDAO = ChannelMessageDAO(
+            id=uuid4(),
+            agent_session_id=session_id,
+            sender_id=participant.id,
+            sender_name=participant.name,
+            recipient_id=participant.id,
+            recipient_name=participant.name,
+            sent_at=now,
+            accepted_at=now,
+            message_contents=settings.to_message_contents(),
+            created_at=now,
+            message_index=self._next_message_index(connection=connection, agent_session_id=session_id),
+            forced_at=None,
+            message_type="configured",
+            in_reply_to_id=in_reply_to_id,
+            channel_id=None,
+            cancelled_at=None,
+            cancel_reason=None,
+            coalesce_key=None,
+        )
+        self._insert_message_row(connection=connection, channel_message=record)
+        return record
+
+    async def record_session_settings(
+        self, *, session_id: UUID, settings: SessionSettingsDAO
+    ) -> ChannelMessageDAO:
+        """Insert an accepted ``configured`` row stating a session's settings.
+
+        Args:
+            session_id (UUID): The session's agent participant and conversation id.
+            settings (SessionSettingsDAO): The settings to state.
+
+        Returns:
+            ChannelMessageDAO: The stored record.
+
+        Raises:
+            UnknownParticipantError: ``session_id`` names no registered participant.
+        """
+
+        def _write(connection: sqlite3.Connection) -> ChannelMessageDAO:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                record: ChannelMessageDAO = self._insert_settings_record_sync(
+                    connection=connection,
+                    session_id=session_id,
+                    settings=settings,
+                    in_reply_to_id=None,
+                )
+                connection.commit()
+                return record
+            except BaseException:
+                connection.rollback()
+                raise
+
+        return await self._execute_database_operation(_write)
+
+    async def find_latest_settings_record(self, *, session_id: UUID) -> Optional[ChannelMessageDAO]:
+        """Return a session's newest ``configured`` row, or ``None`` when it has none.
+
+        Args:
+            session_id (UUID): Session to read.
+
+        Returns:
+            Optional[ChannelMessageDAO]: The record with the highest ``message_index``.
+        """
+
+        def _query(connection: sqlite3.Connection) -> Optional[ChannelMessageDAO]:
+            record_row: Optional[sqlite3.Row] = connection.execute(
+                f"""SELECT {_MESSAGE_COLUMNS}
+                FROM messages
+                WHERE agent_session_id = ? AND message_type = 'configured'
+                ORDER BY message_index DESC
+                LIMIT 1""",
+                (str(session_id),),
+            ).fetchone()
+            return _message_or_none_from_row(row=record_row) if record_row is not None else None
+
+        return await self._execute_database_operation(_query)
+
+    async def apply_settings_request(self, *, request_id: UUID, settings: SessionSettingsDAO) -> bool:
+        """Accept a pending settings request and record the settings answering it, atomically.
+
+        Args:
+            request_id (UUID): The pending ``configure`` row.
+            settings (SessionSettingsDAO): The settings now in force.
+
+        Returns:
+            bool: ``True`` when this call applied it; ``False`` (nothing written)
+                when the request is missing, accepted or cancelled.
+        """
+
+        def _write(connection: sqlite3.Connection) -> bool:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                request: Optional[ChannelMessageDAO] = self._find_message_sync(
+                    connection=connection, message_id=request_id
+                )
+                accepted: sqlite3.Cursor = connection.execute(
+                    """
+                    UPDATE messages SET accepted_at = ?
+                    WHERE id = ? AND message_type = 'configure'
+                      AND accepted_at IS NULL AND cancelled_at IS NULL
+                    """,
+                    (_format_utc_timestamp(utc_now()), str(request_id)),
+                )
+                if accepted.rowcount != 1 or request is None:
+                    connection.rollback()
+                    return False
+                self._insert_settings_record_sync(
+                    connection=connection,
+                    session_id=request.recipient_id,
+                    settings=settings,
+                    in_reply_to_id=request.id,
+                )
+                connection.commit()
+                return True
+            except BaseException:
+                connection.rollback()
+                raise
+
+        return await self._execute_database_operation(_write)
+
+    async def refuse_settings_request(self, *, request_id: UUID, refusal: NewMessageDAO) -> bool:
+        """Cancel a pending settings request as ``refused`` and store the reply, atomically.
+
+        Args:
+            request_id (UUID): The pending ``configure`` row.
+            refusal (NewMessageDAO): The reply row explaining the refusal.
+
+        Returns:
+            bool: ``True`` when this call refused it; ``False`` (nothing written)
+                when the request is missing, accepted or cancelled.
+        """
+
+        def _write(connection: sqlite3.Connection) -> bool:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                cancelled: sqlite3.Cursor = connection.execute(
+                    """
+                    UPDATE messages SET cancelled_at = ?, cancel_reason = 'refused'
+                    WHERE id = ? AND message_type = 'configure'
+                      AND accepted_at IS NULL AND cancelled_at IS NULL
+                    """,
+                    (_format_utc_timestamp(utc_now()), str(request_id)),
+                )
+                if cancelled.rowcount != 1:
+                    connection.rollback()
+                    return False
+                self._admit_message_sync(connection=connection, new_message=refusal)
+                connection.commit()
+                return True
             except BaseException:
                 connection.rollback()
                 raise
@@ -559,7 +784,11 @@ class ChannelRepository:
                 str(channel_message.recipient_id),
                 channel_message.recipient_name,
                 _format_utc_timestamp(channel_message.sent_at),
-                None,
+                (
+                    _format_utc_timestamp(channel_message.accepted_at)
+                    if channel_message.accepted_at is not None
+                    else None
+                ),
                 channel_message.message_contents,
                 _format_utc_timestamp(channel_message.created_at),
                 channel_message.message_index,
@@ -598,7 +827,7 @@ class ChannelRepository:
                 ORDER BY (forced_at IS NULL) ASC, message_index ASC""",
                 (str(recipient_id),),
             ).fetchall()
-            return [_message_from_row(row=message_row) for message_row in message_rows]
+            return _messages_from_rows(rows=message_rows)
 
         return await self._execute_database_operation(_query)
 
@@ -624,7 +853,7 @@ class ChannelRepository:
                 ORDER BY agent_session_id ASC, message_index ASC""",
                 tuple(str(recipient_id) for recipient_id in recipient_ids),
             ).fetchall()
-            return [_message_from_row(row=message_row) for message_row in message_rows]
+            return _messages_from_rows(rows=message_rows)
 
         return await self._execute_database_operation(_query)
 
@@ -753,7 +982,7 @@ class ChannelRepository:
                 LIMIT ?""",
                 (str(agent_session_id), after_index, limit),
             ).fetchall()
-            return [_message_from_row(row=message_row) for message_row in message_rows]
+            return _messages_from_rows(rows=message_rows)
 
         return await self._execute_database_operation(_query)
 
@@ -1063,7 +1292,7 @@ class ChannelRepository:
                 LIMIT ?""",
                 (str(sender_id), str(recipient_id), limit),
             ).fetchall()
-            return [_message_from_row(row=message_row) for message_row in message_rows]
+            return _messages_from_rows(rows=message_rows)
 
         return await self._execute_database_operation(_query)
 
@@ -1091,7 +1320,7 @@ class ChannelRepository:
                 LIMIT ?""",
                 (str(recipient_id), limit),
             ).fetchall()
-            return [_message_from_row(row=message_row) for message_row in message_rows]
+            return _messages_from_rows(rows=message_rows)
 
         return await self._execute_database_operation(_query)
 
@@ -1117,7 +1346,7 @@ class ChannelRepository:
                 LIMIT 1""",
                 (str(message_id),),
             ).fetchone()
-            return _message_from_row(row=reply_row) if reply_row is not None else None
+            return _message_or_none_from_row(row=reply_row) if reply_row is not None else None
 
         return await self._execute_database_operation(_query)
 
@@ -1129,7 +1358,8 @@ class ChannelRepository:
 
         Called on open after migration. Repeated leaf deletion removes expired
         settled acyclic chains only when no retained row references them, without
-        assuming a maximum chain depth. Pending rows and their ancestors remain.
+        assuming a maximum chain depth. Pending rows and their ancestors remain, and so
+        does each session's newest ``configured`` row, its current settings (113.a.2.5 §7.2).
         Cycles (including self-references) have no removable leaf and remain;
         this operation does not collect cyclic dependencies.
 
@@ -1146,6 +1376,14 @@ class ChannelRepository:
                   AND NOT EXISTS (
                       SELECT 1 FROM messages AS dependent
                       WHERE dependent.in_reply_to_id = messages.id
+                  )
+                  AND NOT (
+                      message_type = 'configured'
+                      AND message_index = (
+                          SELECT MAX(latest.message_index) FROM messages AS latest
+                          WHERE latest.agent_session_id = messages.agent_session_id
+                            AND latest.message_type = 'configured'
+                      )
                   )
                 """,
                 (_format_utc_timestamp(cutoff),),
@@ -1375,7 +1613,7 @@ class ChannelRepository:
             f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE id = ?",
             (str(message_id),),
         ).fetchone()
-        return _message_from_row(row=message_row) if message_row is not None else None
+        return _message_or_none_from_row(row=message_row) if message_row is not None else None
 
     def _find_participant_sync(
         self, *, connection: sqlite3.Connection, participant_id: UUID
@@ -1516,3 +1754,37 @@ def _message_from_row(*, row: sqlite3.Row) -> ChannelMessageDAO:
         cancel_reason=row["cancel_reason"],
         coalesce_key=row["coalesce_key"],
     )
+
+
+def _messages_from_rows(*, rows: list[sqlite3.Row]) -> list[ChannelMessageDAO]:
+    """Build message DAOs, skipping rows whose type this build does not know.
+
+    A newer Slo may store a message type this build cannot read. Skipping it
+    keeps every list read working; each skipped id is logged once.
+
+    Args:
+        rows (list[sqlite3.Row]): Message rows selected with ``_MESSAGE_COLUMNS``.
+
+    Returns:
+        list[ChannelMessageDAO]: The rows of known types, in the given order.
+    """
+    return [message for row in rows if (message := _message_or_none_from_row(row=row)) is not None]
+
+
+def _message_or_none_from_row(*, row: sqlite3.Row) -> Optional[ChannelMessageDAO]:
+    """Build a message DAO, or ``None`` when the row's type is unknown to this build.
+
+    Args:
+        row (sqlite3.Row): Message columns selected by this module.
+
+    Returns:
+        Optional[ChannelMessageDAO]: The typed row, or ``None`` for an unknown type.
+    """
+    if row["message_type"] in _KNOWN_MESSAGE_TYPES:
+        return _message_from_row(row=row)
+    if row["id"] not in _WARNED_UNKNOWN_MESSAGE_IDS:
+        _WARNED_UNKNOWN_MESSAGE_IDS.add(row["id"])
+        log_warning(
+            msg=f"Skipping channel message {row['id']}: unknown message_type {row['message_type']!r}."
+        )
+    return None

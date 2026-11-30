@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.35.0] — 2026-11-30
+
+Includes the connector framework, provider workflows and OpenRouter reasoning
+updates from this branch, plus the scheduled-worker and desktop/session-host
+features integrated from main since v0.33.0.
+
+### Added
+
+- **External account connectors.** A local registry and SQLite-backed lifecycle
+  support Gmail, Google Drive and Docs, Telegram Bot API, and generic MCP tools.
+  Gmail supports bounded search/read, draft creation, send and thread replies;
+  Google Drive/Docs supports search/read and document create/edit; Telegram Bot
+  supports known-chat lookup and confirmed text send/reply. Connector actions use
+  explicit permission policies, confirmation, scoped credentials and lifecycle
+  controls. The existing TDLib adapter remains available for legacy connections.
+- **Scheduled prompts.** `slo schedule` stores schedules in SQLite and uses a
+  shared worker for periodic, cron and one-shot runs, with session-channel
+  delivery, lifecycle commands, reporting and retention.
+- **Desktop session hosting.** The Python desktop helper exposes session
+  discovery, history, settings, authentication and prompt delivery through the
+  owned session host and local protocol.
+- **OpenRouter diagnostics and reasoning compatibility.** Provider failure
+  details are classified safely, supported reasoning variants are normalized,
+  and conflicts are rejected before request submission. The established output
+  budgets remain `min(reported, context // 2, 64,000)` or `min(8,192,
+  context // 2)` when no output ceiling is reported; provider limits still apply.
+
+### Verification and boundaries
+
+- The default non-E2E test suite and local static gates remain release checks.
+  Tagged GitLab pipelines additionally publish the version-pinned hosted
+  installer and verify pipx recovery, the Debian/Ubuntu installer matrix and
+  hosted Linux installation before creating the GitLab release.
+- Connector adapters are covered by offline tests with real disposable SQLite
+  and local provider test servers; no live Google, Telegram or MCP account/API
+  compatibility is asserted here. The opt-in native TDLib ABI test was not run.
+
 ## [0.33.0] — 2026-11-24
 
 First tagged release since v0.31.4. Includes the OpenRouter output-budget and

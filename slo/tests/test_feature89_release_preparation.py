@@ -24,12 +24,16 @@ def test_release_candidate_version_and_notes_agree() -> None:
     assert "8,192" in current
 
 
-def test_v0330_release_metadata_preserves_packaging_owned_launchers() -> None:
-    """The current release version keeps both pipx-generated launcher contracts."""
+def test_v0350_release_metadata_and_notes_cover_connector_workflows() -> None:
+    """Align v0.35.0 package metadata and release notes without changing launcher contracts."""
     project: dict[str, object] = tomllib.loads((APP_ROOT / "pyproject.toml").read_text())["project"]
-    assert project["version"] == "0.33.0"
+    release_notes: str = (APP_ROOT / "CHANGELOG.md").read_text()
+
+    assert project["version"] == "0.35.0"
     assert project["scripts"] == {"slo": "src.cli:main", "slo-entry": "src.cli:main"}
-    assert "## [0.33.0] — " in (APP_ROOT / "CHANGELOG.md").read_text()
+    assert "## [0.35.0] — " in release_notes
+    for capability in ("Gmail", "Google Drive", "Telegram Bot", "MCP"):
+        assert capability in release_notes
 
 
 def test_runner_defaults_cover_inherited_jobs_and_preserve_macos() -> None:

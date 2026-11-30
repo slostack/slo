@@ -142,3 +142,55 @@ class TestToolPromptSnippets:
     def test_built_in_tools_still_present(self) -> None:
         for name in ("read", "write", "edit", "bash", "grep", "find", "ls"):
             assert name in TOOL_PROMPT_SNIPPETS
+
+
+class TestConnectorServiceCoexistence:
+    """Session-owned connector tools append to the untouched legacy Atlassian bundle."""
+
+    async def test_legacy_atlassian_and_connector_tools_coexist_and_collisions_fail_closed(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from src.connectors.errors import ConnectorConfigError
+        from src.connectors.permissions.confirmation import ConfirmationGateHolder
+        from src.connectors.service import ConnectorService
+        from tests.connectors.test_session_lifecycle import _seed_session_binding
+
+        connectors_dir: Path = tmp_path / "connectors"
+        monkeypatch.setenv("SLO_CONNECTORS_DIR", str(connectors_dir))
+        monkeypatch.setenv("SLO_ATLASSIAN_SITE_URL", "https://x.atlassian.net")
+        monkeypatch.setenv("SLO_ATLASSIAN_EMAIL", "x@x.com")
+        monkeypatch.setenv("SLO_ATLASSIAN_API_TOKEN", "tok")
+        await _seed_session_binding(connectors_dir=connectors_dir)
+        service: ConnectorService = ConnectorService.build(connectors_dir=connectors_dir)
+        try:
+            names = [
+                tool.name
+                for tool in create_extended_tools(
+                    connector_service=service, gate_holder=ConfirmationGateHolder()
+                )
+            ]
+            assert {"search_jira_using_jql", "create_jira_issue"}.issubset(names)
+            assert {"session_write_read_value", "session_write_write_value"}.issubset(names)
+            assert len(names) == len(set(names))
+            assert len(create_connector_tools()) == 5
+
+            with pytest.raises(ConnectorConfigError, match="duplicate_tool_name"):
+                create_extended_tools(
+                    connector_service=service,
+                    gate_holder=ConfirmationGateHolder(),
+                    existing_tool_names=frozenset({"session_write_write_value"}),
+                )
+        finally:
+            await service.close()
+
+    def test_omitted_service_exposes_no_connector_tools_and_creates_no_database(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        _clear_atlassian_env(monkeypatch)
+        connectors_dir: Path = tmp_path / "connectors"
+        monkeypatch.setenv("SLO_CONNECTORS_DIR", str(connectors_dir))
+
+        names = {tool.name for tool in create_extended_tools()}
+
+        assert not any(name.startswith("session_write_") for name in names)
+        assert not connectors_dir.exists()

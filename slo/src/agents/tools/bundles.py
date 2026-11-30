@@ -20,7 +20,14 @@ dead tools that cannot be authenticated are never shown.
 
 from __future__ import annotations
 
+from typing import Optional
+
 from langchain_core.tools import BaseTool
+
+from src.connectors.permissions.confirmation import ConfirmationGateHolder
+from src.connectors.errors import ConnectorConfigError
+from src.connectors.service import ConnectorService
+from src.connectors.tools.factory import ConnectorToolFactory
 
 from src.agents.tools.bash import bash_tool
 from src.agents.tools.edit import edit_tool
@@ -69,7 +76,12 @@ def create_all_tools() -> list[BaseTool]:
     ]
 
 
-def create_connector_tools() -> list[BaseTool]:
+def create_connector_tools(
+    *,
+    connector_service: Optional[ConnectorService] = None,
+    gate_holder: Optional[ConfirmationGateHolder] = None,
+    existing_tool_names: frozenset[str] = frozenset(),
+) -> list[BaseTool]:
     """Return connector tools whose provider credentials are currently configured.
 
     Each provider's tools are only included when
@@ -77,8 +89,8 @@ def create_connector_tools() -> list[BaseTool]:
     provider.  This avoids exposing tools in the system prompt that would
     immediately fail with a missing-credential error.
 
-    Today only Atlassian (Confluence + Jira) tools are included.  GitHub and
-    GitLab connector tools will be added in a later slice.
+    Legacy Atlassian tools retain their existing opt-in behavior. When a session-owned
+    connector service is supplied, eligible top-level connector tools are appended.
 
     Returns:
         list[BaseTool]: Active connector tools for this session.
@@ -108,6 +120,19 @@ def create_connector_tools() -> list[BaseTool]:
             ]
         )
 
+    if connector_service is not None:
+        legacy_names: frozenset[str] = frozenset({*existing_tool_names, *(tool.name for tool in tools)})
+        active_connector_tools: list[BaseTool] = ConnectorToolFactory.build_active_tools(
+            service=connector_service,
+            gate_holder=gate_holder or ConfirmationGateHolder(),
+            existing_tool_names=legacy_names,
+        )
+        duplicate_connector_names: set[str] = {tool.name for tool in tools}.intersection(
+            tool.name for tool in active_connector_tools
+        )
+        if duplicate_connector_names:
+            raise ConnectorConfigError("duplicate_tool_name")
+        tools.extend(active_connector_tools)
     return tools
 
 
@@ -124,10 +149,24 @@ def create_local_tools() -> list[BaseTool]:
     ]
 
 
-def create_extended_tools() -> list[BaseTool]:
+def create_extended_tools(
+    *,
+    connector_service: Optional[ConnectorService] = None,
+    gate_holder: Optional[ConfirmationGateHolder] = None,
+    existing_tool_names: frozenset[str] = frozenset(),
+) -> list[BaseTool]:
     """Local tools plus configured connector tools (behaviour and order unchanged).
 
     Use this bundle for sessions that need document awareness, timestamps,
     HEAD-versus-worktree diffs, and optional remote planning-system access.
     """
-    return [*create_local_tools(), *create_connector_tools()]
+    local_tools: list[BaseTool] = create_local_tools()
+    occupied_names: frozenset[str] = frozenset({*existing_tool_names, *(tool.name for tool in local_tools)})
+    return [
+        *local_tools,
+        *create_connector_tools(
+            connector_service=connector_service,
+            gate_holder=gate_holder,
+            existing_tool_names=occupied_names,
+        ),
+    ]

@@ -45,6 +45,7 @@ class TestSlashCommandRegistry:
             "queue",
             "steer",
             "auth",
+            "connect",
             "workflows",
             "model",
             "reasoning",

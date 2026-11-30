@@ -221,6 +221,14 @@ _DEFAULT_COMMANDS: list[SlashCommandSpecDAO] = [
         display_order=70,
     ),
     SlashCommandSpecDAO(
+        name="connect",
+        description="connect, inspect, refresh, disconnect or revoke an external account",
+        argument_mode="free_text",
+        usage="/connect [connector_id]",
+        argument_hint="connector_id",
+        display_order=72,
+    ),
+    SlashCommandSpecDAO(
         name="workflows",
         description=(
             "list detached workflows; abort <id>; dismiss <id>; resume <id>; "

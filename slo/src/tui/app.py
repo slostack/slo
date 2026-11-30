@@ -41,6 +41,9 @@ from src.auth.credential_resolver import CredentialResolver
 from src.auth.provider_for_model import provider_for_model
 from src.channels.dao import ChannelMessageDAO
 from src.channels.gateway import ChannelGateway
+from src.connectors.service import ConnectorService
+from src.connectors.permissions.confirmation import ActionConfirmationRequestDAO, ApprovalResultDAO
+from src.tui.connectors.confirmation_screen import ConnectorActionConfirmationScreen, TuiConfirmationGate
 from src.tui.channel.adapter import TuiChannelAdapter, TuiDisplaySink
 from src.tui.components.agent_composer.component import AgentComposerComponent
 from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_for_session
@@ -77,6 +80,7 @@ from src.tui.components.prompt_input.commands import (
     ReplacePathSpanDAO,
 )
 from src.tui.authentication import AuthenticationScreen
+from src.tui.connectors.connect_screen import ConnectorConnectScreen
 from src.tui.path_suggestion_engine import PathSuggestionReader
 from src.tui.path_suggestion_controller import PathPromptSnapshotDAO, PathSuggestionController
 from src.tui.slash_router import SlashCommandAdmissionDAO, SlashCommandResultDAO, SlashRouter
@@ -120,6 +124,8 @@ from src.agents.slo_agent.history.store_protocol import SessionHistoryStoreProto
 from src.agents.slo_agent.orchestrator.dao import AttachedDispatchSnapshotDAO, ChildControlCapabilityDAO
 from src.tui.workflows.abort_confirmation_screen import AbortConfirmationScreen
 from src.tui.workflows.session_progress_screen import SessionProgressScreen
+
+ConnectorServiceFactory = Callable[[], ConnectorService]
 
 
 class WorkflowCoordinatorFactory(Protocol):
@@ -285,6 +291,7 @@ class SloTUI(App):
         path_reader: Optional[PathSuggestionReader] = None,
         editor_launcher: Optional[EditorLauncher] = None,
         channel_gateway: Optional[ChannelGateway] = None,
+        connector_service_factory: Optional[ConnectorServiceFactory] = None,
     ) -> None:
         """Compose the TUI around a pre-built session.
 
@@ -314,6 +321,8 @@ class SloTUI(App):
                 gateway (108.1). ``None`` opens the shared ``channels.db``
                 gateway at mount; the app owns the gateway's lifecycle in both
                 cases.
+            connector_service_factory (Optional[ConnectorServiceFactory]): Factory
+                for an owned connector-service instance created only when /connect opens.
         """
         super().__init__()
         self._session_factory = session_factory
@@ -331,10 +340,16 @@ class SloTUI(App):
         self._workflow_visibility_lock: asyncio.Lock = asyncio.Lock()
         self._workflow_observation_close_task: Optional[asyncio.Task[None]] = None
         self._browser_host: BrowserHost = browser_host or BrowserHost.current()
+        self._connector_service_factory: ConnectorServiceFactory = (
+            connector_service_factory or ConnectorService.build
+        )
         self.register_theme(SLO_DARK_THEME)
         self.register_theme(SLO_DEFAULT_THEME)
         self.theme = self.DEFAULT_THEME
         self._session: SloAgentSession = session
+        self._connector_confirmation_gate: TuiConfirmationGate = TuiConfirmationGate(presenter=self)
+        self._connector_confirmation_screens: dict[str, ConnectorActionConfirmationScreen] = {}
+        self._session.set_connector_confirmation_gate(gate=self._connector_confirmation_gate)
         self._preparation_task: Optional[asyncio.Task[None]] = None
         self._candidate_cleanup_task: Optional[asyncio.Task[None]] = None
         self._mount_runtime_task: Optional[asyncio.Task[None]] = None
@@ -716,9 +731,7 @@ class SloTUI(App):
 
         If the current theme is neither of the two, switches to slo-dark.
         """
-        next_theme: str = (
-            SLO_DEFAULT_THEME.name if self.theme == SLO_DARK_THEME.name else SLO_DARK_THEME.name
-        )
+        next_theme: str = SLO_DEFAULT_THEME.name if self.theme == SLO_DARK_THEME.name else SLO_DARK_THEME.name
         self.theme = next_theme
         if self._chat_transcript is not None:
             await self._chat_transcript.handle(
@@ -741,6 +754,67 @@ class SloTUI(App):
             await self._on_auth_dismissed(value)
 
         self.push_screen(AuthenticationScreen(), callback=dismiss)
+
+    def _push_connector_modal(self, *, connector_id: Optional[str]) -> None:
+        """Push a connector modal borrowing the session service when its agent already owns one."""
+        if getattr(self, "_app_closing", False):
+            return
+        session_connector_service = self._session.get_connector_service()
+        if session_connector_service is not None:
+            self.push_screen(
+                ConnectorConnectScreen(
+                    service=session_connector_service,
+                    connector_id=connector_id,
+                    owns_service=False,
+                    browser_host=self._browser_host,
+                )
+            )
+            return
+        self.push_screen(
+            ConnectorConnectScreen(
+                service=self._connector_service_factory(),
+                connector_id=connector_id,
+                owns_service=True,
+                browser_host=self._browser_host,
+            )
+        )
+
+    def present_connector_confirmation(
+        self,
+        *,
+        request: ActionConfirmationRequestDAO,
+        on_closed: Callable[[Optional[ApprovalResultDAO]], None],
+    ) -> None:
+        """Push a session action confirmation and return its exact result to the gate."""
+        if self._app_closing:
+            on_closed(None)
+            return
+        screen: ConnectorActionConfirmationScreen = ConnectorActionConfirmationScreen(request=request)
+        self._connector_confirmation_screens[request.confirmation_id] = screen
+
+        def finish(approval_result: Optional[ApprovalResultDAO]) -> None:
+            """Remove only the screen whose dismissal callback is settling."""
+            if self._connector_confirmation_screens.get(request.confirmation_id) is screen:
+                del self._connector_confirmation_screens[request.confirmation_id]
+            on_closed(approval_result)
+
+        self.push_screen(screen=screen, callback=finish)
+
+    def withdraw_connector_confirmation(self, *, confirmation_id: str, reason: str) -> None:
+        """Withdraw one active or covered confirmation without popping a newer modal."""
+        screen: Optional[ConnectorActionConfirmationScreen] = self._connector_confirmation_screens.get(
+            confirmation_id
+        )
+        if screen is not None:
+            screen.withdraw()
+
+    async def _cancel_connector_confirmations(self, *, reason: str) -> None:
+        """Withdraw the active connector modal and invalidate every queued approval waiter.
+
+        Args:
+            reason (str): Lifecycle event that invalidates outstanding approvals.
+        """
+        await self._connector_confirmation_gate.cancel_all(reason=reason)
 
     async def _on_auth_dismissed(self, value: Optional[CredentialDAO]) -> None:
         """Refresh the active model and title state after auth success.
@@ -894,6 +968,11 @@ class SloTUI(App):
         self._app_closing = True
         self._delivery_quiescing = True
         self._session.begin_external_reporting_close()
+        try:
+            # A turn parked on a connector modal would otherwise block the channel-delivery join.
+            await self._connector_confirmation_gate.close()
+        except Exception as exc:  # noqa: BLE001 — shutdown must continue
+            log_error(msg=f"connector confirmation shutdown failed: {exc}")
         try:
             await self._stop_channel_delivery(reason="session_closed")
         except Exception as exc:  # noqa: BLE001 — shutdown must continue
@@ -2068,6 +2147,7 @@ class SloTUI(App):
             if poller is not None:
                 poller.pause(reason="aborted")
             self._escalate_abort()
+            await self._cancel_connector_confirmations(reason="operator_abort")
             if self._app_closing:
                 return
             if self._chat_transcript is not None:
@@ -2083,6 +2163,7 @@ class SloTUI(App):
             return
         self._session.abort()
         self._escalate_abort()
+        await self._cancel_connector_confirmations(reason="operator_abort")
         if self._app_closing:
             return
         if self._chat_transcript is not None:
@@ -2452,6 +2533,7 @@ class SloTUI(App):
             return
         if result.abort_run:
             self._escalate_abort()
+            await self._cancel_connector_confirmations(reason="operator_abort")
         if result.forced_prompt_text is not None:
             await self._send_forced_slash_prompt(text=result.forced_prompt_text)
         queue_result: Optional[str] = await self._apply_queue_command_intent(
@@ -2493,6 +2575,8 @@ class SloTUI(App):
             await self._toggle_theme()
         if result.open_auth_modal:
             self._push_auth_modal()
+        if result.open_connector_modal:
+            self._push_connector_modal(connector_id=result.connector_modal_target_id)
         if result.should_exit:
             self.exit()
 
@@ -2912,6 +2996,7 @@ class SloTUI(App):
         self._reset_escape_sequence()
         self._path_suggestions.invalidate()
         self._session = candidate
+        candidate.set_connector_confirmation_gate(gate=self._connector_confirmation_gate)
         candidate.subscribe(handler=self._render_event)
         return subscription_retired
 

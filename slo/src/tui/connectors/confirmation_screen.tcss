@@ -1,0 +1,39 @@
+#connector-confirmation-dialog {
+    background: $surface;
+    border: solid $border-hairline;
+    padding: 1 2;
+    width: 1fr;
+    max-width: 96;
+    height: 1fr;
+    max-height: 100%;
+}
+
+.confirmation-title {
+    color: $text-muted;
+    text-style: bold;
+    margin-bottom: 1;
+}
+
+#connector-confirmation-summary {
+    height: 1fr;
+    min-height: 5;
+    border: round $border-hairline;
+    padding: 0 1;
+    scrollbar-color: $border-hairline;
+}
+
+.confirmation-preview {
+    width: 1fr;
+    height: auto;
+    color: $foreground;
+}
+
+#connector-confirmation-actions {
+    height: auto;
+    margin-top: 1;
+    align-horizontal: right;
+}
+
+#connector-confirmation-actions Button {
+    margin-left: 1;
+}

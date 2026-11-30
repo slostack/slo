@@ -36,6 +36,21 @@ def test_v0350_release_metadata_and_notes_cover_connector_workflows() -> None:
         assert capability in release_notes
 
 
+def test_v0350_release_notes_follow_the_published_v0340_release() -> None:
+    """Keep the published v0.34.0 notes and describe v0.35.0 changes relative to that tag."""
+    release_notes: str = (APP_ROOT / "CHANGELOG.md").read_text()
+    current_notes: str = release_notes.split("## [0.35.0] — ", 1)[1].split("\n## [", 1)[0]
+    headings: list[str] = [line for line in release_notes.splitlines() if line.startswith("## [")]
+
+    assert headings[:3] == [
+        "## [0.35.0] — 2026-11-30",
+        "## [0.34.0] — 2026-11-26",
+        "## [0.33.0] — 2026-11-24",
+    ]
+    assert "since v0.34.0" in current_notes
+    assert "since v0.33.0" not in current_notes
+
+
 def test_runner_defaults_cover_inherited_jobs_and_preserve_macos() -> None:
     """Require both runner tags, including jobs supplied by GitLab's include."""
     pipeline = yaml.safe_load((APP_ROOT.parent / ".gitlab-ci.yml").read_text())

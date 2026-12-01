@@ -1,37 +1,35 @@
 # Changelog
 
-## [0.35.0] — 2026-11-30
+## [0.35.1] — 2026-12-01
 
-Includes the connector framework, provider workflows and OpenRouter reasoning
-updates from this branch, plus the scheduled-worker and desktop/session-host
-features integrated from main since v0.34.0.
+Patch release with the fixes merged since v0.35.0: Claude bridge recovery,
+the provider-progress watchdog, scheduler startup, channel settings history and
+CI synchronization.
 
-### Added
+### Changed
 
-- **External account connectors.** A local registry and SQLite-backed lifecycle
-  support Gmail, Google Drive and Docs, Telegram Bot API, and generic MCP tools.
-  Gmail supports bounded search/read, draft creation, send and thread replies;
-  Google Drive/Docs supports search/read and document create/edit; Telegram Bot
-  supports known-chat lookup and confirmed text send/reply. Connector actions use
-  explicit permission policies, confirmation, scoped credentials and lifecycle
-  controls. The existing TDLib adapter remains available for legacy connections.
-- **Scheduled prompts.** `slo schedule` stores schedules in SQLite and uses a
-  shared worker for periodic, cron and one-shot runs, with session-channel
-  delivery, lifecycle commands, reporting and retention.
-- **Desktop session hosting.** The Python desktop helper exposes session
-  discovery, history, settings, authentication and prompt delivery through the
-  owned session host and local protocol.
-- **OpenRouter diagnostics and reasoning compatibility.** Provider failure
-  details are classified safely, supported reasoning variants are normalized,
-  and conflicts are rejected before request submission. The established output
-  budgets remain `min(reported, context // 2, 64,000)` or `min(8,192,
-  context // 2)` when no output ceiling is reported; provider limits still apply.
+- **Provider-progress watchdog defaults.** The first-progress and idle limits
+  (`SLO_PROVIDER_STREAM_FIRST_PROGRESS_TIMEOUT_SECONDS`,
+  `SLO_PROVIDER_STREAM_IDLE_TIMEOUT_SECONDS`) now default to 1800 seconds instead
+  of 300. The Claude bridge withholds a tool call's arguments until the call
+  completes, so one large write could stream for more than five minutes with no
+  progress and fail as a stalled provider, reported as "no events for 10800s".
+  A genuinely stalled provider now takes up to thirty minutes to detect on every
+  route; the environment overrides are unchanged.
 
-### Fixed — pending release follow-up
+### Fixed
 
-These repairs follow the existing `v0.35.0` tag and are not included in that
-immutable tag. Package metadata remains at 0.35.0 pending the release decision.
-
+- **Claude bridge after a reasoning or model change.** A failed bridge turn
+  closes its adapter, and the next prompt replaces it. A `/reasoning` or model
+  switch after (or during) the failed turn hid the closed adapter from that
+  recovery, so every later prompt failed with "Claude bridge adapter is closed"
+  until the session was rebuilt. The session now asks the agent built around the
+  prepared adapter whether its bridge retired. Only cleanly closed bridges are
+  replaced, as before.
+- **Busy-note TUI test runtime.** The O2 note test held its model until after app
+  exit, so shutdown waited out the provider watchdog (about 300 seconds per CI
+  run). It now uses a tool boundary and finishes the run inside the app; the
+  assertions are unchanged.
 - **Scheduler startup under concurrent creation.** SQLite can reject the initial
   WAL journal-mode conversion immediately despite its configured busy timeout.
   Retry only that idempotent conversion on the database worker within one
@@ -55,7 +53,6 @@ immutable tag. Package metadata remains at 0.35.0 pending the release decision.
   `PYTHONPATH` while preserving the production launch environment. Keep channel
   migration timestamps inside retention so normal pruning cannot erase the
   migration evidence as the calendar advances; separate retention tests remain.
-
 - **Topic naming after reply settlement.** Schedule naming once per completed
   run only after its reply is accepted or its recipient is terminally closed.
   A reply committed before a failed return, or interrupted by poller stop, can
@@ -83,21 +80,49 @@ immutable tag. Package metadata remains at 0.35.0 pending the release decision.
 
 ### Verification and boundaries
 
-- The earlier scheduler/CI follow-up passed the local full non-E2E gate with
-  **14,472 passed, 3 skipped and 2 expected failures**. The subsequent
+- The scheduler/CI follow-up passed the local full non-E2E gate with
+  **14,472 passed, 3 skipped and 2 expected failures**. The
   channel/settings/history follow-up passed with **14,498 passed, 3 skipped and
   2 expected failures**, using four workers; its independent focused review
-  passed **493 tests**. Black and mypy passed for the nine changed Python files,
-  and the local 0.35.0 package build passed. These local results do not establish
-  remote CI, live-session or installer acceptance.
-- **Release remains incomplete.** The existing `v0.35.0` tag points to
-  `cdfa6797ac4e9e9e651ecf433ffe351fd3ece41f`. Its GitLab pipeline
-  `3133692722` published the hosted installer, but failed the Ubuntu 22.04 and
-  Debian 12 installation gates; GitLab release creation was skipped. The
+  passed **493 tests**.
+- The v0.35.1 branch, rebased on main `2cf8006`, passed the local full non-E2E
+  gate with **14,502 passed, 3 skipped and 2 expected failures** using six
+  workers, with no tests deselected.
+- **Installer publication is still blocked.** The `v0.35.0` tag pipeline
+  `3133692722` published the hosted installer but failed the Ubuntu 22.04 and
+  Debian 12 installation gates, and GitLab release creation was skipped. The
   published Honker 0.5.0 Linux x86_64 wheel requires glibc 2.38 through bundled
-  SQLite. A locally tested older-glibc rebuild is unpublished, not an installer
-  fix. Compatible published artifacts and a safe immutable-tag release decision
-  remain prerequisites; this follow-up does not move or replace the tag.
+  SQLite. Tagging v0.35.1 hits the same gates until compatible artifacts exist.
+
+## [0.35.0] — 2026-11-30
+
+Includes the connector framework, provider workflows and OpenRouter reasoning
+updates from this branch, plus the scheduled-worker and desktop/session-host
+features integrated from main since v0.34.0.
+
+### Added
+
+- **External account connectors.** A local registry and SQLite-backed lifecycle
+  support Gmail, Google Drive and Docs, Telegram Bot API, and generic MCP tools.
+  Gmail supports bounded search/read, draft creation, send and thread replies;
+  Google Drive/Docs supports search/read and document create/edit; Telegram Bot
+  supports known-chat lookup and confirmed text send/reply. Connector actions use
+  explicit permission policies, confirmation, scoped credentials and lifecycle
+  controls. The existing TDLib adapter remains available for legacy connections.
+- **Scheduled prompts.** `slo schedule` stores schedules in SQLite and uses a
+  shared worker for periodic, cron and one-shot runs, with session-channel
+  delivery, lifecycle commands, reporting and retention.
+- **Desktop session hosting.** The Python desktop helper exposes session
+  discovery, history, settings, authentication and prompt delivery through the
+  owned session host and local protocol.
+- **OpenRouter diagnostics and reasoning compatibility.** Provider failure
+  details are classified safely, supported reasoning variants are normalized,
+  and conflicts are rejected before request submission. The established output
+  budgets remain `min(reported, context // 2, 64,000)` or `min(8,192,
+  context // 2)` when no output ceiling is reported; provider limits still apply.
+
+### Verification and boundaries
+
 - The default non-E2E test suite and local static gates remain release checks.
   Tagged GitLab pipelines additionally publish the version-pinned hosted
   installer and verify pipx recovery, the Debian/Ubuntu installer matrix and

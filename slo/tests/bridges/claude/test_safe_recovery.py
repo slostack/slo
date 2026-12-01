@@ -4,7 +4,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -540,5 +540,73 @@ async def test_uncertain_tool_result_write_never_replays_execution_or_receipt(
         assert [e.payload.tool_output for e in history if e.kind == "tool_result"] == ["one real read"]
         assert sum(e.kind == "run_started" for e in history) == 1
         assert not any(e.kind in {"run_completed", "stream_reconnecting", "run_retrying"} for e in history)
+    finally:
+        await session.close_agent_resources()
+
+
+SettingsChange = Literal["reasoning_after_failure", "reasoning_during_failing_run", "model_after_failure"]
+
+
+@pytest.mark.parametrize(
+    "settings_change", ["reasoning_after_failure", "reasoning_during_failing_run", "model_after_failure"]
+)
+async def test_settings_change_around_native_failure_admits_next_prompt_on_fresh_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings_change: SettingsChange
+) -> None:
+    """A dropped agent must not hide its retired bridge; the next prompt prepares a fresh adapter."""
+    monkeypatch.setenv(name="SLO_CLAUDE_BRIDGE_ENABLED", value="1")
+
+    class FailFirstTerminalTransport(ScriptedClaudeTransport):
+        """Fail the first native turn after output, then answer normally on a fresh connection."""
+
+        async def connect(self) -> None:
+            """Allow the follow-up prompt to open a fresh native connection."""
+            self.closed = False
+            await super().connect()
+
+        async def read_messages(self) -> AsyncIterator[dict[str, Any]]:
+            """Replace only the first vendor terminal result with a native failure."""
+            async for message in super().read_messages():
+                if len(self.prompts) == 1 and message["type"] == "result":
+                    message = {
+                        **message,
+                        "subtype": "error_during_execution",
+                        "is_error": True,
+                        "errors": ["synthetic terminal failure"],
+                    }
+                yield message
+
+    def change_settings() -> None:
+        """Apply the operator's settings change named by this case."""
+        if settings_change == "model_after_failure":
+            session.switch_model(model_name="claude-bridge:claude-haiku-5-5")
+            return
+        session.switch_reasoning_level(reasoning_level="medium")
+
+    transport = FailFirstTerminalTransport()
+    session = await SloAgentSession.prepare(
+        config=SessionConfigDAO(
+            workdir=tmp_path,
+            model_name="claude-bridge:claude-opus-5-5",
+            reasoning_level="high",
+            session_id="settings-around-failure",
+            enable_history=True,
+            history_root=tmp_path / "history",
+        ),
+        bridge_adapter_class=scripted_adapter_class(transport=transport),
+    )
+    try:
+        async with asyncio.timeout(10):
+            with pytest.raises(ClaudeBridgeError):
+                async for _event in session.invoke(text="build the prototype"):
+                    if settings_change == "reasoning_during_failing_run":
+                        change_settings()
+            if settings_change != "reasoning_during_failing_run":
+                change_settings()
+
+            result = [event async for event in session.invoke(text="Retry where you left off")]
+
+            assert result[-1].kind == "run_completed"
+            assert len(transport.prompts) == 2
     finally:
         await session.close_agent_resources()

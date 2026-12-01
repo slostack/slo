@@ -1,0 +1,576 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ChatView, type ChatViewState } from '../src/renderer/src/chat/chatView'
+import type { AssistantChatTurn, ChatEntry, CommandResultChatEntry, PendingPromptState, SettingsLineChatEntry } from '../src/renderer/src/chat/chatTranscript'
+import type { SidebarSession } from '../src/shared/contract'
+import { buildSidebarSession } from './fixtures/scriptedDesktopBridge'
+
+/** 113.a.2.2 §5.6 step 3-4: a pending prompt shows its state word under its bubble. */
+
+const CLIENT_MESSAGE_ID: string = '0b6f7c2e-5d1a-4e8b-9c3f-2a1b0c9d8e7f'
+const PROMPT_TEXT: string = 'List the files here'
+
+function pendingEntry({
+  state,
+  message = null
+}: {
+  readonly state: PendingPromptState
+  readonly message?: string | null
+}): ChatEntry {
+  return {
+    kind: 'pending-user',
+    key: `pending:${CLIENT_MESSAGE_ID}`,
+    clientMessageId: CLIENT_MESSAGE_ID,
+    text: PROMPT_TEXT,
+    delivery: { state, message }
+  }
+}
+
+function renderEntries({ view, entries }: { readonly view: ChatView; readonly entries: readonly ChatEntry[] }): void {
+  const state: ChatViewState = { session: null, entries, notice: null }
+  view.render(state)
+}
+
+function promptStateText(view: ChatView): string | null {
+  return view.element.querySelector('.turn--user .prompt-state')?.textContent ?? null
+}
+
+describe('ChatView pending prompt bubbles (113.a.2.2 §5.6)', () => {
+  it.each<{ readonly state: PendingPromptState; readonly label: string }>([
+    { state: 'starting', label: 'starting session…' },
+    { state: 'sending', label: 'sending…' },
+    { state: 'queued', label: 'queued' },
+    { state: 'accepted', label: 'accepted' },
+    { state: 'answered', label: 'answered' },
+    { state: 'cancelled', label: 'cancelled' },
+    { state: 'unknown', label: 'unknown' }
+  ])('shows the $label state word under a $state prompt bubble', ({ state, label }) => {
+    const view: ChatView = new ChatView()
+
+    renderEntries({ view, entries: [pendingEntry({ state })] })
+
+    expect(view.element.querySelector('.turn--user .bubble')?.textContent).toBe(PROMPT_TEXT)
+    expect(promptStateText(view)).toBe(label)
+  })
+
+  it('shows the failure message after the failed state word', () => {
+    const view: ChatView = new ChatView()
+
+    renderEntries({ view, entries: [pendingEntry({ state: 'failed', message: 'Helper rejected the prompt' })] })
+
+    expect(promptStateText(view)).toBe('failed: Helper rejected the prompt')
+  })
+
+  it('shows only the failed state word when no failure message is set', () => {
+    const view: ChatView = new ChatView()
+
+    renderEntries({ view, entries: [pendingEntry({ state: 'failed' })] })
+
+    expect(promptStateText(view)).toBe('failed')
+  })
+
+  it('shows the carried state on a user bubble that replaced a pending prompt', () => {
+    const view: ChatView = new ChatView()
+    const replacedBubble: ChatEntry = {
+      kind: 'user',
+      key: 'user:event-1',
+      text: PROMPT_TEXT,
+      channelMessageId: CLIENT_MESSAGE_ID,
+      delivery: { state: 'answered', message: null }
+    }
+
+    renderEntries({ view, entries: [replacedBubble] })
+
+    expect(promptStateText(view)).toBe('answered')
+  })
+
+  it('shows no state line on a user bubble that never had a pending prompt', () => {
+    const view: ChatView = new ChatView()
+    const historyBubble: ChatEntry = {
+      kind: 'user',
+      key: 'user:event-2',
+      text: 'Typed in the TUI',
+      channelMessageId: null,
+      delivery: null
+    }
+
+    renderEntries({ view, entries: [historyBubble] })
+
+    expect(view.element.querySelector('.prompt-state')).toBeNull()
+  })
+
+  it('keeps the same composer mount point across renders', () => {
+    const view: ChatView = new ChatView()
+    const composerRoot: HTMLElement = view.composerRoot()
+
+    renderEntries({ view, entries: [pendingEntry({ state: 'sending' })] })
+    renderEntries({ view, entries: [pendingEntry({ state: 'queued' })] })
+
+    expect(view.composerRoot()).toBe(composerRoot)
+    expect(view.element.contains(composerRoot)).toBe(true)
+  })
+})
+
+describe('ChatView assistant branding', () => {
+  it('renders the bundled official Slo mark for an assistant turn', () => {
+    const view: ChatView = new ChatView()
+    const assistantTurn: AssistantChatTurn = {
+      kind: 'assistant',
+      key: 'turn:branding',
+      turnId: 'branding',
+      state: 'completed',
+      failureMessage: null,
+      blocks: [{ kind: 'answer', key: 'answer:branding', iteration: 1, text: 'Hello' }]
+    }
+
+    view.render({ session: null, entries: [assistantTurn], notice: null })
+
+    const mark: HTMLImageElement | null = view.element.querySelector('img.slo-mark')
+    expect(mark).not.toBeNull()
+    expect(mark?.getAttribute('src')).toBe('/slo-mark.svg')
+    expect(mark?.getAttribute('alt')).toBe('Slo')
+  })
+})
+
+describe('ChatView open state of blocks (113.a.2.1 §7.2)', () => {
+  const SESSION_A: SidebarSession = buildSidebarSession({ sessionId: '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f31', label: 'A', availability: 'stopped' })
+  const SESSION_B: SidebarSession = buildSidebarSession({ sessionId: '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f32', label: 'B', availability: 'stopped' })
+
+  /** Two turns that each hold a thinking block with the same stored block id, as an iteration-scoped id repeats. */
+  function twoTurnsWithSameBlockId(): ChatEntry[] {
+    const turnWith = (turnId: string): AssistantChatTurn => ({
+      kind: 'assistant',
+      key: `turn:${turnId}`,
+      turnId,
+      state: 'completed',
+      failureMessage: null,
+      blocks: [{ kind: 'thinking', key: 'thinking:block-1', text: `reasoning for ${turnId}` }]
+    })
+    return [turnWith('turn-1'), turnWith('turn-2')]
+  }
+
+  function openThinkingAt({ view, index }: { readonly view: ChatView; readonly index: number }): void {
+    const details: HTMLDetailsElement = view.element.querySelectorAll<HTMLDetailsElement>('details.thinking')[index]
+    details.open = true
+    details.dispatchEvent(new Event('toggle'))
+  }
+
+  function thinkingOpenStates(view: ChatView): boolean[] {
+    return [...view.element.querySelectorAll<HTMLDetailsElement>('details.thinking')].map((details: HTMLDetailsElement) => details.open)
+  }
+
+  it('keeps a thinking block open only in the turn the user opened it in', () => {
+    const view: ChatView = new ChatView()
+    const entries: ChatEntry[] = twoTurnsWithSameBlockId()
+    view.render({ session: SESSION_A, entries, notice: null })
+    openThinkingAt({ view, index: 0 })
+
+    view.render({ session: SESSION_A, entries, notice: null })
+
+    expect(thinkingOpenStates(view)).toEqual([true, false])
+  })
+
+  it('does not carry the open state of a thinking block over to the same block in another session', () => {
+    const view: ChatView = new ChatView()
+    const entries: ChatEntry[] = twoTurnsWithSameBlockId()
+    view.render({ session: SESSION_A, entries, notice: null })
+    openThinkingAt({ view, index: 0 })
+
+    view.render({ session: SESSION_B, entries, notice: null })
+
+    expect(thinkingOpenStates(view)).toEqual([false, false])
+  })
+
+  it('WHEN the same session id is open on another node THEN it counts as a new session and does not inherit the open state', () => {
+    const sessionOnRemoteNode: SidebarSession = buildSidebarSession({
+      sessionId: SESSION_A.sessionId,
+      label: 'A on devbox',
+      availability: 'stopped',
+      nodeId: '0b7e6c52-9f1a-4d4e-8c2b-3a5f6e7d8c90'
+    })
+    const view: ChatView = new ChatView()
+    const entries: ChatEntry[] = twoTurnsWithSameBlockId()
+    view.render({ session: SESSION_A, entries, notice: null })
+    openThinkingAt({ view, index: 0 })
+
+    view.render({ session: sessionOnRemoteNode, entries, notice: null })
+
+    expect(thinkingOpenStates(view)).toEqual([false, false])
+  })
+})
+
+/** 113.a.2.6 §6.2: a command result is sanitized Markdown, quiet when completed, an error when not. */
+describe('ChatView command results (113.a.2.6 §6.2)', () => {
+  function resultEntry({ text, status }: { readonly text: string; readonly status: 'completed' | 'refused' | 'failed' }): ChatEntry {
+    return { kind: 'command-result', key: 'command-result:1', text, status, commandLine: '/cwd', channelMessageId: null, startedAt: null }
+  }
+
+  it('renders the result as Markdown in a quiet notice', () => {
+    const view: ChatView = new ChatView()
+
+    renderEntries({ view, entries: [resultEntry({ text: 'Compacted **12** tokens', status: 'completed' })] })
+
+    const notice = view.element.querySelector('.command-result')!
+    expect(notice.querySelector('strong')?.textContent).toBe('12')
+    expect(notice.classList.contains('is-error')).toBe(false)
+  })
+
+  it.each(['refused', 'failed'] as const)('uses the error style for a %s command', (status) => {
+    const view: ChatView = new ChatView()
+
+    renderEntries({ view, entries: [resultEntry({ text: 'Nope', status })] })
+
+    expect(view.element.querySelector('.command-result')!.classList.contains('is-error')).toBe(true)
+  })
+
+  it('sanitizes scripts and raw HTML in the result', () => {
+    const view: ChatView = new ChatView()
+
+    renderEntries({ view, entries: [resultEntry({ text: '<img src=x onerror=alert(1)><script>alert(1)</script>ok', status: 'completed' })] })
+
+    const notice: Element = view.element.querySelector('.command-result')!
+    expect(notice.querySelector('script, img')).toBeNull()
+  })
+
+  it('shows a Cleared divider', () => {
+    const view: ChatView = new ChatView()
+
+    renderEntries({ view, entries: [{ kind: 'cleared', key: 'cleared:1' }] })
+
+    expect(view.element.querySelector('.chat-cleared')?.textContent).toContain('Cleared')
+  })
+})
+
+/** 113.a.2.7 §3: a running command shows a spinner and the seconds since its start, ticking each second. */
+describe('ChatView running command (113.a.2.7 §3)', () => {
+  const STARTED_AT: string = '2026-11-28T10:00:00Z'
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  function runningEntry(): ChatEntry {
+    return {
+      kind: 'command-result',
+      key: 'command-result:1',
+      text: '',
+      status: 'running',
+      commandLine: '/compact now',
+      channelMessageId: 'msg-1',
+      startedAt: STARTED_AT
+    }
+  }
+
+  function runningText(view: ChatView): string | null {
+    return view.element.querySelector('.command-result.is-running')?.textContent ?? null
+  }
+
+  it('shows a spinner, the command name and the elapsed seconds since the start', () => {
+    vi.useFakeTimers({ now: Date.parse(STARTED_AT) + 12_000 })
+    const view: ChatView = new ChatView()
+
+    renderEntries({ view, entries: [runningEntry()] })
+
+    expect(runningText(view)).toBe('Running /compact · 12s')
+    expect(view.element.querySelector('.command-result.is-running .st--working')).not.toBeNull()
+  })
+
+  it('shows a command without a record as unfinished, not running, once its session stopped', () => {
+    vi.useFakeTimers({ now: Date.parse(STARTED_AT) + 12_000 })
+    const view: ChatView = new ChatView()
+    const stoppedSession: SidebarSession = buildSidebarSession({
+      sessionId: '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f32',
+      label: 'Stopped',
+      availability: 'stopped'
+    })
+
+    view.render({ session: stoppedSession, entries: [runningEntry()], notice: null })
+
+    expect(view.element.querySelector('.command-result.is-running')).toBeNull()
+    expect(view.element.querySelector('.command-result[data-status="unfinished"]')?.textContent).toBe('/compact did not finish')
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('ticks the elapsed seconds each second without a new render', () => {
+    vi.useFakeTimers({ now: Date.parse(STARTED_AT) + 12_000 })
+    const view: ChatView = new ChatView()
+    renderEntries({ view, entries: [runningEntry()] })
+
+    vi.advanceTimersByTime(3_000)
+
+    expect(runningText(view)).toBe('Running /compact · 15s')
+  })
+
+  it('never shows a negative elapsed time when the clock is behind the start', () => {
+    vi.useFakeTimers({ now: Date.parse(STARTED_AT) - 5_000 })
+    const view: ChatView = new ChatView()
+
+    renderEntries({ view, entries: [runningEntry()] })
+
+    expect(runningText(view)).toBe('Running /compact · 0s')
+  })
+
+  it('stops ticking once no running command is shown, and shows the result', () => {
+    vi.useFakeTimers({ now: Date.parse(STARTED_AT) + 1_000 })
+    const view: ChatView = new ChatView()
+    renderEntries({ view, entries: [runningEntry()] })
+    expect(vi.getTimerCount()).toBe(1)
+
+    const finished: ChatEntry = { ...(runningEntry() as CommandResultChatEntry), status: 'completed', text: 'Compacted', startedAt: null }
+    renderEntries({ view, entries: [finished] })
+
+    expect(vi.getTimerCount()).toBe(0)
+    expect(view.element.querySelector('.command-result.is-running')).toBeNull()
+    expect(view.element.querySelector('.command-result')?.textContent).toContain('Compacted')
+  })
+
+  it('starts only one timer however often it renders', () => {
+    vi.useFakeTimers({ now: Date.parse(STARTED_AT) })
+    const view: ChatView = new ChatView()
+
+    renderEntries({ view, entries: [runningEntry()] })
+    renderEntries({ view, entries: [runningEntry()] })
+
+    expect(vi.getTimerCount()).toBe(1)
+  })
+})
+
+/** 113.a.2.7 §4: one centred divider with only the changed parts. */
+describe('ChatView settings line (113.a.2.7 §4)', () => {
+  function settingsLine(input: Partial<SettingsLineChatEntry>): ChatEntry {
+    return {
+      kind: 'settings-line',
+      key: 'settings-line:1',
+      previousModelName: null,
+      previousReasoningLevel: null,
+      modelName: null,
+      reasoningLevel: null,
+      ...input
+    }
+  }
+
+  function lineText(entry: ChatEntry): string | null {
+    const view: ChatView = new ChatView()
+    renderEntries({ view, entries: [entry] })
+    return view.element.querySelector('.chat-settings-line')?.textContent ?? null
+  }
+
+  it('shows both parts when both changed', () => {
+    expect(
+      lineText(
+        settingsLine({ previousModelName: 'gpt-5.6-terra', modelName: 'gpt-6-luna', previousReasoningLevel: 'medium', reasoningLevel: 'xhigh' })
+      )
+    ).toBe('Model gpt-5.6-terra → gpt-6-luna · Reasoning medium → xhigh')
+  })
+
+  it('leaves out the reasoning part when only the model changed', () => {
+    expect(
+      lineText(
+        settingsLine({ previousModelName: 'a', modelName: 'b', previousReasoningLevel: 'high', reasoningLevel: 'high' })
+      )
+    ).toBe('Model a → b')
+  })
+
+  it('leaves out the model part when only the reasoning changed', () => {
+    expect(
+      lineText(
+        settingsLine({ previousModelName: 'a', modelName: 'a', previousReasoningLevel: 'low', reasoningLevel: 'max' })
+      )
+    ).toBe('Reasoning low → max')
+  })
+
+  it('shows only the new value when the previous one is unknown', () => {
+    expect(lineText(settingsLine({ modelName: 'b', reasoningLevel: 'high' }))).toBe('Model b · Reasoning high')
+  })
+
+  it('marks the changed values in bold and the line as a separator', () => {
+    const view: ChatView = new ChatView()
+    renderEntries({ view, entries: [settingsLine({ previousModelName: 'a', modelName: 'b' })] })
+
+    const line: Element = view.element.querySelector('.chat-settings-line')!
+    expect(line.getAttribute('role')).toBe('separator')
+    expect(line.querySelector('strong')?.textContent).toBe('a → b')
+  })
+
+  it('shows a plain line when nothing changed', () => {
+    expect(lineText(settingsLine({ previousModelName: 'a', modelName: 'a' }))).toBe('Settings changed')
+  })
+})
+
+/** 113.a.2.7 §6: the header carries the label, the full id as a chip, and a Copy button. */
+describe('ChatView header session id (113.a.2.7 §6)', () => {
+  const SESSION: SidebarSession = buildSidebarSession({
+    sessionId: '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f31',
+    label: 'Desktop table rendering fix',
+    availability: 'live'
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  function copyButton(view: ChatView): HTMLButtonElement {
+    return view.element.querySelector<HTMLButtonElement>('.chat-head button[data-action="copy-session-id"]')!
+  }
+
+  function renderSession(view: ChatView): void {
+    view.render({ session: SESSION, entries: [], notice: null })
+  }
+
+  it('shows the label and the full id in a monospace chip', () => {
+    const view: ChatView = new ChatView({ copyText: async () => undefined })
+
+    renderSession(view)
+
+    expect(view.element.querySelector('.chat-head h1')?.textContent).toBe('Desktop table rendering fix')
+    expect(view.element.querySelector('.chat-head .id-chip')?.textContent).toBe(SESSION.sessionId)
+    expect(copyButton(view).textContent).toBe('Copy')
+  })
+
+  it('copies the full id and shows Copied for 1.5 seconds, also across re-renders', async () => {
+    vi.useFakeTimers()
+    const copied: string[] = []
+    const view: ChatView = new ChatView({ copyText: async ({ text }) => void copied.push(text) })
+    renderSession(view)
+
+    copyButton(view).click()
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(copied).toEqual([SESSION.sessionId])
+    expect(copyButton(view).textContent).toBe('Copied')
+    renderSession(view)
+    expect(copyButton(view).textContent).toBe('Copied')
+    await vi.advanceTimersByTimeAsync(1_499)
+    expect(copyButton(view).textContent).toBe('Copied')
+    await vi.advanceTimersByTimeAsync(1)
+    expect(copyButton(view).textContent).toBe('Copy')
+  })
+
+  it('shows Copy failed when the bridge cannot copy', async () => {
+    vi.useFakeTimers()
+    const view: ChatView = new ChatView({
+      copyText: async () => {
+        throw new Error('denied')
+      }
+    })
+    renderSession(view)
+
+    copyButton(view).click()
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(copyButton(view).textContent).toBe('Copy failed')
+  })
+
+  it('shows no id chip when no session is open', () => {
+    const view: ChatView = new ChatView({ copyText: async () => undefined })
+
+    view.render({ session: null, entries: [], notice: null })
+
+    expect(view.element.querySelector('.id-chip')).toBeNull()
+  })
+})
+
+describe('ChatView code and diff cards (113.a.2.10 §4)', () => {
+  const CODE_TEXT: string = 'const answer = 42'
+  const DIFF_TEXT: string = ['--- a/src/app.ts', '+++ b/src/app.ts', '@@ -1 +1 @@', '-const value = 1', '+const value = 42'].join('\n')
+  const CODE_ANSWER: string = '```ts\n' + CODE_TEXT + '\n```\n'
+  const DIFF_ANSWER: string = '```diff\n' + DIFF_TEXT + '\n```\n'
+
+  function answerTurn({ text }: { readonly text: string }): AssistantChatTurn {
+    return {
+      kind: 'assistant',
+      key: 'turn:cards',
+      turnId: 'cards',
+      state: 'completed',
+      failureMessage: null,
+      blocks: [{ kind: 'answer', key: 'answer:cards', iteration: 1, text }]
+    }
+  }
+
+  function buttonOf({ view, action }: { readonly view: ChatView; readonly action: string }): HTMLButtonElement {
+    return view.element.querySelector<HTMLButtonElement>(`button[data-action="${action}"]`)!
+  }
+
+  function failingCopy(): Promise<void> {
+    return Promise.reject(new Error('denied'))
+  }
+
+  /** Lets the click's copy promise settle. */
+  async function copySettled(): Promise<void> {
+    await new Promise<void>((resolve: () => void): void => void setTimeout(resolve, 0))
+  }
+
+  it('WHEN Copy on a code card is clicked THEN the code goes through the copyText bridge and the button says Copied', async () => {
+    const copied: string[] = []
+    const view: ChatView = new ChatView({ copyText: async ({ text }) => void copied.push(text) })
+    renderEntries({ view, entries: [answerTurn({ text: CODE_ANSWER })] })
+
+    buttonOf({ view, action: 'copy' }).click()
+    await copySettled()
+
+    expect(copied).toEqual([CODE_TEXT + '\n'])
+    expect(buttonOf({ view, action: 'copy' }).textContent).toBe('Copied')
+  })
+
+  it('WHEN the bridge refuses a code copy THEN the button says Copy failed', async () => {
+    const view: ChatView = new ChatView({ copyText: failingCopy })
+    renderEntries({ view, entries: [answerTurn({ text: CODE_ANSWER })] })
+
+    buttonOf({ view, action: 'copy' }).click()
+    await copySettled()
+
+    expect(buttonOf({ view, action: 'copy' }).textContent).toBe('Copy failed')
+  })
+
+  it('WHEN Copy on a diff card is clicked THEN the raw diff goes through the copyText bridge and the button says Copied', async () => {
+    const copied: string[] = []
+    const view: ChatView = new ChatView({ copyText: async ({ text }) => void copied.push(text) })
+    renderEntries({ view, entries: [answerTurn({ text: DIFF_ANSWER })] })
+
+    buttonOf({ view, action: 'copy-diff' }).click()
+    await copySettled()
+
+    expect(copied).toEqual([DIFF_TEXT])
+    expect(buttonOf({ view, action: 'copy-diff' }).textContent).toBe('Copied')
+  })
+
+  it('WHEN the bridge refuses a diff copy THEN the button says Copy failed', async () => {
+    const view: ChatView = new ChatView({ copyText: failingCopy })
+    renderEntries({ view, entries: [answerTurn({ text: DIFF_ANSWER })] })
+
+    buttonOf({ view, action: 'copy-diff' }).click()
+    await copySettled()
+
+    expect(buttonOf({ view, action: 'copy-diff' }).textContent).toBe('Copy failed')
+  })
+
+  it('WHEN the raw diff of a card is no longer kept THEN its Copy button says Copy failed and nothing is copied', async () => {
+    const copied: string[] = []
+    const view: ChatView = new ChatView({ copyText: async ({ text }) => void copied.push(text) })
+    renderEntries({ view, entries: [answerTurn({ text: DIFF_ANSWER })] })
+    view.element.querySelector('.codecard--diff')?.setAttribute('data-diff-key', '0000000000000000')
+
+    buttonOf({ view, action: 'copy-diff' }).click()
+    await copySettled()
+
+    expect(copied).toEqual([])
+    expect(buttonOf({ view, action: 'copy-diff' }).textContent).toBe('Copy failed')
+  })
+
+  it('WHEN Split is clicked THEN the file section shows the split layout and keeps it when the chat renders again (A6)', () => {
+    const view: ChatView = new ChatView()
+    const entries: ChatEntry[] = [answerTurn({ text: DIFF_ANSWER })]
+    renderEntries({ view, entries })
+
+    buttonOf({ view, action: 'diff-layout' }).click()
+
+    expect(view.element.querySelector('.diff-file')?.getAttribute('data-layout')).toBe('split')
+    renderEntries({ view, entries })
+    expect(view.element.querySelector('.diff-file')?.getAttribute('data-layout')).toBe('split')
+    expect(buttonOf({ view, action: 'diff-layout' }).textContent).toBe('Unified')
+
+    buttonOf({ view, action: 'diff-layout' }).click()
+    renderEntries({ view, entries })
+    expect(view.element.querySelector('.diff-file')?.getAttribute('data-layout')).toBe('unified')
+  })
+})

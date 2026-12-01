@@ -1,0 +1,57 @@
+import {
+  DesktopBridgeError,
+  type BridgeResult,
+  type SloDesktopBridge,
+  type SloDesktopPreloadBridge
+} from '../../../shared/contract'
+
+/**
+ * Builds the renderer's bridge over the preload's envelope bridge. The preload never rejects
+ * (contextBridge would strip the error code), so this is the one place a failure envelope is
+ * turned into a `DesktopBridgeError` that renderer code can classify by `code`.
+ */
+export function createDesktopBridge({ preload }: { preload: SloDesktopPreloadBridge }): SloDesktopBridge {
+  return {
+    listSessions: () => unwrapBridgeResult({ result: preload.listSessions() }),
+    readSessionHistory: (input) => unwrapBridgeResult({ result: preload.readSessionHistory(input) }),
+    followSessionHistory: (input) => unwrapBridgeResult({ result: preload.followSessionHistory(input) }),
+    reconnect: () => unwrapBridgeResult({ result: preload.reconnect() }),
+    onHelperStatus: (listener) => preload.onHelperStatus(listener),
+    sendPrompt: (input) => unwrapBridgeResult({ result: preload.sendPrompt(input) }),
+    getPromptReceipt: (input) => unwrapBridgeResult({ result: preload.getPromptReceipt(input) }),
+    listModels: (input) => unwrapBridgeResult({ result: preload.listModels(input) }),
+    getSessionSettings: (input) => unwrapBridgeResult({ result: preload.getSessionSettings(input) }),
+    requestSessionSettings: (input) => unwrapBridgeResult({ result: preload.requestSessionSettings(input) }),
+    getSettingsReceipt: (input) => unwrapBridgeResult({ result: preload.getSettingsReceipt(input) }),
+    hideSession: (input) => unwrapBridgeResult({ result: preload.hideSession(input) }),
+    getPreferences: () => unwrapBridgeResult({ result: preload.getPreferences() }),
+    savePreferences: (input) => unwrapBridgeResult({ result: preload.savePreferences(input) }),
+    listHiddenSessions: () => unwrapBridgeResult({ result: preload.listHiddenSessions() }),
+    unhideSession: (input) => unwrapBridgeResult({ result: preload.unhideSession(input) }),
+    startSession: () => unwrapBridgeResult({ result: preload.startSession() }),
+    resumeSession: (input) => unwrapBridgeResult({ result: preload.resumeSession(input) }),
+    stopSession: (input) => unwrapBridgeResult({ result: preload.stopSession(input) }),
+    copyText: (input) => unwrapBridgeResult({ result: preload.copyText(input) }),
+    listNodes: () => unwrapBridgeResult({ result: preload.listNodes() }),
+    addRemoteNode: (input) => unwrapBridgeResult({ result: preload.addRemoteNode(input) }),
+    removeRemoteNode: (input) => unwrapBridgeResult({ result: preload.removeRemoteNode(input) }),
+    connectRemoteNode: (input) => unwrapBridgeResult({ result: preload.connectRemoteNode(input) }),
+    disconnectRemoteNode: (input) => unwrapBridgeResult({ result: preload.disconnectRemoteNode(input) }),
+    onHostStopped: (listener) => preload.onHostStopped(listener),
+    onNodeStatus: (listener) => preload.onNodeStatus(listener),
+    listProviderAuthentications: () => unwrapBridgeResult({ result: preload.listProviderAuthentications() }),
+    startProviderSignIn: (input) => unwrapBridgeResult({ result: preload.startProviderSignIn(input) }),
+    submitAuthorizationResponse: (input) => unwrapBridgeResult({ result: preload.submitAuthorizationResponse(input) }),
+    cancelProviderSignIn: (input) => unwrapBridgeResult({ result: preload.cancelProviderSignIn(input) }),
+    openAuthorizationPage: (input) => unwrapBridgeResult({ result: preload.openAuthorizationPage(input) }),
+    copyAuthorizationLink: (input) => unwrapBridgeResult({ result: preload.copyAuthorizationLink(input) }),
+    onProviderSignInUpdate: (listener) => preload.onProviderSignInUpdate(listener)
+  }
+}
+
+/** Resolves to the envelope's value, or throws `DesktopBridgeError` carrying its stable code. */
+export async function unwrapBridgeResult<TValue>({ result }: { result: Promise<BridgeResult<TValue>> }): Promise<TValue> {
+  const envelope: BridgeResult<TValue> = await result
+  if (envelope.ok) return envelope.value
+  throw new DesktopBridgeError(envelope.error)
+}

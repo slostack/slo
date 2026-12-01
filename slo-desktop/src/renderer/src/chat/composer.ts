@@ -1,0 +1,222 @@
+import { PROMPT_TEXT_MAX_CHARS } from '../../../shared/contract'
+import { buildElement } from '../dom/buildElement'
+
+/**
+ * The prompt composer (113.a.2.2 §5.6). It owns the draft, the submit keys and the send guard.
+ * It knows nothing about sessions, IPC or the transcript. The caller sets availability (`update`),
+ * sends each submission (`onSubmit`) and puts a failed draft back (`restoreDraft`).
+ */
+
+export interface ComposerSubmission {
+  /** The draft with surrounding whitespace removed. Never blank, never over PROMPT_TEXT_MAX_CHARS. */
+  readonly text: string
+  /** A new UUID for each submitted draft. A resend of the same prompt must reuse it (113.a.2.2 §2.3). */
+  readonly clientMessageId: string
+}
+
+export interface ComposerAvailability {
+  readonly enabled: boolean
+  /** Shown under the bar while the composer is disabled. Null shows nothing. */
+  readonly reason: string | null
+}
+
+export interface ComposerOptions {
+  /** The element the composer renders into. The composer replaces its children. */
+  readonly root: HTMLElement
+  /**
+   * Sends one submission. The caller handles its own failures, for example with `restoreDraft`.
+   * The composer re-enables once the promise settles, whether it resolved or rejected.
+   */
+  readonly onSubmit: (submission: ComposerSubmission) => Promise<void>
+}
+
+export interface RestoreDraftInput {
+  readonly text: string
+}
+
+/** The browser reports IME key presses with this legacy key code. */
+const IME_KEY_CODE: number = 229
+/** A literal type, so `createElementNS` returns the SVG element types instead of `Element`. */
+const SVG_NAMESPACE: 'http://www.w3.org/2000/svg' = 'http://www.w3.org/2000/svg'
+const TEXTAREA_MAX_HEIGHT_PX: number = 240
+
+export class Composer {
+  private readonly onSubmit: ComposerOptions['onSubmit']
+  private readonly textarea: HTMLTextAreaElement
+  private readonly sendButton: HTMLButtonElement
+  private readonly reasonElement: HTMLElement
+  /** Starts disabled, so a composer whose caller never reports availability cannot send. */
+  private availability: ComposerAvailability = { enabled: false, reason: null }
+  /** True from the moment a submission starts until `onSubmit` settles. Blocks a second send. */
+  private isSubmitting: boolean = false
+
+  constructor({ root, onSubmit }: ComposerOptions) {
+    this.onSubmit = onSubmit
+    const dom: ComposerDom = buildComposerDom()
+    this.textarea = dom.textarea
+    this.sendButton = dom.sendButton
+    this.reasonElement = dom.reasonElement
+    root.replaceChildren(dom.form, dom.foot)
+
+    dom.form.addEventListener('submit', (event: Event): void => {
+      event.preventDefault()
+      void this.submitDraft()
+    })
+    this.textarea.addEventListener('keydown', (event: KeyboardEvent): void => this.handleKeyDown({ event }))
+    this.textarea.addEventListener('input', (): void => this.render())
+    this.render()
+  }
+
+  /** Sets whether the composer accepts sends. A disabled composer keeps its draft. */
+  update(availability: ComposerAvailability): void {
+    this.availability = availability
+    this.render()
+  }
+
+  /**
+   * Puts a failed draft back. An empty composer takes the text. Otherwise the text goes above what
+   * the user typed during the send, so neither is lost.
+   *
+   * Use this only when the failed send wrote no prompt row. A send that may have been written
+   * (state `unknown`) must not be restored, because a second send would run the prompt again.
+   */
+  restoreDraft({ text }: RestoreDraftInput): void {
+    const currentDraft: string = this.textarea.value
+    this.textarea.value = currentDraft.trim() === '' ? text : `${text}\n${currentDraft}`
+    this.render()
+  }
+
+  focus(): void {
+    this.textarea.focus()
+  }
+
+  private handleKeyDown({ event }: { readonly event: KeyboardEvent }): void {
+    if (!isSubmitKey({ event })) return
+    // Enter never inserts a newline, even when the draft is blank or the send is blocked.
+    event.preventDefault()
+    void this.submitDraft()
+  }
+
+  private async submitDraft(): Promise<void> {
+    if (!this.canSubmit()) return
+    const submission: ComposerSubmission = { text: this.draftText(), clientMessageId: crypto.randomUUID() }
+    this.textarea.value = ''
+    this.isSubmitting = true
+    this.render()
+    try {
+      await this.onSubmit(submission)
+    } finally {
+      this.isSubmitting = false
+      this.render()
+    }
+  }
+
+  private canSubmit(): boolean {
+    return this.availability.enabled && !this.isSubmitting && isDraftSendable({ text: this.draftText() })
+  }
+
+  private draftText(): string {
+    return this.textarea.value.trim()
+  }
+
+  private render(): void {
+    this.textarea.disabled = !this.availability.enabled
+    this.sendButton.disabled = !this.canSubmit()
+    this.reasonElement.textContent = this.reasonText()
+    this.resizeTextarea()
+  }
+
+  /** The reason the user cannot send. Availability wins over the draft-length message. */
+  private reasonText(): string {
+    if (!this.availability.enabled) return this.availability.reason ?? ''
+    if (countCharacters({ text: this.draftText() }) > PROMPT_TEXT_MAX_CHARS) {
+      return `Prompt is over ${PROMPT_TEXT_MAX_CHARS} characters.`
+    }
+    return ''
+  }
+
+  private resizeTextarea(): void {
+    this.textarea.style.height = 'auto'
+    this.textarea.style.height = `${Math.min(this.textarea.scrollHeight, TEXTAREA_MAX_HEIGHT_PX)}px`
+  }
+}
+
+interface ComposerDom {
+  readonly form: HTMLFormElement
+  readonly textarea: HTMLTextAreaElement
+  readonly sendButton: HTMLButtonElement
+  readonly reasonElement: HTMLElement
+  readonly foot: HTMLElement
+}
+
+/** Builds the composer's elements without attaching them. The caller places them and wires events. */
+function buildComposerDom(): ComposerDom {
+  const textarea: HTMLTextAreaElement = buildElement({
+    tagName: 'textarea',
+    attributes: { rows: '1', 'aria-label': 'Message', placeholder: 'Message Slo' }
+  })
+  const sendButton: HTMLButtonElement = buildElement({
+    tagName: 'button',
+    className: 'btn-send',
+    attributes: { type: 'submit', 'aria-label': 'Send', title: 'Send (Enter)' },
+    children: [buildArrowUpIcon()]
+  })
+  const reasonElement: HTMLElement = buildElement({
+    tagName: 'span',
+    className: 'composer-foot__reason',
+    attributes: { 'aria-live': 'polite' }
+  })
+  const form: HTMLFormElement = buildElement({
+    tagName: 'form',
+    className: 'composer',
+    attributes: { 'aria-label': 'Message Slo', autocomplete: 'off' },
+    children: [textarea, buildElement({ tagName: 'div', className: 'composer__bar', children: [sendButton] })]
+  })
+  const foot: HTMLElement = buildElement({
+    tagName: 'div',
+    className: 'composer-foot',
+    children: [
+      reasonElement,
+      buildElement({
+        tagName: 'span',
+        className: 'keys',
+        children: [
+          buildElement({ tagName: 'kbd', text: '↵' }),
+          ' send · ',
+          buildElement({ tagName: 'kbd', text: '⇧↵' }),
+          ' newline'
+        ]
+      })
+    ]
+  })
+  return { form, textarea, sendButton, reasonElement, foot }
+}
+
+/**
+ * Enter submits. Shift+Enter keeps its newline. A key press during IME composition belongs to the
+ * IME, so it never submits.
+ */
+function isSubmitKey({ event }: { readonly event: KeyboardEvent }): boolean {
+  if (event.key !== 'Enter' || event.shiftKey) return false
+  return !event.isComposing && event.keyCode !== IME_KEY_CODE
+}
+
+function isDraftSendable({ text }: { readonly text: string }): boolean {
+  const characterCount: number = countCharacters({ text })
+  return characterCount > 0 && characterCount <= PROMPT_TEXT_MAX_CHARS
+}
+
+/** Counts code points, which is how the Slo side measures PROMPT_TEXT_MAX_CHARS. UTF-16 length would overcount emoji. */
+function countCharacters({ text }: { readonly text: string }): number {
+  return [...text].length
+}
+
+function buildArrowUpIcon(): SVGSVGElement {
+  const svg: SVGSVGElement = document.createElementNS(SVG_NAMESPACE, 'svg')
+  svg.setAttribute('viewBox', '0 0 16 16')
+  svg.setAttribute('aria-hidden', 'true')
+  const path: SVGPathElement = document.createElementNS(SVG_NAMESPACE, 'path')
+  path.setAttribute('d', 'M8 13V3.5M3.5 8 8 3.5 12.5 8')
+  svg.append(path)
+  return svg
+}

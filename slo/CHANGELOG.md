@@ -3,8 +3,8 @@
 ## [0.35.1] — 2026-12-01
 
 Patch release with the fixes merged since v0.35.0: Claude bridge recovery,
-the provider-progress watchdog, scheduler startup, channel settings history and
-CI synchronization.
+the provider-progress watchdog, installation on Ubuntu 22.04 and Debian 12,
+scheduler startup, channel settings history and CI synchronization.
 
 ### Changed
 
@@ -19,6 +19,14 @@ CI synchronization.
 
 ### Fixed
 
+- **Installation on Ubuntu 22.04 and Debian 12.** honker 0.5.0 publishes Linux
+  wheels only for glibc 2.38 or newer, so pip found no installable
+  `honker==0.5.0` on these distros and the v0.35.0 installer gates failed. The
+  project package registry mirrors honker 0.5.0's unchanged PyPI files plus a
+  `manylinux_2_28` x86_64 build of the same source. `install.sh` and
+  `slo update` pass it to pip and uv as an extra index; set
+  `SLO_PACKAGE_INDEX_URL` empty to resolve from PyPI alone. ARM hosts with glibc
+  older than 2.38 remain unsupported.
 - **Claude bridge after a reasoning or model change.** A failed bridge turn
   closes its adapter, and the next prompt replaces it. A `/reasoning` or model
   switch after (or during) the failed turn hid the closed adapter from that
@@ -88,11 +96,10 @@ CI synchronization.
 - The v0.35.1 branch, rebased on main `2cf8006`, passed the local full non-E2E
   gate with **14,502 passed, 3 skipped and 2 expected failures** using six
   workers, with no tests deselected.
-- **Installer publication is still blocked.** The `v0.35.0` tag pipeline
-  `3133692722` published the hosted installer but failed the Ubuntu 22.04 and
-  Debian 12 installation gates, and GitLab release creation was skipped. The
-  published Honker 0.5.0 Linux x86_64 wheel requires glibc 2.38 through bundled
-  SQLite. Tagging v0.35.1 hits the same gates until compatible artifacts exist.
+- The `v0.35.0` tag pipeline `3133692722` failed the Ubuntu 22.04 and Debian 12
+  installation gates on `honker==0.5.0`, and its GitLab release was skipped.
+  With the package index, the Docker installer smoke passed locally on both
+  images, and the merge-request gate passed **14,507 tests** with none failing.
 
 ## [0.35.0] — 2026-11-30
 

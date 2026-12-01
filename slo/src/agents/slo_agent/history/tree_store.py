@@ -45,14 +45,17 @@ class TreeBasedFilesystemSessionHistoryStore:
     happened to be appended immediately before it.
     """
 
-    def __init__(self, *, root: Optional[Path] = None) -> None:
+    def __init__(
+        self, *, root: Optional[Path] = None, flat_store: Optional[FilesystemSessionHistoryStore] = None
+    ) -> None:
         """Initialise the tree store backed by a flat FilesystemSessionHistoryStore.
 
         Args:
             root (Optional[Path]): Override history root directory.
                 Defaults to ~/.slo/sessions/history when None.
+            flat_store: Optional persistence owner; its root takes precedence.
         """
-        self._flat: FilesystemSessionHistoryStore = FilesystemSessionHistoryStore(root=root)
+        self._flat: FilesystemSessionHistoryStore = flat_store or FilesystemSessionHistoryStore(root=root)
         self._last_entry_id: Optional[str] = None
         self._pending_tool_calls: dict[str, str] = {}
 
@@ -300,7 +303,14 @@ class TreeBasedFilesystemSessionHistoryStore:
             if tool_call_id:
                 self._pending_tool_calls[tool_call_id] = event.event_id
 
-        self._last_entry_id = event.event_id
+        if event.kind == "session_settings_changed":
+            # Reconciliation returns the original request's event, which may be
+            # older than the durable head. Reload under the flat store's lock so
+            # both cancelled latest writes and historical replays seed correctly.
+            events = await self._flat.load_events(session_id=event.session_id)
+            self._last_entry_id = events[-1].event_id
+        else:
+            self._last_entry_id = persisted.event_id
         return persisted
 
     async def compact_to_boundary(

@@ -694,12 +694,14 @@ class ChannelPoller:
         else:
             if outcome.status == "aborted":
                 self._paused_reason = "aborted"
-            if outcome.status == "completed" and self._topic_namer is not None:
-                self._topic_namer.schedule()
             try:
                 await self._replies.write(request=row, outcome=outcome)
             except RecipientClosedError as error:
                 self._log_reply_refused_by_closed_sender(request=row, error=error)
+            # No await between scheduling and releasing the run: an interrupted reply
+            # write retries settlement, but must not repeat this completed-run effect.
+            if outcome.status == "completed" and self._topic_namer is not None:
+                self._topic_namer.schedule()
         self._run_task = None
         self._running_row = None
         self._running_row_started = False

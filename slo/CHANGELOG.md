@@ -56,12 +56,40 @@ immutable tag. Package metadata remains at 0.35.0 pending the release decision.
   migration timestamps inside retention so normal pruning cannot erase the
   migration evidence as the calendar advances; separate retention tests remain.
 
+- **Topic naming after reply settlement.** Schedule naming once per completed
+  run only after its reply is accepted or its recipient is terminally closed.
+  A reply committed before a failed return, or interrupted by poller stop, can
+  retry settlement without scheduling naming twice. This guarantees one
+  scheduling call, not eventual topic generation.
+- **Settings command attribution and pending publication.** `/model` and
+  `/reasoning` own the settings transition from admission through publication,
+  retaining the command row ID and deep-copied before/after snapshots on failure
+  or cancellation. Poller ticks skip occupied publication rather than blocking
+  abort handling. Cancelled waiters release only their own admission count.
+  Retained transitions reconcile SQLite before history publication; later
+  settings mutations cannot overtake an unresolved transition.
+- **Durable settings history recovery.** Deduplicate settings changes by request
+  ID in active session history, preserving the original event and repairing
+  metadata after an uncertain append. The filesystem operation retains its lock
+  until its worker finishes even when the caller is cancelled. Tree history
+  reloads the session's latest persisted entry after reconciliation: replaying
+  A after B neither duplicates A nor makes the next event C a child of A.
+  Existing tool-result parenting is unchanged. Regression tests cover real
+  SQLite/JSONL recovery, metadata failure, cancellation, fresh store owners,
+  original and new retry event IDs, and latest versus historical replay.
+  These are single-store ordering guarantees, not cross-process locking,
+  shutdown draining, archive-wide deduplication or process-crash recovery of
+  in-memory pending transitions.
+
 ### Verification and boundaries
 
-- The pending follow-up passed the local full non-E2E gate: **14,472 passed,
-  3 skipped and 2 expected failures**, with four workers. Formatting and typing
-  passed for the eight changed Python files, and the local 0.35.0 package build
-  passed. These results do not establish remote CI or installer acceptance.
+- The earlier scheduler/CI follow-up passed the local full non-E2E gate with
+  **14,472 passed, 3 skipped and 2 expected failures**. The subsequent
+  channel/settings/history follow-up passed with **14,498 passed, 3 skipped and
+  2 expected failures**, using four workers; its independent focused review
+  passed **493 tests**. Black and mypy passed for the nine changed Python files,
+  and the local 0.35.0 package build passed. These local results do not establish
+  remote CI, live-session or installer acceptance.
 - **Release remains incomplete.** The existing `v0.35.0` tag points to
   `cdfa6797ac4e9e9e651ecf433ffe351fd3ece41f`. Its GitLab pipeline
   `3133692722` published the hosted installer, but failed the Ubuntu 22.04 and

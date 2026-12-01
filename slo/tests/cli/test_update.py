@@ -167,6 +167,46 @@ class TestPipxInstall:
             Updater._pipx_install(spec="spec")
         assert run.call_args.kwargs["env"]["PIPX_DEFAULT_BACKEND"] == "uv"
 
+    def _pipx_environment(self) -> dict[str, str]:
+        """Run ``_pipx_install`` with subprocess stubbed and return the pipx environment."""
+        with (
+            patch("src.cli.update.Updater._python_bin", return_value="/py/python3.11"),
+            patch("src.cli.update.Updater._uv_present_but_broken", return_value=False),
+            patch("src.cli.update.subprocess.run") as run,
+        ):
+            Updater._pipx_install(spec="spec")
+        return run.call_args.kwargs["env"]
+
+    def test_resolves_dependencies_with_the_project_package_index(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # honker 0.5.0 on PyPI needs glibc 2.38; the project registry also has
+        # the manylinux_2_28 build that Ubuntu 22.04 and Debian 12 can install.
+        for name in ("SLO_PACKAGE_INDEX_URL", "PIP_EXTRA_INDEX_URL", "UV_EXTRA_INDEX_URL"):
+            monkeypatch.delenv(name, raising=False)
+        env = self._pipx_environment()
+        assert env["PIP_EXTRA_INDEX_URL"] == Updater.PACKAGE_INDEX_URL
+        assert env["UV_EXTRA_INDEX_URL"] == Updater.PACKAGE_INDEX_URL
+        assert Updater.PACKAGE_INDEX_URL == "https://gitlab.com/api/v4/projects/83569454/packages/pypi/simple"
+
+    def test_project_package_index_keeps_callers_extra_indexes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("SLO_PACKAGE_INDEX_URL", raising=False)
+        monkeypatch.setenv("PIP_EXTRA_INDEX_URL", "https://pip.example/simple")
+        monkeypatch.setenv("UV_EXTRA_INDEX_URL", "https://uv.example/simple")
+        env = self._pipx_environment()
+        assert env["PIP_EXTRA_INDEX_URL"] == f"{Updater.PACKAGE_INDEX_URL} https://pip.example/simple"
+        assert env["UV_EXTRA_INDEX_URL"] == f"{Updater.PACKAGE_INDEX_URL} https://uv.example/simple"
+
+    def test_empty_package_index_override_installs_from_pypi_alone(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SLO_PACKAGE_INDEX_URL", "")
+        monkeypatch.delenv("PIP_EXTRA_INDEX_URL", raising=False)
+        monkeypatch.delenv("UV_EXTRA_INDEX_URL", raising=False)
+        env = self._pipx_environment()
+        assert "PIP_EXTRA_INDEX_URL" not in env
+        assert "UV_EXTRA_INDEX_URL" not in env
+
 
 class TestInvoke:
     """``invoke`` resolves the right ref per mode and installs it."""

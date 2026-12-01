@@ -25,6 +25,7 @@
 #                      publish time). Pass "dev" to track the main branch.
 #   SLO_REPO_URL       git URL to install from (default below)
 #   SLO_REPO_FALLBACK_URL mirror used when the primary is inaccessible; empty disables
+#   SLO_PACKAGE_INDEX_URL extra package index (honker older-glibc wheels); empty disables
 #   SLO_PYTHON_VERSION pinned interpreter version (default: 3.11.7)
 #
 # Testability: every function below is sourceable. The `main` dispatch at the
@@ -43,6 +44,13 @@ else
 fi
 SLO_REF="${SLO_REF:-main}"
 SLO_PYTHON_VERSION="${SLO_PYTHON_VERSION:-3.11.7}"
+# Extra package index for dependencies PyPI cannot serve on every supported
+# distro. honker 0.5.0 publishes Linux wheels only for glibc >= 2.38; this
+# project registry mirrors its unchanged PyPI files plus a manylinux_2_28
+# x86_64 build of the same source for Ubuntu 22.04 and Debian 12. It mirrors
+# every file because uv takes a package from the first index that has it.
+# Set SLO_PACKAGE_INDEX_URL empty to resolve from PyPI alone.
+SLO_PACKAGE_INDEX_URL="${SLO_PACKAGE_INDEX_URL-https://gitlab.com/api/v4/projects/83569454/packages/pypi/simple}"
 
 # ---- Version selection ------------------------------------------------------
 # SLO_VERSION controls the git ref to install:
@@ -391,6 +399,7 @@ slo_install() {
         export PIPX_DEFAULT_BACKEND=pip
     fi
     local spec python_bin status
+    slo_use_package_index
     spec="$(slo_pipx_spec)"
     python_bin="$(slo_python_bin)"
     # Credentials stay with Git's existing helpers; never embed setup tokens.
@@ -414,6 +423,14 @@ slo_install() {
     slo_log "primary repository inaccessible; trying the mirror at the same ref (${SLO_REF})"
     spec="$(slo_pipx_spec "$SLO_REPO_FALLBACK_URL")"
     pipx install --force --python "$python_bin" "$spec"
+}
+
+slo_use_package_index() {
+    # Offer SLO_PACKAGE_INDEX_URL to pipx's pip or uv backend ahead of any
+    # extra indexes the caller already configured.
+    [ -n "$SLO_PACKAGE_INDEX_URL" ] || return 0
+    export PIP_EXTRA_INDEX_URL="${SLO_PACKAGE_INDEX_URL}${PIP_EXTRA_INDEX_URL:+ $PIP_EXTRA_INDEX_URL}"
+    export UV_EXTRA_INDEX_URL="${SLO_PACKAGE_INDEX_URL}${UV_EXTRA_INDEX_URL:+ $UV_EXTRA_INDEX_URL}"
 }
 
 slo_remote_available() {

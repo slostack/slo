@@ -1,0 +1,341 @@
+# RESEARCH.md — slo-harness
+
+Distilled, durable project knowledge. Not an activity log.
+
+## Slo Desktop (spec family 113)
+
+Source: `Specifications/projects/slo/specifications/113-desktop/` (overview + 113.a.2.1–4).
+
+### Ubiquitous language
+
+| Term | Meaning |
+|---|---|
+| Session | One Slo conversation; `$SLO_HOME/sessions/history/<uuid>/`. |
+| History event | One line of `events.jsonl`, rising `sequence`. The chat is built **only** from history. |
+| Channel | `$SLO_HOME/channels/channels.db`; prompts travel as prompt rows, answers as reply rows. |
+| Lease | `owner.json`; names the one process (TUI or session host) running a session's queue. |
+| Session host | `slo session-host`: the TUI minus the screen (lease + `ChannelPoller`). |
+| Desktop helper | `slo desktop-helper`: reads stores, sends prompts. Never runs an agent. |
+| Session state | `live` (lease + fresh participant), `headless` (fresh participant only), `stopped`. |
+
+### Architecture decisions
+
+- Electron app is TypeScript; Python only where code touches Slo-owned data.
+- Two stdio JSON-lines protocols: helper (`slo/src/desktop/protocol.py`) and host
+  (`slo/src/agents/slo_agent/session_host/protocol.py`).
+- Bridge types have one owner: `slo-desktop/src/shared/contract.ts` (camelCase, zod).
+  snake_case ↔ camelCase conversion lives only in `src/main/helper/helperContract.ts`.
+- IPC handlers return a `BridgeResult` envelope instead of throwing (Electron flattens
+  thrown errors to strings). The **preload also returns envelopes** (`SloDesktopPreloadBridge`):
+  `contextBridge` copies a rejected Error without custom properties, so `code` would be lost.
+  The renderer's `createDesktopBridge` is the one place that throws `DesktopBridgeError{code}`.
+  Renderer tests with an in-process scripted bridge cannot catch this — test the envelope path.
+- Sandboxed preload must be CommonJS: `electron.vite.config.ts` emits `preload/index.cjs`.
+  It must also **bundle** its deps (`externalizeDeps.exclude: ['zod']`): electron-vite
+  externalizes deps by default, and a sandboxed preload cannot `require` node_modules —
+  the build passes but `window.sloDesktop` silently never appears.
+- A failed Node `spawn` emits `error` (pid undefined) then `close` with no `exit`;
+  `LineProcess` reports exit on `close`, or `EXIT_DRAIN_TIMEOUT_MS` (1 s) after `exit` when a
+  grandchild keeps stdout open. Stdout after the reported exit is dropped.
+- Helper follow subscriptions live until `stop_following`, so the window that asked owns them.
+  `registerSessionIpc` releases them (`FollowRegistry.releaseAll`) on window close, main-frame
+  navigation that is not same-document, and `render-process-gone`.
+- Electron denies every permission request. Window opens go to the default app only for `https:`,
+  `http:` and `mailto:` (`isExternalLinkUrl`).
+- A Finder-launched macOS app does not inherit the shell `PATH`; set `SLO_DESKTOP_SLO_PATH`.
+- Session hosts are spawned from the **desktop's own folder**, like the helper, and enter `--workdir`
+  themselves (`enter_project_folder`). Spawning in the project folder let a pyenv shim read that folder's
+  `.python-version` and run an older `slo` without `session-host`: the helper worked, New session failed.
+  The host must still `chdir`: the agent's tools (`bash`, `ls`, `grep`, `find`) run in the process folder.
+- Desktop-owned state (hidden sessions, preferences) lives in `desktop.db` via
+  `node:sqlite` in Electron main only. Session liveness always comes from Slo.
+
+### History event facts the chat fold depends on
+
+- Stored `assistant_delta.delta_kind` values: `thinking_start|thinking_delta|thinking_end|text_start|text_delta|text_end`.
+- `*_end` deltas carry the **final** block text: replace, don't append (else doubled text).
+- `tool_output_update` carries a full **snapshot** (`ToolOutputUpdateDAO.content_snapshot`), not a delta
+  (spec 113.a.2.1 §5.6 rule 5 said "appends"; the code replaces).
+- `tool_call.text` repeats streamed answer text; don't render it.
+
+### Renderer pitfalls
+
+- DOMPurify `ALLOWED_URI_REGEXP` tests **every** attribute value (strips `target`, `rel`, `start`);
+  restrict only `href`/`src` with an `uponSanitizeAttribute` hook instead.
+- Vite dev injects CSS as `<style>`; the strict `style-src 'self'` blocks it, so the dev-only
+  `transformIndexHtml` adds `'unsafe-inline'` + `connect-src ws://localhost:9911 ws://127.0.0.1:9911`.
+  Prod CSP is strict. The dev server binds `127.0.0.1`, never `0.0.0.0`.
+- Block open state (`<details>`) is keyed by session, turn and block: block keys such as
+  `thinking:iteration-1` repeat across turns and sessions.
+- Session list reads can answer out of order. Each read is numbered and only a newer answer applies.
+
+### Slo-side ownership (Python)
+
+- Session state rule (live / headless / stopped) lives only in `LiveSessionFinder._availability_for`
+  (`src/desktop/sessions/finder.py`). Freshness = participant `last_seen_at` ≤ 15 s. Stopped sessions
+  report `idle` without reading history; corrupt `session.json` files are skipped, not fatal.
+- `owner_kind` is a **required** keyword on `acquire`/`renew`; lease TTL (30 s) and heartbeat (10 s) are
+  defined once in `ownership.py` and shared by the TUI and the session host.
+- A host's heartbeat is stopped by an Event and **awaited**, never cancelled: cancelling a task inside
+  `to_thread(renew)` frees the asyncio lock while the thread can still rewrite `owner.json` after `release`.
+- `lease_lost` stops delivery with `close_participant=False`: closing the shared agent participant would close
+  the new owner's queue. A renew refused as owned-elsewhere stops the host at once.
+- A new host calls `SloAgentSession.ensure_history_session()` after the lease claim and before `ready`; without
+  `session.json` the finder cannot see the session and sends are refused.
+- JSON-lines stdio framing lives in `src/utils/json_line_stdio.py` (shared by helper and host). A writer holds
+  its lock until the write thread finishes, so a cancelled follow cannot interleave frames.
+- Open follow-up: `HostTurnRunner` skips the TUI's workflow-handle reconciliation (`_advance_workflow_lifecycle`).
+- Interactive session config (TUI and session host) has one owner: `src/cli/session_config.py:InteractiveSessionConfig`.
+  Terminal-event → outcome mapping has one owner: `channel_delivery/turn_runner.py:TurnOutcomeTracker`.
+- `stop_channel_delivery` **awaits** an in-flight run; `SessionHost.shutdown` calls `poller.cancel_current()` first
+  so the run ends as `run_aborted` instead of waiting for the model.
+- A durable close cancels pending **operator (`user`) rows** and keeps agent/system rows
+  (`ParticipantDAO.admits_message_from`). Desktop prompts are operator rows: a prompt queued behind a running
+  turn is cancelled when the host (or a TUI) stops. Spec 113.a.2.4 §6.3 "queued prompts stay" holds only for
+  scheduler/system prompts.
+- The helper opens `ChannelGateway` (migrate + prune on open); it is not strictly read-only.
+- `tests/compat/released_scripts.py` runs against a **released** Slo checkout: never repoint it to new modules.
+
+### Model and reasoning settings (113.a.2.5)
+
+- Settings travel as rows in the session's `messages` log: `configure` (desktop request, pending, coalesce key
+  `settings`) and `configured` (owner record, accepted on insert, sender = recipient = the agent participant).
+  The newest `configured` row is the session's settings; prune always keeps it. Schema V4 rebuilt `messages`
+  only to widen the `message_type` CHECK. List reads skip unknown types (`_messages_from_rows`).
+- An agent participant id **is** its conversation id (`ParticipantDAO.conversation_session_id`), so one id
+  places a record in the same log order as the session's prompts.
+- Every owner with `auto_run` writes a `configured` row on poller start. Code and tests that read a
+  conversation must select rows by `message_type`, never by position (`[0]` is often the record).
+  Production readers already filter by type; `slo channel follow` shows them labelled, deliberately.
+- `ChannelPoller._queue_admission_lock` covers row **selection** only. A settings request is applied after
+  the lock is released: model preparation can await I/O, and `/queue` listing and cancel must not wait.
+- The applier remembers a value as published only when `apply_settings_request` returned `True`. A request
+  superseded during preparation writes nothing, and the next `record_if_changed` publishes the change.
+- Desktop senders check idempotency (row already under the client id) **before** liveness and catalog
+  guards, so a retry after the session stopped still returns the original receipt.
+
+### Slash commands (113.a.2.6)
+
+- A command row is an **operator's** `prompt` row starting with `/` (`ChannelCommandRunner.is_command`
+  looks the sender up; unknown sender = operator). A `/` prompt from an agent or the scheduler is model input.
+- `QUEUED_COMMANDS` (`compact`, `model`, `reasoning`, `plugins`) wait for the run slot; every other command is
+  immediate and runs beside a turn. Put a command in the set when it takes the session lock or replaces state a
+  running turn reads (`/plugins` swaps the registry and dispatcher the tool hooks use).
+- The `slash_command` history record is the commit point. A taken command row is held in memory
+  (`_command_row_ids_in_flight` + boundary reserve) and accepted only after record and reply are written.
+  Recovery: a recorded row is accepted, never re-run (`channel_message_ids_in_history` includes
+  `slash_command`); an unrecorded immediate command runs again and does not pause the queue. A crash between a
+  `/steer` insert and its record can therefore insert the forced row twice.
+
+### Constraints and known failure modes
+
+- A `"desktop"` lease is read as invalid (absent) by an older Slo: ship both together.
+- A closed durable inbox refuses operator prompts: start the host, wait for `ready`, then send.
+- One `client_message_id` → at most one prompt row and one run (idempotent resend).
+- Helper stdout carries frames only; `sys.stdout` is redirected to stderr on start.
+- Main sends no `hostStopped` notice for a stop the desktop requested. The renderer's expected-stop
+  marker ends when the stop settles; a marker kept longer hides a later crash of a resumed session.
+- Unknown prompts settle by receipt, not only on Reconnect: when history replaces a bubble still
+  `sending` or `unknown`, after a `helper_timeout` (one re-query after `RECEIPT_RECHECK_DELAY_MS`), and
+  after Reconnect. Only `prompt_not_found` fails a prompt from a receipt; other errors leave it unknown.
+- Reconnect runs recovery once: the `connected` status that main publishes runs it, and the Reconnect
+  button only asks main to restart the helper.
+
+### Desktop: command progress, settings line, topics, copyText (113.a.2.7)
+
+- `slash_command_started` folds into a `running` command-result entry; the later `slash_command` with the same
+  `channelMessageId` finishes that entry in place (no second command line). A record without a start (older owner) keeps the old fold.
+- `session_settings_changed` folds into a `settings-line` entry. The chips' pending state ends only when a line carries every
+  requested value (`SettingsChangeTracker.acknowledgeSettingsLine`); the receipt poll still ends it otherwise.
+- Helper fields `topic_name`, `short_id` and the settings fields are optional on the wire: older helpers decode to null
+  (`shortId` falls back to the first 8 characters of the id).
+- `copyText({text})` is the only clipboard path: preload envelope, IPC `slo:clipboard:copy`, main validates a string of at most
+  `COPY_TEXT_MAX_BYTES` (2 MiB since 113.a.2.10), then `clipboard.writeText`. The renderer never gets clipboard permission.
+- Only settings lines from **live** events acknowledge a pending chip; `applyPage` replays history and hands out none
+  (an old matching line would end a new request early).
+- A `running` command entry in a `stopped` session renders as "/x did not finish": nothing runs without an owner.
+- `ChatView` owns two timers (1 s elapsed tick only while a running command is shown; 1.5 s copy feedback); `DesktopApp.dispose` stops them.
+
+### Command start and settings line, owner side (113.a.2.7 T1)
+
+- `slash_command_started` is display-only and **not** a commit point; recovery ignores it. A cancelled command
+  (shutdown, `/abort` escalation) still writes a `failed` `slash_command` record, and a cancelled queued command's row
+  is accepted (settles as aborted, never re-run). Only a hard kill leaves a start without a record.
+- `SessionSettingsApplier` compares and publishes under `_publish_lock`: a poller tick, a command task and a settled
+  request can meet the same change; it must produce one `configured` row and one settings line.
+- The history store frees its asyncio lock when the caller is cancelled inside `to_thread`; the thread keeps writing.
+  Never cancel a metadata or event write: shield it and await it (as `SessionTopicNamer._store_topic` does).
+
+### Session topics (113.a.2.7 T2)
+
+- `topic_name` lives in `session.json` (written by `update_session_metadata`), never in `session_name`; the desktop label is `session_name or topic_name or "Session <short_id>"`.
+- `SessionTopicNamer` is scheduled by `ChannelPoller` only after a *completed* run, in its own tracked task, and closed in `stop`. Only interactive owners (`handle_slash_commands=True`: TUI, session host) wire it.
+- One-shot model calls go through `Compacter.complete_once` (ChatGPT-backend and `ModelPool` shaping live there); `SloAgentSession.complete_text_once` is the session-level entry. The topic call does not lower reasoning level (no per-call reasoning override exists yet), so its output cap is 1,024 tokens: reasoning tokens count against it.
+- A Claude bridge session gets the fallback topic without a model call (a bridge one-shot starts a second native Claude session).
+- `SLO_TOPIC_NAMING=off` disables naming; `tests/conftest.py` sets it for every test, and topic tests turn it back on.
+- Test doubles: `FauxChatModel` streamed runs pop one `queue` entry plus one `chunk_scripts` entry; a one-shot `ainvoke` pops the next `queue` entry. Script both.
+
+### Provider authentication facts (113.a.2.8, planning — verified in code)
+
+- Sign-in modes: Anthropic = browser PKCE (fixed callback `127.0.0.1:53692/callback`, `state` = PKCE verifier) + API key;
+  OpenAI = browser PKCE (fixed `localhost:1455/auth/callback`) + device code + API key; Kimi = API key only;
+  OpenRouter = API key only, verified by `OpenRouterAuthenticationService` before it is saved.
+- Credentials live only in `CredentialStore` files (`authentication.json` + `.additional-providers.json`, 0700/0600).
+  **No OS keychain anywhere in Slo.** Env vars `SLO_<PROVIDER>_API_KEY` win over the store; Anthropic also reads `~/.claude/.credentials.json`.
+- **No `slo auth` CLI exists.** The desktop `/auth` notice that points to it is wrong (fixed by 113.a.2.8).
+- `DesktopHelper.serve` answers one request at a time and main times requests out after 10 s, so any long
+  operation (OAuth wait, OpenRouter verification) must be "start + event frames + short follow-up requests".
+- `OAuthFlow` opens the browser itself (`webbrowser.open`); a helper must not (it may run on another machine) —
+  inject a declining `webbrowser_open` and let Electron main open the page.
+
+### Provider authentication, as built (113.a.2.8)
+
+- One attempt per helper (`DesktopAuthenticationService`) and one per window in main (`AuthAttemptRegistry`). Main refuses
+  a second start itself and sends a cancel after any failed start: a start that timed out in main can still begin in the helper.
+- An `authentication_update` event can arrive before the `start_provider_sign_in` response. Main records the attempt before
+  the request; the renderer sets its attempt id before the bridge call.
+- The browser authorize URL stops in main (`helperContract` splits it off the update). Main opens only `https:`/`http:` pages
+  (`isWebPageUrl`); `isExternalLinkUrl` also allows `mailto:` and is for links in chat text.
+- The desktop trims whitespace around a pasted API key in `StartProviderSignInPayloadDAO`; the TUI still saves as typed.
+- `CredentialResolver.resolve_with_source` raises `ValueError` for a blank `SLO_OPENROUTER_API_KEY` **and** for any malformed
+  source (pydantic `ValidationError` is a `ValueError`). Check the provider before reading it as the blank-key case.
+- Secret-bearing payload DAOs need `Field(repr=False)` and `hide_input_in_errors=True`; logs carry provider + exception type only.
+- The provider dialog rebuilds its step on every update. Unsent text is carried only within the same step and never enters
+  `ProviderSignInView`.
+- Not done: wave 4 macOS smoke; sign-out; remote-node sign-in (D6).
+
+
+### Remote nodes over SSH, as built (113.a.2.9)
+
+- A **node** is a machine whose sessions the desktop shows; `local` plus saved SSH nodes (UUID). "Host" stays reserved for
+  `slo session-host`. A session's identity is `(nodeId, sessionId)`; renderer maps are keyed by `sessionKeyOf`.
+- A remote node is the same helper protocol over `ssh … -- <host> <sloPath> desktop-helper`. No Python change. One helper per node.
+- **ssh joins the remote command into one string for the remote shell.** An argv array does not protect the remote side, so
+  `sloPath`, host and user are validated by `AddRemoteNodeInputSchema` three times in main: IPC input, `RemoteNodeCatalog.add`,
+  and `buildRemoteHelperCommand` (on the stored row, before argv is built). Never build ssh argv from anything else.
+- `RemoteNodeConnection` gives every attempt a generation number; exit, probe, poll, stderr and event callbacks of an older
+  attempt are ignored. A new attempt is a new `SloHelperProcess`; the local helper is one object that is restarted.
+- A follow subscription belongs to one helper process. `FollowRegistry` keeps `{ nodeId, helper }` per subscription and a stop
+  is sent only while that helper is still the node's helper.
+- `NodeDirectory` forwards only `history` frames of a remote helper. A remote `authentication` frame must never reach the
+  local sign-in dialog (it can open a page in main).
+- A failed spawn reports `ProcessExit.spawnErrorCode` (`ENOENT`…). For ssh that is `ssh_unavailable`, not retried. Node
+  **throws synchronously** for an empty executable, so a blank `SLO_DESKTOP_SSH_PATH` counts as unset.
+- `LineProcess` drops stdout lines over `MAX_STDOUT_LINE_CHARS` (2 MiB, matches `MAX_FRAME_BYTES` in `protocol.py`). Raise both together.
+- `desktop.db` schema v2 adds `remote_nodes` (unique on lower(host), port, user; max 16). Only SQLite errcode 2067 means duplicate.
+- Renderer subscribes to `onNodeStatus` before the first `listNodes`; a status event discards node list reads in flight, and every
+  list refresh applies node transitions (a missed event still releases or restarts the follow).
+- Sidebar node section: `details.node` + `summary.node-disclosure` + `div.node-header` (holds buttons, so it is not the summary).
+  CSS `::details-content` keeps the header visible when collapsed; this relies on Chromium ≥ 131 (Electron 45).
+- Known limits: `listSessions` fails as a whole while the local helper is offline (remote rows go stale); remote start, resume,
+  stop, hide and sign-in are not supported; real-ssh e2e and the manual `localhost` journey are not run.
+
+### Mermaid diagrams and diff view (113.a.2.10)
+
+- markdown-it emits a fence token for an **unclosed** fence. `fenceKindOf` needs `isClosed`; an open fence is a code card.
+  Otherwise each streamed piece draws a partial diagram or rebuilds the diff view.
+- `dompurify` is deduped with mermaid (3.5.0, range `^3.5.0`). Mermaid adds global hooks to the default instance, so
+  `renderMarkdown` owns a separate one (`createDOMPurify(window)`). Never add chat hooks to the default import.
+- Mermaid renders **in the page**. The prod CSP blocks its `<style>` and `style` attributes, so labels are measured in the wrong
+  font. `measuringStyles.ts` applies both through CSSOM (constructed stylesheet with unscoped rules dropped; `element.style` for
+  attributes inside the measure element) and the renderer measures twice when the CSS changed. Do not loosen the CSP for this.
+  CSP violation reports still appear in the console and are harmless.
+- Mermaid leaves elements behind after a failure. `suppressErrorRendering: true` stops the error picture, and the renderer's
+  own off-screen `.diagram-measure` element is removed in `finally`.
+- Mermaid keeps global state: one render at a time (`drawQueue`), 10 s timeout, a new svg id after a timeout.
+- Mermaid's SVG has `width="100%"`; as an `<img>` it needs `width`/`height` from the view box or it fills the column.
+- Diagram theme follows the app's `data-theme`, not `prefers-color-scheme`.
+- A large diagram scaled to the 800 px text column is unreadable. A drawn diagram may grow to the transcript width
+  (`.transcript` is a CSS size container), and a click opens `DiagramViewer` (whole window, fit and zoom). Keep both.
+- jsdom has no SVG layout: tests shim `SVGElement.prototype.getBBox` and `getComputedTextLength`. jsdom also has no
+  constructed stylesheets, so `createMeasuringStyles()` is null there and the CSP path is checked only in Electron.
+- The chat column is rebuilt from cached HTML on every change. State the user sets on rendered Markdown (diff Split layout) must
+  be kept by key and re-applied after `render` (`restoreDiffLayouts`); sources travel by key (`SourceRegistry`), not as attributes.
+- `copyText` cap is 2 MiB (`COPY_TEXT_MAX_BYTES`); every Copy button uses the bridge.
+
+### One desktop helper per node (113.a.2.11)
+
+Why: the SSH retry loop started several `slo desktop-helper` processes on a real server and took it down. An old Slo reads
+`desktop-helper` as a workdir, starts a TUI and never answers, and killing the local `ssh -T` does not stop the remote process.
+
+- **Slo side.** The helper takes `flock(LOCK_EX | LOCK_NB)` on `<slo home>/run/desktop-helper.lock` before it builds anything.
+  Only the exit of the **process** frees it (not the end of the serve loop), so there is no stale lock. Exit **75** = another
+  helper runs; exit **73** = the lock cannot be created. Both write one stderr line and nothing to stdout.
+  `slo --desktop-helper-protocol` prints `1` and exits 0; an old Slo rejects the option with exit 2 and starts nothing.
+- **One helper per Slo home.** The lock is in the Slo home, so the app must never vary `SLO_HOME` between helpers of one machine.
+- macOS trap: asyncio cannot watch `/dev/null` as stdin. Python tests of the helper must pass a closed pipe.
+- **Probe first.** `RemoteNodeConnection` runs `ssh … -- <host> <slo> --desktop-helper-protocol` (`CapabilityProbe`, 15 s, then
+  SIGTERM and SIGKILL 1 s later) before every helper. Only exit 0 with stdout exactly `1` starts the helper. Other answers are
+  `helper_unsupported`, no retry. ssh's own outcomes keep their kinds (255 → `unreachable`, auth, host key, 126/127, timeout).
+  Both commands come from `buildRemoteSloCommand`, so the probe passes the same address validation.
+- **One child at a time.** `liveChildren` holds every probe and helper that has not reported its exit;
+  `startWhenNoChildIsAlive` is the only place a child starts. A retry or connect stops live children and awaits their exit.
+- **Cap.** At most `MAX_AUTOMATIC_ATTEMPTS` (5) automatic attempts follow the first one. Only a `connect()` call or a connection
+  that held for `STABLE_CONNECTION_MS` (60 s) sets the count back. Do not reset it on a successful connect alone: a helper that
+  answers once and then dies would be restarted every 2 s without end.
+- **Exit 75 after our own stop.** A helper this connection stopped itself may still hold the lock for a moment. An exit 75
+  within `OWN_STOP_GRACE_MS` (10 s) of that helper's exit gets exactly one retry after 3 s, counted toward the cap. Any other 75
+  is final. A drop that we did not cause (network) is not covered: the node shows "already running" until the old helper exits.
+- Exits 75 and 73 are classified before the "was connected" rule. The local node shows them in its sidebar header (the helper
+  banner only says "stopped"); `desktopRuntime` keeps the local helper's stderr tail for the detail line.
+- Test traps: the fake ssh records a child only once its script runs, so a probe killed at once is missing from the record.
+  Never exec a file the test has just written (spawn fails now and then under parallel workers); use a committed fixture.
+- The app holds `app.requestSingleInstanceLock()` (`src/main/singleInstance.ts`) before building anything; a second launch quits and focuses the first window.
+- Not done: removing a node then adding the same
+  host again within the helper's stop time (new node id, the old helper is still stopping).
+
+### Session hierarchy in the sidebar (113.a.2.12)
+
+- **Wire fields.** `list_sessions` rows carry `parent_session_id` (UUID or null) and `session_role`
+  (`primary` | `headless` | `sub_agent`). `helperContract.ts` maps them to `parentSessionId` / `sessionRole`; both are optional
+  on the wire (older helper → `null` / `primary`, so the list draws flat) and required in `shared/contract.ts`.
+- **Tolerant parse.** Only these two fields are tolerant (zod `.catch`): a non-UUID parent reads as `null`, an unknown role as
+  `primary`. One odd session must not fail the whole list of its node. Main logs the field name once per process, never the
+  value. Every other field stays strict.
+- **Forest** (`sidebar/sessionTree.ts`, pure, one node at a time). A session nests under its parent only when the parent is in
+  the same node's list. Parent not listed (also: hidden by the user) → orphan root with a `parent <short id>` tag.
+- **Cut rule.** Links are decided newest `updatedAt` first; a link that would close a loop is dropped. So the oldest session of
+  a loop becomes the root, with no orphan tag. A self-parent is a root. Every session shows exactly once.
+- **Ordering.** Roots keep the order of the list they arrive in. Main decides it (`sortForSidebar`: live, headless, stopped,
+  each newest first); the renderer must not re-sort roots. Only siblings under one parent sort by `updatedAt` descending. A
+  child follows its parent, so a live sub-agent of a stopped parent sits in the stopped block.
+- **Project groups.** A root goes to its own project's group; its whole subtree draws under it, whatever the children's project.
+- **Collapse.** State is kept per `nodeId:sessionId` (`sessionKeyOf`) in memory. A *new* selection expands its ancestors once
+  (click, restore, notification). The user may then collapse a parent; that row gets `session-row--holds-selection` and the
+  toggle's accessible name says it contains the selected session. Do not force ancestors open on every render: the toggle
+  would stop working.
+- **CSS only.** Indent is a depth class (`session-row--depth-0…5`, capped) and a width-driven `--tree-step`; no inline styles (CSP).
+- The node header count stays "every session the node lists", children included.
+- **Test trap.** `tests/fixtures/scriptedDesktopBridge.ts` imports the DOM app. A node-environment test (`sessionTree.test.ts`)
+  must build its sessions itself; importing that fixture needs `// @vitest-environment jsdom`.
+
+## Desktop sidebar: finished sub-agent filter (113.a.2.12 follow-up)
+
+### Session states
+
+- `availability`: `live` (a TUI or session host owns it), `headless` (a `slo run` process), `stopped` (not running).
+- `activity`: `working`, `idle`, `unknown`.
+- `sessionRole`: `primary`, `headless`, `sub_agent`. A missing role reads as `primary`.
+
+### In progress (sidebar visibility)
+
+A session is in progress when `availability !== 'stopped' && activity !== 'idle'`. `unknown` counts as in progress, so a session the helper cannot read stays visible. Implemented in `src/renderer/src/sidebar/sessionVisibility.ts` (`isSessionInProgress`).
+
+### Finished sub-agent filter
+
+- Default: every session shows, finished sub-agents included. Nothing disappears on its own.
+- **Hide finished sub-agents** (footer, `hideFinishedSubAgents`, default off) turns the filter on. It is the existing `listVisibleSessionForest` filter: a finished sub-agent (`sub_agent` and not in progress) is removed with its own finished descendants. Primary and headless sessions always show.
+- The selected session and its ancestors never hide. A finished sub-agent with an in-progress descendant stays as the path to it. Each kept parent shows `+K hidden`.
+- The toggle keeps one label and reports state through `aria-pressed` and the `is-on` class. The state lives in `SessionSidebar` for the window's life, like collapse state. It is not persisted.
+
+### Parent expansion (default rule)
+
+- A parent row's disclosure toggle reads `▸ N` (collapsed) or `▾ N` (expanded). N counts the children in the forest as drawn, so it follows the hide filter.
+- Default (`isTreeNodeExpandedByDefault`, `sessionVisibility.ts`): expanded when the selection is on its path, or when any descendant at any depth is in progress. Otherwise every descendant is finished and the parent starts collapsed. A stopped parent with stopped children is collapsed.
+- A user choice (press the toggle) is kept in `treeExpansionBySessionKey` (keyed by `sessionKeyOf`) for the window's life. A choice overrides the default, including across list refreshes.
+- A new selection drops the user's choice for each of its ancestors, so the default expands them. A later user collapse of an ancestor sticks, and that row marks the hidden selection (`session-row--holds-selection`).
+- A collapsed parent keeps its row, so every listed session stays reachable by expanding its parents. The regression test is in `tests/sessionSidebar.tree.test.ts` (every session stopped, toggle off).
+
+### Known failure modes
+
+- Test fixtures default to `activity: 'idle'`. An idle child is finished, so its parent starts collapsed. A test that needs a child row visible must pass `activity: 'working'` on that child, or press the parent's toggle first.

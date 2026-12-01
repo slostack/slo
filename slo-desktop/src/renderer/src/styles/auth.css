@@ -1,0 +1,66 @@
+/* ===========================================================================
+ * The provider sign-in dialog (113.a.2.8 §3). A modal over the window. Imported by
+ * auth/providerAuthenticationDialog.ts, so these styles ship with the dialog.
+ * ========================================================================= */
+
+.auth-overlay {
+  position: fixed; inset: 0; z-index: 90;
+  display: grid; place-items: center; padding: 16px;
+  background: rgba(20, 24, 33, 0.36);
+  -webkit-app-region: no-drag; app-region: no-drag;
+}
+/* The overlay's display rule would otherwise win over the `hidden` attribute. */
+.auth-overlay[hidden] { display: none; }
+
+.auth-dialog {
+  display: flex; flex-direction: column; gap: 12px;
+  width: min(520px, 100%); max-height: min(680px, 100%); overflow: auto;
+  padding: 18px 20px;
+  border: 1px solid var(--app-rule-strong); border-radius: 12px;
+  background: var(--slo-panel); color: var(--slo-fg);
+  box-shadow: var(--app-shadow-lg);
+  font-size: 13px; line-height: 1.5;
+}
+.auth-dialog__title {
+  margin: 0; font-family: var(--slo-font-display); font-size: 16px; font-weight: 640;
+  color: var(--slo-fg-bright);
+}
+.auth-dialog__body { display: flex; flex-direction: column; gap: 12px; }
+.auth-dialog__text,
+.auth-dialog__muted,
+.auth-dialog__message { margin: 0; overflow-wrap: anywhere; }
+.auth-dialog__muted { color: var(--app-text-dim); }
+.auth-dialog__message[role="alert"] { color: var(--slo-error); }
+.auth-dialog__notice {
+  margin: 0; padding: 8px 10px; border-radius: 8px;
+  background: var(--slo-warning-wash); color: var(--slo-warning);
+}
+.auth-dialog__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.auth-dialog__choices { display: flex; flex-direction: column; gap: 8px; }
+.auth-dialog__choices .btn { justify-content: flex-start; }
+
+.auth-form { display: flex; flex-direction: column; gap: 10px; margin: 0; }
+.auth-field { display: flex; flex-direction: column; gap: 4px; }
+.auth-field__label { font-size: 12px; color: var(--app-text-muted); }
+.auth-field__input {
+  height: 32px; padding: 0 10px;
+  border: 1px solid var(--app-rule-strong); border-radius: 8px;
+  background: var(--slo-bg-2); color: var(--slo-fg); font: inherit;
+}
+.auth-field__input:disabled { opacity: 0.55; }
+
+.auth-code {
+  margin: 0; font-family: var(--slo-font-mono); font-size: 18px; letter-spacing: 0.08em;
+  color: var(--slo-fg-bright);
+}
+
+.auth-providers { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.auth-provider {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--app-rule); border-radius: 10px; background: var(--slo-bg-2);
+}
+.auth-provider__text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.auth-provider__name { margin: 0; font-weight: 600; color: var(--slo-fg-bright); }
+.auth-provider__status { margin: 0; font-size: 12px; color: var(--app-text-dim); }
+.auth-provider__notice { margin: 0; font-size: 12px; color: var(--slo-warning); }

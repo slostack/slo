@@ -1,0 +1,624 @@
+/**
+ * The only module that knows the helper's snake_case wire shape (slo/src/desktop/protocol.py).
+ *
+ * It encodes camelCase operation inputs into request frames and decodes response and event
+ * frames into the camelCase types of `shared/contract.ts`. Nothing outside this file sees
+ * snake_case.
+ */
+import { z } from 'zod'
+import {
+  AuthenticationStateSchema,
+  CommandStatusSchema,
+  CredentialKindSchema,
+  CredentialSourceSchema,
+  DesktopEventKindSchema,
+  DesktopErrorSchema,
+  HistoryFollowUpdateSchema,
+  OwnerKindSchema,
+  ProviderIdSchema,
+  PromptReceiptStateSchema,
+  ReasoningLevelSchema,
+  SettingsRequestStateSchema,
+  SettingsSourceSchema,
+  SessionActivitySchema,
+  SessionAvailabilitySchema,
+  SessionIdSchema,
+  SessionRoleSchema,
+  SignInFailureCodeSchema,
+  SignInMethodSchema,
+  SignInStageSchema,
+  type DesktopError,
+  type FollowStarted,
+  type FollowSessionHistoryInput,
+  type FollowUpdateNotice,
+  type GetPromptReceiptInput,
+  type HistoryEventView,
+  type HistoryFollowUpdate,
+  type HistoryPage,
+  type LocalSessionSummary,
+  type ModelOption,
+  type ProviderAuthentication,
+  type ProviderSignInReferenceInput,
+  type ProviderSignInUpdate,
+  type PromptReceipt,
+  type ReadSessionHistoryInput,
+  type RequestSessionSettingsInput,
+  type SendPromptInput,
+  type SessionReferenceInput,
+  type SessionRole,
+  type SessionSettings,
+  type SettingsReceipt,
+  type StartProviderSignInInput,
+  type SubmitAuthorizationResponseInput,
+  type GetSettingsReceiptInput,
+  type StopFollowingInput
+} from '../../shared/contract'
+
+/** Version written into every request and checked on every response and event. */
+export const HELPER_PROTOCOL_VERSION = 1
+
+/** Length of the short session id; an older helper that omits `short_id` gets the same cut. */
+const SHORT_ID_LENGTH = 8
+
+/** Input of operations that take no payload. */
+export type EmptyHelperPayload = Record<string, never>
+
+/** Camel-case input and result of every operation the helper answers. */
+export interface HelperOperationShapes {
+  readonly list_sessions: { readonly payload: EmptyHelperPayload; readonly result: LocalSessionSummary[] }
+  readonly read_session_history: { readonly payload: ReadSessionHistoryInput; readonly result: HistoryPage }
+  readonly follow_session_history: { readonly payload: FollowSessionHistoryInput; readonly result: FollowStarted }
+  readonly stop_following: { readonly payload: StopFollowingInput; readonly result: null }
+  readonly send_prompt: { readonly payload: SendPromptInput; readonly result: PromptReceipt }
+  readonly get_prompt_receipt: { readonly payload: GetPromptReceiptInput; readonly result: PromptReceipt }
+  readonly list_models: { readonly payload: EmptyHelperPayload; readonly result: ModelOption[] }
+  readonly get_session_settings: { readonly payload: SessionReferenceInput; readonly result: SessionSettings }
+  readonly request_session_settings: { readonly payload: RequestSessionSettingsInput; readonly result: SettingsReceipt }
+  readonly get_settings_receipt: { readonly payload: GetSettingsReceiptInput; readonly result: SettingsReceipt }
+  readonly list_provider_authentications: { readonly payload: EmptyHelperPayload; readonly result: ProviderAuthentication[] }
+  readonly start_provider_sign_in: { readonly payload: StartProviderSignInInput; readonly result: null }
+  readonly submit_authorization_response: { readonly payload: SubmitAuthorizationResponseInput; readonly result: null }
+  readonly cancel_provider_sign_in: { readonly payload: ProviderSignInReferenceInput; readonly result: null }
+}
+
+/** Wire operation names. */
+export type HelperOperation = keyof HelperOperationShapes
+
+export type HelperPayload<TOperation extends HelperOperation> = HelperOperationShapes[TOperation]['payload']
+
+export type HelperResult<TOperation extends HelperOperation> = HelperOperationShapes[TOperation]['result']
+
+/**
+ * An event frame, converted to camelCase. `history` is a follow update the renderer receives.
+ * `authentication` is a sign-in update: main reads the page URL and never forwards it (113.a.2.8 §2.3).
+ */
+export type HelperEventFrame =
+  | { readonly kind: 'history'; readonly notice: FollowUpdateNotice }
+  | {
+      readonly kind: 'authentication'
+      readonly update: ProviderSignInUpdate
+      /** Main only: the page to open or copy. Never forwarded to the renderer. */
+      readonly authorizationPageUrl: string | null
+    }
+
+/** A response frame after envelope checks. `payload` is still raw and is decoded per operation. */
+export type HelperResponse =
+  | { readonly kind: 'ok'; readonly requestId: string; readonly payload: unknown }
+  | { readonly kind: 'error'; readonly requestId: string; readonly error: DesktopError }
+
+export type HelperFrame =
+  | { readonly kind: 'response'; readonly response: HelperResponse }
+  | { readonly kind: 'event'; readonly event: HelperEventFrame }
+
+/** A request line as written to the helper's stdin. */
+export interface HelperRequestFrame {
+  readonly protocol_version: typeof HELPER_PROTOCOL_VERSION
+  readonly request_id: string
+  readonly operation: HelperOperation
+  readonly payload: Record<string, unknown>
+}
+
+/** Session fields already reported as unreadable. Each is logged once per process, not once per 5 s list refresh. */
+const reportedUnreadableFields: Set<string> = new Set()
+
+/**
+ * Builds the `catch` of a tolerant wire field: it returns the fallback and logs the field name the first time.
+ * The value is never logged, because it comes from a helper this desktop does not control.
+ */
+function fallBackAndReportOnce<TFallback>({ field, fallback }: { readonly field: string; readonly fallback: TFallback }): () => TFallback {
+  return (): TFallback => {
+    if (!reportedUnreadableFields.has(field)) {
+      reportedUnreadableFields.add(field)
+      console.warn(`[slo-desktop] a session's ${field} could not be read; using ${JSON.stringify(fallback)} for such sessions`)
+    }
+    return fallback
+  }
+}
+
+// ── Wire schemas (snake_case, mirroring slo/src/desktop/protocol.py and 113.a.2.1 §4) ──
+
+const WireLocalSessionSummarySchema = z.object({
+  session_id: SessionIdSchema,
+  label: z.string().min(1),
+  // Absent from helpers that predate 113.a.2.7.
+  topic_name: z.string().nullable().optional(),
+  short_id: z.string().min(1).optional(),
+  project_path: z.string(),
+  project_name: z.string(),
+  updated_at: z.string(),
+  availability: SessionAvailabilitySchema,
+  activity: SessionActivitySchema,
+  /** Optional on the wire; absent means no owner is recorded (113.a.2.4 §5.2). */
+  owner_kind: OwnerKindSchema.nullable().optional(),
+  // Absent from helpers that predate 113.a.2.12: no parent, and a primary session. A value this desktop cannot
+  // read (a parent that is not a UUID, a role it does not know) falls back the same way, so one odd session
+  // never fails the whole list of its node. Valid values keep their strict types.
+  parent_session_id: SessionIdSchema.nullable()
+    .optional()
+    .catch(fallBackAndReportOnce({ field: 'parent_session_id', fallback: null })),
+  session_role: SessionRoleSchema.optional().catch(fallBackAndReportOnce<SessionRole>({ field: 'session_role', fallback: 'primary' }))
+})
+
+const WireHistoryEventSchema = z.object({
+  event_id: z.string(),
+  sequence: z.number().int().min(1),
+  turn_id: z.string().nullable(),
+  iteration: z.number().int().min(0),
+  kind: DesktopEventKindSchema,
+  recorded_at: z.string(),
+  text: z.string().nullable(),
+  delta_kind: z.string().nullable(),
+  block_id: z.string().nullable(),
+  tool_name: z.string().nullable(),
+  tool_call_id: z.string().nullable(),
+  tool_input_preview: z.string().nullable(),
+  tool_output: z.string().nullable(),
+  error_message: z.string().nullable(),
+  channel_message_id: z.string().nullable(),
+  // Absent from helpers that predate 113.a.2.6.
+  result_text: z.string().nullable().optional(),
+  command_status: CommandStatusSchema.nullable().optional(),
+  restore_draft: z.string().nullable().optional(),
+  // 113.a.2.7: absent from helpers that predate it.
+  previous_model_name: z.string().nullable().optional(),
+  previous_reasoning_level: z.string().nullable().optional(),
+  model_name: z.string().nullable().optional(),
+  reasoning_level: z.string().nullable().optional()
+})
+
+const WireHistoryPageSchema = z.object({
+  session_id: SessionIdSchema,
+  events: z.array(WireHistoryEventSchema),
+  last_sequence: z.number().int().min(0),
+  revision: z.string(),
+  earlier_omitted: z.boolean()
+})
+
+const WireHistoryFollowUpdateSchema = z.object({
+  kind: HistoryFollowUpdateSchema.shape.kind,
+  page: WireHistoryPageSchema.nullable(),
+  error: DesktopErrorSchema.nullable()
+})
+
+const WirePromptReceiptSchema = z.object({
+  client_message_id: z.string().uuid(),
+  session_id: SessionIdSchema,
+  state: PromptReceiptStateSchema,
+  message_index: z.number().int().min(1),
+  cancel_reason: z.string().nullable()
+})
+
+const WireModelOptionSchema = z.object({
+  model_name: z.string().min(1),
+  display_name: z.string().min(1),
+  provider: z.string().min(1),
+  reasoning_levels: z.array(ReasoningLevelSchema),
+  default_reasoning_level: ReasoningLevelSchema
+})
+
+const WireModelListSchema = z.object({ models: z.array(WireModelOptionSchema) })
+
+const WireSessionSettingsSchema = z.object({
+  model_name: z.string().nullable(),
+  reasoning_level: ReasoningLevelSchema.nullable(),
+  source: SettingsSourceSchema,
+  can_change: z.boolean()
+})
+
+const WireSettingsReceiptSchema = z.object({
+  client_request_id: z.string().uuid(),
+  session_id: SessionIdSchema,
+  state: SettingsRequestStateSchema,
+  outcome_message: z.string().nullable()
+})
+
+const WireFollowStartedSchema = z.object({ subscription_id: z.string().uuid() })
+
+const WireSessionListSchema = z.object({ sessions: z.array(WireLocalSessionSummarySchema) })
+
+/** An operation with no result body. Any object is accepted; its fields are not used. */
+const WireEmptyResultSchema = z.object({})
+
+const WireResponseFrameSchema = z.discriminatedUnion('outcome', [
+  z.object({
+    protocol_version: z.literal(HELPER_PROTOCOL_VERSION),
+    request_id: z.string().uuid(),
+    outcome: z.literal('ok'),
+    payload: z.unknown()
+  }),
+  z.object({
+    protocol_version: z.literal(HELPER_PROTOCOL_VERSION),
+    request_id: z.string().uuid(),
+    outcome: z.literal('error'),
+    error: DesktopErrorSchema
+  })
+])
+
+const WireEventFrameSchema = z
+  .object({
+    protocol_version: z.literal(HELPER_PROTOCOL_VERSION),
+    subscription_id: z.string().uuid(),
+    event: HistoryFollowUpdateSchema.shape.kind,
+    payload: WireHistoryFollowUpdateSchema
+  })
+  .refine((frame) => frame.event === frame.payload.kind, {
+    message: 'event name must match the payload kind'
+  })
+
+// ── Provider authentication wire (113.a.2.8 §9.2, §9.6) ──
+
+const WireProviderAuthenticationSchema = z.object({
+  provider: ProviderIdSchema,
+  display_name: z.string().min(1),
+  methods: z.array(SignInMethodSchema).min(1),
+  state: AuthenticationStateSchema,
+  source: CredentialSourceSchema.nullable(),
+  auth_type: CredentialKindSchema.nullable(),
+  subject: z.string().nullable(),
+  expires_at: z.string().nullable(),
+  notice: z.string().nullable()
+})
+
+const WireProviderListSchema = z.object({ providers: z.array(WireProviderAuthenticationSchema) })
+
+/** Nullable fields may be absent from an update; an absent field converts to null. */
+const WireSignInUpdateSchema = z.object({
+  attempt_id: z.string().uuid(),
+  provider: ProviderIdSchema,
+  method: SignInMethodSchema,
+  stage: SignInStageSchema,
+  authorization_page_url: z.string().nullable().optional(),
+  redirect_uri: z.string().nullable().optional(),
+  user_code: z.string().nullable().optional(),
+  verification_uri: z.string().nullable().optional(),
+  expires_in_seconds: z.number().int().positive().nullable().optional(),
+  subject: z.string().nullable().optional(),
+  message: z.string().nullable().optional(),
+  failure_code: SignInFailureCodeSchema.nullable().optional()
+})
+
+const WireAuthenticationEventFrameSchema = z
+  .object({
+    protocol_version: z.literal(HELPER_PROTOCOL_VERSION),
+    subscription_id: z.string().uuid(),
+    event: z.literal('authentication_update'),
+    payload: WireSignInUpdateSchema
+  })
+  .refine((frame) => frame.subscription_id === frame.payload.attempt_id, {
+    message: 'subscription_id must equal payload.attempt_id'
+  })
+
+type WireHistoryEvent = z.infer<typeof WireHistoryEventSchema>
+type WireHistoryPage = z.infer<typeof WireHistoryPageSchema>
+type WireHistoryFollowUpdate = z.infer<typeof WireHistoryFollowUpdateSchema>
+type WireLocalSessionSummary = z.infer<typeof WireLocalSessionSummarySchema>
+type WirePromptReceipt = z.infer<typeof WirePromptReceiptSchema>
+type WireModelOption = z.infer<typeof WireModelOptionSchema>
+type WireSessionSettings = z.infer<typeof WireSessionSettingsSchema>
+type WireSettingsReceipt = z.infer<typeof WireSettingsReceiptSchema>
+type WireProviderAuthentication = z.infer<typeof WireProviderAuthenticationSchema>
+type WireSignInUpdate = z.infer<typeof WireSignInUpdateSchema>
+
+// ── Per-operation codecs ──────────────────────────────────────────────────────
+
+/** Decodes the empty success body of an operation whose result is `null` (start, submit, cancel, stop). */
+function decodeEmptyResult(payload: unknown): null {
+  WireEmptyResultSchema.parse(payload)
+  return null
+}
+
+interface HelperCodec<TOperation extends HelperOperation> {
+  /** Builds the snake_case payload with explicit keys, because the helper's models forbid extra keys. */
+  readonly encodePayload: (payload: HelperPayload<TOperation>) => Record<string, unknown>
+  /** Parses and converts a success payload. Throws a ZodError when the payload breaks the contract. */
+  readonly decodeResult: (payload: unknown) => HelperResult<TOperation>
+}
+
+const helperCodecs: { readonly [TOperation in HelperOperation]: HelperCodec<TOperation> } = {
+  list_sessions: {
+    encodePayload: () => ({}),
+    decodeResult: (payload) => WireSessionListSchema.parse(payload).sessions.map(toLocalSessionSummary)
+  },
+  read_session_history: {
+    encodePayload: ({ sessionId, afterSequence }) => ({ session_id: sessionId, after_sequence: afterSequence }),
+    decodeResult: (payload) => toHistoryPage(WireHistoryPageSchema.parse(payload))
+  },
+  follow_session_history: {
+    encodePayload: ({ sessionId, afterSequence, revision }) => ({
+      session_id: sessionId,
+      after_sequence: afterSequence,
+      revision: revision ?? null
+    }),
+    decodeResult: (payload) => toFollowStarted(WireFollowStartedSchema.parse(payload))
+  },
+  stop_following: {
+    encodePayload: ({ subscriptionId }) => ({ subscription_id: subscriptionId }),
+    decodeResult: decodeEmptyResult
+  },
+  send_prompt: {
+    encodePayload: ({ sessionId, clientMessageId, text }) => ({
+      session_id: sessionId,
+      client_message_id: clientMessageId,
+      text
+    }),
+    decodeResult: (payload) => toPromptReceipt(WirePromptReceiptSchema.parse(payload))
+  },
+  get_prompt_receipt: {
+    encodePayload: ({ clientMessageId }) => ({ client_message_id: clientMessageId }),
+    decodeResult: (payload) => toPromptReceipt(WirePromptReceiptSchema.parse(payload))
+  },
+  list_models: {
+    encodePayload: () => ({}),
+    decodeResult: (payload) => WireModelListSchema.parse(payload).models.map(toModelOption)
+  },
+  get_session_settings: {
+    encodePayload: ({ sessionId }) => ({ session_id: sessionId }),
+    decodeResult: (payload) => toSessionSettings(WireSessionSettingsSchema.parse(payload))
+  },
+  request_session_settings: {
+    // Unset keys are omitted, not null: the helper's model treats an absent key as "leave unchanged".
+    encodePayload: ({ sessionId, clientRequestId, modelName, reasoningLevel }) => ({
+      session_id: sessionId,
+      client_request_id: clientRequestId,
+      ...(modelName === undefined ? {} : { model_name: modelName }),
+      ...(reasoningLevel === undefined ? {} : { reasoning_level: reasoningLevel })
+    }),
+    decodeResult: (payload) => toSettingsReceipt(WireSettingsReceiptSchema.parse(payload))
+  },
+  get_settings_receipt: {
+    encodePayload: ({ clientRequestId }) => ({ client_request_id: clientRequestId }),
+    decodeResult: (payload) => toSettingsReceipt(WireSettingsReceiptSchema.parse(payload))
+  },
+  list_provider_authentications: {
+    encodePayload: () => ({}),
+    decodeResult: (payload) => WireProviderListSchema.parse(payload).providers.map(toProviderAuthentication)
+  },
+  start_provider_sign_in: {
+    // Only the api_key method carries a key. An OAuth start has no api_key field at all (113.a.2.8 §9.6).
+    encodePayload: (payload) => ({
+      attempt_id: payload.attemptId,
+      provider: payload.provider,
+      method: payload.method,
+      ...(payload.method === 'api_key' ? { api_key: payload.apiKey } : {})
+    }),
+    decodeResult: decodeEmptyResult
+  },
+  submit_authorization_response: {
+    encodePayload: ({ attemptId, authorizationResponse }) => ({
+      attempt_id: attemptId,
+      authorization_response: authorizationResponse
+    }),
+    decodeResult: decodeEmptyResult
+  },
+  cancel_provider_sign_in: {
+    encodePayload: ({ attemptId }) => ({ attempt_id: attemptId }),
+    decodeResult: decodeEmptyResult
+  }
+}
+
+/** Builds one request line. `requestId` must be a fresh UUID per request. */
+export function encodeHelperRequest<TOperation extends HelperOperation>(input: {
+  readonly requestId: string
+  readonly operation: TOperation
+  readonly payload: HelperPayload<TOperation>
+}): HelperRequestFrame {
+  return {
+    protocol_version: HELPER_PROTOCOL_VERSION,
+    request_id: input.requestId,
+    operation: input.operation,
+    payload: helperCodecs[input.operation].encodePayload(input.payload)
+  }
+}
+
+/** Converts a success payload into the camelCase result. Throws a ZodError when it does not match. */
+export function decodeHelperResult<TOperation extends HelperOperation>(input: {
+  readonly operation: TOperation
+  readonly payload: unknown
+}): HelperResult<TOperation> {
+  return helperCodecs[input.operation].decodeResult(input.payload)
+}
+
+/**
+ * Classifies one parsed stdout line as a response or an event.
+ *
+ * Returns null when the line matches neither shape. Callers drop it, because a line that breaks
+ * the contract cannot be answered safely.
+ */
+export function parseHelperFrame(value: unknown): HelperFrame | null {
+  const response = WireResponseFrameSchema.safeParse(value)
+  if (response.success) return { kind: 'response', response: toHelperResponse(response.data) }
+  const historyEvent = WireEventFrameSchema.safeParse(value)
+  if (historyEvent.success) return { kind: 'event', event: toHistoryEventFrame(historyEvent.data) }
+  const authenticationEvent = WireAuthenticationEventFrameSchema.safeParse(value)
+  if (authenticationEvent.success) return { kind: 'event', event: toAuthenticationEventFrame(authenticationEvent.data) }
+  return null
+}
+
+// ── Conversions (snake_case wire → camelCase contract) ────────────────────────
+
+function toHelperResponse(wire: z.infer<typeof WireResponseFrameSchema>): HelperResponse {
+  switch (wire.outcome) {
+    case 'ok':
+      return { kind: 'ok', requestId: wire.request_id, payload: wire.payload }
+    case 'error':
+      return { kind: 'error', requestId: wire.request_id, error: wire.error }
+  }
+}
+
+function toHistoryEventFrame(wire: z.infer<typeof WireEventFrameSchema>): HelperEventFrame {
+  return {
+    kind: 'history',
+    notice: { subscriptionId: wire.subscription_id, update: toHistoryFollowUpdate(wire.payload) }
+  }
+}
+
+/** The page URL leaves this module only as `authorizationPageUrl`; the update type has no field for it. */
+function toAuthenticationEventFrame(wire: z.infer<typeof WireAuthenticationEventFrameSchema>): HelperEventFrame {
+  const authorizationPageUrl: string | null = wire.payload.authorization_page_url ?? null
+  return {
+    kind: 'authentication',
+    update: toProviderSignInUpdate({ wire: wire.payload, hasAuthorizationPage: authorizationPageUrl !== null }),
+    authorizationPageUrl
+  }
+}
+
+function toProviderSignInUpdate({
+  wire,
+  hasAuthorizationPage
+}: {
+  readonly wire: WireSignInUpdate
+  readonly hasAuthorizationPage: boolean
+}): ProviderSignInUpdate {
+  return {
+    attemptId: wire.attempt_id,
+    provider: wire.provider,
+    method: wire.method,
+    stage: wire.stage,
+    hasAuthorizationPage,
+    redirectUri: wire.redirect_uri ?? null,
+    userCode: wire.user_code ?? null,
+    verificationUri: wire.verification_uri ?? null,
+    expiresInSeconds: wire.expires_in_seconds ?? null,
+    subject: wire.subject ?? null,
+    message: wire.message ?? null,
+    failureCode: wire.failure_code ?? null
+  }
+}
+
+function toProviderAuthentication(wire: WireProviderAuthentication): ProviderAuthentication {
+  return {
+    provider: wire.provider,
+    displayName: wire.display_name,
+    methods: wire.methods,
+    state: wire.state,
+    source: wire.source,
+    authType: wire.auth_type,
+    subject: wire.subject,
+    expiresAt: wire.expires_at,
+    notice: wire.notice
+  }
+}
+
+function toLocalSessionSummary(wire: WireLocalSessionSummary): LocalSessionSummary {
+  return {
+    sessionId: wire.session_id,
+    label: wire.label,
+    topicName: wire.topic_name ?? null,
+    shortId: wire.short_id ?? wire.session_id.slice(0, SHORT_ID_LENGTH),
+    projectPath: wire.project_path,
+    projectName: wire.project_name,
+    updatedAt: wire.updated_at,
+    availability: wire.availability,
+    activity: wire.activity,
+    ownerKind: wire.owner_kind ?? null,
+    parentSessionId: wire.parent_session_id ?? null,
+    sessionRole: wire.session_role ?? 'primary'
+  }
+}
+
+function toHistoryEventView(wire: WireHistoryEvent): HistoryEventView {
+  return {
+    eventId: wire.event_id,
+    sequence: wire.sequence,
+    turnId: wire.turn_id,
+    iteration: wire.iteration,
+    kind: wire.kind,
+    recordedAt: wire.recorded_at,
+    text: wire.text,
+    deltaKind: wire.delta_kind,
+    blockId: wire.block_id,
+    toolName: wire.tool_name,
+    toolCallId: wire.tool_call_id,
+    toolInputPreview: wire.tool_input_preview,
+    toolOutput: wire.tool_output,
+    errorMessage: wire.error_message,
+    channelMessageId: wire.channel_message_id,
+    resultText: wire.result_text ?? null,
+    commandStatus: wire.command_status ?? null,
+    restoreDraft: wire.restore_draft ?? null,
+    previousModelName: wire.previous_model_name ?? null,
+    previousReasoningLevel: wire.previous_reasoning_level ?? null,
+    modelName: wire.model_name ?? null,
+    reasoningLevel: wire.reasoning_level ?? null
+  }
+}
+
+function toHistoryPage(wire: WireHistoryPage): HistoryPage {
+  return {
+    sessionId: wire.session_id,
+    events: wire.events.map(toHistoryEventView),
+    lastSequence: wire.last_sequence,
+    revision: wire.revision,
+    earlierOmitted: wire.earlier_omitted
+  }
+}
+
+function toHistoryFollowUpdate(wire: WireHistoryFollowUpdate): HistoryFollowUpdate {
+  return {
+    kind: wire.kind,
+    page: wire.page === null ? null : toHistoryPage(wire.page),
+    error: wire.error
+  }
+}
+
+function toPromptReceipt(wire: WirePromptReceipt): PromptReceipt {
+  return {
+    clientMessageId: wire.client_message_id,
+    sessionId: wire.session_id,
+    state: wire.state,
+    messageIndex: wire.message_index,
+    cancelReason: wire.cancel_reason
+  }
+}
+
+function toFollowStarted(wire: z.infer<typeof WireFollowStartedSchema>): FollowStarted {
+  return { subscriptionId: wire.subscription_id }
+}
+
+function toModelOption(wire: WireModelOption): ModelOption {
+  return {
+    modelName: wire.model_name,
+    displayName: wire.display_name,
+    provider: wire.provider,
+    reasoningLevels: wire.reasoning_levels,
+    defaultReasoningLevel: wire.default_reasoning_level
+  }
+}
+
+function toSessionSettings(wire: WireSessionSettings): SessionSettings {
+  return {
+    modelName: wire.model_name,
+    reasoningLevel: wire.reasoning_level,
+    source: wire.source,
+    canChange: wire.can_change
+  }
+}
+
+function toSettingsReceipt(wire: WireSettingsReceipt): SettingsReceipt {
+  return {
+    clientRequestId: wire.client_request_id,
+    sessionId: wire.session_id,
+    state: wire.state,
+    outcomeMessage: wire.outcome_message
+  }
+}

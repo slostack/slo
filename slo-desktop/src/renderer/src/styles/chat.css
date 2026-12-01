@@ -1,0 +1,231 @@
+/* ===========================================================================
+ * Chat: header, transcript, turns, Markdown, tool rows, code cards, composer.
+ * Copied from the 113 renderer design, section 3b. Attachments, the node panel,
+ * the new-session view, diffs, figures and the editor belong to later slices.
+ * ========================================================================= */
+.chat { position: relative; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--slo-bg); }
+.chat-head {
+  height: 56px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 12px 0 22px;
+  border-bottom: 1px solid var(--app-rule);
+}
+.head-main { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.head-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.head-row h1 {
+  margin: 0; font-size: 14px; line-height: 1.3; font-weight: 640; letter-spacing: 0; color: var(--slo-fg-bright);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.state-badge {
+  flex: none; display: inline-flex; align-items: center; gap: 6px; height: 20px; padding: 0 8px 0 6px;
+  border-radius: 999px; border: 1px solid var(--app-rule); font: 11px var(--slo-font-mono); color: var(--app-text-dim);
+}
+.state-badge[data-status="working"] {
+  color: var(--slo-warning); border-color: color-mix(in srgb, var(--slo-warning) 35%, transparent); background: var(--slo-warning-wash);
+}
+.state-badge .st { width: 10px; height: 10px; }
+.crumbs {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+  font: 11.5px var(--slo-font-mono); color: var(--app-text-dim); white-space: nowrap; overflow: hidden;
+}
+.crumbs > span { overflow: hidden; text-overflow: ellipsis; }
+.id-chip {
+  flex: none; padding: 1px 6px; border: 1px solid var(--app-rule-soft); border-radius: 4px; background: var(--slo-bg-2);
+  font: 11px var(--slo-font-mono); color: var(--app-text-muted); user-select: all;
+}
+.id-copy {
+  flex: none; height: 20px; padding: 0 8px; border: 1px solid var(--app-rule); border-radius: 5px; background: none;
+  font: 11px var(--slo-font-mono); color: var(--app-text-dim);
+}
+.id-copy:hover { background: var(--app-hover-strong); color: var(--slo-fg); }
+
+/* A size container, so a wide diagram can grow past the text column up to the transcript's width (diagram.css). */
+.transcript { flex: 1; min-height: 0; overflow-y: auto; container-type: inline-size; }
+.col { max-width: 800px; margin: 0 auto; padding: 30px 32px 24px; }
+
+.chat-notice {
+  margin: 0 0 18px; padding: 8px 12px; border-radius: 8px;
+  background: var(--slo-warning-wash); color: var(--slo-fg-bright); font-size: 12.5px; overflow-wrap: anywhere;
+}
+.chat-empty { margin: 12vh 0 0; text-align: center; font-size: 14px; color: var(--app-text-dim); }
+
+.turn { margin: 0 0 30px; }
+.turn--user { display: flex; flex-direction: column; align-items: flex-end; }
+.bubble {
+  max-width: min(86%, 640px); padding: 10px 15px; border-radius: 16px 16px 5px 16px;
+  background: var(--app-user-bg); border: 1px solid var(--app-rule-soft); color: var(--slo-fg-bright);
+  font-size: 15px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+
+.who { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; font: 12px var(--slo-font-mono); color: var(--app-text-dim); }
+.who b { font-family: var(--slo-font-sans); font-size: 13px; font-weight: 640; color: var(--slo-fg-bright); }
+.slo-mark { width: 22px; height: 22px; flex: none; border-radius: 6px; }
+
+/* Slash command results and the /clear divider (113.a.2.6 §6) */
+.command-result {
+  margin: -18px 0 30px; padding: 8px 12px; border-left: 2px solid var(--app-rule-strong);
+  color: var(--app-text-muted); font-size: 13px;
+}
+.command-result .md { font-size: 13px; line-height: 1.55; color: inherit; }
+.command-result .md > :last-child { margin-bottom: 0; }
+.command-result.is-error { border-left-color: var(--slo-error); background: var(--slo-error-wash); color: var(--slo-fg-bright); }
+.command-result.is-running { display: flex; align-items: center; gap: 9px; font: 12px var(--slo-font-mono); color: var(--app-text-dim); }
+.command-result.is-running .st { width: 11px; height: 11px; }
+.chat-settings-line {
+  display: flex; align-items: center; gap: 12px; margin: 0 0 30px; font: 11.5px var(--slo-font-mono); color: var(--app-text-dim);
+}
+.chat-settings-line::before, .chat-settings-line::after { content: ''; flex: 1; height: 1px; background: var(--app-rule-soft); }
+.chat-settings-line strong { color: var(--slo-fg-bright); font-weight: 600; }
+.chat-cleared {
+  display: flex; align-items: center; gap: 12px; margin: 0 0 30px; font: 11px var(--slo-font-mono);
+  color: var(--app-text-dim); text-transform: uppercase; letter-spacing: .08em;
+}
+.chat-cleared::before, .chat-cleared::after { content: ''; flex: 1; height: 1px; background: var(--app-rule-soft); }
+
+.turn-status { margin: 8px 0 0; font: 12px var(--slo-font-mono); color: var(--app-text-dim); }
+.turn-status.is-failed { color: var(--slo-error); overflow-wrap: anywhere; }
+.live { display: flex; align-items: center; gap: 9px; margin: 8px 0 0; font: 12px var(--slo-font-mono); color: var(--app-text-dim); }
+.live .st { width: 11px; height: 11px; }
+
+/* Markdown */
+.md { font-size: 15px; line-height: 1.68; color: var(--slo-fg); overflow-wrap: anywhere; }
+.md > * { margin-top: 0; }
+.md p { margin: 0 0 12px; }
+.md h1, .md h2, .md h3, .md h4 { margin: 22px 0 8px; font-size: 15px; line-height: 1.35; font-weight: 660; color: var(--app-md-heading); letter-spacing: 0; }
+.md strong { color: var(--slo-fg-bright); font-weight: 640; }
+.md code {
+  color: var(--app-inline-code); background: var(--slo-bg-2); border: 1px solid var(--app-rule-soft);
+  border-radius: 4px; padding: .06em .36em; font-size: .86em;
+}
+.md ul, .md ol { margin: 0 0 12px; padding-left: 1.4em; }
+.md li { margin: .25em 0; }
+.md li::marker { color: var(--app-text-dim); }
+.md a { color: var(--slo-accent); text-decoration: none; border-bottom: 1px solid color-mix(in srgb, var(--slo-accent) 35%, transparent); }
+.md blockquote { margin: 0 0 12px; padding-left: 12px; border-left: 2px solid var(--app-rule-strong); color: var(--app-text-muted); }
+.md-table {
+  display: block; width: max-content; min-width: 100%; max-width: 100%; margin: 0 0 14px; overflow-x: auto;
+  border: 1px solid var(--app-rule); border-radius: 8px; border-spacing: 0; background: var(--slo-bg-2);
+}
+.md-table th, .md-table td { padding: 8px 12px; border-bottom: 1px solid var(--app-rule-soft); text-align: left; vertical-align: top; }
+.md-table th { background: var(--app-codebar); color: var(--slo-fg-bright); font-weight: 640; }
+.md-table th:not(:last-child), .md-table td:not(:last-child) { border-right: 1px solid var(--app-rule-soft); }
+.md-table tbody tr:last-child td { border-bottom: 0; }
+
+/* Thinking (collapsed by default) */
+.thinking { margin: 0 0 10px; }
+.thinking > summary {
+  display: flex; align-items: center; gap: 6px; padding: 2px 6px 2px 0; border-radius: 6px;
+  color: var(--app-thinking); font-size: 13px; user-select: none;
+}
+.thinking > summary:hover { color: var(--slo-fg); }
+.thinking__body {
+  margin: 6px 0 6px 6px; padding: 2px 0 2px 14px; border-left: 2px solid var(--app-rule);
+  color: var(--app-thinking); font-size: 14px; font-style: italic; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+
+/* Tool calls: a group of rows, each with its own output */
+.tools { margin: 0 0 16px; border: 1px solid var(--app-rule); border-radius: 10px; overflow: hidden; }
+.tools > summary {
+  display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; font-size: 13px; color: var(--app-text-muted); user-select: none;
+}
+.tools > summary:hover { background: var(--app-hover); }
+.tool { border-top: 1px solid var(--app-rule-soft); }
+.tool > summary {
+  display: flex; align-items: center; gap: 9px; min-height: 32px; padding: 0 12px 0 14px; font-size: 13px; user-select: none;
+}
+.tool > summary:hover { background: var(--app-hover); }
+.tool .st { width: 11px; height: 11px; }
+.tool .st--done::after { left: 3.3px; top: .6px; width: 3.6px; height: 7px; }
+.tool .st--failed::before, .tool .st--failed::after { left: 4.7px; height: 9.5px; }
+.tool__verb { flex: none; color: var(--slo-fg-bright); font-weight: 560; }
+.tool__arg {
+  min-width: 0; font: 12.5px var(--slo-font-mono); color: var(--app-text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.tool__meta { margin-left: auto; flex: none; font: 11.5px var(--slo-font-mono); color: var(--app-text-dim); }
+.tool__out {
+  margin: 0; padding: 10px 14px 10px 34px; border-top: 1px solid var(--app-rule-soft); background: var(--app-tool-out);
+  font-size: 12px; line-height: 1.6; max-height: 220px; overflow: auto; color: var(--app-text-muted); white-space: pre;
+}
+.tool__error { margin: 0; padding: 8px 14px 8px 34px; font: 12px var(--slo-font-mono); color: var(--slo-error); overflow-wrap: anywhere; }
+
+/* Code cards for fenced blocks (Markdown) */
+.codecard { margin: 14px 0; border: 1px solid var(--app-rule); border-radius: 10px; overflow: hidden; background: var(--slo-bg-2); }
+.codecard__bar {
+  height: 36px; display: flex; align-items: center; gap: 8px; padding: 0 6px 0 12px;
+  background: var(--app-codebar); border-bottom: 1px solid var(--app-rule); font: 12px var(--slo-font-mono); color: var(--app-text-muted);
+}
+.codecard__bar .lang { min-width: 0; color: var(--app-text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.codecard__bar .btn { height: 24px; margin-left: auto; padding: 0 8px; font-size: 11.5px; }
+.codecard pre { margin: 0; padding: 10px 16px; overflow-x: auto; font-size: 12.5px; line-height: 1.62; tab-size: 4; }
+.codecard pre code { display: block; min-width: max-content; background: none; border: 0; padding: 0; color: var(--slo-fg); font-size: inherit; }
+
+/* Pending prompt state, shown under a user bubble (113.a.2.2 §5.6) */
+.prompt-state {
+  display: flex; align-items: center; gap: 7px; margin: 6px 2px 0; font: 12px var(--slo-font-mono); color: var(--app-text-dim);
+  overflow-wrap: anywhere;
+}
+.prompt-state .st { width: 10px; height: 10px; }
+.prompt-state[data-state="failed"] { color: var(--slo-error); }
+
+/* Composer (113.a.2.2 §5.6; design: form.composer, .composer__bar) */
+.composer-wrap { flex: none; padding: 0 32px 12px; }
+.composer-root, .settings-root { display: block; }
+.composer {
+  position: relative; max-width: 800px; margin: 0 auto; border: 1px solid var(--app-prompt-border); border-radius: 15px;
+  background: var(--slo-panel); transition: border-color .15s, box-shadow .15s;
+}
+.composer:focus-within { border-color: var(--app-prompt-focus); box-shadow: 0 0 0 3px color-mix(in srgb, var(--app-prompt-focus) 13%, transparent); }
+.composer textarea {
+  display: block; width: 100%; min-height: 48px; max-height: 240px; resize: none; padding: 13px 16px 4px;
+  border: 0; outline: none; background: none; color: var(--slo-fg-bright); font: 15px/1.5 var(--slo-font-sans);
+}
+.composer textarea:disabled { cursor: not-allowed; opacity: .55; }
+.composer textarea::placeholder { color: var(--app-text-dim); }
+.composer__bar { display: flex; align-items: center; justify-content: flex-end; gap: 4px; padding: 4px 8px 8px; }
+.btn-send {
+  width: 32px; height: 32px; flex: none; display: grid; place-items: center; border: 0; border-radius: 9px;
+  background: var(--slo-accent); color: var(--app-on-accent);
+}
+.btn-send:hover:not(:disabled) { filter: brightness(1.08); }
+.btn-send:disabled { opacity: .3; cursor: default; }
+.btn-send svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.composer-foot {
+  max-width: 800px; margin: 7px auto 0; display: flex; justify-content: space-between; gap: 12px;
+  font: 11px var(--slo-font-mono); color: var(--app-text-dim); white-space: nowrap; overflow: hidden;
+}
+.composer-foot > * { overflow: hidden; text-overflow: ellipsis; }
+.composer-foot kbd { font: inherit; font-size: 10px; }
+.composer-foot__reason:not(:empty) { color: var(--slo-warning); }
+
+/* Model and reasoning chips and their menus (113.a.2.5 §4.5, §5.9) */
+.settings-root { position: relative; max-width: 800px; margin: 8px auto 0; }
+.settings-root[hidden] { display: none; }
+.settings-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.settings-chip {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 280px; padding: 3px 10px; border: 1px solid var(--app-rule);
+  border-radius: 999px; background: var(--slo-panel); color: var(--app-text-muted); font: 12px var(--slo-font-mono);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
+}
+.settings-chip::after { content: "▾"; font-size: 9px; color: var(--app-text-dim); }
+.settings-chip:hover:not(:disabled) { background: var(--app-hover-strong); color: var(--slo-fg-bright); }
+.settings-chip:focus-visible { outline: 2px solid var(--app-prompt-focus); outline-offset: 1px; }
+.settings-chip:disabled { cursor: default; opacity: .6; }
+.settings-chip:disabled::after { content: ""; }
+.settings-chip.is-pending { border-style: dashed; color: var(--slo-warning); }
+.settings-menu {
+  position: absolute; bottom: calc(100% + 6px); left: 0; z-index: 10; width: 300px; max-height: 320px; display: flex; flex-direction: column;
+  border: 1px solid var(--app-rule-strong); border-radius: 12px; background: var(--slo-panel); box-shadow: var(--app-shadow-lg); overflow: hidden;
+}
+.settings-menu--reasoning { width: 180px; }
+.settings-menu__filter {
+  flex: none; margin: 8px; padding: 6px 9px; border: 1px solid var(--app-rule); border-radius: 8px; outline: none;
+  background: var(--slo-bg-2); color: var(--slo-fg-bright); font: 13px var(--slo-font-sans);
+}
+.settings-menu__filter:focus { border-color: var(--app-prompt-focus); }
+.settings-menu__list { overflow-y: auto; padding: 4px 4px 6px; }
+.settings-menu__group-title { margin: 8px 8px 2px; font: 11px var(--slo-font-mono); color: var(--app-text-dim); text-transform: uppercase; letter-spacing: .04em; }
+.settings-menu__note { margin: 8px; font: 12px var(--slo-font-mono); color: var(--app-text-dim); }
+.settings-menu__item {
+  display: block; width: 100%; padding: 6px 10px; border: 0; border-radius: 7px; background: none; color: var(--slo-fg);
+  font: 13px var(--slo-font-sans); text-align: left; cursor: pointer;
+}
+.settings-menu__item:hover, .settings-menu__item:focus-visible { background: var(--app-hover-strong); outline: none; }
+.settings-menu__item.is-current { color: var(--slo-accent); }

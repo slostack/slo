@@ -20,7 +20,7 @@ from uuid import UUID, uuid4
 import pytest
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
 from langchain_core.messages import AIMessage
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, tool
 from pydantic import Field, PrivateAttr
 
 from src.agents.providers.faux import FauxChatModel
@@ -50,6 +50,7 @@ def _build_session(
     responses: list[AIMessage],
     model: Optional[FauxChatModel] = None,
     session_id: Optional[str] = None,
+    tools: Optional[list[BaseTool]] = None,
 ) -> SloAgentSession:
     """Build a real session with a (possibly gated) faux provider and real history.
 
@@ -59,12 +60,13 @@ def _build_session(
         model (Optional[FauxChatModel]): Provider override; defaults to a plain
             ``FauxChatModel`` built from ``responses``.
         session_id (Optional[str]): Fixed session id; defaults to a fresh UUID.
+        tools (Optional[list[BaseTool]]): Agent tools; defaults to none.
 
     Returns:
         SloAgentSession: A session ready to drive ``SloTUI``.
     """
     return SloAgentSession(
-        agent=SloAgent(llm=model or FauxChatModel(responses=responses), cwd=str(tmp_path), tools=[]),
+        agent=SloAgent(llm=model or FauxChatModel(responses=responses), cwd=str(tmp_path), tools=tools or []),
         workdir=tmp_path,
         session_id=session_id or str(uuid4()),
         history_store=FilesystemSessionHistoryStore(root=tmp_path / "history"),
@@ -1030,12 +1032,27 @@ class TestNotesReachABusyTui:
     async def test_note_from_the_orchestrator_shows_as_a_star_line_while_the_tui_runs(
         self, tmp_path: Path
     ) -> None:
+
+        @tool
+        def stub_echo(text: str) -> str:
+            """Echo the provided text."""
+            return text
+
         release_first_run: asyncio.Event = asyncio.Event()
+        # One tool round gives the run a boundary after the note arrives; the
+        # gated first call holds the run busy while the orchestrator reports.
         model: GatedFauxChatModel = GatedFauxChatModel(
-            responses=[AIMessage(content="busy answer")],
+            responses=[
+                FauxChatModel.assistant_message(
+                    tool_calls=[FauxChatModel.tool_call_dict(name="stub_echo", args={"text": "x"})],
+                ),
+                AIMessage(content="busy answer"),
+            ],
             first_call_release=release_first_run,
         )
-        session: SloAgentSession = _build_session(tmp_path=tmp_path, responses=[], model=model)
+        session: SloAgentSession = _build_session(
+            tmp_path=tmp_path, responses=[], model=model, tools=[stub_echo]
+        )
         gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
         app: SloTUI = SloTUI(session=session, channel_gateway=gateway)
         try:
@@ -1073,6 +1090,11 @@ class TestNotesReachABusyTui:
                 )
                 assert poller.busy is True  # the run never stopped for the note
                 assert release_first_run.is_set() is False
+                # Shutdown joins the in-flight run, so finish it here. Leaving the model
+                # gated made app exit wait for the provider-progress watchdog instead.
+                release_first_run.set()
+                await pump_until(pilot=pilot, predicate=lambda: not poller.busy, max_cycles=200)
+                assert poller.busy is False
         finally:
             release_first_run.set()
         # A busy note never revives the run (O2): it entered context at a

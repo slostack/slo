@@ -681,6 +681,9 @@ class SloAgentSession:
         self._config: Optional[SessionConfigDAO] = config
         self._bridge_adapter_class = bridge_adapter_class
         self._prepared_bridge_adapter: Optional[SloBridgeAdapterProtocol] = None
+        # The latest agent built around the prepared adapter. Settings changes drop
+        # self._agent, so retirement of the adapter is asked of this agent instead.
+        self._prepared_bridge_agent: Optional[SloAgent] = None
         self._bridge_candidates: list[SloBridgeAdapterProtocol] = []
         self._model_selection_active = False
         self._agent_resources_closed = False
@@ -916,7 +919,7 @@ class SloAgentSession:
             if self._agent_resources_closed or self._config is not startup_config:
                 await candidate.close()
                 raise RuntimeError("Session changed during native startup.")
-            self._prepared_bridge_adapter = candidate
+            self._adopt_prepared_bridge_adapter(adapter=candidate)
             self._bridge_candidates.remove(candidate)
         except BaseException:
             self._preparation_status = "failed"
@@ -1122,7 +1125,7 @@ class SloAgentSession:
             if extension_tools
             else None
         )
-        return SloAgent(
+        agent = SloAgent(
             model_name=self.active_model_name,
             connector_service=self._connector_service,
             gate_holder=self._connector_gate_holder,
@@ -1149,6 +1152,9 @@ class SloAgentSession:
                 )
             ),
         )
+        if self._prepared_bridge_adapter is not None:
+            self._prepared_bridge_agent = agent
+        return agent
 
     def _load_plugins(self) -> None:
         """Load registered plugins and merge their safe contributions.
@@ -3344,12 +3350,30 @@ class SloAgentSession:
         """Let the normal preparation and agent build replace a bridge closed with confirmed cleanup.
 
         The next prompt then hands off from Slo history, as with any model after a failed turn.
+        Retirement is asked of the agent built around the prepared adapter, not the current
+        agent: a reasoning or model change drops the current agent but keeps the adapter.
         """
-        if self._is_running or self._agent is None or not self._agent.bridge_is_retired():
+        if self._is_running or not self._prepared_bridge_is_retired():
             return
         self._agent = None
-        self._prepared_bridge_adapter = None
+        self._adopt_prepared_bridge_adapter(adapter=None)
         self._preparation_status = "unprepared"
+
+    def _prepared_bridge_is_retired(self) -> bool:
+        """Report whether the current agent, or one built around the prepared adapter, closed its bridge."""
+        return any(
+            agent is not None and agent.bridge_is_retired()
+            for agent in (self._agent, self._prepared_bridge_agent)
+        )
+
+    def _adopt_prepared_bridge_adapter(self, *, adapter: Optional[SloBridgeAdapterProtocol]) -> None:
+        """Hold a new prepared adapter; no agent has been built around it yet.
+
+        Args:
+            adapter: Prepared native adapter, or None when the route has none.
+        """
+        self._prepared_bridge_adapter = adapter
+        self._prepared_bridge_agent = None
 
     async def _admit_bridge_prompt(self, *, text: str) -> None:
         """Admit one prompt; the bridge translates any replayed history like every model."""
@@ -4000,7 +4024,7 @@ class SloAgentSession:
                 except ValueError as error:
                     return str(error)
                 self._commit_model_selection(model_name=model_name, snapshot=snapshot)
-                self._prepared_bridge_adapter = candidate
+                self._adopt_prepared_bridge_adapter(adapter=candidate)
                 if candidate is not None:
                     self._bridge_candidates.remove(candidate)
                 adopted = True

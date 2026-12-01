@@ -1,6 +1,12 @@
 {
   "name": "slo-desktop",
   "version": "0.1.0",
+  "description": "Slo Desktop: watch and drive Slo sessions",
+  "author": {
+    "name": "Core27",
+    "email": "slo@core27.co"
+  },
+  "homepage": "https://get-slo.sh/desktop",
   "private": true,
   "type": "module",
   "main": "./out/main/index.js",
@@ -10,16 +16,20 @@
     "build": "electron-vite build",
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "package:linux": "electron-vite build && electron-builder --linux --x64 --publish never",
+    "package:mac": "electron-vite build && electron-builder --mac --arm64 --publish never"
   },
   "devDependencies": {
     "@types/markdown-it": "^14.1.2",
     "@types/node": "^24.10.1",
     "electron": "45.5.0",
+    "electron-builder": "26.18.1",
     "electron-vite": "6.0.0",
     "jsdom": "^26.1.0",
     "typescript": "7.0.2",
-    "vitest": "^3.2.4"
+    "vitest": "^3.2.4",
+    "wrangler": "4.169.1"
   },
   "dependencies": {
     "diff": "^9.0.0",

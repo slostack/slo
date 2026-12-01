@@ -1,4 +1,11 @@
 node_modules/
 out/
 dist/
+dist-desktop/
+# wrangler state and the zone-substituted Worker config the publish script renders.
+.wrangler/
+downloads-worker/.wrangler.deploy.jsonc
 *.log
+
+# The root .gitignore ignores every `build/` (Python). Keep this folder: it holds the desktop icon and entitlements.
+!build/

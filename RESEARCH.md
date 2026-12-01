@@ -309,6 +309,36 @@ Why: the SSH retry loop started several `slo desktop-helper` processes on a real
 - **Test trap.** `tests/fixtures/scriptedDesktopBridge.ts` imports the DOM app. A node-environment test (`sessionTree.test.ts`)
   must build its sessions itself; importing that fixture needs `// @vitest-environment jsdom`.
 
+### Desktop distribution (113.a.2.14)
+
+- **Where users get it:** `https://get-slo.sh/desktop`. A separate Worker, `slo-desktop-downloads`
+  (`slo-desktop/downloads-worker/`), is bound by the zone route `get-slo.sh/desktop*`. The `slo-install` Worker still
+  serves `/` and `/install.sh` as before (precedence is checked on the first deploy: acceptance A3).
+- **Storage:** private R2 bucket `slo-desktop`. Files go to `desktop/vX.Y.Z/<file>`. `desktop/releases.json` is the only
+  record of what is published. It is written last, after every file is uploaded and read back with sha256 and size checked.
+  Objects not listed there are invisible, so a failed upload can be retried with no cleanup.
+- **Manifest rules:** a listed version is never changed (publish exits 4). `latest` moves only to a higher stable
+  release. The first version ever published becomes latest even if it is a prerelease, because the Worker needs a latest.
+  The Worker's zod parser is strict, so any key or shape it does not expect turns every `/desktop` URL into a 500.
+- **`slo/publish-desktop-installer.sh`:** subcommands `publish`, `deploy-worker`, `set-latest` and `verify-downloads`, with
+  exit codes 0–8. It uploads with `wrangler r2 object put/get --remote --config downloads-worker/wrangler.jsonc`. Wrangler
+  uploads at most 315 MB per object, so the script refuses files over 300 MB. It picks only the expected file names from the
+  artifacts folder; electron-builder's extra files (`*.yml`, `*.blockmap`, unpacked folders) are ignored. Tests use
+  `SLO_DESKTOP_STORE_DIR`, a local directory store with a mkdir lock.
+- **Zone id:** wrangler 4.169.1 cannot read the route's zone id from the environment. `wrangler.jsonc` holds
+  `__CLOUDFLARE_ZONE_ID__`, and `deploy-worker` deploys from a temporary copy with the real id filled in.
+- **CI token:** the desktop jobs export `CLOUDFLARE_API_TOKEN="$SLO_DESKTOP_CLOUDFLARE_API_TOKEN"` in `before_script`. A
+  job-level `variables:` mapping would lose to the project-level `CLOUDFLARE_API_TOKEN` (GitLab ranks project variables
+  above job variables) and would silently use the install.sh token.
+- **macOS:** the dmg is published even without a Developer ID. Unsigned builds use `-c.mac.identity=-` (ad-hoc) and
+  `-c.mac.hardenedRuntime=false`. With `null` there is no signature at all, and the app shows "damaged". Ad-hoc signing
+  with hardened runtime on fails library validation, so the app does not launch. Users open it once through System
+  Settings → Privacy & Security → "Open Anyway". The signed path adds `-c.mac.notarize=true` and checks the `.app` (not
+  the dmg) with `stapler` and `spctl -t exec`. The mac job runs only when `SLO_DESKTOP_MACOS=1`, because the macOS runner
+  is currently disabled.
+- **Icon:** `slo-desktop/build/icon.png` and `icon.svg` are byte-identical copies of the website logo (`slo/assets/logo/slo-icon-dark-*`).
+  The repo's top-level `.gitignore` ignores `build/`; `slo-desktop/.gitignore` adds an exception (`!build/`) so these files are tracked.
+
 ## Desktop sidebar: finished sub-agent filter (113.a.2.12 follow-up)
 
 ### Session states

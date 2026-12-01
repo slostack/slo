@@ -1,0 +1,16 @@
+{
+  // Slo Desktop downloads Worker (113.a.2.14 §4.4, §9). Serves get-slo.sh/desktop* from the private R2 bucket
+  // `slo-desktop`. The Worker only reads the bucket; slo/publish-desktop-installer.sh is the only writer.
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "slo-desktop-downloads",
+  "main": "src/index.ts",
+  // Wrangler 4.169.1 supports this date (its default is 2026-11-27). Advance it only after testing.
+  "compatibility_date": "2026-11-27",
+  "workers_dev": false,
+  // The zone id is not in this file. Wrangler 4.169.1 does not read CLOUDFLARE_ZONE_ID or env vars in config, and its
+  // CLI zone flags (--zone-id) are experimental. So `slo/publish-desktop-installer.sh deploy-worker` copies this file to
+  // .wrangler.deploy.jsonc beside it, replaces the placeholder below with CLOUDFLARE_ZONE_ID, and runs
+  // `wrangler deploy --config <copy>`. Deploy through the script, never this file directly.
+  "routes": [{ "pattern": "get-slo.sh/desktop*", "zone_id": "__CLOUDFLARE_ZONE_ID__" }],
+  "r2_buckets": [{ "binding": "DESKTOP_BUCKET", "bucket_name": "slo-desktop" }]
+}

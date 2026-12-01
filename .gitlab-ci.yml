@@ -131,6 +131,133 @@ publish-installer:
   rules:
   - if: $CI_COMMIT_TAG
 
+# Desktop app (desktop distribution spec 113.a.2.14). The build jobs only write release
+# files to slo-desktop/dist-desktop/publish/ and keep them as artifacts; publish-desktop
+# is the only job that uploads them.
+#
+# electronuserland/builder has the deb and AppImage tooling electron-builder needs.
+# The dated Node 22 tag is pinned; the plain `22` tag moves with each image rebuild.
+build-desktop-linux:
+  stage: publish
+  image: electronuserland/builder:22-10.26
+  needs:
+  - job: pytest
+  before_script:
+  - cd slo-desktop
+  - npm ci
+  script:
+  - npm run typecheck
+  - npm test
+  - npm run package:linux -- -c.extraMetadata.version=${CI_COMMIT_TAG#v}
+  # Only the release files. electron-builder also leaves linux-unpacked/ (the whole app,
+  # larger than both packages), *.blockmap and *.yml there; publish-desktop ignores them.
+  artifacts:
+    expire_in: 1 week
+    access: developer
+    paths:
+    - slo-desktop/dist-desktop/publish/*.AppImage
+    - slo-desktop/dist-desktop/publish/*.deb
+  rules:
+  - if: $CI_COMMIT_TAG
+
+# macOS arm64 dmg. Off unless SLO_DESKTOP_MACOS=1: no macOS runner is registered yet
+# (see macos-installer-smoke), so without that variable the job is never created.
+# Without CSC_LINK the dmg gets an ad-hoc signature (identity -). With CSC_LINK it is signed and
+# notarized; a partial signing setup fails here, so a half-signed app is never published.
+# electron-builder.yml keeps notarize: false so an ad-hoc build never tries to notarize; the
+# signed branch turns it on.
+build-desktop-macos:
+  stage: publish
+  image: null
+  needs:
+  - job: pytest
+  tags:
+  - mgr-01
+  - shared
+  - macos
+  before_script:
+  - command -v node >/dev/null && test "$(node -p 'process.versions.node.split(".")[0]')" = 22 || { echo "Node 22 is required on the macOS runner" >&2; exit 1; }
+  - cd slo-desktop
+  - npm ci
+  script:
+  - npm run typecheck
+  - npm test
+  - |
+    if [ -n "$CSC_LINK" ]; then
+      test -n "$CSC_KEY_PASSWORD" || { echo "CSC_KEY_PASSWORD is empty — it is required with CSC_LINK" >&2; exit 1; }
+      if [ -n "$APPLE_API_KEY" ] && [ -n "$APPLE_API_KEY_ID" ] && [ -n "$APPLE_API_ISSUER" ]; then
+        echo "Notarizing with the App Store Connect API key"
+      elif [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_SPECIFIC_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+        echo "Notarizing with the Apple ID"
+      else
+        echo "CSC_LINK is set but notarization credentials are missing or incomplete" >&2
+        exit 1
+      fi
+    fi
+  - |
+    # No Developer ID yet: ad-hoc signature only. identity null would skip signing entirely,
+    # and an unsigned arm64 app is reported as "damaged" instead of the Open Anyway flow.
+    # Hardened runtime is off for the ad-hoc build: with it on, library validation rejects
+    # Electron's own frameworks (different Team ID) and the app does not launch.
+    if [ -n "$CSC_LINK" ]; then
+      npm run package:mac -- -c.extraMetadata.version=${CI_COMMIT_TAG#v} -c.mac.notarize=true
+    else
+      npm run package:mac -- -c.extraMetadata.version=${CI_COMMIT_TAG#v} -c.mac.identity=- -c.mac.hardenedRuntime=false
+    fi
+  - |
+    # electron-builder signs and notarizes the app, not the dmg (dmg.sign is off), so the
+    # notarization ticket and Gatekeeper verdict are checked on the app bundle.
+    if [ -n "$CSC_LINK" ]; then
+      app="dist-desktop/publish/mac-arm64/Slo Desktop.app"
+      xcrun stapler validate "$app"
+      spctl -a -vvv -t exec "$app"
+    fi
+  artifacts:
+    expire_in: 1 week
+    access: developer
+    paths:
+    - slo-desktop/dist-desktop/publish/*.dmg
+  rules:
+  - if: $CI_COMMIT_TAG && $SLO_DESKTOP_MACOS == "1"
+
+# Shared setup for jobs that write to R2 or deploy the downloads Worker. The desktop token
+# is its own protected, masked variable (SLO_DESKTOP_CLOUDFLARE_API_TOKEN). wrangler reads
+# CLOUDFLARE_API_TOKEN, so the desktop token is exported under that name in before_script.
+#
+# The export must be in the shell, not in `variables:`: project CI/CD variables take
+# precedence over .gitlab-ci.yml job variables, so a `variables:` mapping would be replaced
+# by the install.sh token (the project's CLOUDFLARE_API_TOKEN) on every protected ref.
+.desktop-cloudflare:
+  image: node:22-bookworm
+  variables:
+    # wrangler does not need the Electron binary, so skip its download.
+    ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+  before_script:
+  - test -n "$CLOUDFLARE_ACCOUNT_ID" || { echo "CLOUDFLARE_ACCOUNT_ID is empty — is the ref protected?" >&2; exit 1; }
+  - test -n "$SLO_DESKTOP_CLOUDFLARE_API_TOKEN" || { echo "SLO_DESKTOP_CLOUDFLARE_API_TOKEN is empty — is the ref protected?" >&2; exit 1; }
+  - test -n "$CLOUDFLARE_ZONE_ID" || { echo "CLOUDFLARE_ZONE_ID is empty — is the ref protected?" >&2; exit 1; }
+  - export CLOUDFLARE_API_TOKEN="$SLO_DESKTOP_CLOUDFLARE_API_TOKEN"
+  # The publish script reads JSON and SemVer with python3. Install it explicitly rather than rely on the base image.
+  - apt-get update && apt-get install -y --no-install-recommends python3
+  - npm ci --prefix slo-desktop
+
+# Uploads the release files, deploys the downloads Worker and writes the release manifest,
+# which is the switch to the new version. It needs publish-installer so the page's install
+# hint names the same Slo tag. resource_group serializes it with rollback-desktop-latest.
+publish-desktop:
+  extends: .desktop-cloudflare
+  stage: publish
+  needs:
+  - job: build-desktop-linux
+  - job: build-desktop-macos
+    optional: true
+  - job: publish-installer
+  resource_group: slo-desktop-release
+  script:
+  - bash slo/publish-desktop-installer.sh publish --version "$CI_COMMIT_TAG" --artifacts-dir slo-desktop/dist-desktop/publish
+  rules:
+  - if: $CI_COMMIT_TAG
+
 # These are release-fatal evidence gates owned by the actual GitLab provider.
 # They start only after tagged Worker publication succeeds; local verification
 # only parses/collects these contracts and never claims Docker or macOS runs.
@@ -286,6 +413,19 @@ macos-installer-smoke:
   - pipx --version
   - poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py -m e2e -v
 
+# Public read-back after the switch: /desktop names the tag, releases.json lists it, and every
+# file downloads with the manifest's sha256 and size. No credentials are needed, so this job
+# runs on the plain Python image.
+verify-desktop-publication:
+  stage: release-verify
+  image: python:3.11
+  needs:
+  - job: publish-desktop
+  script:
+  - bash slo/publish-desktop-installer.sh verify-downloads --version "$CI_COMMIT_TAG"
+  rules:
+  - if: $CI_COMMIT_TAG
+
 # GitLab is the sole release authority. This API call starts only after all
 # mandatory Linux evidence succeeds in the same protected tag pipeline.
 create-gitlab-release:
@@ -307,6 +447,21 @@ create-gitlab-release:
         "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases"
   rules:
   - if: $CI_COMMIT_TAG
+
+# Manual: points "latest" at an earlier published version. Start it with "Run pipeline" on
+# protected main and set SLO_DESKTOP_ROLLBACK_VERSION. needs: [] lets an incident rollback
+# run without waiting for the test stage.
+rollback-desktop-latest:
+  extends: .desktop-cloudflare
+  stage: release
+  needs: []
+  resource_group: slo-desktop-release
+  script:
+  - bash slo/publish-desktop-installer.sh set-latest --version "$SLO_DESKTOP_ROLLBACK_VERSION"
+  - bash slo/publish-desktop-installer.sh verify-downloads --version "$SLO_DESKTOP_ROLLBACK_VERSION"
+  rules:
+  - if: $CI_PIPELINE_SOURCE == "web" && $SLO_DESKTOP_ROLLBACK_VERSION
+    when: manual
 
 # The template defaults to allow_failure: true, so a scan that never ran (e.g. the
 # runner failed to pull its image) still left the pipeline green. Make it required,

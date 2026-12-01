@@ -133,6 +133,16 @@ class TestStreamRecoveryService:
         )
         assert decision.retry_delay_seconds == 4.0
 
+    def test_timeout_resolvers_default_to_thirty_minutes_when_unset(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A long single tool call streams for minutes without host-visible progress."""
+        monkeypatch.delenv("SLO_PROVIDER_STREAM_FIRST_PROGRESS_TIMEOUT_SECONDS", raising=False)
+        monkeypatch.delenv("SLO_PROVIDER_STREAM_IDLE_TIMEOUT_SECONDS", raising=False)
+
+        assert provider_stream_first_progress_timeout_seconds() == 1800.0
+        assert provider_stream_idle_timeout_seconds() == 1800.0
+
     def test_timeout_resolvers_fall_back_for_invalid_or_non_positive_values(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -141,8 +151,8 @@ class TestStreamRecoveryService:
         monkeypatch.setenv("SLO_PROVIDER_STREAM_IDLE_TIMEOUT_SECONDS", "invalid")
         monkeypatch.setenv("SLO_PROVIDER_STREAM_RECONNECT_DELAY_SECONDS", "-1")
 
-        assert provider_stream_first_progress_timeout_seconds() == 300.0
-        assert provider_stream_idle_timeout_seconds() == 300.0
+        assert provider_stream_first_progress_timeout_seconds() == 1800.0
+        assert provider_stream_idle_timeout_seconds() == 1800.0
         assert provider_stream_reconnect_delay_seconds() == 1.0
 
     def test_continuation_attempt_limit_uses_valid_environment_override(

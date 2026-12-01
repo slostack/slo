@@ -53,6 +53,9 @@ class Updater:
     FALLBACK_REPO_URL: ClassVar[str] = "https://github.com/slostack/slo.git"
     REMOTE_TIMEOUT_SECONDS: ClassVar[int] = 30
     REPO_SUBDIR: ClassVar[str] = "slo"  # the project lives in slo/, not the repo root
+    # Mirrors honker 0.5.0's PyPI files plus a manylinux_2_28 build for glibc < 2.38
+    # (Ubuntu 22.04, Debian 12); kept equal to SLO_PACKAGE_INDEX_URL in install.sh.
+    PACKAGE_INDEX_URL: ClassVar[str] = "https://gitlab.com/api/v4/projects/83569454/packages/pypi/simple"
     PYTHON_VERSION: ClassVar[str] = "3.11.7"
 
     # Matches release tags like ``v0.3.2`` / ``1.2.10`` (3-part semver, optional v).
@@ -232,6 +235,22 @@ class Updater:
         env.setdefault("GIT_HTTP_LOW_SPEED_TIME", "30")
         return env
 
+    @classmethod
+    def _use_package_index(cls, *, env: dict[str, str]) -> None:
+        """Offer the project package index to pipx's pip or uv backend.
+
+        The index goes ahead of extra indexes the caller already configured. An
+        empty ``SLO_PACKAGE_INDEX_URL`` resolves from PyPI alone.
+
+        Args:
+            env: The pipx subprocess environment, updated in place.
+        """
+        index_url = env.get("SLO_PACKAGE_INDEX_URL", cls.PACKAGE_INDEX_URL)
+        if not index_url:
+            return
+        for name in ("PIP_EXTRA_INDEX_URL", "UV_EXTRA_INDEX_URL"):
+            env[name] = " ".join(url for url in (index_url, env.get(name, "")) if url)
+
     @staticmethod
     def _announce_fallback() -> None:
         """Report a source switch without printing potentially sensitive URLs."""
@@ -255,6 +274,7 @@ class Updater:
         env = cls._git_environment()
         if "PIPX_DEFAULT_BACKEND" not in env and cls._uv_present_but_broken():
             env["PIPX_DEFAULT_BACKEND"] = "pip"
+        cls._use_package_index(env=env)
         subprocess.run(
             ["pipx", "install", "--force", "--python", cls._python_bin(), spec],
             check=True,

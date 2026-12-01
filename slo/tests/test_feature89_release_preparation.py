@@ -18,37 +18,40 @@ def test_release_candidate_version_and_notes_agree() -> None:
         assert identity in notes
     assert "subscription OAuth" in notes
     assert "not live entitlement" in notes
-    current = notes.split(f"## [{version}] — ", 1)[1].split("\n## [", 1)[0]
-    assert "OpenRouter" in current
-    assert "64,000" in current
-    assert "8,192" in current
+    v0350_notes = notes.split("## [0.35.0] — ", 1)[1].split("\n## [", 1)[0]
+    assert "OpenRouter" in v0350_notes
+    assert "64,000" in v0350_notes
+    assert "8,192" in v0350_notes
 
 
-def test_v0350_release_metadata_and_notes_cover_connector_workflows() -> None:
-    """Align v0.35.0 package metadata and release notes without changing launcher contracts."""
+def test_v0351_release_metadata_and_notes_cover_connector_workflows() -> None:
+    """Align v0.35.1 package metadata and release notes without changing launcher contracts."""
     project: dict[str, object] = tomllib.loads((APP_ROOT / "pyproject.toml").read_text())["project"]
     release_notes: str = (APP_ROOT / "CHANGELOG.md").read_text()
 
-    assert project["version"] == "0.35.0"
+    assert project["version"] == "0.35.1"
     assert project["scripts"] == {"slo": "src.cli:main", "slo-entry": "src.cli:main"}
-    assert "## [0.35.0] — " in release_notes
+    assert "## [0.35.1] — " in release_notes
     for capability in ("Gmail", "Google Drive", "Telegram Bot", "MCP"):
         assert capability in release_notes
 
 
-def test_v0350_release_notes_follow_the_published_v0340_release() -> None:
-    """Keep the published v0.34.0 notes and describe v0.35.0 changes relative to that tag."""
+def test_v0351_release_notes_follow_the_v0350_tag() -> None:
+    """Keep the tagged v0.35.0 notes and describe v0.35.1 changes relative to that tag."""
     release_notes: str = (APP_ROOT / "CHANGELOG.md").read_text()
-    current_notes: str = release_notes.split("## [0.35.0] — ", 1)[1].split("\n## [", 1)[0]
+    current_notes: str = release_notes.split("## [0.35.1] — ", 1)[1].split("\n## [", 1)[0]
+    v0350_notes: str = release_notes.split("## [0.35.0] — ", 1)[1].split("\n## [", 1)[0]
     headings: list[str] = [line for line in release_notes.splitlines() if line.startswith("## [")]
 
-    assert headings[:3] == [
+    assert headings[:4] == [
+        "## [0.35.1] — 2026-12-01",
         "## [0.35.0] — 2026-11-30",
         "## [0.34.0] — 2026-11-26",
         "## [0.33.0] — 2026-11-24",
     ]
-    assert "since v0.34.0" in current_notes
-    assert "since v0.33.0" not in current_notes
+    assert "since v0.35.0" in current_notes
+    assert "since v0.34.0" in v0350_notes
+    assert "pending release follow-up" not in v0350_notes
 
 
 def test_runner_defaults_cover_inherited_jobs_and_preserve_macos() -> None:

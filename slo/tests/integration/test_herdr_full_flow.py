@@ -1372,6 +1372,7 @@ async def test_pilot_configuration_and_typed_viewer_journey(
             # A second request reaches the real session/adapter ledger, not only TUI deduplication.
             await session.open_workflow_visualizer(parent_session_id=parent.session_id)
             await session.event_relay(event)
+            await eventually(predicate=lambda: not app._visualizer_launch_tasks)
             rows = [
                 row
                 for row in commands(fake_herdr)
@@ -1383,11 +1384,16 @@ async def test_pilot_configuration_and_typed_viewer_journey(
                 ["pane", "run", "journey-viewer", f"slo visualize --session {parent.session_id} --follow"],
             ]
             assert rows == (expected_rows if child_mode in ("success", "reject") else expected_rows[:1])
-            assert [result.status for result in viewer_results] == (
+            expected_statuses: list[str] = (
                 ["submitted" if child_mode == "success" else "failed", "reused"]
                 if child_mode in ("success", "reject")
                 else ["failed", "failed"]
             )
+            # Both viewer paths reopen their TUI retry guard on failure. The
+            # repeated event must settle; its ledger prevents another CLI split.
+            if child_mode != "success":
+                expected_statuses.append("reused" if child_mode == "reject" else "failed")
+            assert [result.status for result in viewer_results] == expected_statuses
             assert app._chat_transcript._adapter is not None
             assert sum(
                 "Submitted workflow viewer command" in str(line)

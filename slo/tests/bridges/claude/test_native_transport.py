@@ -26,6 +26,8 @@ from src.bridges.claude.sdk.events import ClaudeResponseCompletedDAO
 WIRE_CHILD = """
 import asyncio, json, sys
 from pathlib import Path
+# Production cwd is a disposable project, not the checkout containing this fixture.
+sys.path.insert(0, sys.argv[1])
 from tests.cli.test_claude_bridge import ToolRoundTransport
 async def main():
     transport = ToolRoundTransport(path=Path("synthetic.txt"))
@@ -42,8 +44,16 @@ asyncio.run(main())
 """
 
 
-async def test_custom_transport_official_sdk_wire_and_profile(tmp_path: Path) -> None:
-    """Official SDK initializes, queries, dispatches MCP, receives and reaps the real child."""
+@pytest.mark.parametrize("pythonpath", ["relative", "absolute", "unset"])
+async def test_custom_transport_official_sdk_wire_and_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pythonpath: str
+) -> None:
+    """Complete the real child/SDK tool round regardless of the caller's import path."""
+    repository_root: Path = Path(__file__).resolve().parents[3]
+    if pythonpath == "unset":
+        monkeypatch.delenv(name="PYTHONPATH", raising=False)
+    else:
+        monkeypatch.setenv(name="PYTHONPATH", value="." if pythonpath == "relative" else str(repository_root))
     options = ClaudeSDKRuntime._build_options(
         session_options=ClaudeSessionOptionsDAO(
             session_id="s",
@@ -66,7 +76,9 @@ async def test_custom_transport_official_sdk_wire_and_profile(tmp_path: Path) ->
     async def spawn(*args: str, **kwargs: Any) -> asyncio.subprocess.Process:
         """Record actual production argv/env, replacing only the executable boundary."""
         profiles.append((args, kwargs))
-        child = await asyncio.create_subprocess_exec(sys.executable, "-u", "-c", WIRE_CHILD, **kwargs)
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-u", "-c", WIRE_CHILD, str(repository_root), **kwargs
+        )
         spawned.append(child)
         return child
 
@@ -144,6 +156,10 @@ async def test_custom_transport_official_sdk_wire_and_profile(tmp_path: Path) ->
         )
         assert kwargs["cwd"] == tmp_path
         env = kwargs["env"]
+        expected_pythonpath: str | None = {"relative": ".", "absolute": str(repository_root), "unset": None}[
+            pythonpath
+        ]
+        assert env.get("PYTHONPATH") == expected_pythonpath
         assert env["DISABLE_AUTO_COMPACT"] == "1" and env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "0"
         assert env["CLAUDE_CODE_ENTRYPOINT"] == "sdk-py" and "CLAUDECODE" not in env
         assert not any(value in args for value in ("--bare", "--dangerously-skip-permissions", "--max-turns"))

@@ -1580,7 +1580,9 @@ class TestClosedInboxOperatorPolicy:
 
         from src.channels.schema import SCHEMA_V1, SCHEMA_V2
 
-        stamp: str = "2026-11-01T00:00:00+00:00"
+        # Opening also prunes settled rows older than 30 days. Keep migration
+        # evidence inside retention rather than letting a calendar date expire.
+        stamp: str = datetime.now(tz=timezone.utc).isoformat()
         tui_id, user_id = str(uuid4()), str(uuid4())
         open_session_id, closed_workflow_id = str(uuid4()), str(uuid4())
         pending_id, cancelled_id = str(uuid4()), str(uuid4())

@@ -7,6 +7,7 @@ import os
 import sqlite3
 import stat
 import threading
+import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -352,8 +353,7 @@ class ScheduleDatabase:
         )
         try:
             connection.row_factory = sqlite3.Row
-            connection.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
-            connection.execute("PRAGMA journal_mode=WAL")
+            self._enable_wal(connection=connection)
             connection.execute("PRAGMA synchronous=NORMAL")
             connection.execute("PRAGMA foreign_keys=ON")
             os.chmod(path=self._db_path, mode=_FILE_MODE)
@@ -362,6 +362,35 @@ class ScheduleDatabase:
             connection.close()
             raise
         return connection
+
+    def _enable_wal(self, *, connection: sqlite3.Connection) -> None:
+        """Enable WAL before schema work, allowing bounded cross-process contention.
+
+        SQLite can bypass its busy handler when journal-mode conversion upgrades
+        a read lock. Retry only this idempotent pragma on the database worker,
+        never a caller's transaction. Disable the native busy wait here so each
+        attempt shares one deadline, then restore it for schema and command SQL.
+
+        Args:
+            connection (sqlite3.Connection): The unpublished, autocommit connection.
+
+        Raises:
+            sqlite3.Error: A non-busy failure or contention beyond the busy budget.
+        """
+        deadline: float = time.monotonic() + _BUSY_TIMEOUT_MS / 1000.0
+        connection.execute("PRAGMA busy_timeout=0")
+        try:
+            while True:
+                try:
+                    connection.execute("PRAGMA journal_mode=WAL").fetchone()
+                    return
+                except sqlite3.OperationalError as error:
+                    remaining: float = deadline - time.monotonic()
+                    if error.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY or remaining <= 0:
+                        raise
+                    time.sleep(min(0.05, remaining))
+        finally:
+            connection.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
 
     def _create_schema(self, *, connection: sqlite3.Connection) -> None:
         """Create both tables and all indexes when the file is new.

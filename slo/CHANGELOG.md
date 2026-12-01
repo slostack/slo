@@ -27,8 +27,49 @@ features integrated from main since v0.34.0.
   budgets remain `min(reported, context // 2, 64,000)` or `min(8,192,
   context // 2)` when no output ceiling is reported; provider limits still apply.
 
+### Fixed — pending release follow-up
+
+These repairs follow the existing `v0.35.0` tag and are not included in that
+immutable tag. Package metadata remains at 0.35.0 pending the release decision.
+
+- **Scheduler startup under concurrent creation.** SQLite can reject the initial
+  WAL journal-mode conversion immediately despite its configured busy timeout.
+  Retry only that idempotent conversion on the database worker within one
+  monotonic five-second contention budget, then restore the normal busy timeout
+  before schema and command SQL. Retry only SQLite busy errors; preserve other
+  failures and never replay a schedule transaction. Real subprocess-held-lock
+  regressions cover release, timeout and reopen, cancellation rollback,
+  independent-home responsiveness and malformed-database preservation.
+- **Claude steering and transcript CI synchronization.** Wait until forced
+  steering reaches the poller-owned inbox before releasing the native terminal,
+  and wait for the correlated channel reply before asserting final transcript
+  state. Exact dialogue, persisted tool-result and completion assertions remain;
+  no production bridge or presentation behavior is changed.
+- **Workflow viewer and lifetime CI synchronization.** Join repeated viewer-event
+  tasks before checking outcomes, account for the existing retry guard after
+  failed requests without allowing duplicate CLI splits, and hold the intended
+  metadata/split command rather than unrelated mount lifecycle commands when
+  testing admission cutoffs. Exact post-cutoff side-effect checks remain.
+- **Portable test fixtures.** Resolve the synthetic native child's test imports
+  explicitly from the checkout, covering relative, absolute and absent
+  `PYTHONPATH` while preserving the production launch environment. Keep channel
+  migration timestamps inside retention so normal pruning cannot erase the
+  migration evidence as the calendar advances; separate retention tests remain.
+
 ### Verification and boundaries
 
+- The pending follow-up passed the local full non-E2E gate: **14,472 passed,
+  3 skipped and 2 expected failures**, with four workers. Formatting and typing
+  passed for the eight changed Python files, and the local 0.35.0 package build
+  passed. These results do not establish remote CI or installer acceptance.
+- **Release remains incomplete.** The existing `v0.35.0` tag points to
+  `cdfa6797ac4e9e9e651ecf433ffe351fd3ece41f`. Its GitLab pipeline
+  `3133692722` published the hosted installer, but failed the Ubuntu 22.04 and
+  Debian 12 installation gates; GitLab release creation was skipped. The
+  published Honker 0.5.0 Linux x86_64 wheel requires glibc 2.38 through bundled
+  SQLite. A locally tested older-glibc rebuild is unpublished, not an installer
+  fix. Compatible published artifacts and a safe immutable-tag release decision
+  remain prerequisites; this follow-up does not move or replace the tag.
 - The default non-E2E test suite and local static gates remain release checks.
   Tagged GitLab pipelines additionally publish the version-pinned hosted
   installer and verify pipx recovery, the Debian/Ubuntu installer matrix and

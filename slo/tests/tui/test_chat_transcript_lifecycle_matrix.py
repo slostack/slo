@@ -26,6 +26,7 @@ from src.tui.widgets.assistant_stream_block import AssistantStreamBlock
 from src.tui.widgets.assistant_stream_thinking_block import AssistantStreamThinkingBlock
 from src.tui.widgets.tool_execution_block import ToolExecutionBlock
 from src.tui.widgets.user_message_block import UserMessageBlock
+from tests.tui.test_chat_transcript_app_integration import wait_for_answer
 from tests.tui.test_chat_transcript import (
     FailingOlderTranscript,
     TailNoticeTranscript,
@@ -256,8 +257,7 @@ async def test_active_inference_tool_result_survives_presentation_change(
         finally:
             release.set()
             cleanup_release.set()
-        if app._in_flight_task is not None:
-            await asyncio.wait_for(app._in_flight_task, timeout=10)
+        await wait_for_answer(app=app, prompt_text="run the held tool")
         await app.set_transcript_visible(visible=True)
         await pilot.pause()
         transcript = app.query_one(ChatTranscriptComponent)

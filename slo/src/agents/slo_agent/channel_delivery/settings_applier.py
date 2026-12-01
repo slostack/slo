@@ -14,8 +14,12 @@ The applier never validates models itself: ``SloAgentSession`` owns those rules.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Callable, Optional, TYPE_CHECKING
 from uuid import UUID, uuid4
+
+from pydantic import BaseModel
 
 from config.logger import log_error, log_warning
 
@@ -38,6 +42,14 @@ __all__ = ["SessionSettingsApplier"]
 _UNREADABLE_REQUEST_MESSAGE: str = "This settings request could not be read."
 _SESSION_FAILURE_MESSAGE: str = "Slo could not change the settings."
 _REFUSED_REASON: str = "refused"
+
+
+class PendingSettingsPublicationDAO(BaseModel):
+    """One retained transition; later commands cannot mutate until it is published."""
+
+    previous: Optional[SessionSettingsDAO]
+    current: SessionSettingsDAO
+    request_id: str
 
 
 class SessionSettingsApplier:
@@ -71,33 +83,95 @@ class SessionSettingsApplier:
         # Serialises compare-then-publish: a poller tick, a command task and a settled request can
         # meet the same change, and it must reach the log and the chat once.
         self._publish_lock: asyncio.Lock = asyncio.Lock()
+        self._command_changes_pending: int = 0
+        self._pending_publication: Optional[PendingSettingsPublicationDAO] = None
 
-    async def record_if_changed(self, *, change_request_id: Optional[str] = None) -> None:
-        """Write a settings record when the session's settings differ from the last one written.
-
-        WHAT: Publishes the owner's in-memory settings as a ``configured`` row and, when a
-            previous value was known, the matching ``session_settings_changed`` history line.
-        WHEN: On delivery start and on every poller tick; the command runner calls it after
-            ``/model`` and ``/reasoning`` with the command row's id.
-        A failed write is logged and retried on the next tick; it never raises.
+    @asynccontextmanager
+    async def command_change(self, *, request_id: str) -> AsyncIterator[None]:
+        """Own publication from command mutation through its attributed history write.
 
         Args:
-            change_request_id (Optional[str]): Idempotency key of the settings line, such as a
-                command row id. ``None`` uses a fresh uuid (a TUI keyboard change).
+            request_id (str): Command row identity, retained even if dispatch fails or is cancelled.
+
+        Yields:
+            None: Permission to mutate settings without a tick publishing them first.
         """
+        # Admission is visible before lock acquisition suspends. A cancelled waiter
+        # retires only its own count; it cannot clear another command's ownership.
+        self._command_changes_pending += 1
         try:
             async with self._publish_lock:
-                current: SessionSettingsDAO = self._session.current_settings()
+                await self._flush_pending_publication()
                 previous: Optional[SessionSettingsDAO] = await self._recorded_settings()
-                if current == previous:
-                    return
-                await self._gateway.record_session_settings(session_id=self._participant_id, settings=current)
-                self._remember_recorded(settings=current)
-                await self._record_settings_line(
-                    previous=previous, current=current, request_id=change_request_id or str(uuid4())
-                )
-        except Exception as exc:  # noqa: BLE001 -- recording is best-effort; the next tick retries
+                try:
+                    yield
+                finally:
+                    # Capture before the first await, including on dispatch cancellation.
+                    self._retain_transition(previous=previous, request_id=request_id)
+                    await self._try_publish_pending()
+        finally:
+            self._command_changes_pending -= 1
+
+    async def record_if_changed(self, *, change_request_id: Optional[str] = None) -> None:
+        """Try publishing without waiting behind another publisher or settings command.
+
+        Pending transitions retain their original identity and snapshots on storage
+        failure or cancellation. Ordinary errors are logged; cancellation propagates.
+        A tick retries pending work before observing a newer keyboard/modal change.
+        """
+        # No await separates this check from acquisition of an uncontended Lock.
+        # Commands count themselves before waiting, including during lock handoff.
+        if self._command_changes_pending or self._publish_lock.locked():
+            return
+        async with self._publish_lock:
+            try:
+                await self._flush_pending_publication()
+                previous: Optional[SessionSettingsDAO] = await self._recorded_settings()
+                self._retain_transition(previous=previous, request_id=change_request_id or str(uuid4()))
+                await self._flush_pending_publication()
+            except Exception as exc:  # noqa: BLE001 -- retained for the next tick
+                log_warning(msg=f"session settings record failed; retried on the next tick: {exc}")
+
+    def _retain_transition(self, *, previous: Optional[SessionSettingsDAO], request_id: str) -> None:
+        """Snapshot one transition before publication can suspend or be cancelled."""
+        current: SessionSettingsDAO = self._session.current_settings()
+        if current != previous:
+            self._pending_publication = PendingSettingsPublicationDAO(
+                previous=previous.model_copy(deep=True) if previous is not None else None,
+                current=current.model_copy(deep=True),
+                request_id=request_id,
+            )
+
+    async def _try_publish_pending(self) -> None:
+        """Keep a changed command's result best-effort without discarding its retry."""
+        try:
+            await self._flush_pending_publication()
+        except Exception as exc:  # noqa: BLE001 -- retained for the next tick/admission
             log_warning(msg=f"session settings record failed; retried on the next tick: {exc}")
+
+    async def _flush_pending_publication(self) -> None:
+        """Finish the retained SQLite/history transition before allowing another mutation.
+
+        Re-read SQLite to resolve a cancelled/failed return after commit. History is
+        idempotent by request_id. Failure leaves the entire transition retained and
+        refuses admission of a later command rather than merging or overwriting it.
+        """
+        pending: Optional[PendingSettingsPublicationDAO] = self._pending_publication
+        if pending is None:
+            return
+        recorded: Optional[SessionSettingsDAO] = await self._gateway.latest_session_settings(
+            session_id=self._participant_id
+        )
+        if recorded != pending.current:
+            await self._gateway.record_session_settings(
+                session_id=self._participant_id, settings=pending.current
+            )
+        self._remember_recorded(settings=pending.current)
+        if pending.previous is not None:
+            await self._session.record_settings_changed(
+                previous=pending.previous, current=pending.current, request_id=pending.request_id
+            )
+        self._pending_publication = None
 
     async def apply(self, *, request: ChannelMessageDAO) -> None:
         """Apply one settings request to the idle session and settle it as applied or refused.
@@ -107,6 +181,9 @@ class SessionSettingsApplier:
         Args:
             request (ChannelMessageDAO): A pending ``configure`` row.
         """
+        # A configure request must not overtake a retained command transition.
+        async with self._publish_lock:
+            await self._flush_pending_publication()
         settings_before: SessionSettingsDAO = self._session.current_settings()
         refusal_message: Optional[str] = await self._change_session_settings(request=request)
         if refusal_message is None:

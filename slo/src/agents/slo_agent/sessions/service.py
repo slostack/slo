@@ -2651,21 +2651,27 @@ class SloAgentSession:
             bool: ``True`` when a new event was persisted, ``False`` on a duplicate
                 ``request_id``, an unchanged value, or when history is disabled.
         """
-        if previous == current:
+        if previous == current or not self._enable_history or self._history_store is None:
             return False
-        return await self._append_display_event_once(
+        await self._ensure_history_session()
+        event = SessionHistoryEventDAO(
+            session_id=self._session_id,
+            turn_id=str(uuid4()),
             kind="session_settings_changed",
-            key_name="request_id",
-            key=request_id,
-            content=None,
-            metadata={
-                "previous_model_name": previous.model_name,
-                "previous_reasoning_level": previous.reasoning_level,
-                "model_name": current.model_name,
-                "reasoning_level": current.reasoning_level,
-                "request_id": request_id,
-            },
+            payload=SessionHistoryEventPayloadDAO(
+                metadata={
+                    "previous_model_name": previous.model_name,
+                    "previous_reasoning_level": previous.reasoning_level,
+                    "model_name": current.model_name,
+                    "reasoning_level": current.reasoning_level,
+                    "request_id": request_id,
+                },
+            ),
         )
+        # Settings retries must reach the persistence owner: a volatile seen-key
+        # cache cannot resolve an event fsynced before metadata/return failure.
+        persisted = await self._history_store.append_event(event=event)
+        return persisted.event_id == event.event_id
 
     async def _append_display_event_once(
         self,

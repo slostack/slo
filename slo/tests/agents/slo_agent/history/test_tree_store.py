@@ -243,3 +243,79 @@ class TestSeedLastEntryId:
             event=_make_event(session_id=session_id, content="second")
         )
         assert next_event.payload.metadata["parent_entry_id"] == events[-1].event_id
+
+
+@pytest.mark.parametrize("cancel_write", [False, True])
+@pytest.mark.parametrize("historical_replay", [False, True])
+@pytest.mark.parametrize("reseed", [False, True])
+async def test_settings_replay_preserves_latest_parent(
+    tmp_path: Path, cancel_write: bool, historical_replay: bool, reseed: bool
+) -> None:
+    """Reconcile A's identity without moving the durable head back from B.
+
+    A cancelled caller leaves the real filesystem worker held at metadata write.
+    Retry joins that worker through the store lock; a reopened tree also recovers
+    the latest persisted parent rather than treating the returned A as its head.
+    """
+    import asyncio
+    import json
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    held = False
+
+    def write_metadata(*, path: Path, payload: str) -> None:
+        """Hold A after its event is durable, using only test-owned files."""
+        nonlocal held
+        assert path.resolve().is_relative_to(tmp_path.resolve())
+        if cancel_write and json.loads(payload)["latest_sequence"] == 1 and not held:
+            held = True
+            entered.set()
+            assert release.wait(timeout=5)
+        FilesystemSessionHistoryStore.write_metadata_file(path=path, payload=payload)
+
+    flat = FilesystemSessionHistoryStore(root=tmp_path, metadata_writer=write_metadata)
+    tree = TreeBasedFilesystemSessionHistoryStore(flat_store=flat)
+    session_id = str(uuid4())
+    await tree.ensure_session(session_id=session_id, workdir=tmp_path, model_name="test")
+    original = SessionHistoryEventDAO(
+        session_id=session_id,
+        turn_id=str(uuid4()),
+        kind="session_settings_changed",
+        payload=SessionHistoryEventPayloadDAO(
+            metadata={"request_id": "A", "previous_model_name": "old", "model_name": "new"}
+        ),
+    )
+    task = asyncio.create_task(tree.append_event(event=original))
+    try:
+        if cancel_write:
+            assert await asyncio.to_thread(entered.wait, 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=1)
+        else:
+            await task
+        release.set()
+        # Read through the lock so the cancelled worker has finished before B.
+        persisted_a = (await tree.load_events(session_id=session_id))[0]
+        latest = persisted_a
+        if historical_replay:
+            latest = await tree.append_event(event=_make_event(session_id=session_id, content="B"))
+        if reseed:
+            tree = TreeBasedFilesystemSessionHistoryStore(root=tmp_path)
+            tree.seed_last_entry_id(entry_id=latest.event_id)
+        for replay_id in (str(uuid4()), original.event_id):
+            replay = original.model_copy(update={"event_id": replay_id, "turn_id": str(uuid4())})
+            reconciled = await tree.append_event(event=replay)
+            assert reconciled == persisted_a
+        following = await tree.append_event(event=_make_event(session_id=session_id, content="C"))
+        events = await tree.load_events(session_id=session_id)
+        assert len(events) == (3 if historical_replay else 2)
+        assert [event.sequence for event in events] == list(range(1, len(events) + 1))
+        assert events[0] == persisted_a
+        assert following.payload.metadata["parent_entry_id"] == latest.event_id
+        assert (await tree.read_metadata(session_id=session_id)).latest_sequence == len(events)
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)

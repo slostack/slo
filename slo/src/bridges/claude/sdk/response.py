@@ -6,15 +6,18 @@ from dataclasses import asdict
 from claude_agent_sdk import AssistantMessage, TextBlock, ThinkingBlock, ToolUseBlock
 
 # Native JSON payloads and SDK dataclass serialization are heterogeneous at this boundary.
-from typing import Any, NamedTuple
+from typing import Any, ClassVar, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from config.logger import log_warning
 from .dao import ClaudeToolCallDAO, ClaudeUsageDAO
 from .exceptions import ClaudeBridgeError
 
 # Names the CLI routes to Slo-owned MCP tools; any other tool_use is a built-in attempt.
 SLO_TOOL_PREFIX: str = "mcp__slo__"
+# Key under which the CLI echoes tool input it could not parse: {"raw": <text>, "len": <bytes>}.
+UNPARSED_TOOL_INPUT_KEY: str = "__unparsedToolInput"
 
 
 class NativeFragment(NamedTuple):
@@ -77,6 +80,38 @@ class NativeBlock(BaseModel):
         """
         return self.type == "tool_use" and self.name.startswith(SLO_TOOL_PREFIX)
 
+    def has_unreadable_input(self) -> bool:
+        """Return True when this tool_use's streamed input is not parseable JSON.
+
+        The native CLI refuses such a call before any MCP dispatch and answers the
+        model with an error result, so it is a refused attempt, not a broken stream.
+        Readable JSON that breaks other argument rules, or an invalid native ID, is
+        not a refusal: ``validated_arguments`` still rejects those as protocol failures.
+        """
+        if self.type != "tool_use" or not self.partial_json or not 1 <= len(self.id) <= 256:
+            return False
+        try:
+            json.loads(self.partial_json)
+        except json.JSONDecodeError:
+            return True
+        except RecursionError:
+            return False
+        return False
+
+    def is_echo_of_unreadable_call(self, *, echoed: "NativeBlock") -> bool:
+        """Return True when ``echoed`` is the CLI's echo of this unreadable call.
+
+        The CLI echoes the exact streamed text under ``UNPARSED_TOOL_INPUT_KEY``;
+        id, name and that raw text must all match.
+        """
+        unparsed: Any = echoed.input.get(UNPARSED_TOOL_INPUT_KEY)
+        return (
+            echoed.id == self.id
+            and echoed.name == self.name
+            and isinstance(unparsed, dict)
+            and unparsed.get("raw") == self.partial_json
+        )
+
     def validated_arguments(self) -> dict[str, Any]:
         """Return this tool_use's decoded arguments after the validation every native call needs.
 
@@ -125,6 +160,9 @@ class NativeBlock(BaseModel):
 class NativeResponseAssembly:
     """Own native ordering and bounded response-scoped corroboration snapshots."""
 
+    # Consecutive responses holding a refused unreadable call before the invocation fails.
+    MAX_REJECTED_RESPONSES_IN_A_ROW: ClassVar[int] = 5
+
     def __init__(self, *, max_retained_bytes: int = 32 * 1024 * 1024) -> None:
         """Create an empty assembly, not an implicit response boundary."""
         self._max_retained_bytes = max_retained_bytes
@@ -141,6 +179,8 @@ class NativeResponseAssembly:
         self._snapshots: dict[str, tuple[NativeBlock, ...]] = {}
         self._echoes: list[tuple[NativeBlock, ...]] = []
         self._fragment_ids: dict[str, tuple[str, str]] = {}
+        # Reset by any completed response without a refused unreadable call.
+        self._rejected_responses_in_a_row: int = 0
 
     def _admit(self, *, value: Any) -> None:
         """Bound invocation retention without evicting evidence needed for late echoes.
@@ -284,19 +324,51 @@ class NativeResponseAssembly:
             raise ClaudeBridgeError.protocol_error()
         if not tools and self._stop_reason not in {"end_turn", "stop_sequence", "max_tokens"}:
             raise ClaudeBridgeError.protocol_error()
-        # Every native call is validated, and IDs are unique across built-ins and Slo tools,
-        # before anything is published; only Slo tools then become executable calls.
-        for tool in tools:
+        # The response ended on tool_use, so unreadable input is a call the CLI refused itself.
+        # Every other native call is validated, and IDs are unique across all calls, before
+        # anything is published; only readable Slo tools then become executable calls.
+        rejected_tools = [tool for tool in tools if tool.has_unreadable_input()]
+        readable_tools = [tool for tool in tools if not tool.has_unreadable_input()]
+        for tool in readable_tools:
             tool.validated_arguments()
         if len({tool.id for tool in tools}) != len(tools):
             raise ClaudeBridgeError.protocol_error()
-        calls = tuple(tool.complete_call() for tool in tools if tool.is_slo_tool())
+        self._record_rejected_tools(rejected_tools=rejected_tools)
+        calls = tuple(tool.complete_call() for tool in readable_tools if tool.is_slo_tool())
         snapshot = tuple(self._blocks.values())
         for echo in self._echoes:
             self._validate_fragment(fragment=echo, snapshot=snapshot)
         self._snapshots[self.response_id] = snapshot
         self.calls = calls
         self._open = False
+
+    def _record_rejected_tools(self, *, rejected_tools: list[NativeBlock]) -> None:
+        """Log refused unreadable calls and fail when they repeat across responses.
+
+        The CLI has already answered each refused call with an error result, so the
+        model may retry within this invocation. Logs carry identities and sizes only:
+        tool input may hold file contents or secrets.
+
+        Args:
+            rejected_tools (list[NativeBlock]): This response's unreadable tool calls.
+
+        Raises:
+            ClaudeBridgeError: ``tool_input_malformed`` on reaching
+                ``MAX_REJECTED_RESPONSES_IN_A_ROW`` consecutive rejected responses.
+        """
+        if not rejected_tools:
+            self._rejected_responses_in_a_row = 0
+            return
+        self._rejected_responses_in_a_row += 1
+        for tool in rejected_tools:
+            log_warning(
+                "Claude tool call skipped: input is not JSON; the CLI refused it "
+                f"response_id={self.response_id} tool_name={tool.name} tool_call_id={tool.id} "
+                f"input_bytes={len(tool.partial_json.encode())} "
+                f"rejected_in_a_row={self._rejected_responses_in_a_row}"
+            )
+        if self._rejected_responses_in_a_row >= self.MAX_REJECTED_RESPONSES_IN_A_ROW:
+            raise ClaudeBridgeError.tool_input_malformed(rejected_in_a_row=self._rejected_responses_in_a_row)
 
     def validate_terminal(self) -> None:
         """No successful terminal result may conceal an unfinished response."""
@@ -372,6 +444,8 @@ class NativeResponseAssembly:
         """Compare semantic payloads independently of stream completion bookkeeping."""
         if echoed.type != streamed.type:
             return False
+        if streamed.has_unreadable_input():
+            return streamed.is_echo_of_unreadable_call(echoed=echoed)
         if echoed.type == "tool_use":
             return echoed.tool_use_identity() == streamed.tool_use_identity()
         if echoed.type == "text":

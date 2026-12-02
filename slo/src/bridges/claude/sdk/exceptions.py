@@ -22,6 +22,21 @@ class ClaudeBridgeError(RuntimeError):
             code="stream_protocol_failed", safe_message="Malformed or unfinished Claude response."
         )
 
+    @classmethod
+    def tool_input_malformed(cls, *, rejected_in_a_row: int) -> "ClaudeBridgeError":
+        """Construct the fixed failure for Claude repeating tool input the CLI cannot parse.
+
+        Args:
+            rejected_in_a_row (int): Consecutive responses that held a refused call.
+
+        Returns:
+            A new safe error; no tool input is retained.
+        """
+        return ClaudeBridgeError(
+            code="tool_input_malformed",
+            safe_message=f"Claude sent unreadable tool input {rejected_in_a_row} times in a row.",
+        )
+
 
 class ClaudeQuotaExceededError(ClaudeBridgeError):
     """A scope-validated provider rejection, exposed only after native closure."""

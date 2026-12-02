@@ -21,6 +21,7 @@ import pytest
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
 from langchain_core.messages import AIMessage
 from langchain_core.tools import BaseTool, tool
+from textual.binding import Binding
 from pydantic import Field, PrivateAttr
 
 from src.agents.providers.faux import FauxChatModel
@@ -1363,4 +1364,119 @@ class TestDesktopCommandsReachATuiOwnedSession:
                 assert [event.payload.content for event in commands] == ["/help"]
                 assert [event for event in events if event.kind == "user_message"] == []
         finally:
+            await gateway.close()
+
+
+class TestQueueForceShortcutJourney:
+    """Ctrl+Shift+F forces the first pending queued row, exactly like ``/queue force 1``."""
+
+    def test_registers_ctrl_shift_f_as_the_force_first_queued_action(self) -> None:
+        """The shortcut is discoverable in the app binding registry."""
+        bindings_by_key: dict[str, str] = {
+            binding.key: binding.action for binding in Binding.make_bindings(SloTUI.BINDINGS)
+        }
+        assert bindings_by_key["ctrl+shift+f"] == "force_first_queued"
+
+    async def test_ctrl_shift_f_forces_the_first_pending_row(self, tmp_path: Path) -> None:
+        """With rows two and three queued mid-run, Ctrl+Shift+F forces row two into the current run."""
+        release_first_run: asyncio.Event = asyncio.Event()
+        model: GatedFauxChatModel = GatedFauxChatModel(
+            responses=[
+                AIMessage(content="answer one"),
+                AIMessage(content="steered answer"),
+                AIMessage(content="answer three"),
+            ],
+            first_call_release=release_first_run,
+        )
+        session: SloAgentSession = _build_session(tmp_path=tmp_path, responses=[], model=model)
+        gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
+        app: SloTUI = SloTUI(session=session, channel_gateway=gateway)
+        try:
+            async with app.run_test() as pilot:
+                try:
+                    await pilot.pause()
+                    prompt_input: PromptInputComponent = app.query_one(PromptInputComponent)
+                    poller = session.channel_poller
+                    assert poller is not None
+                    agent_id: UUID = channel_participant_id_for_session(session_id=session.session_id)
+
+                    async def _conversation_prompts() -> list[ChannelMessageDAO]:
+                        conversation: list[ChannelMessageDAO] = (
+                            await gateway.repository.list_conversation_messages(agent_session_id=agent_id)
+                        )
+                        return [row for row in conversation if row.message_type == "prompt"]
+
+                    prompt_input.text = "one"
+                    await pilot.press("enter")
+                    await pump_until(
+                        pilot=pilot,
+                        predicate=lambda: poller.busy and _user_echo_texts(app=app) == ["one"],
+                    )
+
+                    for text in ("two", "three"):
+                        prompt_input.text = text
+                        await pilot.press("enter")
+
+                    async def _two_rows_pending() -> bool:
+                        return [row.message_contents for row in await poller.pending_prompts()] == [
+                            "two",
+                            "three",
+                        ]
+
+                    await _wait_until_db(predicate=_two_rows_pending)
+
+                    prompt_input.text = "unsent draft"
+                    await pilot.press("ctrl+shift+f")
+                    await pilot.pause()
+                    assert prompt_input.text == "unsent draft"
+                    assert any("row 1 forced" in content for content, _ in _transcript_lines(app=app))
+                    prompts: list[ChannelMessageDAO] = await _conversation_prompts()
+                    assert [(row.message_contents, row.forced_at is not None) for row in prompts] == [
+                        ("one", False),
+                        ("two", True),
+                        ("three", False),
+                    ]
+
+                    release_first_run.set()
+
+                    async def _all_settled() -> bool:
+                        rows: list[ChannelMessageDAO] = await _conversation_prompts()
+                        return all(row.accepted_at is not None for row in rows)
+
+                    await _wait_until_db(predicate=_all_settled)
+                    await pump_until(pilot=pilot, predicate=lambda: poller.busy is False)
+                finally:
+                    release_first_run.set()
+        finally:
+            release_first_run.set()
+            await session.stop_channel_delivery(reason="test_done")
+            await gateway.close()
+
+        assert len(model.provider_calls) == 3
+        assert model.provider_calls[1].count("two") == 1
+        assert model.provider_calls[1].count("three") == 0
+
+    async def test_empty_queue_shortcut_preserves_draft_and_creates_no_prompt(self, tmp_path: Path) -> None:
+        """An empty queue uses the existing command notice and never sends the draft."""
+        model = FauxChatModel(responses=[])
+        session = _build_session(tmp_path=tmp_path, responses=[], model=model)
+        gateway = await _open_gateway(tmp_path=tmp_path)
+        app = SloTUI(session=session, channel_gateway=gateway)
+        try:
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                prompt_input = app.query_one(PromptInputComponent)
+                prompt_input.text = "keep this draft"
+                await pilot.press("ctrl+shift+f")
+                await pilot.pause()
+                assert prompt_input.text == "keep this draft"
+                assert any(
+                    "row 1 is already running or no longer pending" in content
+                    for content, _ in _transcript_lines(app=app)
+                )
+                agent_id = channel_participant_id_for_session(session_id=session.session_id)
+                rows = await gateway.repository.list_conversation_messages(agent_session_id=agent_id)
+                assert not [row for row in rows if row.message_type == "prompt"]
+        finally:
+            await session.stop_channel_delivery(reason="test_done")
             await gateway.close()

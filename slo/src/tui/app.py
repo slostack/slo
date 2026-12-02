@@ -259,6 +259,7 @@ class SloTUI(App):
         ),
         Binding(key="ctrl+d", action="quit", description="quit"),
         Binding(key="ctrl+l", action="clear", description="clear"),
+        Binding(key="ctrl+shift+f", action="force_first_queued", description="force first queued"),
         Binding(key="ctrl+o", action="toggle_expandable_details", description="expand/collapse all"),
         Binding(key="ctrl+shift+c", action="copy_visible_text", description="copy"),
         Binding(key="meta+c", action="copy_visible_text", description="copy", show=False),
@@ -2438,6 +2439,10 @@ class SloTUI(App):
         """
         if self._chat_transcript is not None and self._chat_transcript.is_attached:
             await self._chat_transcript.handle(command=ScrollTranscriptBottomDAO())
+
+    async def action_force_first_queued(self) -> None:
+        """Force queue position one through the slash-command path without submitting the draft."""
+        await self._dispatch_slash_command(line="/queue force 1")
 
     async def action_toggle_expandable_details(self) -> None:
         """Toggle global expand-all mode for every transcript block.

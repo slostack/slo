@@ -316,12 +316,44 @@ async def test_compaction_on_a_bridge_conversation_starts_a_fresh_native_session
             else:
                 from src.agents.slo_agent.history.dao import SessionHistoryEventDAO
 
-                await FilesystemSessionHistoryStore(root=tmp_path / "history").append_event(
+                from config.ai_model_config import defaults_for_model
+
+                store = FilesystemSessionHistoryStore(root=tmp_path / "history")
+                events = await store.load_events(session_id="compacting")
+                threshold: int = int(defaults_for_model(model_name=ROUTE)["context_window"] * 0.70)
+                # Cross the real threshold once. A synthetic 10M-token retained tail
+                # forces another compaction even after all older history is summarized.
+                missing_tokens: int = threshold - sum(event.payload.token_usage or 0 for event in events)
+                assert missing_tokens > 0
+                await store.append_event(
                     event=SessionHistoryEventDAO.model_validate(
                         {
                             "session_id": "compacting",
                             "kind": "slash_command",
-                            "payload": {"token_usage": 10_000_000},
+                            "payload": {"token_usage": missing_tokens},
+                        }
+                    )
+                )
+                # Keep an actual latest conversation turn after the synthetic audit
+                # volume, so the retained-tail assertion does not depend on the old
+                # 200K summary-input cap accidentally retaining MARK-THREE.
+                await store.append_event(
+                    event=SessionHistoryEventDAO.model_validate(
+                        {
+                            "session_id": "compacting",
+                            "turn_id": "kept-tail",
+                            "kind": "user_message",
+                            "payload": {"content": f"MARK-THREE {filler}", "token_usage": 24_000},
+                        }
+                    )
+                )
+                await store.append_event(
+                    event=SessionHistoryEventDAO.model_validate(
+                        {
+                            "session_id": "compacting",
+                            "turn_id": "kept-tail",
+                            "kind": "run_completed",
+                            "payload": {"token_usage": 0},
                         }
                     )
                 )

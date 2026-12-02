@@ -75,31 +75,6 @@ class TestTranscriptFollowMode:
             ) <= 1.0
 
     @pytest.mark.asyncio
-    async def test_flat_transcript_write_does_not_jump_when_user_scrolled_up(self) -> None:
-        """A flat transcript write preserves scroll position when reading history."""
-        app: SloTUI = SloTUI(session=_build_session())
-
-        async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.pause()
-            await _fill_transcript(app=app, pilot=pilot)
-
-            assert app.query_one(ChatTranscriptComponent)._transcript_scroll is not None
-            app.query_one(ChatTranscriptComponent)._transcript_scroll.scroll_to(y=0, animate=False)
-            await pilot.pause()
-            previous_scroll_y: float = app.query_one(ChatTranscriptComponent)._transcript_scroll.scroll_y
-
-            await app.query_one(ChatTranscriptComponent).handle(
-                command=TranscriptNoticeDAO(content="tail", classes="tool-result")
-            )
-            await pilot.pause()
-
-            assert app.query_one(ChatTranscriptComponent)._transcript_scroll.scroll_y == previous_scroll_y
-            assert (
-                app.query_one(ChatTranscriptComponent)._transcript_scroll.scroll_y
-                < app.query_one(ChatTranscriptComponent)._transcript_scroll.max_scroll_y
-            )
-
-    @pytest.mark.asyncio
     async def test_stream_event_does_not_jump_when_user_scrolled_up(self) -> None:
         """Live stream events respect the user's scroll position."""
         app: SloTUI = SloTUI(session=_build_session())

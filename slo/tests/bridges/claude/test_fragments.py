@@ -816,29 +816,27 @@ def test_unreadable_tool_input_in_a_cut_off_response_stays_fatal() -> None:
     assert assembly.calls == ()
 
 
-def test_third_rejected_response_in_a_row_fails_with_a_specific_error() -> None:
-    """114 §5.2: two refused responses continue; the third fails with ``tool_input_malformed``."""
+def test_fifth_rejected_response_in_a_row_fails_with_a_specific_error() -> None:
+    """114 §5.2: four refused responses continue; the fifth fails with ``tool_input_malformed``."""
     assembly = NativeResponseAssembly()
-    for response_id in ("one", "two"):
-        stream_tool_response(assembly=assembly, response_id=response_id, unreadable_call_id=response_id)
+    for attempt in range(1, 5):
+        stream_tool_response(
+            assembly=assembly, response_id=f"refused-{attempt}", unreadable_call_id=f"edit-{attempt}"
+        )
         assembly.consume(event={"type": "message_stop"})
-    stream_tool_response(assembly=assembly, response_id="three", unreadable_call_id="three")
+    stream_tool_response(assembly=assembly, response_id="refused-5", unreadable_call_id="edit-5")
     with pytest.raises(ClaudeBridgeError) as caught:
         assembly.consume(event={"type": "message_stop"})
     assert caught.value.code == "tool_input_malformed"
-    assert str(caught.value) == "Claude sent unreadable tool input 3 times in a row."
+    assert str(caught.value) == "Claude sent unreadable tool input 5 times in a row."
 
 
 def test_a_response_without_rejected_calls_resets_the_count() -> None:
-    """114 §5.2: rejected, rejected, clean, rejected, rejected never reaches the limit."""
+    """114 §5.2: four rejected, one clean, then four rejected never reaches the limit of five."""
     assembly = NativeResponseAssembly()
-    for response_id, unreadable_call_id in (
-        ("one", "edit-one"),
-        ("two", "edit-two"),
-        ("clean", None),
-        ("four", "edit-four"),
-        ("five", "edit-five"),
-    ):
+    rejected_before: list[tuple[str, str | None]] = [(f"before-{n}", f"edit-before-{n}") for n in range(4)]
+    rejected_after: list[tuple[str, str | None]] = [(f"after-{n}", f"edit-after-{n}") for n in range(4)]
+    for response_id, unreadable_call_id in [*rejected_before, ("clean", None), *rejected_after]:
         stream_tool_response(
             assembly=assembly,
             response_id=response_id,

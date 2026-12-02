@@ -15,8 +15,8 @@ Source: `Specifications/projects/slo/specifications/114-claude-bridge-bug/overvi
 - The CLI echoes unparseable input as `{"__unparsedToolInput": {"raw": <exact text>, "len": n}}`.
 - Still fatal: a tool call in a response without `stop_reason = "tool_use"` (cut off), readable
   JSON that breaks argument rules (non-object, NaN/Infinity, bad id), mismatched echoes.
-- Three consecutive responses holding an unreadable call fail with `tool_input_malformed`
-  ("Claude sent unreadable tool input 3 times in a row."). The runtime's post-submission wrapper
+- Five consecutive responses holding an unreadable call fail with `tool_input_malformed`
+  ("Claude sent unreadable tool input 5 times in a row."; `MAX_REJECTED_RESPONSES_IN_A_ROW`). The runtime's post-submission wrapper
   still reports the code as `submission_uncertain`; the message keeps the cause.
 - `config.logger` text format drops `extra=` fields; put `key=value` pairs in the message.
 - Diagnosing a generic "Malformed or unfinished Claude response": read the raw native transcript

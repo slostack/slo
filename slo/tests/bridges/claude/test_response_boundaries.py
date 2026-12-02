@@ -742,7 +742,7 @@ class UnreadableInputToolRoundTransport(BuiltinAttemptToolRoundTransport):
     ``retry`` streams text plus an unreadable edit, the CLI's error result, then a
     response whose only call is the read (the failing session's sequence).
     ``mixed`` streams the unreadable edit and the read in one response.
-    ``repeated`` streams three unreadable responses in a row, each refused by the CLI.
+    ``repeated`` streams five unreadable responses in a row, each refused by the CLI.
     """
 
     UNREADABLE_ID = "unreadable-call"
@@ -760,7 +760,7 @@ class UnreadableInputToolRoundTransport(BuiltinAttemptToolRoundTransport):
             await self._emit_response(response_id="mixed", blocks=[self._unreadable_edit(), read])
             await self._emit_refusal(tool_use_id=self.UNREADABLE_ID, content=UNREADABLE_INPUT_ERROR)
         elif self.scenario == "repeated":
-            for attempt in range(3):
+            for attempt in range(5):
                 call_id = f"{self.UNREADABLE_ID}-{attempt}"
                 await self._emit_response(
                     response_id=f"unreadable-{attempt}", blocks=[self._unreadable_edit(call_id=call_id)]
@@ -843,7 +843,7 @@ async def test_unreadable_tool_input_is_skipped_and_the_turn_completes(
 async def test_repeated_unreadable_tool_input_fails_with_a_specific_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """114 §6.3: the third unreadable response in a row fails the turn and runs nothing."""
+    """114 §6.3: the fifth unreadable response in a row fails the turn and runs nothing."""
     code, transport, events = await run_unreadable_input_session(
         scenario="repeated", tmp_path=tmp_path, monkeypatch=monkeypatch
     )
@@ -851,7 +851,7 @@ async def test_repeated_unreadable_tool_input_fails_with_a_specific_message(
     assert not any(e.kind in {"tool_call", "tool_result", "run_completed"} for e in events), events
     failure = next(e.payload.error_message for e in events if e.kind == "run_failed")
     assert failure is not None
-    assert "Claude sent unreadable tool input 3 times in a row." in failure
+    assert "Claude sent unreadable tool input 5 times in a row." in failure
     assert transport.tool_results == []
 
 

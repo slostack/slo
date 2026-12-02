@@ -161,7 +161,7 @@ class NativeResponseAssembly:
     """Own native ordering and bounded response-scoped corroboration snapshots."""
 
     # Consecutive responses holding a refused unreadable call before the invocation fails.
-    MAX_REJECTED_RESPONSES_IN_A_ROW: ClassVar[int] = 3
+    MAX_REJECTED_RESPONSES_IN_A_ROW: ClassVar[int] = 5
 
     def __init__(self, *, max_retained_bytes: int = 32 * 1024 * 1024) -> None:
         """Create an empty assembly, not an implicit response boundary."""

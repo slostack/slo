@@ -635,6 +635,41 @@ class TestSettingsLine:
         assert line.payload.metadata["previous_model_name"] == _START_MODEL
         assert line.payload.metadata["model_name"] == _OTHER_MODEL
 
+    async def test_tick_during_a_model_command_leaves_the_line_to_the_command(
+        self, desk: SettingsDesk
+    ) -> None:
+        """A4: live poller ticks during model preparation never claim the command's change."""
+        session: SloAgentSession = desk.build_session(session_type=ChangedButPreparingSession)
+        assert isinstance(session, ChangedButPreparingSession)
+        session.changed = asyncio.Event()
+        session.release = asyncio.Event()
+        await session.start_channel_delivery(
+            gateway=desk.gateway,
+            runner=RecordingTurnRunner(session=session),
+            interval=_FAST_INTERVAL,
+            handle_slash_commands=True,
+        )
+        desk.started.append(session)
+        command: ChannelMessageDAO = await desk.prompt(text=f"/model {_OTHER_MODEL}")
+
+        try:
+            await asyncio.wait_for(session.changed.wait(), timeout=10.0)
+            await _settle_ticks()
+            assert await desk.settings_lines(session=session) == []
+        finally:
+            session.release.set()
+
+        async def _line_written() -> bool:
+            return len(await desk.settings_lines(session=session)) == 1
+
+        await _wait_until(predicate=_line_written)
+        await _settle_ticks()
+
+        (line,) = await desk.settings_lines(session=session)
+        assert line.payload.metadata["request_id"] == str(command.id)
+        assert line.payload.metadata["previous_model_name"] == _START_MODEL
+        assert line.payload.metadata["model_name"] == _OTHER_MODEL
+
     @pytest.mark.parametrize("cancel_command", [False, True])
     async def test_command_identity_survives_publication_during_model_preparation(
         self, desk: SettingsDesk, cancel_command: bool

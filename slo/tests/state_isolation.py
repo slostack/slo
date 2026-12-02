@@ -15,6 +15,7 @@ SLO_HOME_BINDINGS: tuple[tuple[str, str], ...] = (
     ("src.agents.slo_agent.preferences.service", "_CFG_SLO_HOME"),
     ("src.auth.credential_refresher", "_CFG_SLO_HOME"),
     ("src.cli.typer_dispatch", "_CFG_SLO_HOME"),
+    ("src.connectors.repository", "_CFG_SLO_HOME"),
     ("src.integrations.connectors.store", "_CFG_SLO_HOME"),
 )
 """Module-level SLO_HOME imports; an AST regression guard keeps this exhaustive."""
@@ -36,6 +37,13 @@ INHERITED_STATE_OVERRIDES: tuple[str, ...] = (
     "SLO_TOOL_BASE_DIR",
     "SLO_SESSION_ID",
     "SLO_HERDR_METADATA_PROFILE",
+    "SLO_GOOGLE_OAUTH_CLIENT_ID",
+    "SLO_GOOGLE_OAUTH_CLIENT_SECRET",
+    "SLO_TELEGRAM_TDLIB_API_ID",
+    "SLO_TELEGRAM_TDLIB_API_HASH",
+    "SLO_TELEGRAM_APP_ID",
+    "SLO_TELEGRAM_API_HASH",
+    "SLO_CONNECTOR_WHATSAPP_EXPERIMENTAL",
     "SLO_PARENT_PID",
     "SLO_CHANNEL_PARENT_ID",
     "SLO_CHANNEL_PARTICIPANT_NAME",

@@ -110,6 +110,12 @@ class SlashCommandResultDAO(BaseModel):
     should_exit: bool = Field(default=False, description="Whether the TUI exits after applying this result.")
     should_clear: bool = Field(default=False, description="Whether the TUI clears its transcript.")
     open_auth_modal: bool = Field(default=False, description="Whether the TUI opens authentication.")
+    open_connector_modal: bool = Field(
+        default=False, description="Whether the TUI opens the connector lifecycle modal."
+    )
+    connector_modal_target_id: Optional[str] = Field(
+        default=None, description="Connector id preselected in the connector modal, when given."
+    )
     toggle_theme: bool = Field(
         default=False, description="Whether the TUI toggles between the slo-dark and slo-default themes."
     )
@@ -206,6 +212,7 @@ class SlashRouter:
         tokens: list[str] = stripped.split(maxsplit=1)
         if tokens and tokens[0] in {
             "/auth",
+            "/connect",
             "/help",
             "/quit",
             "/exit",
@@ -383,6 +390,7 @@ class SlashRouter:
             "queue": cls._handle_queue,
             "steer": cls._handle_steer,
             "auth": cls._handle_auth,
+            "connect": cls._handle_connect,
             "model": cls._handle_model,
             "reasoning": cls._handle_reasoning,
             "theme": cls._handle_theme,
@@ -870,6 +878,15 @@ class SlashRouter:
             SlashCommandResultDAO: With ``open_auth_modal=True``.
         """
         return SlashCommandResultDAO(open_auth_modal=True)
+
+    @classmethod
+    async def _handle_connect(cls, *, rest: str, session: SloAgentSession) -> SlashCommandResultDAO:
+        """Open the connector lifecycle modal with an optional selected connector."""
+        del session
+        return SlashCommandResultDAO(
+            open_connector_modal=True,
+            connector_modal_target_id=rest.strip() or None,
+        )
 
     @classmethod
     async def _handle_theme(cls, *, rest: str, session: SloAgentSession) -> SlashCommandResultDAO:

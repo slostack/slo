@@ -1,0 +1,972 @@
+import '../styles/app.css'
+import {
+  LOCAL_NODE_ID,
+  SIDEBAR_WIDTH_DEFAULT_PX,
+  type AddRemoteNodeInput,
+  type DesktopPreferences,
+  type HelperStatus,
+  type HistoryFollowUpdate,
+  type HistoryPage,
+  type HostStartResult,
+  type HostStoppedNotice,
+  type LocalSessionSummary,
+  type NodeId,
+  type NodeReferenceInput,
+  type NodeView,
+  type ProviderSignInUpdate,
+  type RemoteNodeReferenceInput,
+  type SessionRef,
+  type SessionSettings,
+  type SidebarSession,
+  type SloDesktopBridge
+} from '../../../shared/contract'
+import { ProviderAuthenticationDialog } from '../auth/providerAuthenticationDialog'
+import { ProviderSignInFlow, type ProviderSignInView } from '../auth/providerSignInFlow'
+import { ChatActions } from '../chat/chatActions'
+import type { ChatEntry, ChatTranscript, SettingsLineChatEntry } from '../chat/chatTranscript'
+import { ChatView } from '../chat/chatView'
+import { interpretCommandLine, type CommandLineInterpretation, type WindowCommandAction } from '../chat/windowCommands'
+import { Composer, type ComposerAvailability, type ComposerSubmission } from '../chat/composer'
+import { SettingsChangeTracker, type SettingsChangeTimings } from '../chat/settingsChangeTracker'
+import { SettingsChips, type PendingSettingsChange, type SettingsChipsState, type SettingsChoice } from '../chat/settingsChips'
+import { buildElement } from '../dom/buildElement'
+import { AddNodePanel } from '../nodes/addNodeForm'
+import { NodeRoster, type NodeTransition } from '../nodes/nodeRoster'
+import { isSameSessionRef, sessionKeyOf } from '../nodes/sessionRef'
+import { SessionSidebar } from '../sidebar/sessionSidebar'
+import { describeError } from './bridgeErrors'
+import { composerAvailabilityFor, remoteReadOnlyReasonOf } from './composerAvailability'
+import { HelperBanner } from './helperBanner'
+import { PromptDispatcher, type PromptDispatchOutcome } from './promptDispatcher'
+import { Toast } from './toast'
+import { TranscriptBook } from './transcriptBook'
+
+/** Sidebar refresh cadence. A refresh also runs when the window gains focus (113.a.2.1 §7.2). */
+export const SIDEBAR_REFRESH_INTERVAL_MS: number = 5_000
+
+/** The reason `main` reports when the renderer asked for the stop (113.a.2.4 §7.1). Any other reason is unexpected. */
+const SHUTDOWN_REQUESTED_REASON: string = 'shutdown_requested'
+const STOPPED_UNEXPECTEDLY_NOTICE: string = 'Session stopped unexpectedly. Prompts already queued stay queued.'
+const LOADING_NOTICE: string = 'Loading conversation…'
+const DEFAULT_PREFERENCES: DesktopPreferences = { selectedSessionId: null, sidebarWidthPx: SIDEBAR_WIDTH_DEFAULT_PX }
+
+export interface DesktopAppOptions {
+  readonly bridge: SloDesktopBridge
+  readonly root: HTMLElement
+  /** How a pending settings change is followed. Tests pass short real values; production uses the defaults. */
+  readonly settingsTimings?: SettingsChangeTimings
+}
+
+/**
+ * A session to select once the helper lists it (113.a.2.3 §6.4, 113.a.2.4 §6.5). The saved selection
+ * and a new session are both local, so `nodeId` is the local node in practice.
+ * - `clear_saved`: a saved selection the helper no longer lists is cleared.
+ * - `wait`: a session just created may not be listed yet, so keep waiting for it.
+ */
+interface PendingSelection {
+  readonly nodeId: NodeId
+  readonly sessionId: string
+  readonly ifMissing: 'clear_saved' | 'wait'
+}
+
+/**
+ * The app orchestrator. It owns the selected session, the sidebar and the chat, and turns user
+ * actions into bridge calls (113.a.2.1 §5.1, 113.a.2.3 §6.4, 113.a.2.4 §6.5, 113.a.2.9 §7).
+ *
+ * Selecting a session reads its history from sequence 0, then follows from the last applied
+ * sequence. Each async step carries a version number, so an answer for a previous selection, or a
+ * subscription the user already left, is dropped and unsubscribed at once. Sessions are identified
+ * by their reference (node and session id), never by the session id alone.
+ */
+export class DesktopApp {
+  private readonly bridge: SloDesktopBridge
+  private readonly root: HTMLElement
+  private readonly transcripts: TranscriptBook = new TranscriptBook()
+  private readonly chatView: ChatView
+  private readonly chatActions: ChatActions
+  private readonly sessionSidebar: SessionSidebar
+  private readonly helperBanner: HelperBanner
+  private readonly toast: Toast = new Toast()
+  private readonly composer: Composer
+  private readonly promptDispatcher: PromptDispatcher
+  private readonly settingsChips: SettingsChips
+  private readonly settingsTracker: SettingsChangeTracker
+  /** The provider sign-in state machine (113.a.2.8). The dialog renders its view; `receiveUpdate` takes the helper's updates. */
+  private readonly providerSignIn: ProviderSignInFlow
+  private readonly providerDialog: ProviderAuthenticationDialog
+  /** The nodes the sidebar shows, with their latest views (113.a.2.9 §7.1). */
+  private readonly nodes: NodeRoster = new NodeRoster()
+  /** The "Add remote node" panel (113.a.2.9 §7.2). It is appended to the root when the app starts. */
+  private readonly addNodePanel: AddNodePanel
+  /** Numbers each node list read, like the session list. A status event or a removal overtakes the reads in flight. */
+  private latestNodeListRequest: number = 0
+  private appliedNodeListRequest: number = 0
+  /** The last settings read for one session. Chips show it only while that session is selected. */
+  private sessionSettings: { readonly session: SessionRef; readonly settings: SessionSettings } | null = null
+  private pendingSettings: PendingSettingsChange | null = null
+  /** Numbers each settings read. Answers can arrive out of order, so only a newer read may apply. */
+  private latestSettingsRead: number = 0
+  private appliedSettingsRead: number = 0
+  private appliedSettingsChipsSignature: string | null = null
+  private sessions: readonly SidebarSession[] = []
+  /** Numbers each session list read. Answers can arrive out of order, so only a newer read may apply. */
+  private latestSessionListRequest: number = 0
+  private appliedSessionListRequest: number = 0
+  private selectedSession: SidebarSession | null = null
+  private sidebarErrorMessage: string | null = null
+  private chatNotice: string | null = null
+  private helperStatus: HelperStatus = 'connected'
+  private pendingSelection: PendingSelection | null = null
+  private showHidden: boolean = false
+  private hiddenSessions: readonly LocalSessionSummary[] = []
+  private isStartingSession: boolean = false
+  /** Session keys with a send in flight. They disable Resume and Stop, not the composer (the composer guards its own sends). */
+  private readonly sendingSessionIds: Set<string> = new Set()
+  /** Session keys with a resume or stop in flight. They also lock the composer, because a send could start the host twice. */
+  private readonly hostChangingSessionIds: Set<string> = new Set()
+  /** Session keys this renderer asked to stop. Their stop is expected, so it shows no notice. */
+  private readonly requestedStopSessionIds: Set<string> = new Set()
+  private appliedComposerSignature: string | null = null
+  private selectionVersion: number = 0
+  private followVersion: number = 0
+  private unsubscribeFollow: (() => void) | null = null
+  private readonly unsubscribeBridgeListeners: (() => void)[] = []
+  private refreshTimerId: number | null = null
+  private readonly handleWindowFocus = (): void => void this.refreshSessions()
+
+  constructor({ bridge, root, settingsTimings }: DesktopAppOptions) {
+    this.bridge = bridge
+    this.root = root
+    this.chatView = new ChatView({ copyText: (input: { readonly text: string }): Promise<void> => bridge.copyText(input) })
+    this.helperBanner = new HelperBanner({ onReconnect: (): void => void this.reconnectHelper() })
+    this.addNodePanel = new AddNodePanel({ onSubmit: (input: AddRemoteNodeInput): Promise<void> => this.addRemoteNode(input) })
+    this.sessionSidebar = new SessionSidebar({
+      onSelect: (session: SessionRef): void => void this.selectSession(session),
+      onHide: (session: SessionRef): void => void this.hideSession(session),
+      onRestoreHidden: ({ sessionId }: { readonly sessionId: string }): void => void this.restoreHiddenSession({ sessionId }),
+      onToggleHidden: (): void => void this.toggleHiddenSessions(),
+      onNewSession: (): void => void this.startNewSession(),
+      onResizeEnd: ({ widthPx }: { readonly widthPx: number }): void => void this.saveSidebarWidth({ widthPx }),
+      onOpenProviders: (): void => void this.providerSignIn.open(),
+      onAddNode: (): void => this.addNodePanel.open(),
+      onConnectNode: (input: RemoteNodeReferenceInput): void => void this.connectNode(input),
+      onDisconnectNode: (input: RemoteNodeReferenceInput): void => void this.disconnectNode(input),
+      onRemoveNode: (input: RemoteNodeReferenceInput): void => void this.removeNode(input)
+    })
+    this.chatActions = new ChatActions({
+      onResume: (): void => void this.resumeSelectedSession(),
+      onStop: (): void => void this.stopSelectedSession()
+    })
+    this.promptDispatcher = new PromptDispatcher({
+      bridge,
+      transcripts: this.transcripts,
+      onTranscriptChange: (): void => this.renderChat()
+    })
+    this.composer = new Composer({
+      root: this.chatView.composerRoot(),
+      onSubmit: (submission: ComposerSubmission): Promise<void> => this.submitPrompt(submission)
+    })
+    this.settingsChips = new SettingsChips({
+      root: this.chatView.settingsRoot(),
+      onChoose: (choice: SettingsChoice): void => void this.chooseSettings({ choice }),
+      loadModels: () => this.bridge.listModels({ nodeId: this.selectedSession?.nodeId ?? LOCAL_NODE_ID })
+    })
+    this.settingsTracker = new SettingsChangeTracker({
+      bridge,
+      timings: settingsTimings,
+      onChange: (pending: PendingSettingsChange | null): void => {
+        this.pendingSettings = pending
+        this.renderControls()
+      },
+      onSettled: (): Promise<void> => this.readSelectedSettings(),
+      onNotice: (message: string): void => this.toast.show({ message })
+    })
+    this.providerSignIn = new ProviderSignInFlow({
+      bridge,
+      onChange: (view: ProviderSignInView): void => this.providerDialog.render(view)
+    })
+    this.providerDialog = new ProviderAuthenticationDialog({ flow: this.providerSignIn })
+  }
+
+  start(): void {
+    this.root.replaceChildren(
+      this.helperBanner.element,
+      buildElement({ tagName: 'div', className: 'app', children: [this.sessionSidebar.element, this.chatView.element] }),
+      this.toast.element,
+      this.providerDialog.element,
+      this.addNodePanel.element
+    )
+    this.chatView.element.append(this.chatActions.element)
+    this.unsubscribeBridgeListeners.push(
+      this.bridge.onHelperStatus((status: HelperStatus): void => this.receiveHelperStatus({ status })),
+      this.bridge.onHostStopped((notice: HostStoppedNotice): void => this.handleHostStopped({ notice })),
+      this.bridge.onProviderSignInUpdate((update: ProviderSignInUpdate): void => this.providerSignIn.receiveUpdate(update)),
+      this.bridge.onNodeStatus((node: NodeView): void => this.receiveNodeStatus({ node }))
+    )
+    window.addEventListener('focus', this.handleWindowFocus)
+    this.refreshTimerId = window.setInterval((): void => void this.refreshSessions(), SIDEBAR_REFRESH_INTERVAL_MS)
+    this.renderAll()
+    void this.restoreWorkspace()
+  }
+
+  /** Stops the timer, the focus listener and the bridge subscriptions. The app lives as long as the window; tests call this. */
+  dispose(): void {
+    if (this.refreshTimerId !== null) window.clearInterval(this.refreshTimerId)
+    window.removeEventListener('focus', this.handleWindowFocus)
+    this.releaseFollow()
+    this.settingsTracker.stopTracking()
+    // Closing the flow cancels a sign-in still running in the helper (113.a.2.8 A10).
+    void this.providerSignIn.close()
+    this.chatView.dispose()
+    for (const unsubscribe of this.unsubscribeBridgeListeners.splice(0)) unsubscribe()
+  }
+
+  /** Startup (113.a.2.3 §6.4): apply the saved width, then open the saved selection once the list is read. */
+  private async restoreWorkspace(): Promise<void> {
+    const preferences: DesktopPreferences = await this.loadPreferences()
+    this.sessionSidebar.setWidthPx({ widthPx: preferences.sidebarWidthPx })
+    if (preferences.selectedSessionId !== null) {
+      this.pendingSelection = { nodeId: LOCAL_NODE_ID, sessionId: preferences.selectedSessionId, ifMissing: 'clear_saved' }
+    }
+    await this.restoreNodes()
+    await this.refreshSessions()
+  }
+
+  private async loadPreferences(): Promise<DesktopPreferences> {
+    try {
+      return await this.bridge.getPreferences()
+    } catch (error: unknown) {
+      this.toast.show({ message: `Could not read saved preferences: ${describeError(error)}` })
+      return DEFAULT_PREFERENCES
+    }
+  }
+
+  /** The first node list. It replaces the roster; a failed read leaves the roster as it is. */
+  private async restoreNodes(): Promise<void> {
+    const nodes: readonly NodeView[] | null = await this.readNodeList()
+    if (nodes !== null) this.nodes.replaceAll({ nodes })
+  }
+
+  private async refreshSessions(): Promise<void> {
+    void this.updateNodeViewsFromList()
+    this.latestSessionListRequest += 1
+    const request: number = this.latestSessionListRequest
+    let sessions: SidebarSession[]
+    try {
+      sessions = await this.bridge.listSessions()
+    } catch (error: unknown) {
+      if (!this.claimSessionListRequest({ request })) return
+      this.sidebarErrorMessage = describeError(error)
+      this.renderSidebar()
+      this.renderControls()
+      return
+    }
+    if (!this.claimSessionListRequest({ request })) return
+    this.sessions = sessions
+    this.sidebarErrorMessage = null
+    if (this.showHidden) await this.refreshHiddenSessions()
+    await this.settlePendingSelection()
+    this.renderSidebar()
+    // Rebuilding the chat drops the user's text selection, so it re-renders only when the header changed.
+    if (this.refreshSelectedSession()) this.renderChat()
+    this.renderControls()
+    void this.readSelectedSettings()
+  }
+
+  /** True when this read is newer than the last applied one. Applying it makes it the last applied read. */
+  private claimSessionListRequest({ request }: { readonly request: number }): boolean {
+    if (request <= this.appliedSessionListRequest) return false
+    this.appliedSessionListRequest = request
+    return true
+  }
+
+  /**
+   * Reads the node list, numbered like the session list. A failed read gives null, so the roster keeps
+   * its last list. A read that a newer status or removal overtook also gives null.
+   */
+  private async readNodeList(): Promise<readonly NodeView[] | null> {
+    this.latestNodeListRequest += 1
+    const request: number = this.latestNodeListRequest
+    let nodes: readonly NodeView[]
+    try {
+      nodes = await this.bridge.listNodes()
+    } catch {
+      return null
+    }
+    return this.claimNodeListRequest({ request }) ? nodes : null
+  }
+
+  private claimNodeListRequest({ request }: { readonly request: number }): boolean {
+    if (request <= this.appliedNodeListRequest) return false
+    this.appliedNodeListRequest = request
+    return true
+  }
+
+  /** A status event or a removal is newer than every node list read in flight, so those reads may no longer apply. */
+  private discardPendingNodeReads(): void {
+    this.latestNodeListRequest += 1
+    this.appliedNodeListRequest = this.latestNodeListRequest
+  }
+
+  /** Each refresh applies the listed nodes, so a transition missed by an event still runs its follow work. */
+  private async updateNodeViewsFromList(): Promise<void> {
+    const nodes: readonly NodeView[] | null = await this.readNodeList()
+    if (nodes === null) return
+    for (const node of nodes) this.updateNodeView({ node })
+    this.renderSidebar()
+    this.renderControls()
+  }
+
+  private async refreshHiddenSessions(): Promise<void> {
+    try {
+      this.hiddenSessions = await this.bridge.listHiddenSessions()
+    } catch (error: unknown) {
+      this.sidebarErrorMessage = describeError(error)
+    }
+  }
+
+  /** Copies the latest summary of the selected session. Returns true when a field the chat header shows changed. */
+  private refreshSelectedSession(): boolean {
+    const previousSession: SidebarSession | null = this.selectedSession
+    if (previousSession === null) return false
+    const refreshedSession: SidebarSession | undefined = this.sessions.find((session: SidebarSession): boolean =>
+      isSameSessionRef({ left: session, right: previousSession })
+    )
+    if (refreshedSession === undefined) return false
+    this.selectedSession = refreshedSession
+    return (
+      previousSession.label !== refreshedSession.label ||
+      previousSession.activity !== refreshedSession.activity ||
+      previousSession.projectPath !== refreshedSession.projectPath
+    )
+  }
+
+  /** Opens the pending selection once the helper lists it. A saved selection the helper no longer lists is cleared. */
+  private async settlePendingSelection(): Promise<void> {
+    const pending: PendingSelection | null = this.pendingSelection
+    if (pending === null) return
+    const pendingRef: SessionRef = { nodeId: pending.nodeId, sessionId: pending.sessionId }
+    const isListed: boolean = this.sessions.some((session: SidebarSession): boolean => isSameSessionRef({ left: session, right: pendingRef }))
+    if (isListed) {
+      void this.selectSession(pendingRef)
+      return
+    }
+    if (pending.ifMissing === 'wait') return
+    this.pendingSelection = null
+    await this.saveSelection({ sessionId: null })
+  }
+
+  /**
+   * Opens a session. Re-selecting the open session does nothing while its live updates run. Otherwise it
+   * reads and follows again. A failed read and a stopped follow both leave no live follow, so checking for
+   * one covers the failure notices too. Only a local selection is saved (113.a.2.9 §7.5).
+   */
+  private async selectSession(ref: SessionRef): Promise<void> {
+    // A user choice, or a settled restore, always wins over a pending selection.
+    this.pendingSelection = null
+    const session: SidebarSession | undefined = this.sessions.find((candidate: SidebarSession): boolean =>
+      isSameSessionRef({ left: candidate, right: ref })
+    )
+    if (session === undefined) return
+    const isAlreadySelected: boolean = isSameSessionRef({ left: session, right: this.selectedSession })
+    if (isAlreadySelected && this.unsubscribeFollow !== null) return
+
+    this.releaseFollow()
+    this.selectionVersion += 1
+    const version: number = this.selectionVersion
+    this.selectedSession = session
+    this.chatNotice = LOADING_NOTICE
+    this.renderAll()
+    void this.readSelectedSettings()
+    if (!isAlreadySelected && isLocalSession({ session })) void this.saveSelection({ sessionId: session.sessionId })
+    await this.loadHistory({ session, version })
+  }
+
+  /**
+   * Re-applies the session's history into its own transcript. `applyPage` keeps pending prompt
+   * bubbles, so a prompt sent before the read finished stays visible.
+   */
+  private async loadHistory({ session, version }: { readonly session: SessionRef; readonly version: number }): Promise<void> {
+    try {
+      const page: HistoryPage = await this.bridge.readSessionHistory({
+        sessionId: session.sessionId,
+        nodeId: session.nodeId,
+        afterSequence: 0
+      })
+      if (version !== this.selectionVersion) return
+      const replacedPromptIds: string[] = this.transcripts.transcriptFor(session).applyPage(page)
+      void this.promptDispatcher.settleReplacedPrompts({ session, clientMessageIds: replacedPromptIds })
+      this.chatNotice = null
+      this.renderChat()
+      await this.followSelectedSession({ revision: page.revision })
+    } catch (error: unknown) {
+      if (version !== this.selectionVersion) return
+      this.chatNotice = `Could not read this session: ${describeError(error)}`
+      this.renderChat()
+    }
+  }
+
+  /**
+   * Follows the selected session from the last applied sequence. Used after a selection, a reconnect or a status change.
+   * A follow that starts right after a read passes that page's revision, so a log rewritten between the read and the follow is reset.
+   */
+  private async followSelectedSession({ revision }: { readonly revision?: string } = {}): Promise<void> {
+    const session: SidebarSession | null = this.selectedSession
+    if (session === null) return
+
+    this.releaseFollow()
+    const version: number = this.followVersion
+    try {
+      const unsubscribe: () => void = await this.bridge.followSessionHistory({
+        sessionId: session.sessionId,
+        nodeId: session.nodeId,
+        afterSequence: this.transcripts.transcriptFor(session).lastAppliedSequence,
+        revision,
+        onUpdate: (update: HistoryFollowUpdate): void => {
+          if (version === this.followVersion) this.applyFollowUpdate({ session, update })
+        }
+      })
+      if (version !== this.followVersion) {
+        unsubscribe()
+        return
+      }
+      this.unsubscribeFollow = unsubscribe
+    } catch (error: unknown) {
+      if (version !== this.followVersion) return
+      this.chatNotice = `Live updates unavailable: ${describeError(error)}`
+      this.renderChat()
+    }
+  }
+
+  private applyFollowUpdate({ session, update }: { readonly session: SessionRef; readonly update: HistoryFollowUpdate }): void {
+    const transcript: ChatTranscript = this.transcripts.transcriptFor(session)
+    switch (update.kind) {
+      case 'history_events':
+        if (update.page !== null) {
+          const replacedPromptIds: string[] = transcript.appendEvents(update.page.events)
+          void this.promptDispatcher.settleReplacedPrompts({ session, clientMessageIds: replacedPromptIds })
+        }
+        break
+      case 'history_reset':
+        if (update.page !== null) {
+          const replacedPromptIds: string[] = transcript.applyPage(update.page)
+          void this.promptDispatcher.settleReplacedPrompts({ session, clientMessageIds: replacedPromptIds })
+        }
+        break
+      case 'follow_failed':
+        // The helper ends a failed subscription, so no further updates are expected from it.
+        this.releaseFollow()
+        this.chatNotice = `Live updates stopped: ${update.error?.message ?? 'unknown error'}. Select the session again to retry.`
+        break
+    }
+    this.renderChat()
+  }
+
+  private releaseFollow(): void {
+    this.followVersion += 1
+    this.unsubscribeFollow?.()
+    this.unsubscribeFollow = null
+  }
+
+  private receiveHelperStatus({ status }: { readonly status: HelperStatus }): void {
+    this.helperStatus = status
+    if (status === 'offline') {
+      // The local helper's subscriptions die with it. A remote follow runs on its own node, so it stays.
+      if (isLocalSession({ session: this.selectedSession })) this.releaseFollow()
+      this.helperBanner.showOffline()
+      this.renderControls()
+      return
+    }
+    this.helperBanner.hide()
+    void this.recoverAfterHelperReturns()
+    this.renderControls()
+  }
+
+  /**
+   * Runs once the local helper is back: refresh the list, re-follow a local session from the last
+   * sequence, then ask the helper about every local prompt whose outcome was unknown (113.a.2.2 §5.6 rule 6).
+   */
+  private async recoverAfterHelperReturns(): Promise<void> {
+    await this.refreshSessions()
+    if (isLocalSession({ session: this.selectedSession })) await this.followSelectedSession()
+    await this.promptDispatcher.reconcileUnknownPrompts({ nodeId: LOCAL_NODE_ID })
+  }
+
+  /**
+   * Asks main to restart the helper. Main then publishes `connected`, and that status runs the recovery,
+   * so a reconnect recovers once.
+   */
+  private async reconnectHelper(): Promise<void> {
+    this.helperBanner.showReconnecting()
+    try {
+      await this.bridge.reconnect()
+    } catch (error: unknown) {
+      this.helperBanner.showReconnectFailure({ message: describeError(error) })
+    }
+  }
+
+  /**
+   * A node status from main (113.a.2.9 §7.4). The roster keeps every node, the local one included. The local
+   * node's recovery belongs to the helper status, so a remote node's transition runs its own follow work.
+   */
+  private receiveNodeStatus({ node }: { readonly node: NodeView }): void {
+    this.discardPendingNodeReads()
+    this.updateNodeView({ node })
+    void this.refreshSessions()
+    this.renderSidebar()
+    this.renderControls()
+  }
+
+  /** Stores a node view and runs the work its transition calls for: release the follow on a drop, follow and settle on a return. */
+  private updateNodeView({ node }: { readonly node: NodeView }): void {
+    const transition: NodeTransition = this.nodes.recordNodeView({ node })
+    if (node.nodeId === LOCAL_NODE_ID) return
+    if (transition.leftConnected && this.isSelectedOnNode({ nodeId: node.nodeId })) this.releaseFollow()
+    if (transition.becameConnected) void this.recoverRemoteNode({ nodeId: node.nodeId })
+  }
+
+  /** A remote node came back: follow the selected session when it is on that node, then settle that node's unknown prompts. */
+  private async recoverRemoteNode({ nodeId }: NodeReferenceInput): Promise<void> {
+    if (this.isSelectedOnNode({ nodeId })) await this.followSelectedSession()
+    await this.promptDispatcher.reconcileUnknownPrompts({ nodeId })
+  }
+
+  private isSelectedOnNode({ nodeId }: NodeReferenceInput): boolean {
+    return this.selectedSession?.nodeId === nodeId
+  }
+
+  private handleHostStopped({ notice }: { readonly notice: HostStoppedNotice }): void {
+    // Hosts run on this computer, so a stop notice always names a local session.
+    const localRef: SessionRef = { nodeId: LOCAL_NODE_ID, sessionId: notice.sessionId }
+    const requestedStopKey: string = sessionKeyOf(localRef)
+    const wasStopRequested: boolean = this.requestedStopSessionIds.has(requestedStopKey)
+    this.requestedStopSessionIds.delete(requestedStopKey)
+    const isRequestedStop: boolean = wasStopRequested || notice.reason === SHUTDOWN_REQUESTED_REASON
+    if (!isRequestedStop && isSameSessionRef({ left: localRef, right: this.selectedSession })) {
+      this.chatNotice = STOPPED_UNEXPECTEDLY_NOTICE
+      this.renderChat()
+    }
+    void this.refreshSessions()
+  }
+
+  /** **Hide** (113.a.2.3 §6.4). The helper refuses a running session, and the reason shows as a toast. Local rows only. */
+  private async hideSession(session: SessionRef): Promise<void> {
+    try {
+      await this.bridge.hideSession({ sessionId: session.sessionId, nodeId: session.nodeId })
+    } catch (error: unknown) {
+      this.toast.show({ message: `Could not hide session: ${describeError(error)}` })
+      await this.refreshSessions()
+      return
+    }
+    if (isSameSessionRef({ left: session, right: this.selectedSession })) await this.clearSelection()
+    await this.refreshSessions()
+  }
+
+  private async restoreHiddenSession({ sessionId }: { readonly sessionId: string }): Promise<void> {
+    try {
+      await this.bridge.unhideSession({ sessionId, nodeId: LOCAL_NODE_ID })
+    } catch (error: unknown) {
+      this.toast.show({ message: `Could not restore session: ${describeError(error)}` })
+      return
+    }
+    await this.refreshSessions()
+  }
+
+  private async toggleHiddenSessions(): Promise<void> {
+    this.showHidden = !this.showHidden
+    if (this.showHidden) await this.refreshHiddenSessions()
+    this.renderSidebar()
+  }
+
+  /** Clears the selection. Only a local selection is saved as cleared: the saved value names local sessions (113.a.2.9 §7.5). */
+  private async clearSelection(): Promise<void> {
+    const wasLocal: boolean = isLocalSession({ session: this.selectedSession })
+    this.releaseFollow()
+    this.selectionVersion += 1
+    this.selectedSession = null
+    this.chatNotice = null
+    this.renderAll()
+    if (wasLocal) await this.saveSelection({ sessionId: null })
+  }
+
+  private async saveSelection({ sessionId }: { readonly sessionId: string | null }): Promise<void> {
+    try {
+      await this.bridge.savePreferences({ selectedSessionId: sessionId })
+    } catch (error: unknown) {
+      this.toast.show({ message: `Could not save the selected session: ${describeError(error)}` })
+    }
+  }
+
+  private async saveSidebarWidth({ widthPx }: { readonly widthPx: number }): Promise<void> {
+    try {
+      await this.bridge.savePreferences({ sidebarWidthPx: widthPx })
+    } catch (error: unknown) {
+      this.toast.show({ message: `Could not save the sidebar width: ${describeError(error)}` })
+    }
+  }
+
+  /**
+   * Composer submit (113.a.2.2 §5.6). The composer does not catch rejections, so this method does.
+   * A throw here means the outcome is unknown, so the draft is not restored.
+   */
+  private async submitPrompt(submission: ComposerSubmission): Promise<void> {
+    const interpretation: CommandLineInterpretation = interpretCommandLine({ text: submission.text })
+    if (interpretation.kind === 'window-command') {
+      await this.runWindowCommand({ action: interpretation.action })
+      return
+    }
+    const session: SidebarSession | null = this.selectedSession
+    if (session === null) {
+      this.composer.restoreDraft({ text: submission.text })
+      return
+    }
+    try {
+      const outcome: PromptDispatchOutcome = await this.runWhileBusy({
+        inFlight: this.sendingSessionIds,
+        session,
+        action: (): Promise<PromptDispatchOutcome> => this.promptDispatcher.send({ session, submission })
+      })
+      if (outcome.kind === 'delivered') this.clearStoppedNotice()
+      this.restoreDraftIfNotSent({ session, submission, outcome })
+    } catch (error: unknown) {
+      this.toast.show({ message: `Could not send the prompt: ${describeError(error)}` })
+    }
+  }
+
+  /** A window command (113.a.2.6 §6.1) reuses the actions behind the sidebar and header buttons. It sends nothing. */
+  private async runWindowCommand({ action }: { readonly action: WindowCommandAction }): Promise<void> {
+    switch (action.kind) {
+      case 'clear-chat':
+        this.clearSelectedChat()
+        return
+      case 'new-session':
+        await this.startNewSession()
+        return
+      case 'stop-session':
+        await this.stopSelectedSession()
+        return
+      case 'notice':
+        this.toast.show({ message: action.message })
+        return
+      case 'open-authentication':
+        await this.providerSignIn.open()
+        return
+    }
+  }
+
+  /** `/clear` hides what the selected chat shows. History is untouched, and a reload shows it all again. */
+  private clearSelectedChat(): void {
+    if (this.selectedSession === null) return
+    this.transcripts.transcriptFor(this.selectedSession).clearView()
+    this.renderChat()
+  }
+
+  /** Puts the draft back only when no prompt row was written. A failure away from its session shows as a toast. */
+  private restoreDraftIfNotSent({
+    session,
+    submission,
+    outcome
+  }: {
+    readonly session: SidebarSession
+    readonly submission: ComposerSubmission
+    readonly outcome: PromptDispatchOutcome
+  }): void {
+    if (outcome.kind === 'delivered' || outcome.kind === 'unknown') return
+    const isStillSelected: boolean = isSameSessionRef({ left: session, right: this.selectedSession })
+    if (isStillSelected) this.composer.restoreDraft({ text: submission.text })
+    // A failed prompt in the open chat already shows its reason on the bubble, so no toast.
+    const isShownOnBubble: boolean = isStillSelected && outcome.kind === 'failed'
+    if (!isShownOnBubble) this.toast.show({ message: outcome.message })
+  }
+
+  private async resumeSelectedSession(): Promise<void> {
+    const session: SidebarSession | null = this.selectedSession
+    if (session === null) return
+    await this.resumeSession({ session })
+  }
+
+  /** The existing Resume flow. Returns the host's answer, or null when the call itself failed (the toast says why). */
+  private async resumeSession({ session }: { readonly session: SidebarSession }): Promise<HostStartResult | null> {
+    try {
+      const result: HostStartResult = await this.runWhileBusy({
+        inFlight: this.hostChangingSessionIds,
+        session,
+        action: (): Promise<HostStartResult> => this.bridge.resumeSession({ sessionId: session.sessionId, nodeId: session.nodeId })
+      })
+      await this.reportHostStart({ result })
+      return result
+    } catch (error: unknown) {
+      this.toast.show({ message: `Could not resume the session: ${describeError(error)}` })
+      return null
+    }
+  }
+
+  /**
+   * A chip choice (113.a.2.5 §6.1). A live session takes the request at once. A stopped local session is
+   * resumed first, and only a `ready` host receives the request. A headless session cannot change. A remote
+   * session that is stopped, or whose node is not connected, never gets here: its chips are disabled.
+   * A choice made while the session's host is starting or stopping is dropped, because a second
+   * resume could start the host twice (the composer is locked for the same reason).
+   */
+  private async chooseSettings({ choice }: { readonly choice: SettingsChoice }): Promise<void> {
+    const session: SidebarSession | null = this.selectedSession
+    if (session === null || session.availability === 'headless') return
+    if (this.isInFlight({ inFlight: this.hostChangingSessionIds, session })) return
+    if (session.availability === 'stopped') {
+      const result: HostStartResult | null = await this.resumeSession({ session })
+      if (result?.outcome !== 'ready') return
+    }
+    await this.settingsTracker.request({ session, choice })
+  }
+
+  /**
+   * Reads the settings of the selected session. Each read is numbered and only a newer answer applies,
+   * so an older answer cannot replace a newer one. A failed read keeps the last settings: the next
+   * refresh reads again, and a toast every few seconds would only be noise.
+   */
+  private async readSelectedSettings(): Promise<void> {
+    const session: SidebarSession | null = this.selectedSession
+    if (session === null) return
+    this.latestSettingsRead += 1
+    const read: number = this.latestSettingsRead
+    let settings: SessionSettings
+    try {
+      settings = await this.bridge.getSessionSettings({ sessionId: session.sessionId, nodeId: session.nodeId })
+    } catch {
+      return
+    }
+    if (read <= this.appliedSettingsRead || !isSameSessionRef({ left: session, right: this.selectedSession })) return
+    this.appliedSettingsRead = read
+    this.sessionSettings = { session, settings }
+    this.settingsTracker.reconcile({ session, settings })
+    this.renderControls()
+  }
+
+  private async reportHostStart({ result }: { readonly result: HostStartResult }): Promise<void> {
+    if (result.outcome === 'failed') this.toast.show({ message: result.message })
+    if (result.outcome === 'ready') this.clearStoppedNotice()
+    await this.refreshSessions()
+  }
+
+  private async stopSelectedSession(): Promise<void> {
+    const session: SidebarSession | null = this.selectedSession
+    if (session === null || !session.hostedByThisDesktop) return
+    this.requestedStopSessionIds.add(sessionKeyOf(session))
+    try {
+      await this.runWhileBusy({
+        inFlight: this.hostChangingSessionIds,
+        session,
+        action: (): Promise<void> => this.bridge.stopSession({ sessionId: session.sessionId, nodeId: session.nodeId })
+      })
+    } catch (error: unknown) {
+      this.toast.show({ message: `Could not stop the session: ${describeError(error)}` })
+    } finally {
+      // Main sends no notice for a requested stop, so the marker must not outlive the stop. Otherwise
+      // a later crash of a resumed session would be taken for an expected stop.
+      this.requestedStopSessionIds.delete(sessionKeyOf(session))
+    }
+    await this.refreshSessions()
+  }
+
+  /** **New session** (113.a.2.4 §6.5). The folder picker is opened by main; `cancelled` does nothing. */
+  private async startNewSession(): Promise<void> {
+    if (this.isStartingSession) return
+    this.isStartingSession = true
+    this.renderSidebar()
+    try {
+      const result: HostStartResult = await this.bridge.startSession()
+      await this.openStartedSession({ result })
+    } catch (error: unknown) {
+      this.toast.show({ message: `Could not start a session: ${describeError(error)}` })
+    } finally {
+      this.isStartingSession = false
+      this.renderSidebar()
+    }
+  }
+
+  private async openStartedSession({ result }: { readonly result: HostStartResult }): Promise<void> {
+    switch (result.outcome) {
+      case 'cancelled':
+        return
+      case 'failed':
+        this.toast.show({ message: result.message })
+        return
+      case 'ready':
+      case 'owned_elsewhere':
+        this.pendingSelection = { nodeId: LOCAL_NODE_ID, sessionId: result.sessionId, ifMissing: 'wait' }
+        await this.refreshSessions()
+        this.composer.focus()
+        return
+    }
+  }
+
+  /**
+   * Runs one operation for a session and marks the session busy while it runs. Busy state is kept per
+   * session reference, so a slow resume elsewhere does not lock the session the user is looking at.
+   */
+  private async runWhileBusy<TResult>({
+    inFlight,
+    session,
+    action
+  }: {
+    readonly inFlight: Set<string>
+    readonly session: SessionRef
+    readonly action: () => Promise<TResult>
+  }): Promise<TResult> {
+    const key: string = sessionKeyOf(session)
+    inFlight.add(key)
+    this.renderAll()
+    try {
+      return await action()
+    } finally {
+      inFlight.delete(key)
+      this.renderAll()
+    }
+  }
+
+  /** True while an operation of the given set runs for the session. */
+  private isInFlight({ inFlight, session }: { readonly inFlight: ReadonlySet<string>; readonly session: SessionRef | null }): boolean {
+    return session !== null && inFlight.has(sessionKeyOf(session))
+  }
+
+  /**
+   * Adds a remote node from the panel (113.a.2.9 §7.2). A refusal rejects, so the panel shows it and stays open.
+   * The new node is connecting; its sessions arrive with the status events and the list refresh.
+   */
+  private async addRemoteNode(input: AddRemoteNodeInput): Promise<void> {
+    const node: NodeView = await this.bridge.addRemoteNode(input)
+    this.discardPendingNodeReads()
+    this.updateNodeView({ node })
+    this.renderSidebar()
+  }
+
+  /** The node actions of §7.1. Each one is reported to the user when it fails; the node's status event shows the result. */
+  private async connectNode({ nodeId }: RemoteNodeReferenceInput): Promise<void> {
+    try {
+      await this.bridge.connectRemoteNode({ nodeId })
+    } catch (error: unknown) {
+      this.toast.show({ message: `Could not connect the node: ${describeError(error)}` })
+    }
+  }
+
+  private async disconnectNode({ nodeId }: RemoteNodeReferenceInput): Promise<void> {
+    try {
+      await this.bridge.disconnectRemoteNode({ nodeId })
+    } catch (error: unknown) {
+      this.toast.show({ message: `Could not disconnect the node: ${describeError(error)}` })
+    }
+  }
+
+  /** Removing a node drops it from the roster and clears a selection on it. Nothing on the node changes. */
+  private async removeNode({ nodeId }: RemoteNodeReferenceInput): Promise<void> {
+    try {
+      await this.bridge.removeRemoteNode({ nodeId })
+    } catch (error: unknown) {
+      this.toast.show({ message: `Could not remove the node: ${describeError(error)}` })
+      return
+    }
+    this.discardPendingNodeReads()
+    this.nodes.remove({ nodeId })
+    if (this.selectedSession?.nodeId === nodeId) await this.clearSelection()
+    this.renderSidebar()
+    await this.refreshSessions()
+  }
+
+  private clearStoppedNotice(): void {
+    if (this.chatNotice !== STOPPED_UNEXPECTEDLY_NOTICE) return
+    this.chatNotice = null
+    this.renderChat()
+  }
+
+  private renderAll(): void {
+    this.renderSidebar()
+    this.renderChat()
+    this.renderControls()
+  }
+
+  private renderSidebar(): void {
+    this.sessionSidebar.render({
+      nodes: this.nodes.list(),
+      sessions: this.sessions,
+      selectedSession: this.selectedSession,
+      errorMessage: this.sidebarErrorMessage,
+      isStartingSession: this.isStartingSession,
+      showHidden: this.showHidden,
+      hiddenSessions: this.hiddenSessions
+    })
+  }
+
+  private renderChat(): void {
+    const transcript: ChatTranscript | null =
+      this.selectedSession === null ? null : this.transcripts.transcriptFor(this.selectedSession)
+    const entries: readonly ChatEntry[] = transcript === null ? [] : transcript.entries()
+    this.chatView.render({ session: this.selectedSession, entries, notice: this.chatNotice })
+    // A command such as `/queue edit 1` hands a prompt back; only the window that sent it gets the draft.
+    for (const draft of transcript?.takeDraftRestorations() ?? []) this.composer.restoreDraft({ text: draft })
+    // The settings line is the owner's proof that a requested change applied (113.a.2.7 §4).
+    for (const line of transcript?.takeSettingsLines() ?? []) this.acknowledgeSettingsLine({ line })
+  }
+
+  private acknowledgeSettingsLine({ line }: { readonly line: SettingsLineChatEntry }): void {
+    const session: SidebarSession | null = this.selectedSession
+    if (session === null) return
+    void this.settingsTracker.acknowledgeSettingsLine({
+      session,
+      line,
+      onApplied: (): Promise<void> => this.readSelectedSettings()
+    })
+  }
+
+  /** The composer and the header actions follow the selected session's state and the helper status. */
+  private renderControls(): void {
+    const session: SidebarSession | null = this.selectedSession
+    const isHostChanging: boolean = this.isInFlight({ inFlight: this.hostChangingSessionIds, session })
+    const isSending: boolean = this.isInFlight({ inFlight: this.sendingSessionIds, session })
+    this.applyComposerAvailability({ isHostChanging })
+    this.chatActions.render({ state: { session, isBusy: isHostChanging || isSending } })
+    this.applySettingsChips()
+  }
+
+  /** Sends the chips their state only when it changed, so an open menu is not rebuilt by every refresh. */
+  private applySettingsChips(): void {
+    const session: SidebarSession | null = this.selectedSession
+    this.chatView.settingsRoot().hidden = session === null
+    if (session === null) return
+    const settings: SessionSettings | null =
+      this.sessionSettings !== null && isSameSessionRef({ left: this.sessionSettings.session, right: session })
+        ? this.sessionSettings.settings
+        : null
+    const pending: PendingSettingsChange | null =
+      this.pendingSettings !== null && isSameSessionRef({ left: this.pendingSettings.session, right: session }) ? this.pendingSettings : null
+    const state: SettingsChipsState = {
+      settings,
+      pending,
+      canChange: settings?.canChange ?? false,
+      availability: session.availability,
+      readOnlyReason: remoteReadOnlyReasonOf({ session, nodeState: this.nodes.stateOf({ nodeId: session.nodeId }) })
+    }
+    const signature: string = JSON.stringify({ session: sessionKeyOf(session), state })
+    if (signature === this.appliedSettingsChipsSignature) return
+    this.appliedSettingsChipsSignature = signature
+    this.settingsChips.update(state)
+  }
+
+  /** Sends the composer its availability only when it changed, so typing is not reset by a refresh. */
+  private applyComposerAvailability({ isHostChanging }: { readonly isHostChanging: boolean }): void {
+    const availability: ComposerAvailability = composerAvailabilityFor({
+      session: this.selectedSession,
+      helperStatus: this.helperStatus,
+      nodeState: this.nodes.stateOf({ nodeId: this.selectedSession?.nodeId ?? LOCAL_NODE_ID }),
+      isBusy: isHostChanging
+    })
+    const signature: string = JSON.stringify(availability)
+    if (signature === this.appliedComposerSignature) return
+    this.appliedComposerSignature = signature
+    this.composer.update(availability)
+  }
+}
+
+/** True when the reference names a session on this computer. */
+function isLocalSession({ session }: { readonly session: SessionRef | null }): boolean {
+  return session !== null && session.nodeId === LOCAL_NODE_ID
+}

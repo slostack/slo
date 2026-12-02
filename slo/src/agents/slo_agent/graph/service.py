@@ -9,6 +9,9 @@ from __future__ import annotations
 from src.bridges.claude.routes import ClaudeBridgeRoute
 from src.bridges.protocol import SloBridgeProtocol
 from src.bridges.claude.sdk.protocol import SloBridgeAdapterProtocol
+from src.connectors.permissions.confirmation import ConfirmationGateHolder
+from src.connectors.service import ConnectorService
+from src.connectors.tools.factory import ConnectorToolFactory
 
 import asyncio
 from typing import (
@@ -262,6 +265,7 @@ def _make_tool_node(
     execution_mode: ToolExecutionMode,
     output_update_queue: asyncio.Queue[ToolOutputUpdateDAO] | None = None,
     plugin_dispatcher: "PluginDispatcher | None" = None,
+    read_only_tool_names: frozenset[str] = frozenset(),
 ) -> NodeFn:
     """Build the Slo tool node with managed execution policy.
 
@@ -283,7 +287,8 @@ def _make_tool_node(
         if not isinstance(last, AIMessage) or not last.tool_calls:
             return {"messages": []}
 
-        plan = plan_tool_batch(calls=list(last.tool_calls))  # type: ignore[arg-type]  # ToolCall is a TypedDict
+        tool_calls: list[dict[str, Any]] = cast(list[dict[str, Any]], list(last.tool_calls))
+        plan = plan_tool_batch(calls=tool_calls, read_only_tool_names=read_only_tool_names)
 
         async def sink(*, snapshot: ToolOutputUpdateDAO) -> None:
             """Place a typed partial snapshot on the graph-to-agent bridge.
@@ -414,7 +419,13 @@ def _select_tool_executor(
     )
 
 
-def default_tools_for_model(*, model_name: Optional[str]) -> list[BaseTool]:
+def default_tools_for_model(
+    *,
+    model_name: Optional[str],
+    connector_service: Optional[ConnectorService] = None,
+    gate_holder: Optional[ConfirmationGateHolder] = None,
+    existing_tool_names: frozenset[str] = frozenset(),
+) -> list[BaseTool]:
     """Return the default tool bundle for a route.
 
     Routes where ``ClaudeBridgeRoute.is_bridge_route`` is true get
@@ -422,7 +433,16 @@ def default_tools_for_model(*, model_name: Optional[str]) -> list[BaseTool]:
     """
     if model_name and ClaudeBridgeRoute.is_bridge_route(model_name=model_name):
         return create_local_tools()
-    return create_extended_tools()
+    return create_extended_tools(
+        connector_service=connector_service,
+        gate_holder=gate_holder,
+        existing_tool_names=existing_tool_names,
+    )
+
+
+def _connector_read_only_tool_names(*, tools: Sequence[BaseTool]) -> frozenset[str]:
+    """Return tools marked READ by ConnectorToolFactory for concurrent batch planning."""
+    return frozenset(tool.name for tool in tools if ConnectorToolFactory.is_read_only_tool(tool=tool))
 
 
 def build_slo_agent(
@@ -442,6 +462,8 @@ def build_slo_agent(
     snapshot: Optional[ModelCatalogSnapshotDAO] = None,
     bridge_adapter_class: Optional[type[SloBridgeAdapterProtocol]] = None,
     bridge_adapter: Optional[SloBridgeAdapterProtocol] = None,
+    connector_service: Optional[ConnectorService] = None,
+    gate_holder: Optional[ConfirmationGateHolder] = None,
 ) -> SloAgentBuildResult:
     """Build a compiled Slo one-shot-turn graph (single model or pool).
 
@@ -488,7 +510,11 @@ def build_slo_agent(
             ``tools``, the tool-bound ``llm``, and the build-time caching flag.
     """
     if tools is None:
-        tools = default_tools_for_model(model_name=model_name)
+        tools = default_tools_for_model(
+            model_name=model_name,
+            connector_service=connector_service,
+            gate_holder=gate_holder,
+        )
 
     bridge_owner: Optional[SloBridgeProtocol] = None
     explicit_caching: bool = False
@@ -536,6 +562,7 @@ def build_slo_agent(
         execution_mode=tool_execution_mode,
         output_update_queue=output_update_queue,
         plugin_dispatcher=plugin_dispatcher,
+        read_only_tool_names=_connector_read_only_tool_names(tools=tools),
     )
 
     # Linear, one-shot turn:

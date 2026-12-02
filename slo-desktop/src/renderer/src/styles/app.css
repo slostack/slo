@@ -1,0 +1,26 @@
+/* ===========================================================================
+ * App-level pieces that sit outside the sidebar and the chat column:
+ * the chat header actions (113.a.2.4 §6.5) and the toast (design section 3c).
+ * Imported by app/desktopApp.ts, so these styles ship with the orchestrator.
+ * ========================================================================= */
+
+/* Header actions. ChatView rebuilds its header on every render, so the actions are a sibling
+ * overlaid on the header's right edge. The header reserves that space while the actions show. */
+.chat-actions {
+  position: absolute; top: 0; right: 12px; height: 56px; z-index: 2;
+  display: flex; align-items: center; gap: 6px;
+  -webkit-app-region: no-drag; app-region: no-drag;
+}
+.chat:has(> .chat-actions:not([hidden])) > .chat-head { padding-right: 240px; }
+
+/* Toast: a short message for a failure with no chat bubble. */
+.toast {
+  position: fixed; left: 50%; bottom: 26px; z-index: 95;
+  max-width: min(760px, calc(100vw - 32px)); overflow-wrap: anywhere;
+  display: flex; align-items: center; gap: 8px; padding: 9px 14px;
+  border: 1px solid var(--app-rule-strong); border-radius: 10px; background: var(--slo-panel);
+  box-shadow: var(--app-shadow-lg); font-size: 13px; color: var(--slo-fg-bright);
+  opacity: 0; pointer-events: none; transform: translate(-50%, 12px);
+  transition: opacity .16s, transform .16s;
+}
+.toast.is-on { opacity: 1; transform: translate(-50%, 0); }

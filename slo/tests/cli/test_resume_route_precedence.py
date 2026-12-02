@@ -176,9 +176,7 @@ def test_interactive_session_config_when_pool_configured_preserves_precedence(
         patch(target="src.cli.session_config.UserPreferencesStore.load", return_value=prefs),
         patch(target="src.cli.session_config.log_warning") as warning,
     ):
-        config = InteractiveSessionConfig.build(
-            workdir=tmp_path, resumed_model_name=saved, model=explicit
-        )
+        config = InteractiveSessionConfig.build(workdir=tmp_path, resumed_model_name=saved, model=explicit)
     session = SloAgentSession.build(config=config, allow_pending_preparation=True)
     assert config.model_name == (explicit or "claude-sonnet-4-6")
     assert session.active_model_name == config.model_name
@@ -217,7 +215,9 @@ def test_interactive_session_config_when_default_sources_vary_preserves_order(
     assert config.fallback_notice == (None if saved is None else _FALLBACK_NOTICE.format(name=saved))
 
 
-def test_interactive_session_config_resumed_model_lookup_when_metadata_absent_does_not_create_history(tmp_path: Path) -> None:
+def test_interactive_session_config_resumed_model_lookup_when_metadata_absent_does_not_create_history(
+    tmp_path: Path,
+) -> None:
     """Missing metadata stays the ordinary default path without manufacturing a resume warning."""
     history: Path = tmp_path / "absent-history"
     assert history.resolve().is_relative_to(tmp_path.resolve())

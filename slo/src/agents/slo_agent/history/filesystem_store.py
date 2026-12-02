@@ -24,7 +24,7 @@ from collections import deque
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator, Optional
+from typing import Any, BinaryIO, Callable, Iterator, Optional
 
 from pydantic import ValidationError
 
@@ -281,14 +281,19 @@ class FilesystemSessionHistoryStore:
     cannot stall Textual rendering while a prompt is in flight.
     """
 
-    def __init__(self, *, root: Optional[Path] = None) -> None:
+    def __init__(
+        self, *, root: Optional[Path] = None, metadata_writer: Optional[Callable[..., None]] = None
+    ) -> None:
         """Default to ``~/.slo/sessions/history``; override for tests.
 
         Args:
             root (Optional[Path]): Override root directory.
+            metadata_writer: Atomic file writer; defaults to the filesystem implementation.
         """
         self._root: Path = (root or default_history_root()).expanduser().resolve()
         self._lock: asyncio.Lock = asyncio.Lock()
+        self._metadata_writer = metadata_writer or self.write_metadata_file
+        self._settings_appends: set[asyncio.Task[SessionHistoryEventDAO]] = set()
 
     @property
     def root(self) -> Path:
@@ -450,6 +455,12 @@ class FilesystemSessionHistoryStore:
 
         The store assigns the event's ``sequence`` based on the current
         ``latest_sequence`` in metadata. Callers do not need to set it.
+        Settings changes reconcile their nonempty ``request_id`` against durable
+        events and repair metadata before returning an existing event. Their
+        worker retains the store lock after caller cancellation until filesystem
+        I/O finishes; cancellation itself still propagates immediately. This is
+        single-store writer ordering, not a filesystem timeout or cross-process
+        lock. Other event kinds retain their existing append semantics.
 
         Args:
             event (SessionHistoryEventDAO): The canonical event. Its
@@ -462,11 +473,34 @@ class FilesystemSessionHistoryStore:
         Raises:
             FileNotFoundError: When the session was never ensured.
         """
+        if event.kind == "session_settings_changed":
+            # The task, not its cancellable caller, owns the lock through thread
+            # completion. A retry queues behind it before reconciling the file.
+            operation: asyncio.Task[SessionHistoryEventDAO] = asyncio.create_task(
+                self._append_settings_event(event=event)
+            )
+            self._settings_appends.add(operation)
+            operation.add_done_callback(self._retire_settings_append)
+            return await asyncio.shield(operation)
         async with self._lock:
             return await asyncio.to_thread(
                 self._append_event_sync,
                 event=event,
             )
+
+    async def _append_settings_event(self, *, event: SessionHistoryEventDAO) -> SessionHistoryEventDAO:
+        """Own a settings append until its filesystem worker has finished."""
+        async with self._lock:
+            return await asyncio.to_thread(self._append_event_sync, event=event)
+
+    def _retire_settings_append(self, operation: asyncio.Task[SessionHistoryEventDAO]) -> None:
+        """Release completed ownership and observe errors after caller cancellation.
+
+        Failed writes remain retryable by durable request identity, not this task.
+        """
+        self._settings_appends.discard(operation)
+        if not operation.cancelled():
+            operation.exception()
 
     async def load_events(
         self,
@@ -825,6 +859,23 @@ class FilesystemSessionHistoryStore:
         metadata: SessionHistoryMetadataDAO = self._read_metadata_sync(
             session_id=event.session_id,
         )
+        if event.kind == "session_settings_changed":
+            events: list[SessionHistoryEventDAO] = self._load_events_sync(session_id=event.session_id)
+            metadata.latest_sequence = max(
+                [metadata.latest_sequence, *(stored.sequence for stored in events)]
+            )
+            request_id = event.payload.metadata.get("request_id")
+            for stored in events:
+                if (
+                    request_id
+                    and stored.kind == "session_settings_changed"
+                    and stored.payload.metadata.get("request_id") == request_id
+                ):
+                    # A durable line may precede a failed metadata replacement.
+                    # Repair that projection before acknowledging the retry.
+                    metadata.updated_at = datetime.now(timezone.utc)
+                    self._write_metadata_sync(metadata=metadata)
+                    return stored
         next_sequence: int = metadata.latest_sequence + 1
         stamped: SessionHistoryEventDAO = event.model_copy(
             update={"sequence": next_sequence},
@@ -1333,8 +1384,18 @@ class FilesystemSessionHistoryStore:
         path: Path = self._metadata_path(session_id=metadata.session_id)
         path.parent.mkdir(parents=True, exist_ok=True, mode=_DIR_MODE)
         path.parent.chmod(_DIR_MODE)
-        tmp: Path = path.with_suffix(path.suffix + ".tmp")
         payload: str = CredentialResolver.redact_openrouter_text(text=metadata.model_dump_json(indent=2))
+        self._metadata_writer(path=path, payload=payload)
+
+    @staticmethod
+    def write_metadata_file(*, path: Path, payload: str) -> None:
+        """Write serialized metadata atomically; injectable filesystem boundary.
+
+        Args:
+            path: Destination metadata file in the ensured session directory.
+            payload: Already-redacted serialized metadata.
+        """
+        tmp: Path = path.with_suffix(path.suffix + ".tmp")
         with tmp.open("w", encoding="utf-8") as handle:
             handle.write(payload)
             handle.flush()

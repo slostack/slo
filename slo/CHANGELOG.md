@@ -1,5 +1,183 @@
 # Changelog
 
+## [0.35.1] — 2026-12-01
+
+Patch release with the fixes merged since v0.35.0: Claude bridge recovery,
+the provider-progress watchdog, installation on Ubuntu 22.04 and Debian 12,
+scheduler startup, channel settings history and CI synchronization.
+
+### Changed
+
+- **Provider-progress watchdog defaults.** The first-progress and idle limits
+  (`SLO_PROVIDER_STREAM_FIRST_PROGRESS_TIMEOUT_SECONDS`,
+  `SLO_PROVIDER_STREAM_IDLE_TIMEOUT_SECONDS`) now default to 1800 seconds instead
+  of 300. The Claude bridge withholds a tool call's arguments until the call
+  completes, so one large write could stream for more than five minutes with no
+  progress and fail as a stalled provider, reported as "no events for 10800s".
+  A genuinely stalled provider now takes up to thirty minutes to detect on every
+  route; the environment overrides are unchanged.
+
+### Fixed
+
+- **Installation on Ubuntu 22.04 and Debian 12.** honker 0.5.0 publishes Linux
+  wheels only for glibc 2.38 or newer, so pip found no installable
+  `honker==0.5.0` on these distros and the v0.35.0 installer gates failed. The
+  project package registry mirrors honker 0.5.0's unchanged PyPI files plus a
+  `manylinux_2_28` x86_64 build of the same source. `install.sh` and
+  `slo update` pass it to pip and uv as an extra index; set
+  `SLO_PACKAGE_INDEX_URL` empty to resolve from PyPI alone. ARM hosts with glibc
+  older than 2.38 remain unsupported.
+- **Claude bridge after a reasoning or model change.** A failed bridge turn
+  closes its adapter, and the next prompt replaces it. A `/reasoning` or model
+  switch after (or during) the failed turn hid the closed adapter from that
+  recovery, so every later prompt failed with "Claude bridge adapter is closed"
+  until the session was rebuilt. The session now asks the agent built around the
+  prepared adapter whether its bridge retired. Only cleanly closed bridges are
+  replaced, as before.
+- **Busy-note TUI test runtime.** The O2 note test held its model until after app
+  exit, so shutdown waited out the provider watchdog (about 300 seconds per CI
+  run). It now uses a tool boundary and finishes the run inside the app; the
+  assertions are unchanged.
+- **Scheduler startup under concurrent creation.** SQLite can reject the initial
+  WAL journal-mode conversion immediately despite its configured busy timeout.
+  Retry only that idempotent conversion on the database worker within one
+  monotonic five-second contention budget, then restore the normal busy timeout
+  before schema and command SQL. Retry only SQLite busy errors; preserve other
+  failures and never replay a schedule transaction. Real subprocess-held-lock
+  regressions cover release, timeout and reopen, cancellation rollback,
+  independent-home responsiveness and malformed-database preservation.
+- **Claude steering and transcript CI synchronization.** Wait until forced
+  steering reaches the poller-owned inbox before releasing the native terminal,
+  and wait for the correlated channel reply before asserting final transcript
+  state. Exact dialogue, persisted tool-result and completion assertions remain;
+  no production bridge or presentation behavior is changed.
+- **Workflow viewer and lifetime CI synchronization.** Join repeated viewer-event
+  tasks before checking outcomes, account for the existing retry guard after
+  failed requests without allowing duplicate CLI splits, and hold the intended
+  metadata/split command rather than unrelated mount lifecycle commands when
+  testing admission cutoffs. Exact post-cutoff side-effect checks remain.
+- **Portable test fixtures.** Resolve the synthetic native child's test imports
+  explicitly from the checkout, covering relative, absolute and absent
+  `PYTHONPATH` while preserving the production launch environment. Keep channel
+  migration timestamps inside retention so normal pruning cannot erase the
+  migration evidence as the calendar advances; separate retention tests remain.
+- **Topic naming after reply settlement.** Schedule naming once per completed
+  run only after its reply is accepted or its recipient is terminally closed.
+  A reply committed before a failed return, or interrupted by poller stop, can
+  retry settlement without scheduling naming twice. This guarantees one
+  scheduling call, not eventual topic generation.
+- **Settings command attribution and pending publication.** `/model` and
+  `/reasoning` own the settings transition from admission through publication,
+  retaining the command row ID and deep-copied before/after snapshots on failure
+  or cancellation. Poller ticks skip occupied publication rather than blocking
+  abort handling. Cancelled waiters release only their own admission count.
+  Retained transitions reconcile SQLite before history publication; later
+  settings mutations cannot overtake an unresolved transition.
+- **Durable settings history recovery.** Deduplicate settings changes by request
+  ID in active session history, preserving the original event and repairing
+  metadata after an uncertain append. The filesystem operation retains its lock
+  until its worker finishes even when the caller is cancelled. Tree history
+  reloads the session's latest persisted entry after reconciliation: replaying
+  A after B neither duplicates A nor makes the next event C a child of A.
+  Existing tool-result parenting is unchanged. Regression tests cover real
+  SQLite/JSONL recovery, metadata failure, cancellation, fresh store owners,
+  original and new retry event IDs, and latest versus historical replay.
+  These are single-store ordering guarantees, not cross-process locking,
+  shutdown draining, archive-wide deduplication or process-crash recovery of
+  in-memory pending transitions.
+
+### Verification and boundaries
+
+- The scheduler/CI follow-up passed the local full non-E2E gate with
+  **14,472 passed, 3 skipped and 2 expected failures**. The
+  channel/settings/history follow-up passed with **14,498 passed, 3 skipped and
+  2 expected failures**, using four workers; its independent focused review
+  passed **493 tests**.
+- The v0.35.1 branch, rebased on main `2cf8006`, passed the local full non-E2E
+  gate with **14,502 passed, 3 skipped and 2 expected failures** using six
+  workers, with no tests deselected.
+- The `v0.35.0` tag pipeline `3133692722` failed the Ubuntu 22.04 and Debian 12
+  installation gates on `honker==0.5.0`, and its GitLab release was skipped.
+  With the package index, the Docker installer smoke passed locally on both
+  images, and the merge-request gate passed **14,507 tests** with none failing.
+
+## [0.35.0] — 2026-11-30
+
+Includes the connector framework, provider workflows and OpenRouter reasoning
+updates from this branch, plus the scheduled-worker and desktop/session-host
+features integrated from main since v0.34.0.
+
+### Added
+
+- **External account connectors.** A local registry and SQLite-backed lifecycle
+  support Gmail, Google Drive and Docs, Telegram Bot API, and generic MCP tools.
+  Gmail supports bounded search/read, draft creation, send and thread replies;
+  Google Drive/Docs supports search/read and document create/edit; Telegram Bot
+  supports known-chat lookup and confirmed text send/reply. Connector actions use
+  explicit permission policies, confirmation, scoped credentials and lifecycle
+  controls. The existing TDLib adapter remains available for legacy connections.
+- **Scheduled prompts.** `slo schedule` stores schedules in SQLite and uses a
+  shared worker for periodic, cron and one-shot runs, with session-channel
+  delivery, lifecycle commands, reporting and retention.
+- **Desktop session hosting.** The Python desktop helper exposes session
+  discovery, history, settings, authentication and prompt delivery through the
+  owned session host and local protocol.
+- **OpenRouter diagnostics and reasoning compatibility.** Provider failure
+  details are classified safely, supported reasoning variants are normalized,
+  and conflicts are rejected before request submission. The established output
+  budgets remain `min(reported, context // 2, 64,000)` or `min(8,192,
+  context // 2)` when no output ceiling is reported; provider limits still apply.
+
+### Verification and boundaries
+
+- The default non-E2E test suite and local static gates remain release checks.
+  Tagged GitLab pipelines additionally publish the version-pinned hosted
+  installer and verify pipx recovery, the Debian/Ubuntu installer matrix and
+  hosted Linux installation before creating the GitLab release.
+- Connector adapters are covered by offline tests with real disposable SQLite
+  and local provider test servers; no live Google, Telegram or MCP account/API
+  compatibility is asserted here. The opt-in native TDLib ABI test was not run.
+
+## [0.34.0] — 2026-11-26
+
+This release includes the TUI presentation refresh merged since v0.33.0 and
+clarifies existing CLI channel messaging usage.
+
+### Added
+
+- **Syntax highlighting for expanded tool output.** Tool arguments render as
+  JSON; `read` results use file-aware highlighting, `grep` results highlight
+  path and line prefixes, and recognisable diff or JSON output is highlighted.
+  Failed calls, unknown formats and output over 200,000 characters remain plain.
+  Text remains literal, copying is unchanged, and colours follow theme changes.
+
+### Changed
+
+- **Consistent semantic colours across both themes.** `slo-dark` remains the
+  boot default, with `slo-default` as the quieter Tokyo Night alternative.
+  Shared tokens style prompt borders, tool output, workflow selection and
+  accented footer shortcut keys.
+- **Workflow status is readable without relying on colour.** Rows display
+  status words alongside their glyphs, distinguish running from completed work,
+  and show focused or blurred selection bands with a stable left marker.
+
+### Fixed
+
+- **Theme stylesheet loading and resume startup.** Both themes define the same
+  semantic variables, avoiding undefined-variable failures in `slo-dark`.
+- **Header and footer visibility.** Removing borders that consumed their single
+  display row restores workspace and session details and keyboard hints.
+- **Workflow row selection and authentication selection colours.** Selected
+  workflow rows are visible with contrast-checked text in both themes, and the
+  authentication screen uses its dedicated selection tokens again.
+
+### Documentation
+
+- Explain how to discover sessions with `slo channel agents` and message them
+  with `slo channel send`, including reply waits, forced delivery, timeouts and
+  exit codes. Preserve the channel usage clarification in the v0.33.0 notes;
+  these commands are existing functionality, not new in v0.34.0.
+
 ## [0.33.0] — 2026-11-24
 
 First tagged release since v0.31.4. Includes the OpenRouter output-budget and
@@ -11,6 +189,9 @@ repository fixes below.
 - **A shared channel queue** connects interactive sessions, CLI senders,
   orchestrators and child agents through SQLite. Prompts, forced steering, notes
   and correlated replies use participant identities and per-conversation ordering.
+  Operators can use `slo channel agents` to discover open sessions and
+  `slo channel send --to <id-prefix> "message"` to message one from a terminal;
+  `--wait` prints the reply and `--force` steers the active run.
 - **External adapter hosting and Telegram transport**, with adapter registration,
   attachment handling, user-to-agent attachment and outbound delivery retries.
   Delivery failures leave rows pending with per-user backoff; platform delivery

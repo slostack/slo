@@ -47,8 +47,9 @@ def _identity_native_model_ids(
 class ClaudeBridgeRoute:
     """Admit operator-requested native routes without claiming native entitlement.
 
-    The catalog's mandatory numeric values are Slo planning policy, not discovered
-    native capacities. Unknown provider limits and availability remain unchecked.
+    Context windows use documented Anthropic defaults for known native ids and a
+    conservative fallback for unverified names. Other numeric values remain Slo
+    planning policy; native account limits and availability are not discovered.
     ``NATIVE_MODEL_IDS`` is the only place a qualified route becomes the native model
     id that Claude Code receives.
     """
@@ -78,6 +79,25 @@ class ClaudeBridgeRoute:
         }
     )
     """Single route table: every admitted qualified route mapped to its native model id."""
+
+    CONTEXT_WINDOWS_BY_NATIVE_MODEL: ClassVar[Mapping[str, int]] = MappingProxyType(
+        {
+            "claude-opus-4-8": 1_000_000,
+            "claude-opus-5-5": 1_000_000,
+            "claude-sonnet-4-6": 1_000_000,
+            "claude-sonnet-5-5": 1_000_000,
+            "claude-haiku-4-5": 200_000,
+            "claude-haiku-5-5": 1_000_000,
+            "claude-fable-5": 1_000_000,
+            "claude-fable-5-1": 1_000_000,
+        }
+    )
+    """Documented defaults for admitted native ids; no version/family extrapolation.
+
+    Source: https://platform.claude.com/docs/en/build-with-claude/context-windows
+    A generated id such as claude-opus-5-0 is not the documented claude-opus-5.
+    Aliases resolve through NATIVE_MODEL_IDS before this lookup.
+    """
 
     @classmethod
     def is_bridge_route(cls, *, model_name: str) -> bool:
@@ -188,7 +208,7 @@ class ClaudeBridgeRoute:
             api_model_name=native_model_id,
             runtime_profile=ModelRuntimeProfileDAO(
                 max_tokens=4096,
-                context_window=200_000,
+                context_window=cls.CONTEXT_WINDOWS_BY_NATIVE_MODEL.get(native_model_id, 200_000),
                 streaming=True,
                 requests_per_minute=60,
                 tokens_per_minute=None,

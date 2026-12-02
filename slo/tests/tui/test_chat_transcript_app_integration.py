@@ -13,6 +13,7 @@ from textual.widgets import Static
 
 from src.agents.providers.faux import FauxChatModel
 from src.agents.slo_agent.agent import SloAgent
+from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_for_session
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.history.transcript import TranscriptEntryDAO
@@ -115,10 +116,39 @@ def session_config(*, tmp_path: Path) -> SessionConfigDAO:
     return SessionConfigDAO(workdir=tmp_path, history_root=tmp_path / "history", model_name="gpt-5.4")
 
 
-async def wait_for_answer(*, app: SloTUI) -> None:
-    """Wait for terminal app cleanup with a bound, not a fixed timing assumption."""
+async def prompt_is_answered(*, gateway: ChannelGateway, agent_id: UUID, prompt_text: str) -> bool:
+    """Return whether the conversation holds a reply to the prompt row carrying ``prompt_text``.
+
+    Args:
+        gateway (ChannelGateway): The app's real channel gateway.
+        agent_id (UUID): Agent participant id of the session's conversation.
+        prompt_text (str): Text submitted through the prompt input.
+
+    Returns:
+        bool: True once the poller settled that prompt with its reply row.
+    """
+    rows: list[ChannelMessageDAO] = await gateway.list_conversation_messages(agent_session_id=agent_id)
+    prompt_ids = {
+        row.id for row in rows if row.message_type == "prompt" and row.message_contents == prompt_text
+    }
+    return any(row.message_type == "reply" and row.in_reply_to_id in prompt_ids for row in rows)
+
+
+async def wait_for_answer(*, app: SloTUI, prompt_text: str) -> None:
+    """Wait until the channel poller settled the submitted prompt with its reply row.
+
+    Every TUI run is owned by the channel poller; the poller writes the reply only
+    after ``TuiTurnRunner.run`` returned, so the run's transcript rendering is done.
+
+    Args:
+        app (SloTUI): Mounted app whose current session runs the prompt.
+        prompt_text (str): Text submitted through the prompt input.
+    """
+    gateway = app._channel_gateway
+    assert gateway is not None
+    agent_id: UUID = channel_participant_id_for_session(session_id=app._session.session_id)
     async with asyncio.timeout(15):
-        while app._in_flight_task is not None:
+        while not await prompt_is_answered(gateway=gateway, agent_id=agent_id, prompt_text=prompt_text):
             await asyncio.sleep(0.01)
 
 
@@ -153,7 +183,7 @@ async def test_injected_factory_new_session_persists_only_to_replacement(tmp_pat
         assert "retired output" not in transcript.logical_copy_text()
         app.query_one(PromptInputComponent).load_text("replacement prompt")
         await pilot.press("enter")
-        await wait_for_answer(app=app)
+        await wait_for_answer(app=app, prompt_text="replacement prompt")
         await pilot.pause()
         assert len(list(transcript.query(UserMessageBlock))) == 1
         assert [block.get_copyable_text() for block in transcript.query(AssistantStreamBlock)] == [
@@ -202,7 +232,7 @@ async def test_replay_is_mounted_before_startup_and_live_subscription(tmp_path: 
         assert history_file.read_bytes() == before
         app.query_one(PromptInputComponent).load_text("live prompt")
         await pilot.press("enter")
-        await wait_for_answer(app=app)
+        await wait_for_answer(app=app, prompt_text="live prompt")
         await pilot.pause()
         assert [block.get_copyable_text() for block in app.query(UserMessageBlock)] == [
             "persisted prompt",
@@ -432,6 +462,6 @@ async def test_new_completes_when_operator_gateway_fails(
         else:
             app.query_one(PromptInputComponent).load_text("replacement prompt")
             await pilot.press("enter")
-            await wait_for_answer(app=app)
+            await wait_for_answer(app=app, prompt_text="replacement prompt")
             await pilot.pause()
             assert "replacement prompt" in transcript.logical_copy_text()

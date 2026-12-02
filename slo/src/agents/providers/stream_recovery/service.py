@@ -18,8 +18,10 @@ __all__ = [
     "provider_stream_continuation_max_attempts",
 ]
 
-_FIRST_PROGRESS_TIMEOUT_SECONDS: float = 300.0
-_IDLE_TIMEOUT_SECONDS: float = 300.0
+# Thirty minutes: the Claude bridge withholds a tool call's arguments until the
+# call completes, so one large write can stream for many minutes with no progress.
+_FIRST_PROGRESS_TIMEOUT_SECONDS: float = 1800.0
+_IDLE_TIMEOUT_SECONDS: float = 1800.0
 _RECONNECT_DELAY_SECONDS: float = 1.0
 _CONTINUATION_MAX_ATTEMPTS: int = 10
 _STREAM_DISCONNECTION_TYPES: tuple[type[BaseException], ...] = (

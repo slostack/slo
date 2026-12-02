@@ -979,6 +979,7 @@ class TestPollerSettlementIsRetained:
         )
         from src.agents.slo_agent.channel_delivery.boundary_inbox import ChannelBoundaryInbox
 
+        namer: CountingTopicNamer = CountingTopicNamer(session=session)
         writer: CommitThenFailReplyWriter = CommitThenFailReplyWriter(gateway=gateway)
         poller: ChannelPoller = ChannelPoller(
             gateway=gateway,
@@ -987,6 +988,7 @@ class TestPollerSettlementIsRetained:
             replies=writer,
             boundary_inbox=ChannelBoundaryInbox(gateway=gateway, agent_id=agent.id),
             interval=0.02,
+            topic_namer=namer,
         )
         try:
             await poller.start()
@@ -1009,6 +1011,8 @@ class TestPollerSettlementIsRetained:
             assert [reply.message_contents for reply in first_replies] == ["done:one"]
             assert runner.ran == [first.id, second.id]
             assert writer.attempts >= 3
+            await _wait_until(predicate=lambda: namer.scheduled == 2)
+            assert namer.scheduled == 2
         finally:
             await poller.stop(reason="test_done")
             await gateway.close()
@@ -1457,6 +1461,24 @@ class CountingTopicNamer(SessionTopicNamer):
         await super().close()
 
 
+class InterruptedReplyWriter(ReplyWriter):
+    """Persist the first reply, then hold its return until stop cancels the tick."""
+
+    def __init__(self, *, gateway: ChannelGateway) -> None:
+        """Bind real persistence and expose the first committed-write barrier."""
+        super().__init__(gateway=gateway)
+        self.committed: asyncio.Event = asyncio.Event()
+        self.attempts: int = 0
+
+    async def write(self, *, request: ChannelMessageDAO, outcome: TurnOutcomeDAO) -> None:
+        """Commit every attempt; park only the first uncertain return."""
+        self.attempts += 1
+        await super().write(request=request, outcome=outcome)
+        if self.attempts == 1:
+            self.committed.set()
+            await asyncio.Event().wait()
+
+
 class TestPollerTopicNaming:
     """113.a.2.7 §5/§7: naming follows a completed run, never blocks it, and ends with ``stop``."""
 
@@ -1487,6 +1509,48 @@ class TestPollerTopicNaming:
 
         assert namer.scheduled == 1
         assert namer.closed == 1
+
+    async def test_stop_during_reply_write_schedules_naming_once(self, tmp_path: Path) -> None:
+        """Retrying an interrupted settlement must not schedule the same completed run twice."""
+        gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
+        session_id: UUID = uuid4()
+        channel, user, agent = await _register_tui_participants(gateway=gateway, session_id=session_id)
+        session: SloAgentSession = _build_session(
+            tmp_path=tmp_path, session_id=str(session_id), responses=[AIMessage(content="unused")]
+        )
+        runner: RecordingTurnRunner = RecordingTurnRunner()
+        namer: CountingTopicNamer = CountingTopicNamer(session=session)
+        replies: InterruptedReplyWriter = InterruptedReplyWriter(gateway=gateway)
+        poller: ChannelPoller = ChannelPoller(
+            gateway=gateway,
+            session=session,
+            runner=runner,
+            replies=replies,
+            boundary_inbox=ChannelBoundaryInbox(gateway=gateway, agent_id=session_id),
+            interval=0.02,
+            topic_namer=namer,
+        )
+        try:
+            await poller.start()
+            request: ChannelMessageDAO = await gateway.send(
+                new=NewMessageDAO(
+                    sender_id=user.id, recipient_id=agent.id, message_contents="hi", channel_id=channel.id
+                )
+            )
+            async with asyncio.timeout(10):
+                await replies.committed.wait()
+                await poller.stop(reason="test_done")
+            rows: list[ChannelMessageDAO] = await gateway.list_conversation_messages(
+                agent_session_id=session_id
+            )
+            assert [row.in_reply_to_id for row in rows if row.message_type == "reply"] == [request.id]
+            assert runner.ran == [request.id]
+            assert replies.attempts == 2
+            assert namer.scheduled == 1
+            assert namer.closed == 1
+        finally:
+            await poller.stop(reason="test_cleanup")
+            await gateway.close()
 
     async def test_aborted_run_does_not_schedule_topic_naming(self, tmp_path: Path) -> None:
         """An aborted run never schedules naming."""

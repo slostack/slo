@@ -1285,16 +1285,16 @@ namespaced), and the parser normalizes all of them into one
 
 ### 4.7 Provider-Progress Watchdog and Local Tools
 
-Each streamed graph turn has a provider-progress watchdog. It permits **300
-seconds** for the first provider-stream item and **300 seconds** between later
+Each streamed graph turn has a provider-progress watchdog. It permits **1800
+seconds** for the first provider-stream item and **1800 seconds** between later
 provider-progress items. These limits detect a provider stream that never
 starts or stalls; they are not a general deadline for an entire agent run.
 Operators may override them before starting Slo with:
 
 - `SLO_PROVIDER_STREAM_FIRST_PROGRESS_TIMEOUT_SECONDS` — first provider-progress
-  deadline (default: `300`).
+  deadline (default: `1800`).
 - `SLO_PROVIDER_STREAM_IDLE_TIMEOUT_SECONDS` — gap allowed between later
-  provider-progress items (default: `300`).
+  provider-progress items (default: `1800`).
 
 A tool call changes what the combined LangGraph stream is waiting on. Once Slo
 observes a local `tool_call_start`, it suspends provider-progress timing while

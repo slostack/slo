@@ -22,6 +22,7 @@ from src.agents.slo_agent.history.projector import SessionHistoryProjector
 from src.agents.slo_agent.sessions.service import SloAgentSession
 from src.bridges.claude.sdk import sdk_runtime
 from tests.bridges.claude.test_shared_history import AnswerTransport, _prepare_session
+from tests.tui.test_chat_transcript_app_integration import wait_for_answer
 from tests.cli.test_claude_bridge import ToolRoundTransport, ScriptedClaudeTransport, scripted_adapter_class
 from src.bridges.claude.bridge import SloClaudeBridge
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
@@ -179,10 +180,12 @@ async def test_mounted_slash_steer_persists_in_native_dialogue(
                 await pilot.pause()
             composer.text = f"/steer {STEER}"
             await pilot.press("enter")
-            await pilot.pause()
+            # Enter queues the row; only the poller's next refresh makes it
+            # visible to the graph's synchronous text-only stop decision.
+            while not session.boundary_inbox.has_forced():
+                await asyncio.sleep(delay=0.01)
             transport.release_terminal.set()
-            while session.is_running:
-                await pilot.pause()
+            await wait_for_answer(app=app, prompt_text=PROMPT)
             assert transport.recorded == [PROMPT, STEER]
             assert await _history_dialogue(root=tmp_path / "history", session_id="shared") == [
                 ("human", PROMPT),

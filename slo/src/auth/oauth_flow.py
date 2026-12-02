@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import hmac
 import time
 import webbrowser
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Awaitable, Callable, Optional, cast
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import SplitResult, parse_qs, urlsplit
 
 from aiohttp import web
 from pydantic import BaseModel, ConfigDict
@@ -108,6 +109,69 @@ class AuthorizationResponseParser:
         if supplied_state is None or supplied_state == expected_state:
             return
         raise OAuthStateError()
+
+    @classmethod
+    def parse_strict(
+        cls,
+        *,
+        authorization_response: str,
+        expected_state: str,
+        expected_redirect_uri: str,
+    ) -> AuthorizationCodeDAO:
+        """Validate a full connector redirect against its exact URI and mandatory state.
+
+        WHO: ConnectorOAuthFlow validates loopback and manually pasted responses here.
+        WHEN: Before any connector authorization code reaches the token endpoint.
+
+        Args:
+            authorization_response (str): Full redirect URL received from the provider.
+            expected_state (str): Random state generated for the active authorization attempt.
+            expected_redirect_uri (str): Exact listener redirect URI registered for this attempt.
+
+        Returns:
+            AuthorizationCodeDAO: The validated opaque authorization code.
+
+        Raises:
+            OAuthStateError: The response state does not match the active attempt.
+            ValueError: The response URI or query is malformed or incomplete.
+        """
+        response_url: SplitResult = urlsplit(authorization_response.strip())
+        cls._ensure_redirect_uri_matches(
+            response_url=response_url,
+            expected_redirect_uri=expected_redirect_uri,
+        )
+        code_value, supplied_state = cls._parse_strict_redirect_query(query=response_url.query)
+        if not hmac.compare_digest(supplied_state, expected_state):
+            raise OAuthStateError()
+        return AuthorizationCodeDAO(code=cls._validate_code(code=code_value))
+
+    @classmethod
+    def _parse_strict_redirect_query(cls, *, query: str) -> tuple[str, str]:
+        """Require one non-empty code and state and reject provider error parameters."""
+        query_values: dict[str, list[str]] = parse_qs(qs=query, keep_blank_values=True)
+        code_values: list[str] = query_values.get("code", [])
+        state_values: list[str] = query_values.get("state", [])
+        if "error" in query_values or len(code_values) != 1 or len(state_values) != 1:
+            raise ValueError("Authorization redirect is invalid.")
+        code_value: str = code_values[0]
+        supplied_state: str = state_values[0]
+        if not code_value or not supplied_state:
+            raise ValueError("Authorization redirect is invalid.")
+        return code_value, supplied_state
+
+    @classmethod
+    def _ensure_redirect_uri_matches(cls, *, response_url: SplitResult, expected_redirect_uri: str) -> None:
+        """Reject redirects whose scheme, authority, path or fragment differs."""
+        expected_url: SplitResult = urlsplit(expected_redirect_uri)
+        if (
+            response_url.scheme != expected_url.scheme
+            or response_url.netloc != expected_url.netloc
+            or response_url.path != expected_url.path
+            or response_url.fragment
+            or response_url.username is not None
+            or response_url.password is not None
+        ):
+            raise ValueError("Authorization redirect is invalid.")
 
 
 class OAuthFlow:

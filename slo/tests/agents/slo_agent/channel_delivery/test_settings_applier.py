@@ -94,22 +94,18 @@ class GatedPreparationSession(SloAgentSession):
         return await super().prepare_model_selection(model_name=model_name)
 
 
-class SlowAfterSwitchSession(SloAgentSession):
-    """Real session that pauses after a model switch commits, until the test releases it.
+class ChangedButPreparingSession(SloAgentSession):
+    """Expose the interval after model mutation but before command completion."""
 
-    The pause sits where a ``/model`` command has already changed the model but has not
-    yet published it, so poller ticks can run in that window without patching.
-    """
-
-    model_switched: asyncio.Event
-    publish_release: asyncio.Event
+    changed: asyncio.Event
+    release: asyncio.Event
 
     async def prepare_model_selection(self, *, model_name: str) -> str:
-        """Switch the model for real, signal it, then wait for release."""
-        outcome: str = await super().prepare_model_selection(model_name=model_name)
-        self.model_switched.set()
-        await self.publish_release.wait()
-        return outcome
+        """Prepare for real, then let a competing publisher observe the new state."""
+        result: str = await super().prepare_model_selection(model_name=model_name)
+        self.changed.set()
+        await self.release.wait()
+        return result
 
 
 class SettingsDesk:
@@ -642,11 +638,11 @@ class TestSettingsLine:
     async def test_tick_during_a_model_command_leaves_the_line_to_the_command(
         self, desk: SettingsDesk
     ) -> None:
-        """A4: poller ticks between ``/model`` applying and publishing never claim the change."""
-        session: SloAgentSession = desk.build_session(session_type=SlowAfterSwitchSession)
-        assert isinstance(session, SlowAfterSwitchSession)
-        session.model_switched = asyncio.Event()
-        session.publish_release = asyncio.Event()
+        """A4: live poller ticks during model preparation never claim the command's change."""
+        session: SloAgentSession = desk.build_session(session_type=ChangedButPreparingSession)
+        assert isinstance(session, ChangedButPreparingSession)
+        session.changed = asyncio.Event()
+        session.release = asyncio.Event()
         await session.start_channel_delivery(
             gateway=desk.gateway,
             runner=RecordingTurnRunner(session=session),
@@ -656,9 +652,12 @@ class TestSettingsLine:
         desk.started.append(session)
         command: ChannelMessageDAO = await desk.prompt(text=f"/model {_OTHER_MODEL}")
 
-        await asyncio.wait_for(session.model_switched.wait(), timeout=10.0)
-        await _settle_ticks()
-        session.publish_release.set()
+        try:
+            await asyncio.wait_for(session.changed.wait(), timeout=10.0)
+            await _settle_ticks()
+            assert await desk.settings_lines(session=session) == []
+        finally:
+            session.release.set()
 
         async def _line_written() -> bool:
             return len(await desk.settings_lines(session=session)) == 1
@@ -668,7 +667,63 @@ class TestSettingsLine:
 
         (line,) = await desk.settings_lines(session=session)
         assert line.payload.metadata["request_id"] == str(command.id)
+        assert line.payload.metadata["previous_model_name"] == _START_MODEL
         assert line.payload.metadata["model_name"] == _OTHER_MODEL
+
+    @pytest.mark.parametrize("cancel_command", [False, True])
+    async def test_command_identity_survives_publication_during_model_preparation(
+        self, desk: SettingsDesk, cancel_command: bool
+    ) -> None:
+        """A tick racing a model command must preserve the command's history identity."""
+        from src.agents.slo_agent.channel_delivery.command_runner import ChannelCommandRunner
+        from src.agents.slo_agent.channel_delivery.boundary_inbox import ChannelBoundaryInbox
+        from src.tui.editor_launcher import EditorLauncher
+
+        session: SloAgentSession = desk.build_session(session_type=ChangedButPreparingSession)
+        assert isinstance(session, ChangedButPreparingSession)
+        session.changed = asyncio.Event()
+        session.release = asyncio.Event()
+        await desk.gateway.register_agent(session_id=desk.session_id, name="slo test")
+        poller: ChannelPoller = ChannelPoller(
+            gateway=desk.gateway,
+            session=session,
+            runner=RecordingTurnRunner(session=session),
+            replies=ReplyWriter(gateway=desk.gateway),
+            boundary_inbox=ChannelBoundaryInbox(gateway=desk.gateway, agent_id=desk.session_id),
+        )
+        applier: SessionSettingsApplier = SessionSettingsApplier(
+            gateway=desk.gateway, session=session, participant_id=desk.session_id
+        )
+        await applier.record_if_changed()
+        runner: ChannelCommandRunner = ChannelCommandRunner(
+            session=session,
+            gateway=desk.gateway,
+            poller_controls=poller,
+            editor_launcher=EditorLauncher(),
+            settings_applier=applier,
+        )
+        command: ChannelMessageDAO = await desk.prompt(text=f"/model {_OTHER_MODEL}")
+        command_task: asyncio.Task[TurnOutcomeDAO] = asyncio.create_task(runner.run(row=command))
+        try:
+            async with asyncio.timeout(10):
+                await session.changed.wait()
+                # A tick must return while preparation is held, without stealing attribution.
+                await applier.record_if_changed()
+                if cancel_command:
+                    command_task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await command_task
+                else:
+                    session.release.set()
+                    await command_task
+                await applier.record_if_changed()
+            (line,) = await desk.settings_lines(session=session)
+            assert line.payload.metadata["request_id"] == str(command.id)
+            assert line.payload.metadata["previous_model_name"] == _START_MODEL
+            assert line.payload.metadata["model_name"] == _OTHER_MODEL
+        finally:
+            session.release.set()
+            await asyncio.gather(command_task, return_exceptions=True)
 
     async def test_two_publishers_of_one_change_write_one_record_and_one_line(
         self, desk: SettingsDesk
@@ -689,3 +744,446 @@ class TestSettingsLine:
         assert len(await desk.settings_records()) == 2
         (line,) = await desk.settings_lines(session=session)
         assert line.payload.metadata["request_id"] == "command-row"
+
+
+class InterruptedSettingsGateway(ChannelGateway):
+    """Inject pre-commit failure or a publication barrier around real SQLite writes."""
+
+    failure: bool = False
+    hold: bool = False
+    hold_after_commit: bool = False
+
+    def __init__(self, *, repository: ChannelRepository) -> None:
+        """Keep the real repository and deterministic publication barriers."""
+        super().__init__(repository=repository)
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def record_session_settings(
+        self, *, session_id: UUID, settings: SessionSettingsDAO
+    ) -> ChannelMessageDAO:
+        """Fail before commit, or wait before delegating to the real gateway."""
+        if self.failure:
+            raise OSError("test publication unavailable")
+        if self.hold:
+            self.entered.set()
+            await self.release.wait()
+        result = await super().record_session_settings(session_id=session_id, settings=settings)
+        if self.hold_after_commit:
+            self.entered.set()
+            await self.release.wait()
+        return result
+
+
+class TestPublicationOwnership:
+    """Pending command admission and retained publication through real storage."""
+
+    @pytest.mark.parametrize("cancel_waiter", [False, True])
+    async def test_tick_does_not_queue_behind_pending_command(
+        self, desk: SettingsDesk, tmp_path: Path, cancel_waiter: bool
+    ) -> None:
+        """A tick returns while an ordinary publisher and a waiting command are held."""
+        repository = ChannelRepository(db_path=tmp_path / "channels.db")
+        await repository.open()
+        gateway = InterruptedSettingsGateway(repository=repository)
+        session = desk.build_session()
+        await gateway.register_agent(session_id=desk.session_id, name="test")
+        applier = SessionSettingsApplier(gateway=gateway, session=session, participant_id=desk.session_id)
+        gateway.hold = True
+        publisher = asyncio.create_task(applier.record_if_changed())
+        admitted = asyncio.Event()
+        release_command = asyncio.Event()
+        waiting = asyncio.Event()
+
+        async def command() -> None:
+            """Announce the call before entering the command admission boundary."""
+            waiting.set()
+            async with applier.command_change(request_id="waiting-command"):
+                admitted.set()
+                await release_command.wait()
+
+        task: Optional[asyncio.Task[None]] = None
+        try:
+            await asyncio.wait_for(gateway.entered.wait(), timeout=2)
+            task = asyncio.create_task(command())
+            await asyncio.wait_for(waiting.wait(), timeout=2)
+            await asyncio.wait_for(applier.record_if_changed(), timeout=0.5)
+            if cancel_waiter:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            gateway.release.set()
+            await asyncio.wait_for(publisher, timeout=2)
+            if not cancel_waiter:
+                await asyncio.wait_for(admitted.wait(), timeout=2)
+                await asyncio.wait_for(applier.record_if_changed(), timeout=0.5)
+            release_command.set()
+            await asyncio.gather(task, return_exceptions=True)
+            await session.prepare_model_selection(model_name=_OTHER_MODEL)
+            await applier.record_if_changed()
+            assert len(await desk.settings_lines(session=session)) == 1
+        finally:
+            gateway.release.set()
+            release_command.set()
+            if task is not None:
+                task.cancel()
+            await asyncio.gather(publisher, *([task] if task else []), return_exceptions=True)
+            await gateway.close()
+
+    @pytest.mark.parametrize("cancel_publication", [False, True])
+    @pytest.mark.parametrize("next_command", [False, True])
+    async def test_failed_publication_retains_identity_and_snapshot(
+        self, desk: SettingsDesk, tmp_path: Path, cancel_publication: bool, next_command: bool
+    ) -> None:
+        """A retry keeps the first command's identity even when another command arrives."""
+        repository = ChannelRepository(db_path=tmp_path / "channels.db")
+        await repository.open()
+        gateway = InterruptedSettingsGateway(repository=repository)
+        session = desk.build_session()
+        await gateway.register_agent(session_id=desk.session_id, name="test")
+        applier = SessionSettingsApplier(gateway=gateway, session=session, participant_id=desk.session_id)
+        await applier.record_if_changed()
+        first = await desk.prompt(text=f"/model {_OTHER_MODEL}")
+        second = await desk.prompt(text=f"/model {_START_MODEL}")
+        gateway.failure = not cancel_publication
+        gateway.hold = cancel_publication
+
+        async def command() -> None:
+            """Mutate through the same admission boundary as the command runner."""
+            async with applier.command_change(request_id=str(first.id)):
+                await session.prepare_model_selection(model_name=_OTHER_MODEL)
+
+        task = asyncio.create_task(command())
+        try:
+            if cancel_publication:
+                await asyncio.wait_for(gateway.entered.wait(), timeout=2)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                await asyncio.wait_for(task, timeout=2)
+            gateway.failure = False
+            gateway.release.set()
+            if next_command:
+                async with applier.command_change(request_id=str(second.id)):
+                    await session.prepare_model_selection(model_name=_START_MODEL)
+            await applier.record_if_changed()
+            lines = await desk.settings_lines(session=session)
+            assert [line.payload.metadata["request_id"] for line in lines] == (
+                [str(first.id), str(second.id)] if next_command else [str(first.id)]
+            )
+            assert lines[0].payload.metadata["previous_model_name"] == _START_MODEL
+            assert lines[0].payload.metadata["model_name"] == _OTHER_MODEL
+            assert len(await desk.settings_records()) == (3 if next_command else 2)
+        finally:
+            gateway.release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await gateway.close()
+
+    async def test_pending_model_allows_real_poller_abort_before_preparation_returns(
+        self, desk: SettingsDesk, tmp_path: Path
+    ) -> None:
+        """Queued admission cannot freeze a real poller's immediate abort reply."""
+        from contextlib import asynccontextmanager
+        from src.agents.slo_agent.channel_delivery.boundary_inbox import ChannelBoundaryInbox
+        from src.agents.slo_agent.channel_delivery.command_runner import ChannelCommandRunner
+        from src.tui.editor_launcher import EditorLauncher
+
+        waiting = asyncio.Event()
+
+        class AnnouncingApplier(SessionSettingsApplier):
+            """Expose arrival at the supported command admission boundary."""
+
+            @asynccontextmanager
+            async def command_change(self, *, request_id: str) -> AsyncIterator[None]:
+                """Signal before delegating without suspending between signal and admission."""
+                waiting.set()
+                async with super().command_change(request_id=request_id):
+                    yield
+
+        repository = ChannelRepository(db_path=tmp_path / "channels.db")
+        await repository.open()
+        gateway = InterruptedSettingsGateway(repository=repository)
+        session = desk.build_session(session_type=GatedPreparationSession)
+        assert isinstance(session, GatedPreparationSession)
+        session.preparation_started = asyncio.Event()
+        session.preparation_release = asyncio.Event()
+        applier = AnnouncingApplier(gateway=gateway, session=session, participant_id=desk.session_id)
+        poller = ChannelPoller(
+            gateway=gateway,
+            session=session,
+            runner=RecordingTurnRunner(session=session),
+            replies=ReplyWriter(gateway=gateway),
+            settings_applier=applier,
+            boundary_inbox=ChannelBoundaryInbox(gateway=gateway, agent_id=desk.session_id),
+            interval=_FAST_INTERVAL,
+        )
+        poller.attach_command_runner(
+            command_runner=ChannelCommandRunner(
+                session=session,
+                gateway=gateway,
+                poller_controls=poller,
+                editor_launcher=EditorLauncher(),
+                settings_applier=applier,
+            )
+        )
+        await poller.start()
+        session.apply_reasoning_level(reasoning_level="low")
+        gateway.hold = True
+        publisher = asyncio.create_task(applier.record_if_changed())
+        try:
+            await asyncio.wait_for(gateway.entered.wait(), timeout=2)
+            await desk.prompt(text=f"/model {_OTHER_MODEL}")
+            await asyncio.wait_for(waiting.wait(), timeout=2)
+            await asyncio.wait_for(applier.record_if_changed(), timeout=0.5)
+            gateway.release.set()
+            await asyncio.wait_for(publisher, timeout=2)
+            await asyncio.wait_for(session.preparation_started.wait(), timeout=2)
+            abort = await desk.prompt(text="/abort")
+
+            async def abort_replied() -> bool:
+                """Observe the durable reply, not merely task admission."""
+                return any(row.in_reply_to_id == abort.id for row in await desk.rows())
+
+            await _wait_until(predicate=abort_replied, timeout_seconds=1)
+            assert not session.preparation_release.is_set()
+        finally:
+            gateway.release.set()
+            session.preparation_release.set()
+            await asyncio.wait_for(publisher, timeout=2)
+            await asyncio.wait_for(poller.stop(reason="test_done"), timeout=3)
+            await gateway.close()
+
+    async def test_next_command_is_refused_until_pending_write_recovers(
+        self, desk: SettingsDesk, tmp_path: Path
+    ) -> None:
+        """A persistent storage fault cannot overwrite a retained earlier snapshot."""
+        repository = ChannelRepository(db_path=tmp_path / "channels.db")
+        await repository.open()
+        gateway = InterruptedSettingsGateway(repository=repository)
+        session = desk.build_session()
+        await gateway.register_agent(session_id=desk.session_id, name="test")
+        applier = SessionSettingsApplier(gateway=gateway, session=session, participant_id=desk.session_id)
+        try:
+            await applier.record_if_changed()
+            gateway.failure = True
+            async with applier.command_change(request_id="first"):
+                await session.prepare_model_selection(model_name=_OTHER_MODEL)
+            with pytest.raises(OSError, match="publication unavailable"):
+                async with applier.command_change(request_id="second"):
+                    pytest.fail("second command must not mutate")
+            gateway.failure = False
+            await applier.record_if_changed()
+            (line,) = await desk.settings_lines(session=session)
+            assert line.payload.metadata["request_id"] == "first"
+            assert len(await desk.settings_records()) == 2
+        finally:
+            await gateway.close()
+
+    async def test_cancelled_committed_publication_retries_history_without_duplicate_row(
+        self, desk: SettingsDesk, tmp_path: Path
+    ) -> None:
+        """Cancellation after SQLite commit retains attribution without reinserting settings."""
+        repository = ChannelRepository(db_path=tmp_path / "channels.db")
+        await repository.open()
+        gateway = InterruptedSettingsGateway(repository=repository)
+        session = desk.build_session()
+        await gateway.register_agent(session_id=desk.session_id, name="test")
+        applier = SessionSettingsApplier(gateway=gateway, session=session, participant_id=desk.session_id)
+        await applier.record_if_changed()
+        gateway.hold_after_commit = True
+
+        async def command() -> None:
+            """Change settings with attributed ownership."""
+            async with applier.command_change(request_id="committed-command"):
+                await session.prepare_model_selection(model_name=_OTHER_MODEL)
+
+        task = asyncio.create_task(command())
+        try:
+            await asyncio.wait_for(gateway.entered.wait(), timeout=2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            gateway.release.set()
+            await applier.record_if_changed()
+            await applier.record_if_changed()
+            assert len(await desk.settings_records()) == 2
+            (line,) = await desk.settings_lines(session=session)
+            assert line.payload.metadata["request_id"] == "committed-command"
+        finally:
+            gateway.release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await gateway.close()
+
+    @pytest.mark.parametrize("cancel_history", [False, True])
+    async def test_history_interruption_keeps_pending_transition(
+        self, desk: SettingsDesk, cancel_history: bool
+    ) -> None:
+        """History retry uses the original ID and does not repeat the SQLite write."""
+
+        class InterruptedHistorySession(SloAgentSession):
+            """Hold or fail the public history append before its real write."""
+
+            entered: asyncio.Event
+            release: asyncio.Event
+            fail: bool = True
+
+            async def record_settings_changed(
+                self, *, previous: SessionSettingsDAO, current: SessionSettingsDAO, request_id: str
+            ) -> bool:
+                """Delegate successful writes to the filesystem history store."""
+                if self.fail:
+                    self.entered.set()
+                    if cancel_history:
+                        await self.release.wait()
+                    else:
+                        raise OSError("test history unavailable")
+                return await super().record_settings_changed(
+                    previous=previous, current=current, request_id=request_id
+                )
+
+        session = desk.build_session(session_type=InterruptedHistorySession)
+        assert isinstance(session, InterruptedHistorySession)
+        session.entered = asyncio.Event()
+        session.release = asyncio.Event()
+        await desk.gateway.register_agent(session_id=desk.session_id, name="test")
+        applier = SessionSettingsApplier(
+            gateway=desk.gateway, session=session, participant_id=desk.session_id
+        )
+        await applier.record_if_changed()
+
+        async def command() -> None:
+            """Publish a command transition through SQLite and history."""
+            async with applier.command_change(request_id="history-command"):
+                await session.prepare_model_selection(model_name=_OTHER_MODEL)
+
+        task = asyncio.create_task(command())
+        try:
+            await asyncio.wait_for(session.entered.wait(), timeout=2)
+            if cancel_history:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                await asyncio.wait_for(task, timeout=2)
+            session.fail = False
+            session.release.set()
+            async with applier.command_change(request_id="next-command"):
+                await session.prepare_model_selection(model_name=_START_MODEL)
+            await applier.record_if_changed()
+            lines = await desk.settings_lines(session=session)
+            assert [line.payload.metadata["request_id"] for line in lines] == [
+                "history-command",
+                "next-command",
+            ]
+            assert len(await desk.settings_records()) == 3
+        finally:
+            session.release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("tree_history", [False, True])
+@pytest.mark.parametrize("cancel_write", [False, True])
+async def test_durable_settings_retry_after_event_before_metadata(
+    desk: SettingsDesk, tmp_path: Path, cancel_write: bool, tree_history: bool
+) -> None:
+    """Retained retries reconcile a real event even before its metadata commits."""
+    import json
+    import threading
+
+    from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
+
+    from src.agents.slo_agent.history.tree_store import TreeBasedFilesystemSessionHistoryStore
+
+    entered = threading.Event()
+    release = threading.Event()
+    failed = False
+
+    def write_metadata(*, path: Path, payload: str) -> None:
+        """Gate the external filesystem write, then use the real atomic writer."""
+        nonlocal failed
+        if json.loads(payload)["latest_sequence"] == 1 and not failed:
+            failed = True
+            entered.set()
+            if cancel_write:
+                assert release.wait(timeout=5)
+            else:
+                raise OSError("metadata unavailable after durable event")
+        FilesystemSessionHistoryStore.write_metadata_file(path=path, payload=payload)
+
+    store = FilesystemSessionHistoryStore(root=tmp_path / "history", metadata_writer=write_metadata)
+    session = SloAgentSession(
+        workdir=tmp_path,
+        session_id=str(desk.session_id),
+        config=SessionConfigDAO(workdir=tmp_path, model_name=_START_MODEL),
+        history_store=TreeBasedFilesystemSessionHistoryStore(flat_store=store) if tree_history else store,
+        enable_history=True,
+    )
+    await desk.gateway.register_agent(session_id=desk.session_id, name="test")
+    applier = SessionSettingsApplier(gateway=desk.gateway, session=session, participant_id=desk.session_id)
+    await applier.record_if_changed()
+
+    async def command() -> None:
+        """Publish the original attributed model transition."""
+        async with applier.command_change(request_id="durable-command"):
+            await session.prepare_model_selection(model_name=_OTHER_MODEL)
+
+    task = asyncio.create_task(command())
+    retry: Optional[asyncio.Task[None]] = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        events_path = store.root / session.session_id / "events.jsonl"
+        original = json.loads(events_path.read_text().strip())
+        assert original["payload"]["metadata"]["request_id"] == "durable-command"
+        if cancel_write:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=1)
+            retry = asyncio.create_task(applier.record_if_changed())
+            await asyncio.sleep(0.05)
+            assert not retry.done(), "retry must wait for the still-running append owner"
+            assert len(events_path.read_text().splitlines()) == 1
+        else:
+            await asyncio.wait_for(task, timeout=2)
+        release.set()
+        if retry is not None:
+            await asyncio.wait_for(retry, timeout=2)
+        await applier.record_if_changed()
+        metadata = await store.read_metadata(session_id=session.session_id)
+        assert metadata.latest_sequence == 1
+        async with applier.command_change(request_id="next-command"):
+            await session.prepare_model_selection(model_name=_START_MODEL)
+        lines = await desk.settings_lines(session=session)
+        assert [line.payload.metadata["request_id"] for line in lines] == ["durable-command", "next-command"]
+        assert lines[0].event_id == original["event_id"]
+        assert lines[0].payload.metadata["previous_model_name"] == _START_MODEL
+        assert lines[0].payload.metadata["model_name"] == _OTHER_MODEL
+        assert [line.sequence for line in lines] == [1, 2]
+        if tree_history:
+            assert lines[1].payload.metadata["parent_entry_id"] == lines[0].event_id
+        # A new store has no session cache or retained operation to help it.
+        reopened = TreeBasedFilesystemSessionHistoryStore(root=store.root)
+        reopened.seed_last_entry_id(entry_id=lines[-1].event_id)
+        replay = lines[0].model_copy(update={"event_id": str(uuid4())})
+        reconciled = await reopened.append_event(event=replay)
+        assert reconciled.event_id == lines[0].event_id
+        assert len(await reopened.load_events(session_id=session.session_id)) == 2
+        following = await reopened.append_event(
+            event=lines[-1].model_copy(
+                update={
+                    "event_id": str(uuid4()),
+                    "payload": lines[-1].payload.model_copy(
+                        update={"metadata": {"request_id": "third-command"}}
+                    ),
+                }
+            )
+        )
+        assert following.sequence == 3
+        assert following.payload.metadata["parent_entry_id"] == lines[-1].event_id
+        assert len(await desk.settings_records()) == 3
+    finally:
+        release.set()
+        await asyncio.gather(task, *([retry] if retry is not None else []), return_exceptions=True)

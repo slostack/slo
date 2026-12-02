@@ -25,6 +25,7 @@ ZSH: str | None = shutil.which("zsh")
 DASH: str | None = shutil.which("dash")
 SH: str | None = shutil.which("sh")
 
+SLO_PACKAGE_INDEX_URL: str = "https://gitlab.com/api/v4/projects/83569454/packages/pypi/simple"
 MANAGED_ENV_MARK_BEGIN: str = "# >>> slo managed environment >>>"
 MANAGED_ENV_MARK_END: str = "# <<< slo managed environment <<<"
 MANAGED_ENV_REL: str = ".slo/shell/environment.sh"
@@ -789,6 +790,43 @@ class TestInstall:
         fake_bin.add(name="pipx")
         fake_bin.run(snippet="slo_install", env={"SLO_REPO_SUBDIR": ""})
         assert not any("#subdirectory=" in c for c in fake_bin.calls)
+
+    @staticmethod
+    def _add_index_logging_pipx(fake_bin: FakeBin) -> None:
+        """Add a fake ``pipx`` that logs the extra package indexes it inherits."""
+        path: Path = fake_bin._bin / "pipx"  # noqa: SLF001 — test harness.
+        path.write_text(
+            '#!/bin/sh\necho "pip-index=${PIP_EXTRA_INDEX_URL-unset}" >> "$SLO_CALL_LOG"\n'
+            'echo "uv-index=${UV_EXTRA_INDEX_URL-unset}" >> "$SLO_CALL_LOG"\n'
+        )
+        path.chmod(0o755)
+
+    def test_pipx_resolves_dependencies_with_the_project_package_index(self, fake_bin: FakeBin) -> None:
+        # honker 0.5.0 on PyPI needs glibc 2.38; the project registry also has
+        # the manylinux_2_28 build that Ubuntu 22.04 and Debian 12 can install.
+        self._add_index_logging_pipx(fake_bin)
+        fake_bin.run(snippet="slo_install", env={"PIP_EXTRA_INDEX_URL": "", "UV_EXTRA_INDEX_URL": ""})
+        assert fake_bin.calls == [f"pip-index={SLO_PACKAGE_INDEX_URL}", f"uv-index={SLO_PACKAGE_INDEX_URL}"]
+
+    def test_project_package_index_keeps_callers_extra_indexes(self, fake_bin: FakeBin) -> None:
+        self._add_index_logging_pipx(fake_bin)
+        fake_bin.run(
+            snippet="slo_install",
+            env={
+                "PIP_EXTRA_INDEX_URL": "https://pip.example/simple",
+                "UV_EXTRA_INDEX_URL": "https://uv.example/simple",
+            },
+        )
+        assert fake_bin.calls == [
+            f"pip-index={SLO_PACKAGE_INDEX_URL} https://pip.example/simple",
+            f"uv-index={SLO_PACKAGE_INDEX_URL} https://uv.example/simple",
+        ]
+
+    def test_empty_package_index_override_installs_from_pypi_alone(self, fake_bin: FakeBin) -> None:
+        self._add_index_logging_pipx(fake_bin)
+        fake_bin.run(snippet="slo_install", env={"SLO_PACKAGE_INDEX_URL": ""})
+        assert "pip-index=unset" in fake_bin.calls
+        assert "uv-index=unset" in fake_bin.calls
 
 
 class TestRepoConfig:

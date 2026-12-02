@@ -1099,7 +1099,9 @@ async def test_mounted_gpt6_tool_cycle_and_resume(
                     "src.cli.session_config.FilesystemSessionHistoryStore",
                     return_value=FilesystemSessionHistoryStore(root=root / "history"),
                 ):
-                    resumed_name = await InteractiveSessionConfig._read_resumed_model(session_id="feature89-mounted")
+                    resumed_name = await InteractiveSessionConfig._read_resumed_model(
+                        session_id="feature89-mounted"
+                    )
                 resumed_config = InteractiveSessionConfig.build(
                     workdir=root, resume_session_id="feature89-mounted", resumed_model_name=resumed_name
                 ).model_copy(update={"history_root": root / "history", "extra_tools": [echo_tool]})

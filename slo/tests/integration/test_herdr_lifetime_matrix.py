@@ -197,8 +197,9 @@ async def test_lifetime_cutoff_matrix(
             """Hold the selected actor's real child before terminal accounting.
 
             The matrix installs this barrier after mount. A reporter batch may
-            still be finishing after its display acknowledgement; it must not
-            impersonate viewer admission merely by reaching this shared seam.
+            still be finishing after its display acknowledgement; lifecycle or
+            restore commands must not impersonate the selected metadata/split
+            admission merely by reaching this shared seam.
 
             Args:
                 command (HerdrCliCommandDAO): Actual lock-admitted command.
@@ -207,7 +208,8 @@ async def test_lifetime_cutoff_matrix(
                 HerdrCommandResultDAO: Unchanged real child result after release.
             """
             nonlocal admitted_command
-            if phase.endswith("viewer") and command.argv[:2] != ("pane", "split"):
+            operation = "split" if phase.endswith("viewer") else "report-metadata"
+            if command.argv[:2] != ("pane", operation):
                 return await original_collect(command=command)
             admitted_command = command
             entered.set()
@@ -239,9 +241,9 @@ async def test_lifetime_cutoff_matrix(
                     attempt = session._herdr_visualizer._attempt_by_parent[session.session_id]
                     assert attempt.admitted_operations == frozenset(("split",))
                     assert reporter._admitted_ticket is None
-                    # Earlier reporter commands are allowed. From this exact
-                    # admitted child onward, cutoff must permit no further work.
-                    boundary += commands(fake_herdr)[boundary:].index(list(admitted_command.argv))
+                # Mount's reporter batch can still finish before the selected
+                # child. From this exact admission, cutoff permits no later work.
+                boundary += commands(fake_herdr)[boundary:].index(list(admitted_command.argv))
             else:
                 await eventually(predicate=lambda: bool(transport._command_lock._waiters))
             if viewer is not None:

@@ -14,7 +14,7 @@ __all__ = ["plan_tool_batch"]
 _READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset({"read", "find", "grep", "ls", "read_pdf", "now"})
 
 
-def _classify_tool_name(*, tool_name: str) -> ToolConcurrencyClass:
+def _classify_tool_name(*, tool_name: str, read_only_tool_names: frozenset[str]) -> ToolConcurrencyClass:
     """Return the scheduler class for one tool name.
 
     Args:
@@ -23,12 +23,14 @@ def _classify_tool_name(*, tool_name: str) -> ToolConcurrencyClass:
     Returns:
         ToolConcurrencyClass: The scheduler safety class.
     """
-    if tool_name in _READ_ONLY_TOOL_NAMES:
+    if tool_name in _READ_ONLY_TOOL_NAMES or tool_name in read_only_tool_names:
         return ToolConcurrencyClass.READ_ONLY
     return ToolConcurrencyClass.MUTATING
 
 
-def plan_tool_batch(*, calls: list[dict]) -> ToolExecutionPlanDAO:
+def plan_tool_batch(
+    *, calls: list[dict], read_only_tool_names: frozenset[str] = frozenset()
+) -> ToolExecutionPlanDAO:
     """Build a batch-level execution plan from raw tool calls.
 
     Args:
@@ -43,7 +45,9 @@ def plan_tool_batch(*, calls: list[dict]) -> ToolExecutionPlanDAO:
             ToolCallEnvelopeDAO(
                 source_index=source_index,
                 call=call,
-                concurrency_class=_classify_tool_name(tool_name=str(call["name"])),
+                concurrency_class=_classify_tool_name(
+                    tool_name=str(call["name"]), read_only_tool_names=read_only_tool_names
+                ),
             )
         )
     run_concurrently: bool = all(

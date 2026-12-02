@@ -34,9 +34,7 @@ from src.cli.headless import HeadlessRunner
 INVALID_PARENT_LOG_MESSAGE: str = "session_parent_invalid"
 NON_CANONICAL_SESSION_ID: str = "orch-named-session"
 ABSENT_MARKER: str = "<absent>"
-PRINT_ENV_VALUE_SCRIPT: str = (
-    "import os, sys; sys.stdout.write(os.environ.get(sys.argv[1], '<absent>'))"
-)
+PRINT_ENV_VALUE_SCRIPT: str = "import os, sys; sys.stdout.write(os.environ.get(sys.argv[1], '<absent>'))"
 """Child-process script that prints one environment value, or ``<absent>`` when it is not set."""
 
 SessionPreparer = Callable[[SessionConfigDAO], Awaitable[SloAgentSession]]

@@ -122,17 +122,17 @@ class InvalidBoundaryTransport(ScriptedClaudeTransport):
                     {"type": "message_stop"},
                 ]
             )
-        elif self.fault in {"malformed-json", "duplicate-id"}:
-            if self.fault == "malformed-json":
+        elif self.fault in {"non-object-json", "duplicate-id"}:
+            if self.fault == "non-object-json":
                 events.append(
                     {
                         "type": "content_block_delta",
                         "index": 0,
-                        "delta": {"type": "input_json_delta", "partial_json": "{"},
+                        "delta": {"type": "input_json_delta", "partial_json": "[]"},
                     }
                 )
             events.append({"type": "content_block_stop", "index": 0})
-            if self.fault != "malformed-json":
+            if self.fault != "non-object-json":
                 events.extend(
                     [
                         {
@@ -151,9 +151,9 @@ class InvalidBoundaryTransport(ScriptedClaudeTransport):
             events.extend(
                 [{"type": "message_delta", "delta": {"stop_reason": "tool_use"}}, {"type": "message_stop"}]
             )
-        elif self.fault in {"mixed-malformed-builtin", "mixed-conflicting-builtin-echo"}:
+        elif self.fault in {"mixed-non-object-builtin", "mixed-conflicting-builtin-echo"}:
             # A valid Slo read plus a Bash attempt that makes the whole response unsafe.
-            malformed = self.fault == "mixed-malformed-builtin"
+            malformed = self.fault == "mixed-non-object-builtin"
             events.extend(
                 [
                     {"type": "content_block_stop", "index": 0},
@@ -172,7 +172,7 @@ class InvalidBoundaryTransport(ScriptedClaudeTransport):
                             {
                                 "type": "content_block_delta",
                                 "index": 1,
-                                "delta": {"type": "input_json_delta", "partial_json": "{"},
+                                "delta": {"type": "input_json_delta", "partial_json": "[]"},
                             }
                         ]
                         if malformed
@@ -347,9 +347,9 @@ class InvalidBoundaryTransport(ScriptedClaudeTransport):
         "max-tokens",
         "unfinished-block",
         "terminal-before-stop",
-        "malformed-json",
+        "non-object-json",
         "duplicate-id",
-        "mixed-malformed-builtin",
+        "mixed-non-object-builtin",
         "mixed-conflicting-builtin-echo",
     ],
 )
@@ -624,7 +624,11 @@ class BuiltinAttemptToolRoundTransport(ToolRoundTransport):
             )
             await self._emit_refusal()
             await self._emit_response(response_id="read", blocks=[slo])
-        self._tool_request = {
+        self._tool_request = self._read_tool_request(arguments=args)
+
+    def _read_tool_request(self, *, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Return the CLI's MCP request that runs the Slo read for ``SLO_ID``."""
+        return {
             "type": "control_request",
             "request_id": "tool-rpc-1",
             "request": {
@@ -636,7 +640,7 @@ class BuiltinAttemptToolRoundTransport(ToolRoundTransport):
                     "method": "tools/call",
                     "params": {
                         "name": "read",
-                        "arguments": args,
+                        "arguments": arguments,
                         "_meta": {"claudecode/toolUseId": self.SLO_ID},
                     },
                 },
@@ -671,7 +675,7 @@ class BuiltinAttemptToolRoundTransport(ToolRoundTransport):
                 {
                     "type": "content_block_delta",
                     "index": index,
-                    "delta": {"type": "input_json_delta", "partial_json": json.dumps(block["input"])},
+                    "delta": {"type": "input_json_delta", "partial_json": self._streamed_input(block=block)},
                 },
                 {"type": "content_block_stop", "index": index},
             ]
@@ -688,8 +692,20 @@ class BuiltinAttemptToolRoundTransport(ToolRoundTransport):
             }
         )
 
-    async def _emit_refusal(self) -> None:
-        """Emit the native CLI's error result for the refused built-in attempt."""
+    @staticmethod
+    def _streamed_input(*, block: dict[str, Any]) -> str:
+        """Return the input text the model streamed for a tool block.
+
+        The CLI echoes input it could not parse as ``{"__unparsedToolInput": {"raw": ...}}``,
+        so the streamed text of such a block is that raw text, not its JSON encoding.
+        """
+        unparsed: dict[str, Any] | None = block["input"].get("__unparsedToolInput")
+        return unparsed["raw"] if unparsed is not None else json.dumps(block["input"])
+
+    async def _emit_refusal(
+        self, *, tool_use_id: str | None = None, content: str = "No such tool available: bash"
+    ) -> None:
+        """Emit the native CLI's error result for a refused attempt (the built-in by default)."""
         await self.messages.put(
             {
                 "type": "user",
@@ -700,14 +716,143 @@ class BuiltinAttemptToolRoundTransport(ToolRoundTransport):
                     "content": [
                         {
                             "type": "tool_result",
-                            "tool_use_id": self.BUILTIN_ID,
-                            "content": "No such tool available: bash",
+                            "tool_use_id": tool_use_id or self.BUILTIN_ID,
+                            "content": content,
                             "is_error": True,
                         }
                     ],
                 },
             }
         )
+
+
+# Shape taken from a real CLI transcript: the model dropped the `": "` after "oldText".
+UNREADABLE_EDIT_INPUT: str = (
+    '{"path": "app.py", "edits": [{"oldText">    def toggle(self) -> None:, "newText": "x"}]}'
+)
+UNREADABLE_INPUT_ERROR: str = (
+    "<tool_use_error>InputValidationError: mcp__slo__edit was called with input that could not be "
+    "parsed as JSON.</tool_use_error>"
+)
+
+
+class UnreadableInputToolRoundTransport(BuiltinAttemptToolRoundTransport):
+    """Script Slo tool calls whose input the CLI cannot parse, around one real Slo ``read``.
+
+    ``retry`` streams text plus an unreadable edit, the CLI's error result, then a
+    response whose only call is the read (the failing session's sequence).
+    ``mixed`` streams the unreadable edit and the read in one response.
+    ``repeated`` streams three unreadable responses in a row, each refused by the CLI.
+    """
+
+    UNREADABLE_ID = "unreadable-call"
+
+    def __init__(self, *, path: Path, scenario: str) -> None:
+        """Record the real file to read; no built-in attempt is scripted."""
+        super().__init__(path=path, scenario=scenario, sentinel=path.parent / "builtin-never-scripted")
+
+    async def _emit_tool_round(self) -> None:
+        """Emit the scripted responses, echoes and CLI error results before the MCP call."""
+        self.round += 1
+        args = {"path": str(self.path)}
+        read = {"type": "tool_use", "id": self.SLO_ID, "name": "mcp__slo__read", "input": args}
+        if self.scenario == "mixed":
+            await self._emit_response(response_id="mixed", blocks=[self._unreadable_edit(), read])
+            await self._emit_refusal(tool_use_id=self.UNREADABLE_ID, content=UNREADABLE_INPUT_ERROR)
+        elif self.scenario == "repeated":
+            for attempt in range(3):
+                call_id = f"{self.UNREADABLE_ID}-{attempt}"
+                await self._emit_response(
+                    response_id=f"unreadable-{attempt}", blocks=[self._unreadable_edit(call_id=call_id)]
+                )
+                await self._emit_refusal(tool_use_id=call_id, content=UNREADABLE_INPUT_ERROR)
+        else:
+            await self._emit_response(
+                response_id="unreadable",
+                blocks=[{"type": "text", "text": "Now the edit. "}, self._unreadable_edit()],
+            )
+            await self._emit_refusal(tool_use_id=self.UNREADABLE_ID, content=UNREADABLE_INPUT_ERROR)
+            await self._emit_response(response_id="read", blocks=[read])
+        self._tool_request = self._read_tool_request(arguments=args)
+
+    def _unreadable_edit(self, *, call_id: str | None = None) -> dict[str, Any]:
+        """Return an ``edit`` block as the CLI echoes it when its input is not JSON."""
+        raw: dict[str, Any] = {"raw": UNREADABLE_EDIT_INPUT, "len": len(UNREADABLE_EDIT_INPUT.encode())}
+        return {
+            "type": "tool_use",
+            "id": call_id or self.UNREADABLE_ID,
+            "name": "mcp__slo__edit",
+            "input": {"__unparsedToolInput": raw},
+        }
+
+
+async def run_unreadable_input_session(
+    *, scenario: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[int, UnreadableInputToolRoundTransport, list[Any]]:
+    """Drive one headless prompt through the real session, graph and history store."""
+    monkeypatch.setenv(name="SLO_CLAUDE_BRIDGE_ENABLED", value="1")
+    project = tmp_path / "model.txt"
+    assert project.resolve().is_relative_to(tmp_path.resolve())
+    project.write_text("default-model = synthetic-model\n")
+    transport = UnreadableInputToolRoundTransport(path=project, scenario=scenario)
+    config = SessionConfigDAO(
+        workdir=tmp_path,
+        model_name="claude-bridge:claude-haiku-5-5",
+        reasoning_level="off",
+        session_id="unreadable-input",
+        enable_history=True,
+        history_root=tmp_path / "history",
+    )
+
+    async def prepare(config: SessionConfigDAO) -> SloAgentSession:
+        """Preserve the real factory, model, graph, executor and persistence."""
+        return await SloAgentSession.prepare(
+            config=config, bridge_adapter_class=scripted_adapter_class(transport=transport)
+        )
+
+    async with asyncio.timeout(10):
+        code = await HeadlessRunner(config=config, session_preparer=prepare).invoke(prompt="Edit app.py")
+    events = await FilesystemSessionHistoryStore(root=tmp_path / "history").load_events(
+        session_id="unreadable-input"
+    )
+    return code, transport, events
+
+
+@pytest.mark.parametrize("scenario", ["retry", "mixed"])
+async def test_unreadable_tool_input_is_skipped_and_the_turn_completes(
+    scenario: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """114 J1/J2: the CLI refuses the unreadable edit; Slo runs only the read and completes."""
+    code, transport, events = await run_unreadable_input_session(
+        scenario=scenario, tmp_path=tmp_path, monkeypatch=monkeypatch
+    )
+    assert code == 0
+    assert not any(e.kind == "run_failed" for e in events), events
+    assert sum(e.kind == "run_completed" for e in events) == 1
+    assert [r["request_id"] for r in transport.tool_results] == ["tool-rpc-1"]
+    calls = [e.payload for e in events if e.kind == "tool_call"]
+    results = [e.payload for e in events if e.kind == "tool_result"]
+    assert [(c.tool_call_id, c.tool_name) for c in calls] == [("slo-call", "read")]
+    assert [(r.tool_call_id, r.tool_output) for r in results] == [
+        ("slo-call", "default-model = synthetic-model\n")
+    ]
+    assert "unreadable-call" not in json.dumps([e.model_dump(mode="json") for e in events])
+    assert transport.close_calls == 1
+
+
+async def test_repeated_unreadable_tool_input_fails_with_a_specific_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """114 §6.3: the third unreadable response in a row fails the turn and runs nothing."""
+    code, transport, events = await run_unreadable_input_session(
+        scenario="repeated", tmp_path=tmp_path, monkeypatch=monkeypatch
+    )
+    assert code != 0
+    assert not any(e.kind in {"tool_call", "tool_result", "run_completed"} for e in events), events
+    failure = next(e.payload.error_message for e in events if e.kind == "run_failed")
+    assert failure is not None
+    assert "Claude sent unreadable tool input 3 times in a row." in failure
+    assert transport.tool_results == []
 
 
 @pytest.mark.parametrize("scenario", ["mixed", "refusal-then-slo"])

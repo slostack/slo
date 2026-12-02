@@ -2,6 +2,26 @@
 
 Distilled, durable project knowledge. Not an activity log.
 
+## Claude bridge: refused tool calls (spec 114)
+
+Source: `Specifications/projects/slo/specifications/114-claude-bridge-bug/overview.md`.
+
+- The Claude CLI runs its own model loop. It refuses some tool calls itself and answers the
+  model with an `is_error` tool result: built-in tools (e.g. `Bash`) and Slo tool calls whose
+  input is not parseable JSON (`InputValidationError`). Slo never receives an MCP call for them.
+- `NativeResponseAssembly._complete` (`slo/src/bridges/claude/sdk/response.py`) skips refused
+  calls and the runtime keeps reading the same invocation (`ClaudeResponseClosedDAO`). Do not
+  send the model a second error for them.
+- The CLI echoes unparseable input as `{"__unparsedToolInput": {"raw": <exact text>, "len": n}}`.
+- Still fatal: a tool call in a response without `stop_reason = "tool_use"` (cut off), readable
+  JSON that breaks argument rules (non-object, NaN/Infinity, bad id), mismatched echoes.
+- Three consecutive responses holding an unreadable call fail with `tool_input_malformed`
+  ("Claude sent unreadable tool input 3 times in a row."). The runtime's post-submission wrapper
+  still reports the code as `submission_uncertain`; the message keeps the cause.
+- `config.logger` text format drops `extra=` fields; put `key=value` pairs in the message.
+- Diagnosing a generic "Malformed or unfinished Claude response": read the raw native transcript
+  in `~/.claude/projects/<cwd>/<native-session>.jsonl`; Slo history does not hold native blocks.
+
 ## Slo Desktop (spec family 113)
 
 Source: `Specifications/projects/slo/specifications/113-desktop/` (overview + 113.a.2.1–4).

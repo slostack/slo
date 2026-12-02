@@ -532,10 +532,14 @@ def builtin_response(
 
 @pytest.mark.parametrize(
     "partial_json",
-    ["{", "[]", '"text"', "null", '{"a": NaN}', '{"a": [Infinity]}', '{"a": [-Infinity]}', '{"a": 1e400}'],
+    ["[]", '"text"', "null", '{"a": NaN}', '{"a": [Infinity]}', '{"a": [-Infinity]}', '{"a": 1e400}'],
 )
 def test_builtin_attempt_keeps_native_argument_validation(partial_json: str) -> None:
-    """Built-in attempts are ignored only after their JSON passes native validation."""
+    """Readable built-in input that breaks native argument rules stays fatal.
+
+    Unparseable input is different: the CLI refuses it itself (spec 114), see
+    ``test_unreadable_tool_input_is_skipped_and_readable_calls_still_publish``.
+    """
     assembly = builtin_response(partial_json=partial_json)
     with pytest.raises(ClaudeBridgeError) as caught:
         assembly.consume(event={"type": "message_stop"})
@@ -691,11 +695,13 @@ def mixed_response(*, builtin_json: str = '{"command": "ls"}', echoes: tuple[Any
     return assembly
 
 
-@pytest.mark.parametrize(
-    "builtin_json", ["{", "[]", "null", '{"a": NaN}', '{"a": [-Infinity]}', '{"a": 1e400}']
-)
+@pytest.mark.parametrize("builtin_json", ["[]", "null", '{"a": NaN}', '{"a": [-Infinity]}', '{"a": 1e400}'])
 def test_malformed_builtin_attempt_withholds_valid_slo_call(builtin_json: str) -> None:
-    """ER106-02: one invalid built-in rejects the whole response; the valid Slo call is not published."""
+    """ER106-02: one invalid built-in rejects the whole response; the valid Slo call is not published.
+
+    Unparseable input is a CLI refusal instead (spec 114), covered by
+    ``test_unreadable_tool_input_is_skipped_and_readable_calls_still_publish``.
+    """
     assembly = mixed_response(builtin_json=builtin_json)
     with pytest.raises(ClaudeBridgeError) as caught:
         assembly.consume(event={"type": "message_stop"})
@@ -738,3 +744,118 @@ def test_mixed_echo_accepts_ordered_subsets_but_rejects_reversed_order() -> None
     with pytest.raises(ClaudeBridgeError):
         rejected.consume(event={"type": "message_stop"})
     assert rejected.calls == ()
+
+
+# The native CLI refuses tool input it cannot parse as JSON and answers the model with an
+# error result. Shape taken from a real CLI transcript: the missing `": "` after "oldText".
+UNREADABLE_EDIT_INPUT: str = (
+    '{"path": "app.py", "edits": [{"oldText">    def toggle(self) -> None:, "newText": "x"}]}'
+)
+
+
+def unreadable_edit_echo(*, call_id: str, raw: str = UNREADABLE_EDIT_INPUT) -> dict[str, Any]:
+    """Return the CLI's echo of a refused call: its raw text under ``__unparsedToolInput``."""
+    return {
+        "type": "tool_use",
+        "id": call_id,
+        "name": "mcp__slo__edit",
+        "input": {"__unparsedToolInput": {"raw": raw, "len": len(raw.encode())}},
+    }
+
+
+def stream_tool_response(
+    *,
+    assembly: NativeResponseAssembly,
+    response_id: str,
+    unreadable_call_id: str | None = "edit",
+    with_read: bool = False,
+    stop_reason: str = "tool_use",
+) -> None:
+    """Stream one native response up to, not including, its ``message_stop`` boundary."""
+    assembly.consume(event={"type": "message_start", "message": {"id": response_id}})
+    blocks: list[tuple[str, str, str]] = []
+    if unreadable_call_id is not None:
+        blocks.append((unreadable_call_id, "mcp__slo__edit", UNREADABLE_EDIT_INPUT))
+    if with_read:
+        blocks.append((f"read-{response_id}", "mcp__slo__read", '{"path": "a"}'))
+    for index, (call_id, name, partial_json) in enumerate(blocks):
+        assembly.consume(
+            event={
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {"type": "tool_use", "id": call_id, "name": name, "input": {}},
+            }
+        )
+        assembly.consume(
+            event={
+                "type": "content_block_delta",
+                "index": index,
+                "delta": {"type": "input_json_delta", "partial_json": partial_json},
+            }
+        )
+        assembly.consume(event={"type": "content_block_stop", "index": index})
+    assembly.consume(event={"type": "message_delta", "delta": {"stop_reason": stop_reason}})
+
+
+def test_unreadable_tool_input_is_skipped_and_readable_calls_still_publish() -> None:
+    """114 J2: the CLI refuses the unreadable edit itself; only the readable read is published."""
+    assembly = NativeResponseAssembly()
+    stream_tool_response(assembly=assembly, response_id="one", with_read=True)
+    fragment = assembly.consume(event={"type": "message_stop"})
+    assert fragment.boundary is True
+    assert [(call.tool_call_id, call.name) for call in assembly.calls] == [("read-one", "read")]
+
+
+def test_unreadable_tool_input_in_a_cut_off_response_stays_fatal() -> None:
+    """114 §6.3: without a ``tool_use`` stop reason the call was cut off, not refused."""
+    assembly = NativeResponseAssembly()
+    stream_tool_response(assembly=assembly, response_id="one", stop_reason="max_tokens")
+    with pytest.raises(ClaudeBridgeError) as caught:
+        assembly.consume(event={"type": "message_stop"})
+    assert caught.value.code == "stream_protocol_failed"
+    assert assembly.calls == ()
+
+
+def test_third_rejected_response_in_a_row_fails_with_a_specific_error() -> None:
+    """114 §5.2: two refused responses continue; the third fails with ``tool_input_malformed``."""
+    assembly = NativeResponseAssembly()
+    for response_id in ("one", "two"):
+        stream_tool_response(assembly=assembly, response_id=response_id, unreadable_call_id=response_id)
+        assembly.consume(event={"type": "message_stop"})
+    stream_tool_response(assembly=assembly, response_id="three", unreadable_call_id="three")
+    with pytest.raises(ClaudeBridgeError) as caught:
+        assembly.consume(event={"type": "message_stop"})
+    assert caught.value.code == "tool_input_malformed"
+    assert str(caught.value) == "Claude sent unreadable tool input 3 times in a row."
+
+
+def test_a_response_without_rejected_calls_resets_the_count() -> None:
+    """114 §5.2: rejected, rejected, clean, rejected, rejected never reaches the limit."""
+    assembly = NativeResponseAssembly()
+    for response_id, unreadable_call_id in (
+        ("one", "edit-one"),
+        ("two", "edit-two"),
+        ("clean", None),
+        ("four", "edit-four"),
+        ("five", "edit-five"),
+    ):
+        stream_tool_response(
+            assembly=assembly,
+            response_id=response_id,
+            unreadable_call_id=unreadable_call_id,
+            with_read=unreadable_call_id is None,
+        )
+        assembly.consume(event={"type": "message_stop"})
+    assert assembly.calls == ()
+
+
+def test_cli_echo_of_unreadable_input_corroborates_only_the_same_raw_text() -> None:
+    """114 §7: the echo matches by id, name and raw text; a different raw text still fails."""
+    assembly = NativeResponseAssembly()
+    stream_tool_response(assembly=assembly, response_id="one", unreadable_call_id="edit")
+    assembly.consume(event={"type": "message_stop"})
+    assembly.reconcile_echo(message=echo(response_id="one", content=[unreadable_edit_echo(call_id="edit")]))
+
+    altered = unreadable_edit_echo(call_id="edit", raw=UNREADABLE_EDIT_INPUT + " ")
+    with pytest.raises(ClaudeBridgeError):
+        assembly.reconcile_echo(message=echo(response_id="one", content=[altered], uuid="altered"))

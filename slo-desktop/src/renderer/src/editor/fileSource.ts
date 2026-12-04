@@ -3,6 +3,7 @@ import type {
   WorkspaceDirectoryListing,
   WorkspaceFile,
   WorkspaceFileIndex,
+  WorkspaceHeadText,
   WorkspaceStatItem,
   WritePrecondition
 } from '../../../shared/contract'
@@ -29,4 +30,11 @@ export interface FileListing {
   listDirectory(options: { readonly directory: string }): Promise<WorkspaceDirectoryListing>
   /** The quick-open index. */
   listFiles(): Promise<WorkspaceFileIndex>
+}
+
+// 114.a.6
+/** The committed versions of a source's files: the left side of "Open diff in editor". The worktree has one; a source without version control has none. */
+export interface HeadTextSource {
+  /** The file as HEAD has it. The path may be deleted on disk. */
+  readHeadText(options: { readonly path: string }): Promise<WorkspaceHeadText>
 }

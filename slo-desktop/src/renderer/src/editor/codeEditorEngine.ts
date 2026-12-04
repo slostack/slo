@@ -2,8 +2,21 @@
  * The editor engine port (114.a.4 §6.5.2): the seam between the editor's state and whatever draws code.
  * `MonacoEngine` (`editor/monaco/`) is the only adapter in the app, so nothing else in the editor imports Monaco;
  * tests use a jsdom stand-in (`tests/fixtures/fakeCodeEditorEngine.ts`). 114.a.5 adds editing: text in and out,
- * content versions, change and save listeners. 114.a.6 adds `setWordWrap` and `showDiff`.
+ * content versions, change and save listeners. 114.a.6 adds `showDiff` and `setWordWrap`.
  */
+
+// 114.a.6
+/** How the diff view lays out its two sides. */
+export type DiffViewLayout = 'side_by_side' | 'inline'
+
+/** One side of the diff view. `label` names it for the user ("HEAD", "Working tree", "Not in HEAD", …). */
+export interface DiffSide {
+  readonly text: string
+  /** A Monaco language id (`languageNameOf`); null is plain text. */
+  readonly languageName: string | null
+  readonly label: string
+}
+
 export interface CodeEditorEngine {
   /** Loads the engine (a dynamic import of Monaco) into `host`. Idempotent. */
   start(options: { readonly host: HTMLElement }): Promise<void>
@@ -43,4 +56,13 @@ export interface CodeEditorEngine {
   onDidChangeContent(listener: (event: { readonly documentId: string }) => void): () => void
   /** Called when the user asks to save the shown document (⌘S inside the editor). Returns the unsubscribe function. */
   onSaveRequested(listener: (event: { readonly documentId: string }) => void): () => void
+
+  // 114.a.6
+  /**
+   * Shows a read-only diff of two texts in place of the document view, until the next {@link showDocument}. Calling
+   * it again replaces the texts or changes the layout.
+   */
+  showDiff(options: { readonly original: DiffSide; readonly modified: DiffSide; readonly layout: DiffViewLayout }): void
+  /** Wraps long lines in the document and diff views, or stops wrapping them. */
+  setWordWrap(options: { readonly isOn: boolean }): void
 }

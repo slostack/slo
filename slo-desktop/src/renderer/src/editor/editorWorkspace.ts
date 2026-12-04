@@ -7,12 +7,13 @@ import {
   type WorkspaceDirectoryListing,
   type WorkspaceFile,
   type WorkspaceFileIndex,
+  type WorkspaceHeadText,
   type WorkspaceStatItem
 } from '../../../shared/contract'
-import type { CodeEditorEngine } from './codeEditorEngine'
+import type { CodeEditorEngine, DiffSide, DiffViewLayout } from './codeEditorEngine'
 import { EditorDocument, type DiskReadOutcome, type DocumentStatus, type WritePlan } from './editorDocument'
 import { describeOpenFailure, describeSaveFailure, type OpenInEditorOutcome } from './editorIntent'
-import type { FileListing, FileSource } from './fileSource'
+import type { FileListing, FileSource, HeadTextSource } from './fileSource'
 import { languageNameOf } from './languageName'
 import { mapLineAcrossEdit } from './mapLine'
 
@@ -36,14 +37,36 @@ export interface OpenDocument {
   readonly hasUnsavedChanges: boolean
 }
 
-/** A choice on the conflict banner. 114.a.6 adds `compare`. */
-export type ConflictChoice = 'overwrite' | 'reload' | 'keep_buffer'
+/** A choice on the conflict banner. `compare` (114.a.6) shows the disk text beside the buffer and changes no state. */
+export type ConflictChoice = 'overwrite' | 'reload' | 'keep_buffer' | 'compare'
+
+// 114.a.6
+/** The diff the workspace shows in place of its active file, as the panel draws its bar. */
+export interface ShownDiff {
+  /** `path: left label ↔ right label`. */
+  readonly title: string
+  readonly layout: DiffViewLayout
+}
+
+/** A diff shown in the engine: what it compares, and the document a Compare belongs to (null for a HEAD diff). */
+interface WorkspaceDiff {
+  readonly title: string
+  readonly original: DiffSide
+  readonly modified: DiffSide
+  readonly comparedDocumentId: string | null
+}
+
+const NO_HISTORY_MESSAGE: string = 'This editor has no version history to compare with.'
+const WORKING_TREE_LABEL: string = 'Working tree'
+const DELETED_LABEL: string = 'Deleted'
 
 export interface EditorWorkspaceOptions {
   /** `nodeId + ':' + projectPath` of the worktree (D9). */
   readonly key: string
   readonly files: FileSource
   readonly listing: FileListing
+  /** HEAD text for "Open diff in editor" (114.a.6). Absent: diff requests are unsupported. */
+  readonly history?: HeadTextSource
   readonly engine: CodeEditorEngine
   /** The node's label, for the "too old" and "disconnected" notices. */
   readonly nodeLabel: string
@@ -70,6 +93,7 @@ export class EditorWorkspace {
   readonly nodeLabel: string
   private readonly files: FileSource
   private readonly listing: FileListing
+  private readonly history: HeadTextSource | undefined
   private readonly engine: CodeEditorEngine
   private readonly now: () => number
   private readonly isConnectedNow: () => boolean
@@ -81,11 +105,16 @@ export class EditorWorkspace {
   private activeId: string | null = null
   private readonly directoryListings: Map<string, Promise<WorkspaceDirectoryListing>> = new Map()
   private fileIndex: { readonly loadedAtMs: number; readonly index: Promise<WorkspaceFileIndex> } | null = null
+  /** The diff shown in place of the active file (114.a.6); null while the active file shows. */
+  private diff: WorkspaceDiff | null = null
+  /** The diff layout the user last chose in this worktree. */
+  private diffLayout: DiffViewLayout = 'side_by_side'
 
   constructor({
     key,
     files,
     listing,
+    history,
     engine,
     nodeLabel,
     now = (): number => Date.now(),
@@ -95,6 +124,7 @@ export class EditorWorkspace {
     this.key = key
     this.files = files
     this.listing = listing
+    this.history = history
     this.engine = engine
     this.nodeLabel = nodeLabel
     this.now = now
@@ -132,18 +162,72 @@ export class EditorWorkspace {
     this.engine.closeDocument({ documentId })
     if (this.activeId !== documentId) return
     this.activeId = ids[index + 1] ?? ids[index - 1] ?? null
-    this.engine.showDocument({ documentId: this.activeId })
+    this.showActiveDocument()
   }
 
+  /** Shows a file's tab; a diff shown in its place closes. */
   activate({ documentId }: { readonly documentId: string }): void {
     if (!this.openDocuments.has(documentId)) return
     this.activeId = documentId
-    this.engine.showDocument({ documentId })
+    this.showActiveDocument()
   }
 
-  /** Shows this workspace's active file in the engine, after another worktree was shown. */
+  /** Shows this workspace's active file (or its diff) in the engine, after another worktree was shown. */
   showActive(): void {
-    this.engine.showDocument({ documentId: this.activeId })
+    if (this.diff === null) this.engine.showDocument({ documentId: this.activeId })
+    else this.drawDiff({ diff: this.diff })
+  }
+
+  // 114.a.6
+  /**
+   * "Open diff in editor": shows the file's HEAD version beside its working text. The working side is the open
+   * tab's buffer when the file is open (so unsaved edits show), else the disk text. HEAD without the file gives an
+   * empty left side titled "Not in HEAD". When HEAD has no usable text (no repository, over 1 MiB, binary) the file
+   * opens instead, with a note saying so.
+   *
+   * @returns {Promise<OpenInEditorOutcome>} `opened` (with a note for the file-only fallback), or the refusal.
+   */
+  async showDiffAgainstHead({ path }: { readonly path: string }): Promise<OpenInEditorOutcome> {
+    if (this.history === undefined) return { kind: 'unsupported', message: NO_HISTORY_MESSAGE }
+    let head: WorkspaceHeadText
+    try {
+      head = await this.history.readHeadText({ path })
+    } catch (error: unknown) {
+      return describeOpenFailure({ error, path, nodeLabel: this.nodeLabel })
+    }
+    const fileOnlyNote: string | null = fileOnlyNoteOf({ head })
+    if (fileOnlyNote !== null) {
+      const outcome: OpenInEditorOutcome = await this.open({ path })
+      return outcome.kind === 'opened' ? { kind: 'opened', note: fileOnlyNote } : outcome
+    }
+    const working: DiffSide & { readonly path: string } | OpenInEditorOutcome = await this.workingSideOf({ path, head })
+    if ('kind' in working) return working
+    const languageName: string | null = languageNameOf({ path: working.path })
+    this.showDiff({
+      diff: {
+        title: diffTitleOf({ path: working.path, originalLabel: head.existsInHead ? 'HEAD' : 'Not in HEAD', modifiedLabel: working.label }),
+        original: { text: head.text ?? '', languageName, label: head.existsInHead ? 'HEAD' : 'Not in HEAD' },
+        modified: { text: working.text, languageName, label: working.label },
+        comparedDocumentId: null
+      }
+    })
+    return { kind: 'opened' }
+  }
+
+  /** The diff shown in place of the active file, for the panel's bar; null while the file shows. */
+  shownDiff(): ShownDiff | null {
+    return this.diff === null ? null : { title: this.diff.title, layout: this.diffLayout }
+  }
+
+  /** The diff bar's Inline / Side by side button. The choice stays for this worktree's later diffs. */
+  switchDiffLayout(): void {
+    this.diffLayout = this.diffLayout === 'side_by_side' ? 'inline' : 'side_by_side'
+    if (this.diff !== null) this.drawDiff({ diff: this.diff })
+  }
+
+  /** The diff bar's Close button: back to the active file. */
+  closeDiff(): void {
+    if (this.diff !== null) this.showActiveDocument()
   }
 
   documents(): readonly OpenDocument[] {
@@ -188,13 +272,19 @@ export class EditorWorkspace {
   }
 
   /**
-   * Applies a choice of the conflict banner. Overwrite writes the buffer against the disk version the banner named;
+   * Applies a choice of the conflict banner. Compare (114.a.6) shows the disk text beside the buffer and keeps the
+   * conflict; every other choice closes that comparison. Overwrite writes the buffer against the disk version the banner named;
    * Reload replaces the buffer with the disk text read when the conflict was found; Keep buffer keeps the text of a
    * deleted file for a later save that recreates it. The panel asks before a Reload discards unsaved text.
    */
   async resolveConflict({ documentId, choice }: { readonly documentId: string; readonly choice: ConflictChoice }): Promise<void> {
     const document: EditorDocument | undefined = this.openDocuments.get(documentId)
     if (document === undefined) return
+    if (choice === 'compare') {
+      this.compareWithDisk({ document })
+      return
+    }
+    if (this.diff?.comparedDocumentId === documentId) this.showActiveDocument()
     if (choice === 'keep_buffer') {
       document.keepBuffer()
       this.onDocumentsChanged()
@@ -262,6 +352,66 @@ export class EditorWorkspace {
   refreshListings(): void {
     this.directoryListings.clear()
     this.fileIndex = null
+  }
+
+  /** The active file in the engine; any diff shown in its place closes. */
+  private showActiveDocument(): void {
+    this.diff = null
+    this.engine.showDocument({ documentId: this.activeId })
+  }
+
+  private showDiff({ diff }: { readonly diff: WorkspaceDiff }): void {
+    this.diff = diff
+    this.drawDiff({ diff })
+    this.onDocumentsChanged()
+  }
+
+  private drawDiff({ diff }: { readonly diff: WorkspaceDiff }): void {
+    this.engine.showDiff({ original: diff.original, modified: diff.modified, layout: this.diffLayout })
+  }
+
+  /** Compare on the conflict banner: the disk text the conflict found (left) beside the buffer (right). */
+  private compareWithDisk({ document }: { readonly document: EditorDocument }): void {
+    const disk: WorkspaceFile | null = document.conflictDiskFile()
+    if (disk === null) return
+    const languageName: string | null = languageNameOf({ path: document.path })
+    this.showDiff({
+      diff: {
+        title: diffTitleOf({ path: document.path, originalLabel: 'On disk', modifiedLabel: 'Your changes' }),
+        original: { text: disk.text, languageName, label: 'On disk' },
+        modified: { text: this.engine.readText({ documentId: document.documentId }), languageName, label: 'Your changes' },
+        comparedDocumentId: document.documentId
+      }
+    })
+  }
+
+  /**
+   * The right side of a HEAD diff: the open tab's buffer, else the disk text. A file deleted from the working tree
+   * but still in HEAD is an empty side titled "Deleted".
+   */
+  private async workingSideOf({
+    path,
+    head
+  }: {
+    readonly path: string
+    readonly head: WorkspaceHeadText
+  }): Promise<(DiffSide & { readonly path: string }) | OpenInEditorOutcome> {
+    const knownId: string | undefined = this.documentIdBySpelling.get(path)
+    const known: EditorDocument | undefined = knownId === undefined ? undefined : this.openDocuments.get(knownId)
+    if (known !== undefined) return this.bufferSideOf({ document: known })
+    let file: WorkspaceFile
+    try {
+      file = await this.files.read({ path })
+    } catch (error: unknown) {
+      if (isMissing({ error }) && head.existsInHead) return { path: head.path, text: '', languageName: null, label: DELETED_LABEL }
+      return describeOpenFailure({ error, path, nodeLabel: this.nodeLabel })
+    }
+    const open: EditorDocument | undefined = this.openDocuments.get(`${this.key}:${file.path}`)
+    return open === undefined ? { path: file.path, text: file.text, languageName: null, label: WORKING_TREE_LABEL } : this.bufferSideOf({ document: open })
+  }
+
+  private bufferSideOf({ document }: { readonly document: EditorDocument }): DiffSide & { readonly path: string } {
+    return { path: document.path, text: this.engine.readText({ documentId: document.documentId }), languageName: null, label: WORKING_TREE_LABEL }
   }
 
   private addDocument({ documentId, file }: { readonly documentId: string; readonly file: WorkspaceFile }): void {
@@ -339,4 +489,17 @@ function isConflict({ error }: { readonly error: unknown }): boolean {
 
 function isMissing({ error }: { readonly error: unknown }): boolean {
   return error instanceof DesktopBridgeError && error.code === 'file_not_found'
+}
+
+// 114.a.6
+/** Why a HEAD diff falls back to the file alone, or null when HEAD has text to compare (or none at all). */
+function fileOnlyNoteOf({ head }: { readonly head: WorkspaceHeadText }): string | null {
+  if (head.reason === 'not_a_repository') return 'No git repository here; showing the file only.'
+  if (head.reason === 'over_limit') return 'HEAD version is larger than 1 MiB; showing the file only.'
+  if (head.isBinary) return 'Binary file; showing the file only.'
+  return null
+}
+
+function diffTitleOf({ path, originalLabel, modifiedLabel }: { readonly path: string; readonly originalLabel: string; readonly modifiedLabel: string }): string {
+  return `${path}: ${originalLabel} ↔ ${modifiedLabel}`
 }

@@ -796,3 +796,37 @@ Source: `114-desktop-components/primary.md`; spec section `114.b.P` (P-primary.m
   menu action) through `script.listSlashCommands`.
 - Known limits: no arrow-key navigation inside the command menu (Tab moves between its buttons); `/model refresh` is
   reachable by typing only (the menu's `/model` opens the chip); no Electron visual check was run for the popup layout.
+
+### 114.b.E — Editor gaps: git status, Changes list, header branch, status bar
+
+- **Audit result.** Missing against `code-editor.md` §2 and design §4: the Changes list (working tree vs HEAD), the
+  explorer `M` markers, the header's worktree path and branch (only the folder name was shown), and the status bar.
+  Everything else (resize/maximise/close, tabs, ⌘P/⌘S/⌘W, find, ⌃G, minimap, wrap, conflict banner, read-only notices,
+  `.gitignore`) was built. Paths outside the worktree stay refused (D7), not read-only. Spec: `/private/tmp/slo114/specs/E-editor.md`.
+- **`workspace_git_status` (helper, `workspace/git_status.py`).** Two git commands in the confinement's resolved root:
+  `git rev-parse --show-prefix` (1 s) and `git status --porcelain=v1 -z --branch --untracked-files=all --no-renames -- .`
+  (2 s); together they equal `WORKSPACE_OPERATION_BUDGET_SECONDS` (D14). **Porcelain paths are relative to the
+  repository root, not to `cwd`** (unlike `git show HEAD:./x`), so the prefix is cut and any path outside it or with a
+  `.git` part is dropped. `-z` paths are never quoted. Kinds: `??` untracked, a `D` in either column deleted, `A` in the
+  index added, else modified (conflicts included). Branch from the `## ` header (`No commits yet on X` / `Initial commit
+  on X` = unborn; `HEAD (no branch)` = detached → null). At most 2,000 changes or 1.5 MiB of path bytes, then
+  `truncated`. No git / no repository → `is_repository=false`; a timeout or other failure → `internal_error` with a fixed
+  message. `NOT_A_REPOSITORY_MARKER` is now public in `head_text.py` (one owner of git's message).
+- **When the renderer reads it.** `EditorWorkspace.refreshGitStatus` (never rejects; a failed read keeps the last answer):
+  when the controller brings a worktree into view (not on every file open), on Refresh, after a successful save, after
+  a live agent `edit`/`write` in the shown worktree, when the Changes tab opens, and from the 5 s disk poll only when the
+  last answer is ≥ 15 s old (`GIT_STATUS_MAX_AGE_MS`), so polling asks the serial helper for `git status` at most every
+  15 s. A refresh asked while a read is in flight queues **one** read behind it (that read may predate the save).
+- **UI.** Header `path · branch` (`· detached HEAD`; path alone without git). Explorer rows of changed files carry
+  `data-change` and a letter (`changeMarker.ts` is the one letter table). The Files / Changes switch appears only for a
+  repository and only when the panel has `onOpenDiff`; a Changes row opens `showDiffAgainstHead` through
+  `EditorController.openFromPanel({ mode: 'diff' })`. Deleted files show only in the Changes list.
+- **Status bar.** `CodeEditorEngine.onDidMoveCaret?` is **optional** (Track S engines still fit); `MonacoSurface`
+  reports on `onDidChangeCursorPosition` (which `setModel` also fires) and after `showDocument`, with indentation from
+  `model.getOptions()` (`insertSpaces`, `tabSize`, detected by Monaco). The CSP smoke checks line 4, column 1, spaces of
+  2 on its sample. EOL comes from the helper's `lineEnding` kept on `EditorDocument` (`OpenDocument.lineEnding?`);
+  encoding is UTF-8 unless the file is binary or not UTF-8; `languageLabelOf` names every id of the extension table.
+- **Not verified by a test:** Monaco's own keys (⌘F, ⌥⌘F, ⌃G, multi-cursor) under Electron's `editMenu` role; they are
+  Monaco defaults and the panel intercepts only ⌘P/⌘S/⌘W.
+- Test fixtures: scripted bridge `script.gitBranch` (null = no git, the default) makes `readWorkspaceGitStatus` derive
+  changes from `workspaceFiles` against `headFiles`; `FakeCodeEditorEngine.moveCaret` and caret reports on show/reveal.

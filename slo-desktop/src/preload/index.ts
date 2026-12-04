@@ -31,6 +31,7 @@ import {
   WorkspaceFileIndexSchema,
   WorkspaceFileSchema,
   FileVersionSchema,
+  WorkspaceGitStatusSchema,
   WorkspaceHeadTextSchema,
   WorkspaceStatItemSchema,
   type BridgeResult,
@@ -210,7 +211,10 @@ const bridge: SloDesktopPreloadBridge = {
   readWorkspaceHeadText: (input) =>
     invoke({ channel: IpcChannel.readWorkspaceHeadText, payload: input, resultSchema: WorkspaceHeadTextSchema }),
   // 114.b.P
-  listSlashCommands: (input) => invoke({ channel: IpcChannel.listSlashCommands, payload: input, resultSchema: z.array(SlashCommandSchema) })
+  listSlashCommands: (input) => invoke({ channel: IpcChannel.listSlashCommands, payload: input, resultSchema: z.array(SlashCommandSchema) }),
+  // 114.b.E
+  readWorkspaceGitStatus: (input) =>
+    invoke({ channel: IpcChannel.readWorkspaceGitStatus, payload: input, resultSchema: WorkspaceGitStatusSchema })
 }
 
 contextBridge.exposeInMainWorld('sloDesktop', bridge)

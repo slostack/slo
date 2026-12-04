@@ -20,9 +20,15 @@ from src.desktop.protocol import DesktopRequestError
 from src.desktop.workspace.dao import WorkspaceHeadTextResultDAO
 from src.desktop.workspace.limits import BINARY_SNIFF_BYTES, GIT_SHOW_TIMEOUT_SECONDS, HEAD_TEXT_MAX_BYTES
 
-__all__ = ["GitCommandOutput", "GitRunner", "SubprocessGitRunner", "read_head_text"]
+__all__ = [
+    "NOT_A_REPOSITORY_MARKER",
+    "GitCommandOutput",
+    "GitRunner",
+    "SubprocessGitRunner",
+    "read_head_text",
+]
 
-_NOT_A_REPOSITORY_MARKER: str = "not a git repository"
+NOT_A_REPOSITORY_MARKER: str = "not a git repository"
 """Git's message for a folder outside every repository (read with ``LC_ALL=C``)."""
 _ABSENT_FROM_HEAD_MARKERS: tuple[str, ...] = (
     "does not exist",
@@ -141,7 +147,7 @@ def _absent_result(*, relative_path: str, stderr: bytes) -> WorkspaceHeadTextRes
             which can name paths).
     """
     message: str = stderr.decode("utf-8", errors="replace")
-    if _NOT_A_REPOSITORY_MARKER in message:
+    if NOT_A_REPOSITORY_MARKER in message:
         return WorkspaceHeadTextResultDAO(path=relative_path, exists_in_head=False, reason="not_a_repository")
     if any(marker in message for marker in _ABSENT_FROM_HEAD_MARKERS):
         return WorkspaceHeadTextResultDAO(path=relative_path, exists_in_head=False)

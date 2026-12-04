@@ -1,5 +1,5 @@
 import * as monaco from 'monaco-editor'
-import type { DiffSide, DiffViewLayout } from '../codeEditorEngine'
+import type { CaretReport, DiffSide, DiffViewLayout } from '../codeEditorEngine'
 import { colorSchemeOf, monacoThemeOf, readCodePalette, type ColorScheme } from './monacoTheme'
 import { installMonacoWorkers } from './monacoWorkers'
 
@@ -35,7 +35,8 @@ const THEME_NAME_BY_SCHEME: Readonly<Record<ColorScheme, string>> = { light: 'sl
  * and cursor. It re-measures when `host` resizes and re-themes when the app's `data-theme` changes. It reports every
  * content change and ⌘S (an editor action, so it also appears in the command palette) to its owner (114.a.5).
  * 114.a.6: a read-only diff editor beside it in the same host, shown in its place by {@link showDiff} until the next
- * {@link showDocument}; its two models are replaced on every diff, never kept.
+ * {@link showDocument}; its two models are replaced on every diff, never kept. 114.b.E: reports the caret and the
+ * shown model's indentation (detected by Monaco from the text) whenever the caret moves or another document shows.
  * WHO: Only `MonacoEngine`, and `scripts/cspSmoke.mjs`, which imports this chunk to open a file in the built page.
  * WHEN: From the first open of the editor until the window closes.
  */
@@ -50,24 +51,29 @@ export class MonacoSurface {
   private shownId: string | null = null
   private readonly observers: ReadonlyArray<{ disconnect(): void }>
   private readonly onContentChanged: DocumentEventListener
+  private readonly onCaretMoved: (caret: CaretReport) => void
   private readonly saveAction: monaco.IDisposable
 
   /**
    * Creates the editor inside `host`.
    *
-   * @param {{ host: HTMLElement; onContentChanged?: Function; onSaveRequested?: Function }} options - The element
-   * Monaco fills (its size is the editor's size), and who hears about edits and ⌘S of a document.
+   * @param {{ host: HTMLElement; onContentChanged?: Function; onSaveRequested?: Function; onCaretMoved?: Function }}
+   * options - The element Monaco fills (its size is the editor's size), and who hears about edits, ⌘S and (114.b.E)
+   * caret moves of a document.
    */
   constructor({
     host,
     onContentChanged = (): void => undefined,
-    onSaveRequested = (): void => undefined
+    onSaveRequested = (): void => undefined,
+    onCaretMoved = (): void => undefined
   }: {
     readonly host: HTMLElement
     readonly onContentChanged?: DocumentEventListener
     readonly onSaveRequested?: DocumentEventListener
+    readonly onCaretMoved?: (caret: CaretReport) => void
   }) {
     this.onContentChanged = onContentChanged
+    this.onCaretMoved = onCaretMoved
     this.host = host
     this.codeHost = appendPane({ host, className: 'monaco-host__pane' })
     installMonacoWorkers()
@@ -93,6 +99,8 @@ export class MonacoSurface {
         if (this.shownId !== null) onSaveRequested({ documentId: this.shownId })
       }
     })
+    // Disposed with the editor. Showing another document moves the caret too (setModel), so one listener covers both.
+    this.editor.onDidChangeCursorPosition((): void => this.reportCaret())
     const resizes: ResizeObserver = new ResizeObserver((): void => this.layout())
     resizes.observe(host)
     const themeChanges: MutationObserver = new MutationObserver((): void => void applyTheme({ root }))
@@ -125,6 +133,7 @@ export class MonacoSurface {
     if (next === undefined) return
     this.editor.updateOptions({ readOnly: next.isReadOnly })
     if (next.viewState !== null) this.editor.restoreViewState(next.viewState)
+    this.reportCaret()
   }
 
   closeDocument({ documentId }: { readonly documentId: string }): void {
@@ -255,6 +264,21 @@ export class MonacoSurface {
     this.codeHost.hidden = isDiff
     if (this.diff !== null) this.diff.host.hidden = !isDiff
     this.layout()
+  }
+
+  // 114.b.E
+  /** Tells the owner where the caret of the shown document is and how that document indents. */
+  private reportCaret(): void {
+    const position: monaco.Position | null = this.editor.getPosition()
+    const model: monaco.editor.ITextModel | null = this.editor.getModel()
+    if (this.shownId === null || position === null || model === null) return
+    const { insertSpaces, tabSize } = model.getOptions()
+    this.onCaretMoved({
+      documentId: this.shownId,
+      line: position.lineNumber,
+      column: position.column,
+      indentation: { usesTabs: !insertSpaces, size: tabSize }
+    })
   }
 
   private requireDocument({ documentId }: { readonly documentId: string }): SurfaceDocument {

@@ -51,6 +51,7 @@ from src.desktop.protocol import (
     StartProviderSignInPayloadDAO,
     StopFollowingPayloadDAO,
     SubmitAuthorizationResponsePayloadDAO,
+    WorkspaceGitStatusPayloadDAO,
     WorkspaceHeadTextPayloadDAO,
     WorkspaceListFilesPayloadDAO,
     WorkspaceListPayloadDAO,
@@ -371,6 +372,12 @@ class DesktopHelper:
                 ).model_dump(mode="json")
             case "list_slash_commands":
                 return self._slash_commands.list_commands().model_dump(mode="json")
+            case "workspace_git_status":
+                return (
+                    await self._workspace.git_status(
+                        payload=_payload_of(model=WorkspaceGitStatusPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
             case _:
                 raise DesktopRequestError(
                     code="unknown_operation", message="This helper does not serve that operation."

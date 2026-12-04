@@ -10,6 +10,7 @@ import {
   WorkspacePathInputSchema,
   WORKSPACE_EDIT_MAX_BYTES,
   WriteWorkspaceFileInputSchema,
+  WorkspaceGitStatusSchema,
   WorkspaceHeadTextSchema
 } from '../src/shared/contract'
 
@@ -118,3 +119,14 @@ describe('workspace HEAD text (114.a.6)', () => {
     expect(WorkspaceHeadTextSchema.safeParse({ path: 'a.ts', existsInHead: false, text: null, isBinary: false, reason: 'unknown' }).success).toBe(false)
   })
 })
+
+describe('workspace git status (114.b.E)', () => {
+  it('names its channel and accepts a repository, a detached HEAD and a folder without git', () => {
+    expect(IpcChannel.readWorkspaceGitStatus).toBe('slo:workspace:git-status')
+    expect(WorkspaceGitStatusSchema.safeParse({ isRepository: true, branch: 'main', changes: [{ path: 'a.ts', change: 'untracked' }], truncated: false }).success).toBe(true)
+    expect(WorkspaceGitStatusSchema.safeParse({ isRepository: true, branch: null, changes: [], truncated: true }).success).toBe(true)
+    expect(WorkspaceGitStatusSchema.safeParse({ isRepository: false, branch: null, changes: [], truncated: false }).success).toBe(true)
+    expect(WorkspaceGitStatusSchema.safeParse({ isRepository: true, branch: 'main', changes: [{ path: 'a.ts', change: 'copied' }], truncated: false }).success).toBe(false)
+  })
+})
+

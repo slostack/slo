@@ -372,3 +372,62 @@ class TestWorkspaceHeadTextOverPipes:
             "is_binary": False,
             "reason": None,
         }
+
+
+class TestWorkspaceGitStatusOverPipes:
+    """``workspace_git_status`` (114.b.E): the branch and changed files, read by the real git."""
+
+    async def test_git_status_names_the_branch_and_the_changed_files(
+        self,
+        desktop_helper: DesktopHelperProcess,
+        session_history_store: FilesystemSessionHistoryStore,
+        tmp_path: Path,
+    ) -> None:
+        """An edited file is modified, a new one untracked; the gitignored build output is not reported."""
+        root: Path = tmp_path / "worktree"
+        session_id: str = await seed_worktree(history_store=session_history_store, root=root)
+        for args in (["init", "-q", "-b", "feat/grace-window"], ["add", "-A"], ["commit", "-qm", "initial"]):
+            subprocess.run(
+                ["git", "-c", "user.email=slo@example.com", "-c", "user.name=Slo", *args],
+                cwd=root,
+                check=True,
+                capture_output=True,
+            )
+        (root / "src/auth/session.ts").write_text("export const line = 2\n", encoding="utf-8")
+        (root / "src/auth/new.ts").write_text("new\n", encoding="utf-8")
+        (root / "dist" / "other.js").write_text("ignored\n", encoding="utf-8")
+
+        answer: JsonFrame = await desktop_helper.request(
+            operation="workspace_git_status", payload={"session_id": session_id}
+        )
+
+        assert answer["outcome"] == "ok"
+        assert answer["payload"] == {
+            "is_repository": True,
+            "branch": "feat/grace-window",
+            "changes": [
+                {"path": "src/auth/session.ts", "change": "modified"},
+                {"path": "src/auth/new.ts", "change": "untracked"},
+            ],
+            "truncated": False,
+        }
+
+    async def test_git_status_of_a_folder_without_git(
+        self,
+        desktop_helper: DesktopHelperProcess,
+        session_history_store: FilesystemSessionHistoryStore,
+        tmp_path: Path,
+    ) -> None:
+        """A worktree outside any repository answers without a branch or changes, never with an error."""
+        session_id: str = await seed_worktree(history_store=session_history_store, root=tmp_path / "plain")
+
+        answer: JsonFrame = await desktop_helper.request(
+            operation="workspace_git_status", payload={"session_id": session_id}
+        )
+
+        assert answer["payload"] == {
+            "is_repository": False,
+            "branch": None,
+            "changes": [],
+            "truncated": False,
+        }

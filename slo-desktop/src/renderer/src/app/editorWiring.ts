@@ -3,7 +3,7 @@ import type { NodeId, SidebarSession, WorkspaceBridge } from '../../../shared/co
 import type { ChatEditor } from '../chat/actions/editorActions'
 import type { CodeEditorEngine } from '../editor/codeEditorEngine'
 import { EditorController } from '../editor/editorController'
-import type { OpenInEditorOutcome, OpenInEditorRequest } from '../editor/editorIntent'
+import type { EditorOpenMode, OpenInEditorOutcome, OpenInEditorRequest } from '../editor/editorIntent'
 import { EditorPanel } from '../editor/editorPanel'
 import type { EditorWorkspace } from '../editor/editorWorkspace'
 import { MonacoEngine } from '../editor/monaco/monacoEngine'
@@ -41,7 +41,9 @@ export class EditorWiring {
       onOpenFile: ({ path }: { readonly path: string }): void => void this.openFromPanel({ path }),
       onCompare: ({ workspace, documentId }: { readonly workspace: EditorWorkspace; readonly documentId: string }): void =>
         void workspace.resolveConflict({ documentId, choice: 'compare' }),
-      onWordWrapChanged: ({ isOn }: { readonly isOn: boolean }): void => this.engine.setWordWrap({ isOn })
+      onWordWrapChanged: ({ isOn }: { readonly isOn: boolean }): void => this.engine.setWordWrap({ isOn }),
+      // 114.b.E: a row of the Changes list shows that file's diff against HEAD.
+      onOpenDiff: ({ path }: { readonly path: string }): void => void this.openFromPanel({ path, mode: 'diff' })
     })
     this.controller = new EditorController({ bridge, panel: this.panel, engine: this.engine, viewedSession, nodeLabelOf, isNodeConnected })
     this.watcher = new WorkspaceChangeWatcher({
@@ -81,10 +83,12 @@ export class EditorWiring {
 
   /**
    * A live `edit` or `write` result of a session changed files (S6-0): when the panel shows that session's worktree,
-   * its open files are checked at once instead of at the next poll.
+   * its open files are checked at once instead of at the next poll, and (114.b.E) its git status is read again.
    */
   agentChangedFiles({ session }: { readonly session: SidebarSession }): void {
-    if (this.controller.showsWorktreeOf({ session })) void this.watcher.checkAfterChange()
+    if (!this.controller.showsWorktreeOf({ session })) return
+    void this.watcher.checkAfterChange()
+    void this.controller.refreshShownGitStatus()
   }
 
   /** A node or the local helper connected or disconnected (114.a.5): redraws the disconnected note and Save. */
@@ -98,8 +102,8 @@ export class EditorWiring {
     this.engine.dispose()
   }
 
-  private async openFromPanel({ path }: { readonly path: string }): Promise<void> {
-    const outcome: OpenInEditorOutcome = await this.controller.openFromPanel({ path })
+  private async openFromPanel({ path, mode }: { readonly path: string; readonly mode?: EditorOpenMode }): Promise<void> {
+    const outcome: OpenInEditorOutcome = await this.controller.openFromPanel({ path, mode })
     if (outcome.kind !== 'opened') this.showNotice({ message: outcome.message })
   }
 }

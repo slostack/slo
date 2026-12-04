@@ -3,22 +3,30 @@ import {
   WORKSPACE_STAT_MAX_PATHS,
   type FileStamp,
   type FileVersion,
+  type LineEnding,
   type ReadOnlyReason,
   type WorkspaceDirectoryListing,
   type WorkspaceFile,
   type WorkspaceFileIndex,
+  type WorkspaceGitStatus,
   type WorkspaceHeadText,
   type WorkspaceStatItem
 } from '../../../shared/contract'
 import type { CodeEditorEngine, DiffSide, DiffViewLayout } from './codeEditorEngine'
 import { EditorDocument, type DiskReadOutcome, type DocumentStatus, type WritePlan } from './editorDocument'
 import { describeOpenFailure, describeSaveFailure, type OpenInEditorOutcome } from './editorIntent'
-import type { FileListing, FileSource, HeadTextSource } from './fileSource'
+import type { FileListing, FileSource, HeadTextSource, WorkingTreeStatusSource } from './fileSource'
 import { languageNameOf } from './languageName'
 import { mapLineAcrossEdit } from './mapLine'
 
 /** How long the quick-open index is reused before it is asked for again (114 §6.5.4). */
 export const FILE_INDEX_CACHE_MS: number = 30_000
+/**
+ * 114.b.E: the disk poll (every 5 s) reads the git status again only once the last answer is this old, so the serial
+ * helper runs `git status` at most this often for polling. Opening the panel or the Changes list, Refresh, a save and
+ * an agent edit read it at once.
+ */
+export const GIT_STATUS_MAX_AGE_MS: number = 15_000
 
 /** One open file as the panel reads it. `EditorDocument` is the implementation and owns every transition. */
 export interface OpenDocument {
@@ -35,6 +43,8 @@ export interface OpenDocument {
   readonly status: DocumentStatus
   /** Whether closing the tab would lose text the disk does not have. */
   readonly hasUnsavedChanges: boolean
+  /** 114.b.E: the file's line endings as last read (the status bar). Optional, so other document sources still fit. */
+  readonly lineEnding?: LineEnding
 }
 
 /** A choice on the conflict banner. `compare` (114.a.6) shows the disk text beside the buffer and changes no state. */
@@ -76,6 +86,11 @@ export interface EditorWorkspaceOptions {
   readonly isConnected?: () => boolean
   /** Called after a document's tab state changed without a user click (a save finished, the disk changed). */
   readonly onDocumentsChanged?: () => void
+  // 114.b.E
+  /** The worktree's git status (branch, explorer markers, Changes list). Absent: the editor shows none. */
+  readonly gitStatus?: WorkingTreeStatusSource
+  /** The worktree's folder on its node, for the panel header. Absent: the header names the key's last folder only. */
+  readonly worktreePath?: string
 }
 
 /**
@@ -91,6 +106,8 @@ export interface EditorWorkspaceOptions {
 export class EditorWorkspace {
   readonly key: string
   readonly nodeLabel: string
+  /** The worktree's folder on its node; null when the owner did not name it. */
+  readonly worktreePath: string | null
   private readonly files: FileSource
   private readonly listing: FileListing
   private readonly history: HeadTextSource | undefined
@@ -109,6 +126,15 @@ export class EditorWorkspace {
   private diff: WorkspaceDiff | null = null
   /** The diff layout the user last chose in this worktree. */
   private diffLayout: DiffViewLayout = 'side_by_side'
+  private readonly gitStatusSource: WorkingTreeStatusSource | undefined
+  /** The last git status the source gave; null before the first answer. A failed read keeps it. */
+  private lastGitStatus: WorkspaceGitStatus | null = null
+  /** When the last read finished (answered or failed); null before the first. */
+  private gitStatusReadAtMs: number | null = null
+  /** The read in flight; null when none. */
+  private gitStatusReading: Promise<void> | null = null
+  /** The one read queued behind the one in flight (which may predate the change that asked); null when none. */
+  private gitStatusFollowing: Promise<void> | null = null
 
   constructor({
     key,
@@ -119,9 +145,13 @@ export class EditorWorkspace {
     nodeLabel,
     now = (): number => Date.now(),
     isConnected = (): boolean => true,
-    onDocumentsChanged = (): void => undefined
+    onDocumentsChanged = (): void => undefined,
+    gitStatus,
+    worktreePath
   }: EditorWorkspaceOptions) {
     this.key = key
+    this.worktreePath = worktreePath ?? null
+    this.gitStatusSource = gitStatus
     this.files = files
     this.listing = listing
     this.history = history
@@ -310,10 +340,42 @@ export class EditorWorkspace {
    * One poll (114 §6.6): stats up to 32 open files at once; a changed stamp reads that file, then a clean document
    * reloads silently with the caret kept near the same content and any other becomes a conflict. Every answer is
    * checked against the document's version when the request was sent, so a save that landed meanwhile wins. A
-   * failed stat or read changes nothing; the next poll asks again.
+   * failed stat or read changes nothing; the next poll asks again. 114.b.E: then reads the git status again when the
+   * last answer is {@link GIT_STATUS_MAX_AGE_MS} old.
    */
   async checkDisk(): Promise<void> {
     if (!this.isConnected()) return
+    await this.checkOpenDocuments()
+    if (this.isGitStatusOutdated()) await this.refreshGitStatus()
+  }
+
+  // 114.b.E
+  /** The last git status read; null before the first answer or for a source without git status. */
+  gitStatus(): WorkspaceGitStatus | null {
+    return this.lastGitStatus
+  }
+
+  /**
+   * Reads the git status and redraws through `onDocumentsChanged`. A read already in flight may have been sent before
+   * the change that asks now (a save), so one more read is queued behind it; every caller meanwhile shares that one.
+   * Never rejects: a failed read keeps the last answer. Nothing happens for a source without git status.
+   *
+   * @returns {Promise<void>} Settles once a read sent after this call has finished.
+   */
+  refreshGitStatus(): Promise<void> {
+    const source: WorkingTreeStatusSource | undefined = this.gitStatusSource
+    if (source === undefined) return Promise.resolve()
+    const running: Promise<void> | null = this.gitStatusReading
+    if (running === null) return this.startGitStatusRead({ source })
+    this.gitStatusFollowing ??= running.then((): Promise<void> => {
+      this.gitStatusFollowing = null
+      return this.gitStatusReading ?? this.startGitStatusRead({ source })
+    })
+    return this.gitStatusFollowing
+  }
+
+  /** Stats the open files and reloads or marks the ones the disk changed (the first half of {@link checkDisk}). */
+  private async checkOpenDocuments(): Promise<void> {
     const watched: { readonly document: EditorDocument; readonly versionAtSend: FileVersion }[] = [...this.openDocuments.values()]
       .filter((document: EditorDocument): boolean => document.status.kind !== 'saving')
       .slice(0, WORKSPACE_STAT_MAX_PATHS)
@@ -353,10 +415,11 @@ export class EditorWorkspace {
     return index
   }
 
-  /** Forgets the explorer listings and the index (the explorer's Refresh button). */
+  /** Forgets the explorer listings and the index, and reads the git status again (the explorer's Refresh button). */
   refreshListings(): void {
     this.directoryListings.clear()
     this.fileIndex = null
+    void this.refreshGitStatus()
   }
 
   /** The active file in the engine; any diff shown in its place closes. */
@@ -436,13 +499,39 @@ export class EditorWorkspace {
     const text: string = this.engine.readText({ documentId })
     const contentVersion: number = this.engine.contentVersion({ documentId })
     this.onDocumentsChanged()
+    let isSaved: boolean = false
     try {
       const version: FileVersion = await this.files.write({ path: document.path, text, ...plan })
       document.saveSucceeded({ version, contentVersion })
+      isSaved = true
     } catch (error: unknown) {
       if (isConflict({ error })) await this.showConflict({ document })
       else document.saveFailed({ message: describeSaveFailure({ error, name: document.name, readOnlyReason: document.readOnlyReason }) })
     }
+    this.onDocumentsChanged()
+    // 114.b.E: the save changed how the file differs from HEAD.
+    if (isSaved) await this.refreshGitStatus()
+  }
+
+  // 114.b.E
+  private isGitStatusOutdated(): boolean {
+    return this.gitStatusReadAtMs === null || this.now() - this.gitStatusReadAtMs >= GIT_STATUS_MAX_AGE_MS
+  }
+
+  private startGitStatusRead({ source }: { readonly source: WorkingTreeStatusSource }): Promise<void> {
+    this.gitStatusReading = this.readGitStatus({ source }).finally((): void => {
+      this.gitStatusReading = null
+    })
+    return this.gitStatusReading
+  }
+
+  private async readGitStatus({ source }: { readonly source: WorkingTreeStatusSource }): Promise<void> {
+    try {
+      this.lastGitStatus = await source.readGitStatus()
+    } catch {
+      // Markers are a hint; the last answer stays until a read succeeds.
+    }
+    this.gitStatusReadAtMs = this.now()
     this.onDocumentsChanged()
   }
 

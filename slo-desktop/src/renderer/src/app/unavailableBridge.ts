@@ -61,6 +61,8 @@ export function createUnavailableBridge(): SloDesktopBridge {
     // 114.a.6
     readWorkspaceHeadText: rejectUnavailable,
     // 114.b.P
-    listSlashCommands: rejectUnavailable
+    listSlashCommands: rejectUnavailable,
+    // 114.b.E
+    readWorkspaceGitStatus: rejectUnavailable
   }
 }

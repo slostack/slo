@@ -74,6 +74,8 @@ class RecordingHelper implements WorkspaceHelper {
         return { path: 'src/app.ts', version: { mtimeNs: '10', sizeBytes: 2, sha256: 'd'.repeat(64) } }
       case 'workspace_head_text':
         return { path: 'src/app.ts', existsInHead: true, contentBase64: Buffer.from(`héad ${this.options.label}\n`).toString('base64'), isBinary: false, reason: null }
+      case 'workspace_git_status':
+        return { isRepository: true, branch: this.options.label, changes: [{ path: 'src/app.ts', change: 'modified' }], truncated: false }
       default:
         throw new Error(`unexpected ${operation}`)
     }
@@ -274,6 +276,28 @@ describe('registerWorkspaceIpc (114.a.4 §6.4)', () => {
     const window: BrowserWindow = registerWith({ helpers: () => ({ [LOCAL_NODE_ID]: oldHelper }) })
 
     const result = await invokeAs({ window, channel: IpcChannel.readWorkspaceHeadText, payload: { sessionId: SESSION_ID, path: 'a.ts' } })
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'workspace_unsupported' } })
+  })
+
+  // 114.b.E
+  it('reads the git status through the helper of the named node', async () => {
+    const local = new RecordingHelper({ label: 'local' })
+    const remote = new RecordingHelper({ label: 'remote' })
+    const window: BrowserWindow = registerWith({ helpers: () => ({ [LOCAL_NODE_ID]: local, [REMOTE_NODE_ID]: remote }) })
+
+    const result = await invokeAs({ window, channel: IpcChannel.readWorkspaceGitStatus, payload: { sessionId: SESSION_ID, nodeId: REMOTE_NODE_ID } })
+
+    expect(result).toEqual({ ok: true, value: { isRepository: true, branch: 'remote', changes: [{ path: 'src/app.ts', change: 'modified' }], truncated: false } })
+    expect(remote.requests).toEqual([{ operation: 'workspace_git_status', payload: { sessionId: SESSION_ID } }])
+    expect(local.requests).toEqual([])
+  })
+
+  it('reports workspace_unsupported for the git status on a helper from before 114.b.E', async () => {
+    const oldHelper = new RecordingHelper({ label: 'old', isTooOld: true })
+    const window: BrowserWindow = registerWith({ helpers: () => ({ [LOCAL_NODE_ID]: oldHelper }) })
+
+    const result = await invokeAs({ window, channel: IpcChannel.readWorkspaceGitStatus, payload: { sessionId: SESSION_ID } })
 
     expect(result).toMatchObject({ ok: false, error: { code: 'workspace_unsupported' } })
   })

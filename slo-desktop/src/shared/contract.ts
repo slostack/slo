@@ -759,6 +759,31 @@ export const WorkspaceHeadTextSchema = z.object({
 })
 export type WorkspaceHeadText = z.infer<typeof WorkspaceHeadTextSchema>
 
+// 114.b.E
+/** How a file differs from HEAD: `added` is staged new, `untracked` is new and not staged. */
+export const WorkingTreeChangeSchema = z.enum(['modified', 'added', 'deleted', 'untracked'])
+export type WorkingTreeChange = z.infer<typeof WorkingTreeChangeSchema>
+
+/** One file of the worktree that differs from HEAD. */
+export const WorkspaceChangedFileSchema = z.object({
+  /** Posix path relative to the worktree. */
+  path: z.string(),
+  change: WorkingTreeChangeSchema
+})
+export type WorkspaceChangedFile = z.infer<typeof WorkspaceChangedFileSchema>
+
+/** The worktree's branch and its changed files (the editor's header, explorer markers and Changes list). */
+export const WorkspaceGitStatusSchema = z.object({
+  /** False when git is missing on the node or the worktree is in no repository; then nothing else is set. */
+  isRepository: z.boolean(),
+  /** The checked-out branch; null for a detached HEAD or no repository. */
+  branch: z.string().nullable(),
+  /** In git's order; at most 2,000 (`truncated` when cut). */
+  changes: z.array(WorkspaceChangedFileSchema),
+  truncated: z.boolean()
+})
+export type WorkspaceGitStatus = z.infer<typeof WorkspaceGitStatusSchema>
+
 /** IPC channels of the workspace (114.a.4 §6.4). Spread into {@link IpcChannel}. */
 export const WorkspaceIpcChannel = {
   statWorkspacePaths: 'slo:workspace:stat',
@@ -768,7 +793,9 @@ export const WorkspaceIpcChannel = {
   // 114.a.5
   writeWorkspaceFile: 'slo:workspace:write-file',
   // 114.a.6
-  readWorkspaceHeadText: 'slo:workspace:head-text'
+  readWorkspaceHeadText: 'slo:workspace:head-text',
+  // 114.b.E
+  readWorkspaceGitStatus: 'slo:workspace:git-status'
 } as const
 
 /** The workspace methods of the renderer bridge (114.a.4 §6.4). Every request names the session whose worktree confines it. */
@@ -787,6 +814,9 @@ export interface WorkspaceBridge {
   // 114.a.6
   /** The file as HEAD has it (the left side of "Open diff in editor"). The path may be deleted on disk. */
   readWorkspaceHeadText(input: WorkspacePathInput): Promise<WorkspaceHeadText>
+  // 114.b.E
+  /** The worktree's branch and the files that differ from HEAD. A worktree without git answers `isRepository: false`. */
+  readWorkspaceGitStatus(input: SessionReferenceInput): Promise<WorkspaceGitStatus>
 }
 
 // ── IPC envelope ───────────────────────────────────────────────────────────────

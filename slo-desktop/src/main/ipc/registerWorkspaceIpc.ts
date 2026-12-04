@@ -1,6 +1,6 @@
 /**
  * Registers the workspace IPC channels of the editor (114.a.4 §6.4): stat, list, the quick-open index,
- * whole-file reads, (114.a.5) verified saves and (114.a.6) HEAD text. Every handler answers through {@link answerBridgeRequest}, which checks the sender,
+ * whole-file reads, (114.a.5) verified saves, (114.a.6) HEAD text and (114.b.E) the working-tree status. Every handler answers through {@link answerBridgeRequest}, which checks the sender,
  * validates the input and returns a BridgeResult, then routes by node exactly like prompts and history:
  * `splitNodeId` → `helperFor({ nodeId })` → request. Main never decides which paths are allowed; the helper
  * confines every path to the session's worktree.
@@ -25,6 +25,7 @@ import {
   type WorkspaceDirectoryListing,
   type WorkspaceFile,
   type WorkspaceFileIndex,
+  type WorkspaceGitStatus,
   type WorkspaceHeadText,
   type WorkspaceStatItem
 } from '../../shared/contract'
@@ -42,7 +43,8 @@ const WORKSPACE_CHANNELS: readonly IpcChannelName[] = [
   IpcChannel.listWorkspaceFiles,
   IpcChannel.readWorkspaceFile,
   IpcChannel.writeWorkspaceFile,
-  IpcChannel.readWorkspaceHeadText
+  IpcChannel.readWorkspaceHeadText,
+  IpcChannel.readWorkspaceGitStatus
 ]
 
 const WORKSPACE_UNSUPPORTED_MESSAGE: string = 'The Slo on this node is too old for the editor. Update Slo there to use it.'
@@ -172,6 +174,20 @@ export function registerWorkspaceIpc({ window, helperFor }: RegisterWorkspaceIpc
         action: async (): Promise<WorkspaceHeadText> => {
           const { nodeId, helperInput } = splitNodeId(parseBridgeInput({ schema: WorkspacePathInputSchema, payload }))
           return toWorkspaceHeadText({ result: await requestOnNode({ nodeId, operation: 'workspace_head_text', payload: helperInput }) })
+        }
+      })
+  )
+
+  // 114.b.E
+  ipcMain.handle(
+    IpcChannel.readWorkspaceGitStatus,
+    (event: IpcMainInvokeEvent, payload: unknown): Promise<BridgeResult<WorkspaceGitStatus>> =>
+      answerBridgeRequest({
+        event,
+        window,
+        action: (): Promise<WorkspaceGitStatus> => {
+          const { nodeId, helperInput } = splitNodeId(parseBridgeInput({ schema: SessionReferenceInputSchema, payload }))
+          return requestOnNode({ nodeId, operation: 'workspace_git_status', payload: helperInput })
         }
       })
   )

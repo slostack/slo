@@ -27,6 +27,7 @@ from config.logger import log_info, log_warning
 from src.agents.tools._gitignore import GitignoreFilter
 from src.desktop.protocol import (
     DesktopRequestError,
+    WorkspaceGitStatusPayloadDAO,
     WorkspaceHeadTextPayloadDAO,
     WorkspaceListFilesPayloadDAO,
     WorkspaceListPayloadDAO,
@@ -41,6 +42,7 @@ from src.desktop.workspace.dao import (
     ReadOnlyReason,
     WorkspaceEntryDAO,
     WorkspaceFileIndexDAO,
+    WorkspaceGitStatusResultDAO,
     WorkspaceHeadTextResultDAO,
     WorkspaceListResultDAO,
     WorkspaceReadResultDAO,
@@ -50,6 +52,7 @@ from src.desktop.workspace.dao import (
     WorkspaceWriteResultDAO,
     WritePrecondition,
 )
+from src.desktop.workspace.git_status import read_git_status
 from src.desktop.workspace.head_text import GitRunner, SubprocessGitRunner, read_head_text
 from src.desktop.workspace.limits import (
     BINARY_SNIFF_BYTES,
@@ -78,7 +81,7 @@ class WorkspaceFileService:
     """Reads, lists and writes the files of one session's worktree.
 
     WHAT: Serves ``workspace_stat``, ``workspace_list``, ``workspace_list_files``, ``workspace_read``,
-        ``workspace_write`` and (114.a.6) ``workspace_head_text``.
+        ``workspace_write``, (114.a.6) ``workspace_head_text`` and (114.b.E) ``workspace_git_status``.
     WHO: ``DesktopHelper._dispatch`` calls one method per request.
     WHEN: For as long as the helper runs. It keeps the hashes of the last few files read, so the chunks
         of one file do not hash it again.
@@ -96,7 +99,7 @@ class WorkspaceFileService:
         Args:
             workdirs (SessionWorkdirResolver): Gives each session's workdir.
             clock (Callable[[], float], optional): Monotonic seconds for walk deadlines. Tests pass a scripted one.
-            git (GitRunner, optional): Runs ``git show`` for HEAD text (114.a.6).
+            git (GitRunner, optional): Runs ``git show`` for HEAD text (114.a.6) and ``git status`` (114.b.E).
         """
         self._workdirs: SessionWorkdirResolver = workdirs
         self._clock: Callable[[], float] = clock
@@ -262,6 +265,34 @@ class WorkspaceFileService:
             msg="desktop_workspace_head_text",
             session_id=payload.session_id,
             exists_in_head=result.exists_in_head,
+        )
+        return result
+
+    async def git_status(self, *, payload: WorkspaceGitStatusPayloadDAO) -> WorkspaceGitStatusResultDAO:
+        """Return the branch and the changed files of the session's worktree, for the editor (114.b.E).
+
+        Git runs in the resolved workdir; every reported path lies under it. Both git commands together stop
+        within the 3 s operation budget (D14).
+
+        Args:
+            payload (WorkspaceGitStatusPayloadDAO): The session.
+
+        Returns:
+            WorkspaceGitStatusResultDAO: The branch and the changes, or ``is_repository = false``.
+
+        Raises:
+            DesktopRequestError: ``session_not_found`` or ``workspace_unavailable`` for the session, or
+                ``internal_error`` when git timed out or failed.
+        """
+        confinement: WorktreeConfinement = await self._confinement_for(session_id=payload.session_id)
+        result: WorkspaceGitStatusResultDAO = await asyncio.to_thread(
+            read_git_status, root=confinement.root_entry().absolute, runner=self._git
+        )
+        log_info(
+            msg="desktop_workspace_git_status",
+            session_id=payload.session_id,
+            change_count=len(result.changes),
+            truncated=result.truncated,
         )
         return result
 

@@ -368,4 +368,82 @@ describe('open in editor from the chat (114.a.6)', () => {
     await vi.waitFor(() => expect(editorPanel().querySelector('.editor-panel__banner')?.getAttribute('data-banner-kind')).toBe('conflict'))
     expect(engine.readText({ documentId: APP_ID })).toBe('mine')
   })
+
+  // 114.b.E
+  it('reads the git status again when the agent changes a file of the shown worktree', async () => {
+    const scripted: ScriptedDesktopBridge = await mountWithHistory({ events: [] })
+    scripted.script.gitBranch = 'main'
+    pressEnterWithDraft({ root: mounted!.root, text: '/code src/app.ts' })
+    await vi.waitFor(() => expect(scripted.callsTo('readWorkspaceGitStatus')).toHaveLength(1))
+    await vi.waitFor(() => expect(scripted.openFollowSessionIds()).toContain(SESSION_ID))
+
+    scripted.script.workspaceFiles['src/new.ts'] = 'agent\n'
+    sequence = 100
+    scripted.emitFollowUpdateTo({
+      sessionId: SESSION_ID,
+      update: {
+        kind: 'history_events',
+        page: {
+          sessionId: SESSION_ID,
+          events: toolEvents({ toolCallId: 'call-live', change: { operation: 'write', path: 'src/new.ts', content: 'agent\n' } }),
+          lastSequence: 102,
+          revision: 'rev-2',
+          earlierOmitted: false
+        },
+        error: null
+      }
+    })
+
+    await vi.waitFor(() => expect(scripted.callsTo('readWorkspaceGitStatus')).toHaveLength(2))
+  })
+})
+
+describe('the worktree git status and the status bar in the app (114.b.E)', () => {
+  it('shows the branch, lists the changes and opens the HEAD diff of a chosen change', async () => {
+    const scripted: ScriptedDesktopBridge = await mountViewedSession()
+    scripted.script.gitBranch = 'feat/grace-window'
+    scripted.script.headFiles = { 'src/app.ts': 'const line1 = 0\n', 'src/auth/session.ts': 'export {}\n' }
+
+    pressEnterWithDraft({ root: mounted!.root, text: '/code src/auth/session.ts' })
+
+    await vi.waitFor(() => expect(editorPanel().querySelector('.editor-panel__location')?.textContent).toBe('/work/slo · feat/grace-window'))
+    expect(scripted.callsTo('readWorkspaceGitStatus')[0].input).toEqual({ sessionId: SESSION_ID, nodeId: 'local' })
+    editorPanel().querySelector<HTMLElement>('[data-sidebar-view="changes"]')?.click()
+    await vi.waitFor(() => expect(editorPanel().querySelector('.changes-list__row[data-path="src/app.ts"]')).not.toBeNull())
+
+    editorPanel().querySelector<HTMLElement>('.changes-list__row[data-path="src/app.ts"]')?.click()
+
+    await vi.waitFor(() => expect(editorPanel().querySelector('.fake-diff:not([hidden])')).not.toBeNull())
+    expect(editorPanel().querySelector('.fake-diff [data-side="original"]')?.textContent).toBe('const line1 = 0\n')
+    expect(editorPanel().querySelector('.fake-diff [data-side="modified"]')?.textContent).toBe(APP_TEXT)
+    expect(editorPanel().querySelector('.editor-panel__diffbar-title')?.textContent).toBe('src/app.ts: HEAD ↔ Working tree')
+  })
+
+  it('asks for the git status once per showing, not on every file opened from the panel', async () => {
+    const scripted: ScriptedDesktopBridge = await mountViewedSession()
+    scripted.script.gitBranch = 'main'
+    pressEnterWithDraft({ root: mounted!.root, text: '/code src/app.ts' })
+    await vi.waitFor(() => expect(scripted.callsTo('readWorkspaceGitStatus')).toHaveLength(1))
+
+    pressEnterWithDraft({ root: mounted!.root, text: '/code src/auth/session.ts' })
+    await vi.waitFor(() => expect(editorPanel().querySelector('.file-tab--active')?.textContent).toContain('session.ts'))
+
+    expect(scripted.callsTo('readWorkspaceGitStatus')).toHaveLength(1)
+  })
+
+  it('shows the status bar of the opened file at the requested line', async () => {
+    await mountViewedSession()
+
+    pressEnterWithDraft({ root: mounted!.root, text: '/code src/app.ts:40' })
+
+    await vi.waitFor(() => expect(editorPanel().querySelector('.editor-status-bar__item')?.textContent).toBe('Ln 40, Col 1'))
+    expect([...editorPanel().querySelectorAll('.editor-status-bar__item')].map((item: Element) => item.textContent)).toEqual([
+      'Ln 40, Col 1',
+      'Spaces: 4',
+      'UTF-8',
+      'LF',
+      'TypeScript',
+      'Local · ⌘S save'
+    ])
+  })
 })

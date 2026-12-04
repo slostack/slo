@@ -40,3 +40,27 @@ export function languageNameOf({ path }: { readonly path: string }): string | nu
   if (dotIndex <= 0) return null
   return LANGUAGE_BY_EXTENSION.get(fileName.slice(dotIndex + 1)) ?? null
 }
+
+// 114.b.E
+const PLAIN_TEXT_LABEL: string = 'Plain Text'
+
+/** How the status bar names each language id of {@link LANGUAGE_BY_EXTENSION} (VS Code's names). */
+const LANGUAGE_LABEL_BY_NAME: ReadonlyMap<string, string> = new Map(Object.entries({
+  typescript: 'TypeScript', javascript: 'JavaScript', json: 'JSON', css: 'CSS', scss: 'SCSS', less: 'Less',
+  html: 'HTML', xml: 'XML', markdown: 'Markdown', mdx: 'MDX', yaml: 'YAML', ini: 'Ini', python: 'Python', ruby: 'Ruby',
+  go: 'Go', rust: 'Rust', java: 'Java', kotlin: 'Kotlin', swift: 'Swift', c: 'C', cpp: 'C++', csharp: 'C#', php: 'PHP',
+  lua: 'Lua', r: 'R', scala: 'Scala', dart: 'Dart', elixir: 'Elixir', clojure: 'Clojure', shell: 'Shell Script',
+  powershell: 'PowerShell', bat: 'Batch', sql: 'SQL', graphql: 'GraphQL', proto: 'Protocol Buffers', hcl: 'HCL',
+  dockerfile: 'Dockerfile'
+}))
+
+/**
+ * The language of a file as the status bar names it.
+ *
+ * @param {{ path: string }} options - A posix path; only its last segment is read.
+ * @returns {string} The language's display name; `Plain Text` for a file the editor does not colour.
+ */
+export function languageLabelOf({ path }: { readonly path: string }): string {
+  const languageName: string | null = languageNameOf({ path })
+  return languageName === null ? PLAIN_TEXT_LABEL : (LANGUAGE_LABEL_BY_NAME.get(languageName) ?? languageName)
+}

@@ -1,7 +1,8 @@
-import type { CodeEditorEngine, DiffSide, DiffViewLayout } from '../codeEditorEngine'
+import type { CaretReport, CodeEditorEngine, DiffSide, DiffViewLayout } from '../codeEditorEngine'
 import type { MonacoSurface } from './monacoSurface'
 
 type DocumentListener = (event: { readonly documentId: string }) => void
+type CaretListener = (caret: CaretReport) => void
 
 /**
  * The Monaco adapter of the editor engine port (114 §6.5.2). It is the lazy-load boundary: this class is in the
@@ -16,6 +17,8 @@ export class MonacoEngine implements CodeEditorEngine {
   private host: HTMLElement | null = null
   private readonly changeListeners: Set<DocumentListener> = new Set()
   private readonly saveListeners: Set<DocumentListener> = new Set()
+  /** 114.b.E */
+  private readonly caretListeners: Set<CaretListener> = new Set()
   /** Wrap chosen before Monaco loaded is applied when it does (114.a.6). */
   private isWordWrapOn: boolean = false
 
@@ -30,7 +33,10 @@ export class MonacoEngine implements CodeEditorEngine {
     this.surface = new Surface({
       host: surfaceHost,
       onContentChanged: (event: { readonly documentId: string }): void => emit({ listeners: this.changeListeners, event }),
-      onSaveRequested: (event: { readonly documentId: string }): void => emit({ listeners: this.saveListeners, event })
+      onSaveRequested: (event: { readonly documentId: string }): void => emit({ listeners: this.saveListeners, event }),
+      onCaretMoved: (caret: CaretReport): void => {
+        for (const listener of [...this.caretListeners]) listener(caret)
+      }
     })
     if (this.isWordWrapOn) this.surface.setWordWrap({ isOn: true })
   }
@@ -92,6 +98,12 @@ export class MonacoEngine implements CodeEditorEngine {
     return (): void => void this.saveListeners.delete(listener)
   }
 
+  // 114.b.E
+  onDidMoveCaret(listener: CaretListener): () => void {
+    this.caretListeners.add(listener)
+    return (): void => void this.caretListeners.delete(listener)
+  }
+
   dispose(): void {
     this.surface?.dispose()
     this.host?.remove()
@@ -99,6 +111,7 @@ export class MonacoEngine implements CodeEditorEngine {
     this.host = null
     this.changeListeners.clear()
     this.saveListeners.clear()
+    this.caretListeners.clear()
   }
 
   private requireSurface(): MonacoSurface {

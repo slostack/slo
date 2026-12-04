@@ -56,7 +56,9 @@ export function createDesktopBridge({ preload }: { preload: SloDesktopPreloadBri
     // 114.a.6
     readWorkspaceHeadText: (input) => unwrapBridgeResult({ result: preload.readWorkspaceHeadText(input) }),
     // 114.b.P
-    listSlashCommands: (input) => unwrapBridgeResult({ result: preload.listSlashCommands(input) })
+    listSlashCommands: (input) => unwrapBridgeResult({ result: preload.listSlashCommands(input) }),
+    // 114.b.E
+    readWorkspaceGitStatus: (input) => unwrapBridgeResult({ result: preload.readWorkspaceGitStatus(input) })
   }
 }
 

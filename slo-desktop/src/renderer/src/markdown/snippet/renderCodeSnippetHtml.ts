@@ -43,15 +43,16 @@ export function renderCodeSnippetHtml({ code, fenceInfo, isClosed, highlighter, 
   const lines: string[] = splitSourceLines({ code })
   const request = { code, languageName: fenceInfo.languageName } as const
   const outcome: HighlightOutcome | null = highlighter.highlightNow(request)
+  const firstViewState: SnippetViewState = viewState ?? defaultSnippetViewState({ lineCount: lines.length })
   const attributes: Record<string, string> = {
     'data-snippet-key': highlighter.contentKeyOf(request),
     'data-fence-info': fenceInfo.text,
-    ...snippetViewAttributes({ viewState: viewState ?? defaultSnippetViewState({ lineCount: lines.length }), lineCount: lines.length }),
+    ...snippetViewAttributes({ viewState: firstViewState, lineCount: lines.length }),
     ...(fenceInfo.fileName === null ? {} : { 'data-file-path': fenceInfo.fileName })
   }
   return [
     `<figure class="codecard codecard--snippet"${attributeHtml({ attributes })}${outcome === null ? ` ${PENDING_ATTRIBUTE}` : ''}>`,
-    buildHeaderHtml({ fenceInfo, worktreePath }),
+    buildHeaderHtml({ fenceInfo, viewState: firstViewState, worktreePath }),
     `<pre><code class="code-lines">${buildLinesHtml({ lines, fenceInfo, outcome, endsWithLineBreak: code.endsWith('\n') })}</code></pre>`,
     buildNoteHtml({ outcome, languageName: fenceInfo.languageName }),
     lines.length > FOLD_AFTER_LINES
@@ -62,14 +63,22 @@ export function renderCodeSnippetHtml({ code, fenceInfo, isClosed, highlighter, 
   ].join('')
 }
 
-function buildHeaderHtml({ fenceInfo, worktreePath }: { readonly fenceInfo: FenceInfo; readonly worktreePath: string | null }): string {
+function buildHeaderHtml({
+  fenceInfo,
+  viewState,
+  worktreePath
+}: {
+  readonly fenceInfo: FenceInfo
+  readonly viewState: SnippetViewState
+  readonly worktreePath: string | null
+}): string {
   return [
     '<figcaption class="codecard__bar">',
     `<span class="lang">${escapeHtml(fenceInfo.languageName ?? '')}</span>`,
     fenceInfo.fileName === null ? '' : `<span class="codecard__file">${escapeHtml(fenceInfo.fileName)}</span>`,
     '<span class="codecard__actions">',
-    '<button class="btn btn--ghost" type="button" data-action="toggle-lines">Lines</button>',
-    '<button class="btn btn--ghost" type="button" data-action="toggle-wrap">Wrap</button>',
+    `<button class="btn btn--ghost" type="button" data-action="toggle-lines" aria-pressed="${viewState.showLineNumbers}">Lines</button>`,
+    `<button class="btn btn--ghost" type="button" data-action="toggle-wrap" aria-pressed="${viewState.wrapLines}">Wrap</button>`,
     '<button class="btn btn--ghost" type="button" data-action="copy">Copy</button>',
     openInEditorButtonHtml({ fenceInfo, worktreePath }),
     '</span>',

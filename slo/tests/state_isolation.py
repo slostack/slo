@@ -49,6 +49,7 @@ INHERITED_STATE_OVERRIDES: tuple[str, ...] = (
     "SLO_CHANNEL_PARTICIPANT_NAME",
     "SLO_HEADLESS_FOLLOWUP_TURNS",
     "SLO_CLAUDE_BRIDGE_ENABLED",
+    "SLO_SETTINGS_FILE",
 )
 """State and content overrides that must not escape the test-owned home.
 

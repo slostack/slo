@@ -875,4 +875,41 @@ Spec section: `/private/tmp/slo114/specs/S-settings.md` (to be merged into the 1
   element", not "no substring". `tests/desktop/test_desktop_helper_settings_journey.py` proves persistence by starting a
   fresh interpreter with the test's `HOME` and reading `config.cfg.SLO_KB_DIR`.
 - **Not done:** deleting or renaming skills; user workflows; restarting the node's helper after a `SLO_HOME` change
-  (the page says new processes use it); the request's "Tabs for Slo.md" and "Sidebar renders all sessions" parts.
+  (the page says new processes use it). The request's "Tabs for Slo.md" and "Sidebar renders all sessions" parts are
+  done in 114.b.S2 (below).
+
+## SLO.md tabs and the 40-day sidebar (114.b.S2)
+
+Spec section: `/private/tmp/slo114/specs/S2-slo-md-and-sidebar.md` (to be merged into the 114 spec).
+
+- **Which files Slo reads as the user's own instructions.** `ProjectContextDiscovery.global_folder()` = `Path.home()/.slo`
+  (HOME, not `SLO_HOME`, like `settings.json`) is the one owner. Order in `<project_context>`: global tier (first
+  non-blank of `SLO.md`, `AGENTS.md`, `CLAUDE.md`, `docs/RESEARCH.md` in `~/.slo`) → project tier (cwd walk) →
+  workspace folders → **`~/.slo/ALWAYS_FOLLOW.md`** (tier `always_follow`, new, last so it is the final word). Every
+  agent, sub-agents included, builds this at agent construction (`agent.py:244`), so a saved file reaches new sessions;
+  a running session keeps the prompt it was built with.
+- **Blank global files count as absent** (since 114.b.S2). The tabs create a missing file empty on Edit
+  (`must_not_exist`), and an empty `~/.slo/SLO.md` must not shadow `~/.slo/AGENTS.md`. A non-blank SLO.md still shadows
+  AGENTS.md/CLAUDE.md there (old rule); the SLO.md tab's caption says so.
+- **No project SLO.md tab.** The project file is versioned in the repo and the session editor already opens it with git
+  status and conflict checks; a second route would be a second owner.
+- **Helper:** `slo_instructions_list|stat|read|write`. stat/read/write are a third `WorkspaceFileService`, over
+  `SloInstructionsFolder` (`WorkdirSource`, creates `~/.slo` 0o700). The allow-list is the payload type:
+  `SloInstructionFileName` = `str` constrained by a pattern built from the loader's two constants, so `settings.json`
+  (secrets), `AGENTS.md`, `../x` fail as `invalid_request` before any file access. A `Literal` override of the base
+  `list[str]` field fails mypy (list is invariant); the constrained `str` keeps the base type.
+- **Renderer:** `SkillEditor` became `settings/nodeFileEditor.ts` `NodeFileEditor({ sourceOf })`; skills and
+  instructions each hold one (each its own Monaco engine, started on first Edit). `SloInstructionSource.listDirectory`
+  lists the existing files at the root only, from `listSloInstructions`. Section name `slo_instructions`, nav label
+  "SLO.md", tabs `[role=tab][data-instruction-path]`, modes `[data-instruction-mode]`.
+- **Sidebar 40-day window** (`sidebar/sessionRecency.ts`): a root row is shown when `SidebarRoot.latestUpdatedAt` (newest
+  `updatedAt` of the root and every descendant) is within 40 days of `SessionSidebarState.nowMs`, when it is selected, or
+  when its `availability` is not `stopped`. A `.side-note` per node counts the hidden roots. It is a renderer filter on
+  rows only: tabs, spawn chips and the saved selection still see the helper's full list (200 newest). Constant, not a
+  setting (the settings catalog is for `SLO_*` process variables).
+- **Test trap: time.** `DesktopApp` takes `clock` (default `Date.now`); `mountDesktopApp` fixes it at
+  `SCRIPTED_NOW_MS` = 2026-12-04T12:00Z and the sidebar unit tests pass `nowMs`. Fixture sessions are dated late
+  November 2026; with a real clock they would vanish from the sidebar after 2027-01-07.
+- **Known limits:** a `~/.slo/SLO.md` that is a symlink out of `~/.slo` is refused (`path_outside_worktree`), so a
+  dotfiles-managed SLO.md cannot be edited here; running sessions do not reload instructions; the window is not
+  configurable; no Electron visual check of the tabs was run (jsdom + CSP smoke only).

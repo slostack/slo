@@ -1,6 +1,6 @@
 /**
  * Registers the workspace IPC channels of the editor (114.a.4 §6.4): stat, list, the quick-open index,
- * whole-file reads and (114.a.5) verified saves. Every handler answers through {@link answerBridgeRequest}, which checks the sender,
+ * whole-file reads, (114.a.5) verified saves and (114.a.6) HEAD text. Every handler answers through {@link answerBridgeRequest}, which checks the sender,
  * validates the input and returns a BridgeResult, then routes by node exactly like prompts and history:
  * `splitNodeId` → `helperFor({ nodeId })` → request. Main never decides which paths are allowed; the helper
  * confines every path to the session's worktree.
@@ -25,9 +25,10 @@ import {
   type WorkspaceDirectoryListing,
   type WorkspaceFile,
   type WorkspaceFileIndex,
+  type WorkspaceHeadText,
   type WorkspaceStatItem
 } from '../../shared/contract'
-import type { HelperOperation, HelperPayload, HelperResult, WorkspaceReadChunk } from '../helper/helperContract'
+import type { HelperOperation, HelperPayload, HelperResult, WorkspaceHeadTextResult, WorkspaceReadChunk } from '../helper/helperContract'
 import { createWorkspaceFileReader, type WorkspaceFileReader } from '../workspace/workspaceFileReader'
 import { WorkspaceSupportBook } from '../workspace/workspaceSupportBook'
 import { createWorkspaceWriteVerifier } from '../workspace/workspaceWriteVerifier'
@@ -40,7 +41,8 @@ const WORKSPACE_CHANNELS: readonly IpcChannelName[] = [
   IpcChannel.listWorkspaceDirectory,
   IpcChannel.listWorkspaceFiles,
   IpcChannel.readWorkspaceFile,
-  IpcChannel.writeWorkspaceFile
+  IpcChannel.writeWorkspaceFile,
+  IpcChannel.readWorkspaceHeadText
 ]
 
 const WORKSPACE_UNSUPPORTED_MESSAGE: string = 'The Slo on this node is too old for the editor. Update Slo there to use it.'
@@ -160,6 +162,20 @@ export function registerWorkspaceIpc({ window, helperFor }: RegisterWorkspaceIpc
       })
   )
 
+  // 114.a.6
+  ipcMain.handle(
+    IpcChannel.readWorkspaceHeadText,
+    (event: IpcMainInvokeEvent, payload: unknown): Promise<BridgeResult<WorkspaceHeadText>> =>
+      answerBridgeRequest({
+        event,
+        window,
+        action: async (): Promise<WorkspaceHeadText> => {
+          const { nodeId, helperInput } = splitNodeId(parseBridgeInput({ schema: WorkspacePathInputSchema, payload }))
+          return toWorkspaceHeadText({ result: await requestOnNode({ nodeId, operation: 'workspace_head_text', payload: helperInput }) })
+        }
+      })
+  )
+
   return (): void => {
     WORKSPACE_CHANNELS.forEach((channel: IpcChannelName) => {
       ipcMain.removeHandler(channel)
@@ -196,4 +212,11 @@ async function requestWorkspaceOperation<TOperation extends HelperOperation>({
 
 function workspaceUnsupported(): DesktopBridgeError {
   return new DesktopBridgeError({ code: 'workspace_unsupported', message: WORKSPACE_UNSUPPORTED_MESSAGE })
+}
+
+// 114.a.6
+/** The helper sends HEAD bytes as base64; the renderer gets text, with invalid UTF-8 shown as U+FFFD (it is read-only). */
+function toWorkspaceHeadText({ result }: { readonly result: WorkspaceHeadTextResult }): WorkspaceHeadText {
+  const { contentBase64, ...rest } = result
+  return { ...rest, text: contentBase64 === null ? null : new TextDecoder('utf-8').decode(Buffer.from(contentBase64, 'base64')) }
 }

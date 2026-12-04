@@ -707,3 +707,26 @@ describe('helper contract for workspace_write (114.a.5)', () => {
     expect(written).toEqual({ path: 'src/a.ts', version: VERSION })
   })
 })
+
+/** 114.a.6 §6.3.4: the HEAD text operation converts at the same boundary. */
+describe('helper contract for workspace_head_text (114.a.6)', () => {
+  it('encodes the session and path in snake_case', () => {
+    const request = encodeHelperRequest({ requestId: REQUEST_ID, operation: 'workspace_head_text', payload: { sessionId: SESSION_ID, path: 'src/a.ts' } })
+
+    expect(request.payload).toEqual({ session_id: SESSION_ID, path: 'src/a.ts' })
+  })
+
+  it('decodes the HEAD content and the reasons there is none', () => {
+    const found = decodeHelperResult({
+      operation: 'workspace_head_text',
+      payload: { path: 'src/a.ts', exists_in_head: true, content_base64: 'eAo=', is_binary: false, reason: null }
+    })
+    const noRepository = decodeHelperResult({
+      operation: 'workspace_head_text',
+      payload: { path: 'a.ts', exists_in_head: false, content_base64: null, is_binary: false, reason: 'not_a_repository' }
+    })
+
+    expect(found).toEqual({ path: 'src/a.ts', existsInHead: true, contentBase64: 'eAo=', isBinary: false, reason: null })
+    expect(noRepository).toEqual({ path: 'a.ts', existsInHead: false, contentBase64: null, isBinary: false, reason: 'not_a_repository' })
+  })
+})

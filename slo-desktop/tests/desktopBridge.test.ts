@@ -338,7 +338,8 @@ describe('createDesktopBridge workspace methods', () => {
       () => bridge.readWorkspaceFile({ ...input, path: 'a' }),
       () => bridge.listWorkspaceDirectory({ ...input, directory: '' }),
       () => bridge.listWorkspaceFiles(input),
-      () => bridge.statWorkspacePaths({ ...input, paths: ['a'] })
+      () => bridge.statWorkspacePaths({ ...input, paths: ['a'] }),
+      () => bridge.readWorkspaceHeadText({ ...input, path: 'a' })
     ]) {
       await expect(call()).rejects.toMatchObject({ code: 'helper_unavailable' })
     }

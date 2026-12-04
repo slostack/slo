@@ -72,6 +72,8 @@ class RecordingHelper implements WorkspaceHelper {
         return [{ path: 'a', outcome: 'ok', entry: null, stamp: { mtimeNs: '1', sizeBytes: 1 }, error: null }]
       case 'workspace_write':
         return { path: 'src/app.ts', version: { mtimeNs: '10', sizeBytes: 2, sha256: 'd'.repeat(64) } }
+      case 'workspace_head_text':
+        return { path: 'src/app.ts', existsInHead: true, contentBase64: Buffer.from(`héad ${this.options.label}\n`).toString('base64'), isBinary: false, reason: null }
       default:
         throw new Error(`unexpected ${operation}`)
     }
@@ -248,5 +250,31 @@ describe('registerWorkspaceIpc (114.a.4 §6.4)', () => {
     expect(tooLarge).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
     expect(blind).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
     expect(local.requests).toEqual([])
+  })
+
+  // 114.a.6
+  it('reads HEAD text through the helper of the named node and hands the renderer decoded text', async () => {
+    const local = new RecordingHelper({ label: 'local' })
+    const remote = new RecordingHelper({ label: 'remote' })
+    const window: BrowserWindow = registerWith({ helpers: () => ({ [LOCAL_NODE_ID]: local, [REMOTE_NODE_ID]: remote }) })
+
+    const result = await invokeAs({
+      window,
+      channel: IpcChannel.readWorkspaceHeadText,
+      payload: { sessionId: SESSION_ID, nodeId: REMOTE_NODE_ID, path: 'src/app.ts' }
+    })
+
+    expect(result).toEqual({ ok: true, value: { path: 'src/app.ts', existsInHead: true, text: 'héad remote\n', isBinary: false, reason: null } })
+    expect(remote.requests).toEqual([{ operation: 'workspace_head_text', payload: { sessionId: SESSION_ID, path: 'src/app.ts' } }])
+    expect(local.requests).toEqual([])
+  })
+
+  it('reports workspace_unsupported for HEAD text on a helper from before 114', async () => {
+    const oldHelper = new RecordingHelper({ label: 'old', isTooOld: true })
+    const window: BrowserWindow = registerWith({ helpers: () => ({ [LOCAL_NODE_ID]: oldHelper }) })
+
+    const result = await invokeAs({ window, channel: IpcChannel.readWorkspaceHeadText, payload: { sessionId: SESSION_ID, path: 'a.ts' } })
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'workspace_unsupported' } })
   })
 })

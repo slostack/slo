@@ -9,7 +9,8 @@ import {
   WorkspaceFileSchema,
   WorkspacePathInputSchema,
   WORKSPACE_EDIT_MAX_BYTES,
-  WriteWorkspaceFileInputSchema
+  WriteWorkspaceFileInputSchema,
+  WorkspaceHeadTextSchema
 } from '../src/shared/contract'
 
 /** 114.a.4 §6.2: main checks the shape of every workspace input; the helper confines the path itself. */
@@ -106,5 +107,14 @@ describe('workspace write input (114.a.5)', () => {
   it('names the write error codes and channel', () => {
     for (const code of ['file_changed', 'file_too_large', 'file_read_only']) expect(DesktopErrorCodeSchema.safeParse(code).success).toBe(true)
     expect(IpcChannel.writeWorkspaceFile).toBe('slo:workspace:write-file')
+  })
+})
+
+describe('workspace HEAD text (114.a.6)', () => {
+  it('names its channel and accepts text, a missing file and a repository-less worktree', () => {
+    expect(IpcChannel.readWorkspaceHeadText).toBe('slo:workspace:head-text')
+    expect(WorkspaceHeadTextSchema.safeParse({ path: 'a.ts', existsInHead: true, text: 'x\n', isBinary: false, reason: null }).success).toBe(true)
+    expect(WorkspaceHeadTextSchema.safeParse({ path: 'a.ts', existsInHead: false, text: null, isBinary: false, reason: 'not_a_repository' }).success).toBe(true)
+    expect(WorkspaceHeadTextSchema.safeParse({ path: 'a.ts', existsInHead: false, text: null, isBinary: false, reason: 'unknown' }).success).toBe(false)
   })
 })

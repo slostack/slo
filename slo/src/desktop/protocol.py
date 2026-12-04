@@ -48,6 +48,7 @@ __all__ = [
     "StartProviderSignInPayloadDAO",
     "StopFollowingPayloadDAO",
     "SubmitAuthorizationResponsePayloadDAO",
+    "WorkspaceHeadTextPayloadDAO",
     "WorkspaceListFilesPayloadDAO",
     "WorkspaceListPayloadDAO",
     "WorkspaceReadPayloadDAO",
@@ -89,6 +90,8 @@ DesktopOperation = Literal[
     "workspace_read",
     # Workspace, write side (114.a.5)
     "workspace_write",
+    # Workspace, HEAD text for the diff editor (114.a.6)
+    "workspace_head_text",
 ]
 
 DesktopErrorCode = Literal[
@@ -429,3 +432,15 @@ class WorkspaceReadPayloadDAO(BaseModel):
         le=READ_CHUNK_MAX_BYTES,
         description="Largest chunk to return.",
     )
+
+
+# ── Workspace, HEAD text (114.a.6 §6.3.4) ─────────────────────────────────────────
+
+
+class WorkspaceHeadTextPayloadDAO(BaseModel):
+    """Payload of ``workspace_head_text``: the committed (HEAD) version of one file, for the diff editor."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    session_id: str = Field(description="Session whose workdir confines the path and runs git.")
+    path: str = Field(description="Relative to the workdir, or absolute inside it. It may be deleted on disk.")

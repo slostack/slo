@@ -1,4 +1,4 @@
-"""Journey tests for the workspace operations of ``slo desktop-helper`` (114.a.4 and 114.a.5 §6.3.4).
+"""Journey tests for the workspace operations of ``slo desktop-helper`` (114.a.4, 114.a.5 and 114.a.6 §6.3.4).
 
 The real helper runs as a subprocess over pipes. The session's ``session.json`` is written by the
 real history store and names a real worktree under ``tmp_path``; every file is real.
@@ -10,6 +10,7 @@ import base64
 import hashlib
 import json
 import os
+import subprocess
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -330,3 +331,44 @@ class TestWorkspaceWriteOverPipes:
 
         assert written["outcome"] == "ok"
         assert (root / "big.txt").read_bytes() == content
+
+
+class TestWorkspaceHeadTextOverPipes:
+    """``workspace_head_text`` (114.a.6): the committed version of a file, read by the real git."""
+
+    async def test_head_text_of_an_edited_file_and_of_a_new_one(
+        self,
+        desktop_helper: DesktopHelperProcess,
+        session_history_store: FilesystemSessionHistoryStore,
+        tmp_path: Path,
+    ) -> None:
+        """An edited tracked file answers with its committed text; a new file is not in HEAD."""
+        root: Path = tmp_path / "worktree"
+        session_id: str = await seed_worktree(history_store=session_history_store, root=root)
+        for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "initial"]):
+            subprocess.run(
+                ["git", "-c", "user.email=slo@example.com", "-c", "user.name=Slo", *args],
+                cwd=root,
+                check=True,
+                capture_output=True,
+            )
+        (root / "src/auth/session.ts").write_text("export const line = 2\n", encoding="utf-8")
+        (root / "src/auth/new.ts").write_text("new\n", encoding="utf-8")
+
+        edited: JsonFrame = await desktop_helper.request(
+            operation="workspace_head_text", payload={"session_id": session_id, "path": "src/auth/session.ts"}
+        )
+        added: JsonFrame = await desktop_helper.request(
+            operation="workspace_head_text", payload={"session_id": session_id, "path": "src/auth/new.ts"}
+        )
+
+        assert edited["outcome"] == "ok"
+        assert base64.b64decode(edited["payload"]["content_base64"]) == b"export const line = 1\n" * 50
+        assert edited["payload"]["exists_in_head"] is True
+        assert added["payload"] == {
+            "path": "src/auth/new.ts",
+            "exists_in_head": False,
+            "content_base64": None,
+            "is_binary": False,
+            "reason": None,
+        }

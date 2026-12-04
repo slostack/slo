@@ -51,6 +51,7 @@ from src.desktop.protocol import (
     StartProviderSignInPayloadDAO,
     StopFollowingPayloadDAO,
     SubmitAuthorizationResponsePayloadDAO,
+    WorkspaceHeadTextPayloadDAO,
     WorkspaceListFilesPayloadDAO,
     WorkspaceListPayloadDAO,
     WorkspaceReadPayloadDAO,
@@ -155,7 +156,8 @@ class DesktopHelper:
             models (DesktopModelCatalog): Serves list_models.
             authentication (DesktopAuthenticationService): Serves the provider sign-in operations,
                 and cancels its running attempt when the helper stops.
-            workspace (WorkspaceFileService): Serves the workspace operations (114.a.4 reads, 114.a.5 writes).
+            workspace (WorkspaceFileService): Serves the workspace operations (114.a.4 reads, 114.a.5 writes,
+                114.a.6 HEAD text).
         """
         self._finder: LiveSessionFinder = finder
         self._reader: SessionHistoryReader = reader
@@ -352,6 +354,12 @@ class DesktopHelper:
                 return (
                     await self._workspace.write_file(
                         payload=_payload_of(model=WorkspaceWritePayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "workspace_head_text":
+                return (
+                    await self._workspace.head_text(
+                        payload=_payload_of(model=WorkspaceHeadTextPayloadDAO, request=request)
                     )
                 ).model_dump(mode="json")
             case _:

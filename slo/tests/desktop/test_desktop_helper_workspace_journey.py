@@ -1,4 +1,4 @@
-"""Journey tests for the workspace operations of ``slo desktop-helper`` (114.a.4 §6.3.4).
+"""Journey tests for the workspace operations of ``slo desktop-helper`` (114.a.4 and 114.a.5 §6.3.4).
 
 The real helper runs as a subprocess over pipes. The session's ``session.json`` is written by the
 real history store and names a real worktree under ``tmp_path``; every file is real.
@@ -7,6 +7,9 @@ real history store and names a real worktree under ``tmp_path``; every file is r
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
+import os
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -196,3 +199,134 @@ class TestHelperStaysResponsive:
         assert second["request_id"] == sessions_request_id
         assert second["outcome"] == "ok"
         assert answered_after_seconds < _MAIN_REQUEST_TIMEOUT_SECONDS
+
+
+def sha256_hex(*, content: bytes) -> str:
+    """Hash bytes as the helper does for a file version.
+
+    Args:
+        content (bytes): The bytes.
+
+    Returns:
+        str: Hex sha256.
+    """
+    return hashlib.sha256(content).hexdigest()
+
+
+class TestWorkspaceWriteOverPipes:
+    """``workspace_write`` (114.a.5): a verified, atomic save over the real wire."""
+
+    async def test_write_then_read_round_trip(
+        self,
+        desktop_helper: DesktopHelperProcess,
+        session_history_store: FilesystemSessionHistoryStore,
+        tmp_path: Path,
+    ) -> None:
+        """A write naming the version just read lands; the next read reports the version the write returned."""
+        root: Path = tmp_path / "worktree"
+        session_id: str = await seed_worktree(history_store=session_history_store, root=root)
+        read: JsonFrame = await desktop_helper.request(
+            operation="workspace_read", payload={"session_id": session_id, "path": "src/auth/session.ts"}
+        )
+        content: bytes = "export const line = 2 // é\n".encode("utf-8")
+
+        written: JsonFrame = await desktop_helper.request(
+            operation="workspace_write",
+            payload={
+                "session_id": session_id,
+                "path": "src/auth/session.ts",
+                "content_base64": base64.b64encode(content).decode("ascii"),
+                "precondition": "version_matches",
+                "expected_version": read["payload"]["version"],
+            },
+        )
+        reread: JsonFrame = await desktop_helper.request(
+            operation="workspace_read", payload={"session_id": session_id, "path": "src/auth/session.ts"}
+        )
+
+        assert written["outcome"] == "ok"
+        assert (root / "src/auth/session.ts").read_bytes() == content
+        assert written["payload"]["version"] == reread["payload"]["version"]
+        assert written["payload"]["version"]["sha256"] == sha256_hex(content=content)
+
+    async def test_out_of_band_edit_is_a_conflict(
+        self,
+        desktop_helper: DesktopHelperProcess,
+        session_history_store: FilesystemSessionHistoryStore,
+        tmp_path: Path,
+    ) -> None:
+        """An edit after the read, even one that keeps mtime and size, refuses the write with file_changed."""
+        root: Path = tmp_path / "worktree"
+        session_id: str = await seed_worktree(history_store=session_history_store, root=root)
+        target: Path = root / "src/auth/session.ts"
+        read: JsonFrame = await desktop_helper.request(
+            operation="workspace_read", payload={"session_id": session_id, "path": "src/auth/session.ts"}
+        )
+        loaded_mtime_ns: int = target.stat().st_mtime_ns
+        agent_content: bytes = target.read_bytes().replace(b"line = 1", b"line = 9", 1)
+        target.write_bytes(agent_content)
+        os.utime(target, ns=(loaded_mtime_ns, loaded_mtime_ns))
+
+        refused: JsonFrame = await desktop_helper.request(
+            operation="workspace_write",
+            payload={
+                "session_id": session_id,
+                "path": "src/auth/session.ts",
+                "content_base64": base64.b64encode(b"mine\n").decode("ascii"),
+                "precondition": "version_matches",
+                "expected_version": read["payload"]["version"],
+            },
+        )
+
+        assert refused["error"]["code"] == "file_changed"
+        assert target.read_bytes() == agent_content
+
+    async def test_overwrite_is_not_a_precondition(
+        self,
+        desktop_helper: DesktopHelperProcess,
+        session_history_store: FilesystemSessionHistoryStore,
+        tmp_path: Path,
+    ) -> None:
+        """There is no blind overwrite (D13): the helper refuses the request shape."""
+        root: Path = tmp_path / "worktree"
+        session_id: str = await seed_worktree(history_store=session_history_store, root=root)
+
+        refused: JsonFrame = await desktop_helper.request(
+            operation="workspace_write",
+            payload={
+                "session_id": session_id,
+                "path": "src/auth/session.ts",
+                "content_base64": base64.b64encode(b"mine\n").decode("ascii"),
+                "precondition": "overwrite",
+            },
+        )
+
+        assert refused["error"]["code"] == "invalid_request"
+        assert (root / "src/auth/session.ts").read_bytes() == b"export const line = 1\n" * 50
+
+    async def test_write_at_the_edit_limit_fits_one_frame(
+        self,
+        desktop_helper: DesktopHelperProcess,
+        session_history_store: FilesystemSessionHistoryStore,
+        tmp_path: Path,
+    ) -> None:
+        """1 MiB of multi-byte text travels as one request frame under 2 MiB and is written whole."""
+        root: Path = tmp_path / "worktree"
+        session_id: str = await seed_worktree(history_store=session_history_store, root=root)
+        content: bytes = ("é" * (1_048_576 // 2)).encode("utf-8")
+        assert len(content) == 1_048_576
+        payload: dict[str, str] = {
+            "session_id": session_id,
+            "path": "big.txt",
+            "content_base64": base64.b64encode(content).decode("ascii"),
+            "precondition": "must_not_exist",
+        }
+        assert (
+            len(json.dumps({"operation": "workspace_write", "payload": payload}).encode("utf-8"))
+            < MAX_FRAME_BYTES
+        )
+
+        written: JsonFrame = await desktop_helper.request(operation="workspace_write", payload=payload)
+
+        assert written["outcome"] == "ok"
+        assert (root / "big.txt").read_bytes() == content

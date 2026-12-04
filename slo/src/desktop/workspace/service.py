@@ -1,8 +1,9 @@
-"""Reads and lists the files of one session's worktree for the desktop editor (114.a.4 §6.3.4).
+"""Reads, lists and writes the files of one session's worktree for the desktop editor (114.a.4, 114.a.5 §6.3.4).
 
 Every operation resolves the session's workdir, confines each path with ``WorktreeConfinement``, runs
 its blocking I/O in a worker thread, and finishes well inside the 3 s budget (D14): walks stop at the
-2 s deadline and report ``truncated``; a large file is several short chunk requests, never one long one.
+2 s deadline and report ``truncated``; a large file is several short chunk requests, never one long one. A write
+is one request of at most 1 MiB, checked against the version it replaces (D13) and replaced atomically.
 
 Paths and file content are never logged: the helper log may be copied into bug reports.
 """
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import hashlib
 import json
 import os
@@ -30,6 +32,7 @@ from src.desktop.protocol import (
     WorkspaceReadPayloadDAO,
     WorkspaceStatPayloadDAO,
 )
+from src.desktop.workspace.atomic_write import write_text_atomically
 from src.desktop.workspace.dao import (
     FileStampDAO,
     FileVersionDAO,
@@ -41,6 +44,9 @@ from src.desktop.workspace.dao import (
     WorkspaceReadResultDAO,
     WorkspaceStatItemDAO,
     WorkspaceStatResultDAO,
+    WorkspaceWritePayloadDAO,
+    WorkspaceWriteResultDAO,
+    WritePrecondition,
 )
 from src.desktop.workspace.limits import (
     BINARY_SNIFF_BYTES,
@@ -66,9 +72,10 @@ _JSON_ARRAY_BRACKETS_BYTES: int = 2
 
 
 class WorkspaceFileService:
-    """Reads and lists the files of one session's worktree.
+    """Reads, lists and writes the files of one session's worktree.
 
-    WHAT: Serves ``workspace_stat``, ``workspace_list``, ``workspace_list_files`` and ``workspace_read``.
+    WHAT: Serves ``workspace_stat``, ``workspace_list``, ``workspace_list_files``, ``workspace_read`` and
+        ``workspace_write``.
     WHO: ``DesktopHelper._dispatch`` calls one method per request.
     WHEN: For as long as the helper runs. It keeps the hashes of the last few files read, so the chunks
         of one file do not hash it again.
@@ -173,6 +180,42 @@ class WorkspaceFileService:
             is_last=chunk.is_last,
         )
         return chunk
+
+    async def write_file(self, *, payload: WorkspaceWritePayloadDAO) -> WorkspaceWriteResultDAO:
+        """Replace (or create) one file atomically, only if it is still the version the editor names.
+
+        ``version_matches`` reads the target (at most EDIT_MAX_BYTES + 1 bytes) and accepts only when its sha256
+        equals ``expected_version.sha256``; the stamp alone is never trusted, because a coarse-mtime filesystem can
+        keep ``(mtime_ns, size)`` equal across an agent edit. ``must_not_exist`` accepts only a missing file. The
+        check runs again right before ``os.replace``.
+
+        Args:
+            payload (WorkspaceWritePayloadDAO): Session, path, the whole new content and the precondition.
+
+        Returns:
+            WorkspaceWriteResultDAO: The normalised path and the version of the bytes written.
+
+        Raises:
+            DesktopRequestError: ``invalid_request`` for bad base64; ``file_too_large`` over 1 MiB;
+                ``file_read_only`` for bytes that are not UTF-8; a confinement code; ``not_a_file`` for a folder;
+                ``file_changed`` when the precondition fails.
+        """
+        confinement: WorktreeConfinement = await self._confinement_for(session_id=payload.session_id)
+        try:
+            written: WorkspaceWriteResultDAO = await asyncio.to_thread(
+                self._write_sync, confinement=confinement, payload=payload
+            )
+        except DesktopRequestError as refusal:
+            if refusal.error.code == "file_changed":
+                log_warning(msg="desktop_workspace_write_conflict", session_id=payload.session_id)
+            raise
+        log_info(
+            msg="desktop_workspace_write",
+            session_id=payload.session_id,
+            size_bytes=written.version.size_bytes,
+            precondition=payload.precondition,
+        )
+        return written
 
     async def _confinement_for(self, *, session_id: str) -> WorktreeConfinement:
         """Build the confinement of one session's worktree.
@@ -303,6 +346,53 @@ class WorkspaceFileService:
             line_ending="none" if is_binary else _line_ending_of(head=head),
         )
 
+    def _write_sync(
+        self, *, confinement: WorktreeConfinement, payload: WorkspaceWritePayloadDAO
+    ) -> WorkspaceWriteResultDAO:
+        """Validate, confine, check and write one file. Runs in a worker thread.
+
+        Args:
+            confinement (WorktreeConfinement): The worktree's confinement.
+            payload (WorkspaceWritePayloadDAO): The write request.
+
+        Returns:
+            WorkspaceWriteResultDAO: The written file's path and version.
+
+        Raises:
+            DesktopRequestError: See :meth:`write_file`.
+        """
+        data: bytes = _text_bytes_of(content_base64=payload.content_base64)
+        confined: ConfinedPathDAO = _confine(
+            confinement=confinement,
+            raw_path=payload.path,
+            must_exist=payload.precondition == "version_matches",
+            session_id=payload.session_id,
+        )
+        if confined.absolute.is_dir():
+            raise DesktopRequestError(code="not_a_file", message="That path is a folder, not a file.")
+
+        def ensure_precondition() -> None:
+            _ensure_write_precondition(
+                target=confined.absolute,
+                precondition=payload.precondition,
+                expected_version=payload.expected_version,
+            )
+
+        ensure_precondition()
+        write_text_atomically(
+            target=confined.absolute,
+            data=data,
+            mode=_mode_or_none(path=confined.absolute),
+            before_replace=ensure_precondition,
+        )
+        status: os.stat_result = confined.absolute.stat()
+        version: FileVersionDAO = FileVersionDAO(
+            mtime_ns=status.st_mtime_ns, size_bytes=status.st_size, sha256=hashlib.sha256(data).hexdigest()
+        )
+        # The next read must not reuse an older hash for an equal stamp (a coarse-mtime filesystem).
+        self._versions.remember(path=confined.absolute, version=version)
+        return WorkspaceWriteResultDAO(path=confined.relative, version=version)
+
 
 class _WalkDeadline:
     """The 2 s deadline of one folder scan or index walk, checked every WALK_CLOCK_CHECK_EVERY entries."""
@@ -357,11 +447,20 @@ class _FileVersionCache:
         version: FileVersionDAO = FileVersionDAO(
             mtime_ns=stamp.mtime_ns, size_bytes=stamp.size_bytes, sha256=_sha256_of_prefix(file=file)
         )
+        self.remember(path=path, version=version)
+        return version
+
+    def remember(self, *, path: Path, version: FileVersionDAO) -> None:
+        """Store the version of bytes the helper just wrote, replacing any older hash of that path.
+
+        Args:
+            path (Path): Resolved file path, the cache key.
+            version (FileVersionDAO): Stamp of the written file and the hash of the bytes written.
+        """
         self._entries[path] = version
         self._entries.move_to_end(path)
         while len(self._entries) > VERSION_CACHE_ENTRIES:
             self._entries.popitem(last=False)
-        return version
 
 
 def _confine(
@@ -598,3 +697,94 @@ def _file_not_found() -> DesktopRequestError:
         DesktopRequestError: ``file_not_found``.
     """
     return DesktopRequestError(code="file_not_found", message="File not found.")
+
+
+def _text_bytes_of(*, content_base64: str) -> bytes:
+    """Decode a write's content and check that the editor may write it.
+
+    Args:
+        content_base64 (str): The whole file, base64.
+
+    Returns:
+        bytes: The UTF-8 bytes to write.
+
+    Raises:
+        DesktopRequestError: ``invalid_request`` for bad base64; ``file_too_large`` over EDIT_MAX_BYTES;
+            ``file_read_only`` when the bytes are not UTF-8 (the editor only writes text it decoded).
+    """
+    try:
+        data: bytes = base64.b64decode(content_base64, validate=True)
+    except binascii.Error as error:
+        raise DesktopRequestError(
+            code="invalid_request", message="The file content is not valid base64."
+        ) from error
+    if len(data) > EDIT_MAX_BYTES:
+        raise DesktopRequestError(
+            code="file_too_large", message="This file is now larger than 1 MiB and can't be saved here."
+        )
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise DesktopRequestError(code="file_read_only", message="This file can't be saved here.") from error
+    return data
+
+
+def _ensure_write_precondition(
+    *, target: Path, precondition: WritePrecondition, expected_version: Optional[FileVersionDAO]
+) -> None:
+    """Refuse a write whose precondition no longer holds.
+
+    Args:
+        target (Path): Resolved target path.
+        precondition (WritePrecondition): What the write requires.
+        expected_version (Optional[FileVersionDAO]): The version a ``version_matches`` write replaces.
+
+    Raises:
+        DesktopRequestError: ``file_changed``.
+    """
+    if precondition == "must_not_exist":
+        if target.exists():
+            raise _file_changed()
+        return
+    if expected_version is None or _sha256_of_edit_prefix(target=target) != expected_version.sha256:
+        raise _file_changed()
+
+
+def _sha256_of_edit_prefix(*, target: Path) -> Optional[str]:
+    """Hash at most EDIT_MAX_BYTES + 1 bytes of a file: enough to tell any editable version apart, and bounded.
+
+    Args:
+        target (Path): The file.
+
+    Returns:
+        Optional[str]: Hex sha256, or None when the file is gone.
+    """
+    try:
+        with target.open("rb") as file:
+            return hashlib.sha256(file.read(EDIT_MAX_BYTES + 1)).hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+def _mode_or_none(*, path: Path) -> Optional[int]:
+    """Return a file's permission bits, or None when it does not exist (a new file).
+
+    Args:
+        path (Path): The file.
+
+    Returns:
+        Optional[int]: Permission bits, or None.
+    """
+    try:
+        return stat_mode.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        return None
+
+
+def _file_changed() -> DesktopRequestError:
+    """Build the error for a write whose precondition failed.
+
+    Returns:
+        DesktopRequestError: ``file_changed``.
+    """
+    return DesktopRequestError(code="file_changed", message="The file changed on disk after it was opened.")

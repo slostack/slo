@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Literal, Optional, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_serializer
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
 
 from src.desktop.protocol import DesktopErrorDAO
 
@@ -19,6 +19,9 @@ __all__ = [
     "WorkspaceReadResultDAO",
     "WorkspaceStatItemDAO",
     "WorkspaceStatResultDAO",
+    "WorkspaceWritePayloadDAO",
+    "WorkspaceWriteResultDAO",
+    "WritePrecondition",
 ]
 
 ReadOnlyReason = Literal["binary", "not_utf8", "over_edit_limit", "truncated_at_open_limit"]
@@ -129,3 +132,60 @@ class WorkspaceReadResultDAO(BaseModel):
         description="Why the file opens read-only, if it does."
     )
     line_ending: LineEnding = Field(description="Line-break style of the first 64 KiB.")
+
+
+# ── Write side (114.a.5) ──────────────────────────────────────────────────────
+
+WritePrecondition = Literal["version_matches", "must_not_exist"]
+"""What a write requires of the file it replaces. There is no blind overwrite (D13)."""
+
+
+class WorkspaceWritePayloadDAO(BaseModel):
+    """Payload of ``workspace_write``: the whole new text of one file and the version it replaces.
+
+    It lives here, not in ``protocol.py`` with the read payloads, because it carries a ``FileVersionDAO`` and
+    this module already imports ``protocol``; the reverse import would be a cycle.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    session_id: str = Field(description="Session whose workdir confines the path.")
+    path: str = Field(description="Relative to the workdir, or absolute inside it.")
+    content_base64: str = Field(
+        description="The whole file, UTF-8 bytes in base64; at most EDIT_MAX_BYTES decoded."
+    )
+    precondition: WritePrecondition = Field(
+        description="version_matches: the file's bytes hash to expected_version.sha256. must_not_exist: no file there."
+    )
+    expected_version: Optional[FileVersionDAO] = Field(
+        default=None, description="The version the write replaces; required by version_matches."
+    )
+
+    @model_validator(mode="after")
+    def require_the_replaced_version(self) -> Self:
+        """Refuse ``version_matches`` without the version it names.
+
+        WHAT: A write that would replace a file must say which bytes it replaces.
+        WHO: Pydantic, while ``_payload_of`` validates the request.
+        WHEN: On every ``workspace_write``; the helper turns the error into ``invalid_request``.
+
+        Returns:
+            Self: The payload, unchanged.
+
+        Raises:
+            ValueError: ``version_matches`` without ``expected_version``.
+        """
+        if self.precondition == "version_matches" and self.expected_version is None:
+            raise ValueError("version_matches needs expected_version.")
+        return self
+
+
+class WorkspaceWriteResultDAO(BaseModel):
+    """Response payload of ``workspace_write``: the file as it is after the write."""
+
+    model_config = ConfigDict(frozen=True)
+
+    path: str = Field(description="Normalised posix path relative to the root.")
+    version: FileVersionDAO = Field(
+        description="Stamp of the written file and the hash of the bytes written."
+    )

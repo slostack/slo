@@ -1,10 +1,19 @@
 import type { SessionActivity, SidebarSession } from '../../../shared/contract'
 import { buildElement } from '../dom/buildElement'
-import { rawDiffFor, restoreDiffLayouts, toggleDiffLayout } from '../markdown/codeDiff'
-import { DIAGRAM_EXPAND_ACTION, DiagramRenderer } from '../markdown/diagramRenderer'
+import { restoreDiffLayouts } from '../markdown/codeDiff'
+import { DiagramRenderer } from '../markdown/diagramRenderer'
 import { DiagramViewer } from '../markdown/diagramViewer'
-import { renderMarkdown } from '../markdown/renderMarkdown'
+import { HighlightRepaint } from '../markdown/highlighter/highlightRepaint'
+import type { CodeHighlighter } from '../markdown/highlighter/types'
+import { markdownCodeHighlighter, renderMarkdown, renderSnippetCardHtml } from '../markdown/renderMarkdown'
+import { SnippetViewStateStore } from '../markdown/snippet/snippetViewState'
 import { sessionKeyOf } from '../nodes/sessionRef'
+import { COPIED_LABEL, COPY_FAILED_LABEL, type CopyFeedback, type CopyText } from './actions/cardCopy'
+import { registerDiagramActions } from './actions/diagramActions'
+import { registerDiffActions } from './actions/diffActions'
+import { registerSessionActions } from './actions/sessionActions'
+import { registerSnippetActions } from './actions/snippetActions'
+import { ChatActionRegistry } from './chatActionRegistry'
 import type {
   AnswerChatBlock,
   AssistantChatTurn,
@@ -19,6 +28,7 @@ import type {
   ToolChatRow,
   ToolRowState
 } from './chatTranscript'
+import { createChatToolRowSections, type ToolRowSections } from './toolRowSections'
 
 /**
  * Renders the chat (113.a.2.1 §7.2). The column is rebuilt from the entries on each change.
@@ -48,8 +58,6 @@ interface OpenStateScope {
 
 const ANSWER_HTML_CACHE_LIMIT: number = 200
 const TAIL_TOLERANCE_PX: number = 48
-const COPIED_LABEL: string = 'Copied'
-const COPY_FAILED_LABEL: string = 'Copy failed'
 const COPY_LABEL: string = 'Copy'
 /** How long the session id button keeps showing its result (113.a.2.7 §6). */
 const COPY_FEEDBACK_MS: number = 1_500
@@ -90,11 +98,12 @@ const PROMPT_STATE_LABEL: Record<PendingPromptState, string> = {
 
 export interface ChatViewOptions {
   /** Puts text on the system clipboard (the bridge's `copyText`). Without it every Copy button reports a failure. */
-  readonly copyText?: (input: { readonly text: string }) => Promise<void>
+  readonly copyText?: CopyText
+  /** Colours code fences (114 §3.3). Defaults to the window's shared highlighter; tests pass their own to read its counters. */
+  readonly highlighter?: CodeHighlighter
+  /** The tool-row body sections (114 §3.5). Defaults to the chat's sections. */
+  readonly toolRowSections?: ToolRowSections
 }
-
-/** What the session id button shows after a click, until {@link COPY_FEEDBACK_MS} passes. */
-type CopyFeedback = typeof COPIED_LABEL | typeof COPY_FAILED_LABEL
 
 export class ChatView {
   readonly element: HTMLElement
@@ -115,13 +124,24 @@ export class ChatView {
   /** The session key (113.a.2.9 §7.5) of the session last rendered: a session id on another node is another session. */
   private renderedSessionKey: string | null = null
   private renderedSession: SidebarSession | null = null
-  private readonly copyText: NonNullable<ChatViewOptions['copyText']>
+  private readonly copyText: CopyText
+  private readonly highlighter: CodeHighlighter
+  /** Snippet toggles by snippet key, put back after each rebuild (114 §3.4). */
+  private readonly snippetViewStates: SnippetViewStateStore = new SnippetViewStateStore()
+  /** Colours snippet cards drawn before their colours were cached (114 §2.4). */
+  private readonly highlightRepaint: HighlightRepaint
+  /** Every click in the chat that names a `data-action` (114 §3.5). */
+  private readonly actionRegistry: ChatActionRegistry = new ChatActionRegistry()
+  private readonly toolRowSections: ToolRowSections
+  /** What the session id button shows after a click, until {@link COPY_FEEDBACK_MS} passes. */
   private copyFeedback: CopyFeedback | null = null
   private copyFeedbackTimerId: ReturnType<typeof setTimeout> | null = null
   private elapsedTimerId: ReturnType<typeof setInterval> | null = null
 
-  constructor({ copyText = rejectCopy }: ChatViewOptions = {}) {
+  constructor({ copyText = rejectCopy, highlighter = markdownCodeHighlighter, toolRowSections = createChatToolRowSections() }: ChatViewOptions = {}) {
     this.copyText = copyText
+    this.highlighter = highlighter
+    this.toolRowSections = toolRowSections
     this.diagramRenderer = new DiagramRenderer({ applyLateChange: (change: () => void): void => this.keepTail({ change }) })
     this.headerElement = buildElement({ tagName: 'header', className: 'chat-head drag' })
     this.columnElement = buildElement({ tagName: 'div', className: 'col' })
@@ -139,7 +159,15 @@ export class ChatView {
       attributes: { 'aria-label': 'Session' },
       children: [this.headerElement, this.transcriptElement, composerWrapElement]
     })
-    this.element.addEventListener('click', (event: Event): void => this.handleClick({ event }))
+    this.highlightRepaint = new HighlightRepaint({
+      highlighter,
+      root: this.columnElement,
+      renderSnippetCard: ({ code, info }: { readonly code: string; readonly info: string }): string =>
+        renderSnippetCardHtml({ code, info, highlighter }),
+      applyLateChange: (change: () => void): void => this.keepTail({ change })
+    })
+    this.registerActions()
+    this.element.addEventListener('click', (event: MouseEvent): void => void this.actionRegistry.dispatch({ event }))
     this.transcriptElement.addEventListener('toggle', (event: Event): void => this.rememberOpenState({ event }), true)
   }
 
@@ -156,6 +184,9 @@ export class ChatView {
     this.columnElement.replaceChildren(...this.buildColumnNodes({ state }))
     // The rebuilt column starts from cached HTML: put back what the user chose and what was already drawn.
     restoreDiffLayouts({ root: this.columnElement })
+    // Cached answer HTML may hold cards drawn before their colours were ready; swap them before putting toggles back.
+    this.highlightRepaint.repaintReadyCards()
+    this.snippetViewStates.restore({ root: this.columnElement })
     this.diagramRenderer.hydrate({ root: this.columnElement })
     this.syncElapsedTicker()
     if (shouldStickToTail) this.scrollToTail()
@@ -175,6 +206,7 @@ export class ChatView {
 
   /** Stops the timers. The view is unusable for ticking afterwards, so call it when the window goes away. */
   dispose(): void {
+    this.highlightRepaint.dispose()
     this.stopElapsedTicker()
     this.clearCopyFeedback()
     this.diagramViewer.close()
@@ -330,12 +362,8 @@ export class ChatView {
     })
   }
 
-  /** Tool text is plain: the output is shown in `<pre>` and never parsed as Markdown. */
+  /** The row's body comes from the tool-row sections (114 §3.5); tool text is plain and never parsed as Markdown. */
   private buildToolRow({ row, scope }: { readonly row: ToolChatRow; readonly scope: OpenStateScope }): HTMLElement {
-    const bodyNodes: Node[] = []
-    if (row.output !== null) bodyNodes.push(buildElement({ tagName: 'pre', className: 'tool__out', text: row.output }))
-    if (row.errorMessage !== null) bodyNodes.push(buildElement({ tagName: 'p', className: 'tool__error', text: row.errorMessage }))
-
     return buildElement({
       tagName: 'details',
       className: 'tool',
@@ -350,7 +378,7 @@ export class ChatView {
             buildElement({ tagName: 'span', className: 'tool__meta', text: TOOL_STATE_LABEL[row.state] })
           ]
         }),
-        ...bodyNodes
+        ...this.toolRowSections.buildBody({ row })
       ]
     })
   }
@@ -358,7 +386,7 @@ export class ChatView {
   private answerHtml({ source }: { readonly source: string }): string {
     const cachedHtml: string | undefined = this.answerHtmlBySource.get(source)
     if (cachedHtml !== undefined) return cachedHtml
-    const html: string = renderMarkdown({ source })
+    const html: string = renderMarkdown({ source, highlighter: this.highlighter })
     if (this.answerHtmlBySource.size >= ANSWER_HTML_CACHE_LIMIT) this.answerHtmlBySource.clear()
     this.answerHtmlBySource.set(source, html)
     return html
@@ -435,67 +463,13 @@ export class ChatView {
     }
   }
 
-  private handleClick({ event }: { readonly event: Event }): void {
-    const target: EventTarget | null = event.target
-    if (!(target instanceof Element)) return
-    if (target.closest('button[data-action="copy-session-id"]') !== null) {
-      void this.copySessionId()
-      return
-    }
-    const diffLayoutButton: HTMLButtonElement | null = target.closest<HTMLButtonElement>('button[data-action="diff-layout"]')
-    if (diffLayoutButton !== null) {
-      toggleDiffLayout({ button: diffLayoutButton })
-      return
-    }
-    const copyDiffButton: HTMLButtonElement | null = target.closest<HTMLButtonElement>('button[data-action="copy-diff"]')
-    if (copyDiffButton !== null) {
-      void this.copyDiff({ button: copyDiffButton })
-      return
-    }
-    const expandTarget: Element | null = target.closest(`[data-action="${DIAGRAM_EXPAND_ACTION}"]`)
-    if (expandTarget !== null) {
-      this.expandDiagram({ slot: expandTarget.closest('figure.diagram') })
-      return
-    }
-    const copyButton: HTMLButtonElement | null = target.closest<HTMLButtonElement>('button[data-action="copy"]')
-    if (copyButton === null) return
-    void this.copyCodeBlock({ button: copyButton })
-  }
-
-  /** Opens the drawn image of a diagram slot enlarged over the window. A slot without a drawn image is ignored. */
-  private expandDiagram({ slot }: { readonly slot: Element | null }): void {
-    const image: HTMLImageElement | null = slot?.querySelector<HTMLImageElement>('img.diagram__image') ?? null
-    if (image !== null) this.diagramViewer.open({ image })
-  }
-
-  /** Copies the raw diff of the card that holds the button. A diff that is no longer kept counts as a failed copy. */
-  private async copyDiff({ button }: { readonly button: HTMLButtonElement }): Promise<void> {
-    await this.copyCardText({ button, text: rawDiffFor({ button }) })
-  }
-
-  /** Copies the text of the code card that holds the button. */
-  private async copyCodeBlock({ button }: { readonly button: HTMLButtonElement }): Promise<void> {
-    await this.copyCardText({ button, text: button.closest('.codecard')?.querySelector('code')?.textContent ?? null })
-  }
-
-  /**
-   * Copies a card's text through the bridge, the only clipboard path (113.a.2.7 §6), and shows the outcome on
-   * the card's button. The label lasts until the chat renders again.
-   */
-  private async copyCardText({ button, text }: { readonly button: HTMLButtonElement; readonly text: string | null }): Promise<void> {
-    const copyFeedback: CopyFeedback = await this.copyThroughBridge({ text })
-    button.textContent = copyFeedback
-  }
-
-  /** Sends the text to the clipboard bridge. A card without text, or a refusal by the bridge, is a failed copy. */
-  private async copyThroughBridge({ text }: { readonly text: string | null }): Promise<CopyFeedback> {
-    if (text === null) return COPY_FAILED_LABEL
-    try {
-      await this.copyText({ text })
-      return COPIED_LABEL
-    } catch {
-      return COPY_FAILED_LABEL
-    }
+  /** Registers every chat action, one module per area (114 §3.5). */
+  private registerActions(): void {
+    const registry: ChatActionRegistry = this.actionRegistry
+    registerSnippetActions({ registry, copyText: this.copyText, viewStates: this.snippetViewStates })
+    registerDiffActions({ registry, copyText: this.copyText })
+    registerSessionActions({ registry, copySessionId: (): Promise<void> => this.copySessionId() })
+    registerDiagramActions({ registry, diagramViewer: this.diagramViewer })
   }
 }
 

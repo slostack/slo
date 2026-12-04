@@ -2,6 +2,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ChatView, type ChatViewState } from '../src/renderer/src/chat/chatView'
 import type { AssistantChatTurn, ChatEntry, CommandResultChatEntry, PendingPromptState, SettingsLineChatEntry } from '../src/renderer/src/chat/chatTranscript'
+import { createCodeHighlighter } from '../src/renderer/src/markdown/highlighter/codeHighlighter'
+import { createHighlightJsEngine } from '../src/renderer/src/markdown/highlighter/highlightJsAdapter'
+import type { CodeHighlighter } from '../src/renderer/src/markdown/highlighter/types'
+import { markdownCodeHighlighter } from '../src/renderer/src/markdown/renderMarkdown'
 import type { SidebarSession } from '../src/shared/contract'
 import { buildSidebarSession } from './fixtures/scriptedDesktopBridge'
 
@@ -504,6 +508,8 @@ describe('ChatView code and diff cards (113.a.2.10 §4)', () => {
     const copied: string[] = []
     const view: ChatView = new ChatView({ copyText: async ({ text }) => void copied.push(text) })
     renderEntries({ view, entries: [answerTurn({ text: CODE_ANSWER })] })
+    // A card is swapped once when its colours arrive (114 §2.4), which resets its button like a rebuild does.
+    await markdownCodeHighlighter.settled()
 
     buttonOf({ view, action: 'copy' }).click()
     await copySettled()
@@ -515,6 +521,7 @@ describe('ChatView code and diff cards (113.a.2.10 §4)', () => {
   it('WHEN the bridge refuses a code copy THEN the button says Copy failed', async () => {
     const view: ChatView = new ChatView({ copyText: failingCopy })
     renderEntries({ view, entries: [answerTurn({ text: CODE_ANSWER })] })
+    await markdownCodeHighlighter.settled()
 
     buttonOf({ view, action: 'copy' }).click()
     await copySettled()
@@ -572,5 +579,98 @@ describe('ChatView code and diff cards (113.a.2.10 §4)', () => {
     buttonOf({ view, action: 'diff-layout' }).click()
     renderEntries({ view, entries })
     expect(view.element.querySelector('.diff-file')?.getAttribute('data-layout')).toBe('unified')
+  })
+})
+
+describe('ChatView snippet cards (114 §3)', () => {
+  /** Fifty lines: line numbers on, folded at thirty. */
+  const LONG_CODE: string = Array.from({ length: 50 }, (_unused: unknown, index: number): string => `const value${index} = ${index}`).join('\n') + '\n'
+  const LONG_ANSWER: string = 'Here:\n\n```ts src/values.ts:10\n' + LONG_CODE + '```\n'
+
+  function answerTurn({ text, state = 'completed' }: { readonly text: string; readonly state?: 'open' | 'completed' }): AssistantChatTurn {
+    return { kind: 'assistant', key: 'turn:snippets', turnId: 'snippets', state, failureMessage: null, blocks: [{ kind: 'answer', key: 'answer:snippets', iteration: 1, text }] }
+  }
+
+  function freshHighlighter(): CodeHighlighter {
+    return createCodeHighlighter({ engine: createHighlightJsEngine() })
+  }
+
+  function cardOf(view: ChatView): HTMLElement {
+    return view.element.querySelector<HTMLElement>('.codecard--snippet')!
+  }
+
+  function click({ view, action }: { readonly view: ChatView; readonly action: string }): void {
+    view.element.querySelector<HTMLElement>(`.codecard--snippet [data-action="${action}"]`)!.click()
+  }
+
+  it('WHEN Copy is clicked on a numbered snippet THEN the raw code is copied without line numbers', async () => {
+    const copied: string[] = []
+    const view: ChatView = new ChatView({ copyText: async ({ text }) => void copied.push(text), highlighter: freshHighlighter() })
+    renderEntries({ view, entries: [answerTurn({ text: LONG_ANSWER })] })
+
+    click({ view, action: 'copy' })
+    await new Promise<void>((resolve: () => void): void => void setTimeout(resolve, 0))
+
+    expect(copied).toEqual([LONG_CODE])
+  })
+
+  it('WHEN Wrap and Lines are toggled THEN the card keeps both after the column renders again', () => {
+    const view: ChatView = new ChatView({ highlighter: freshHighlighter() })
+    const entries: ChatEntry[] = [answerTurn({ text: LONG_ANSWER })]
+    renderEntries({ view, entries })
+
+    click({ view, action: 'toggle-wrap' })
+    click({ view, action: 'toggle-lines' })
+    renderEntries({ view, entries })
+
+    expect(cardOf(view).getAttribute('data-wrap')).toBe('on')
+    expect(cardOf(view).getAttribute('data-line-numbers')).toBe('off')
+  })
+
+  it('WHEN Show all is clicked THEN the card unfolds and stays unfolded after the column renders again', () => {
+    const view: ChatView = new ChatView({ highlighter: freshHighlighter() })
+    const entries: ChatEntry[] = [answerTurn({ text: LONG_ANSWER })]
+    renderEntries({ view, entries })
+    expect(cardOf(view).getAttribute('data-collapsed')).toBe('on')
+
+    click({ view, action: 'expand-snippet' })
+    renderEntries({ view, entries })
+
+    expect(cardOf(view).getAttribute('data-collapsed')).toBe('off')
+  })
+
+  it('WHEN the colours arrive after the render THEN the card on screen is coloured and keeps its toggles', async () => {
+    const highlighter: CodeHighlighter = freshHighlighter()
+    const view: ChatView = new ChatView({ highlighter })
+    renderEntries({ view, entries: [answerTurn({ text: LONG_ANSWER })] })
+    click({ view, action: 'toggle-wrap' })
+
+    await highlighter.settled()
+
+    expect(cardOf(view).hasAttribute('data-highlight')).toBe(false)
+    expect(cardOf(view).querySelector('.hljs-keyword')?.textContent).toBe('const')
+    expect(cardOf(view).getAttribute('data-wrap')).toBe('on')
+  })
+
+  it('WHEN a 300-line answer streams in 40 pieces THEN each closed block is tokenised once', async () => {
+    const highlighter: CodeHighlighter = freshHighlighter()
+    const view: ChatView = new ChatView({ highlighter })
+    const blocks: string[] = Array.from({ length: 6 }, (_unused: unknown, block: number): string => {
+      const code: string = Array.from({ length: 45 }, (_line: unknown, line: number): string => `let b${block}l${line} = ${line}`).join('\n')
+      return `Step ${block}:\n\n\`\`\`ts\n${code}\n\`\`\`\n`
+    })
+    const answer: string = blocks.join('\n')
+    expect(answer.split('\n').length).toBeGreaterThanOrEqual(300)
+    const pieceLength: number = Math.ceil(answer.length / 40)
+
+    for (let end = pieceLength; end < answer.length + pieceLength; end += pieceLength) {
+      renderEntries({ view, entries: [answerTurn({ text: answer.slice(0, end), state: 'open' })] })
+    }
+    renderEntries({ view, entries: [answerTurn({ text: answer })] })
+    await highlighter.settled()
+
+    expect(highlighter.stats().tokenizeCalls).toBe(blocks.length)
+    expect(view.element.querySelectorAll('.codecard--snippet .hljs-keyword').length).toBeGreaterThan(0)
+    expect(view.element.querySelectorAll('[data-highlight="pending"]')).toHaveLength(0)
   })
 })

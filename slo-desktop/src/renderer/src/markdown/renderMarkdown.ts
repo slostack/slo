@@ -1,38 +1,74 @@
 import createDOMPurify, { type DOMPurify, type UponSanitizeAttributeHookEvent } from 'dompurify'
-import hljs from 'highlight.js/lib/common'
 import MarkdownIt from 'markdown-it'
 import type Token from 'markdown-it/lib/token.mjs'
 import { renderCodeDiff } from './codeDiff'
+import { parseFenceInfo, type FenceInfo } from './fenceInfo'
+import { createCodeHighlighter } from './highlighter/codeHighlighter'
+import { createHighlightJsEngine } from './highlighter/highlightJsAdapter'
+import type { CodeHighlighter } from './highlighter/types'
+import { renderCodeSnippetHtml } from './snippet/renderCodeSnippetHtml'
 import { SourceRegistry } from './sourceRegistry'
 
 /**
  * Markdown for assistant text (113.a.2.1 §7.3). Raw HTML in the source is escaped
- * (`html: false`); links may use only http, https and mailto; fenced code is highlighted
- * inside a `.codecard`; the final HTML passes through DOMPurify. The caller inserts the
+ * (`html: false`); links may use only http, https and mailto; fenced code becomes a snippet card
+ * (114 §3.4); the final HTML passes through DOMPurify. The caller inserts the
  * result with `innerHTML`, so every rule here must keep the output sanitized.
  *
  * A fence is one of three kinds (113.a.2.10 §2): code, mermaid (a diagram slot) or diff. A fence that
  * is still open, as while an answer streams, is always code.
+ *
+ * Rendering stays synchronous (114 D2): a closed code fence reads its colours from the highlighter's cache.
+ * On a miss the card is plain and one `highlight` is queued; `HighlightRepaint` colours the card when it fills.
  */
 
 /** The only URL schemes a rendered link or URI attribute may keep. */
 const ALLOWED_URL_PATTERN: RegExp = /^(?:https?:|mailto:)/i
 
+/**
+ * The window's one highlighter (114 §3.3). One instance keeps one cache, so every view that colours code
+ * shares the work. The engine is highlight.js: spike S1a sent slice 114.a.1 to the fallback (RESEARCH.md).
+ */
+export const markdownCodeHighlighter: CodeHighlighter = createCodeHighlighter({ engine: createHighlightJsEngine() })
+
 export interface RenderMarkdownOptions {
   readonly source: string
+  /** Colours code fences. Defaults to {@link markdownCodeHighlighter}; tests pass their own to read its counters. */
+  readonly highlighter?: CodeHighlighter
 }
 
 /** Returns sanitized HTML for one block of assistant text. Never throws for untrusted input. */
-export function renderMarkdown({ source }: RenderMarkdownOptions): string {
-  const environment: MarkdownEnvironment = { sourceLines: source.split(LINE_BREAK) }
-  const unsafeHtml: string = markdown.render(source, environment)
-  // `target` is kept so a link click reaches the window-open handler in the main process.
-  return markdownPurifier.sanitize(unsafeHtml, { ADD_ATTR: ['target'] })
+export function renderMarkdown({ source, highlighter = markdownCodeHighlighter }: RenderMarkdownOptions): string {
+  const environment: MarkdownEnvironment = { sourceLines: source.split(LINE_BREAK), highlighter }
+  return sanitizeHtml({ html: markdown.render(source, environment) })
 }
 
-/** What the fence rule needs from one render: the source lines, to tell a closed fence from an open one. */
+export interface RenderSnippetCardOptions {
+  readonly code: string
+  /** The fence info string, as a card keeps it in `data-fence-info`. */
+  readonly info: string
+  readonly highlighter: CodeHighlighter
+}
+
+/**
+ * Build one closed snippet card, sanitized like all Markdown. `HighlightRepaint` uses it to swap a plain card
+ * for a coloured one, so the swapped card passes the same DOMPurify configuration as the first.
+ *
+ * @returns {string} Sanitized card HTML.
+ */
+export function renderSnippetCardHtml({ code, info, highlighter }: RenderSnippetCardOptions): string {
+  return sanitizeHtml({ html: renderCodeSnippetHtml({ code, fenceInfo: parseFenceInfo({ text: info }), isClosed: true, highlighter }) })
+}
+
+/** What the fence rule needs from one render: the source lines, to tell a closed fence from an open one, and the highlighter. */
 interface MarkdownEnvironment {
   readonly sourceLines: readonly string[]
+  readonly highlighter: CodeHighlighter
+}
+
+function sanitizeHtml({ html }: { readonly html: string }): string {
+  // `target` is kept so a link click reaches the window-open handler in the main process.
+  return markdownPurifier.sanitize(html, { ADD_ATTR: ['target'] })
 }
 
 /** markdown-it counts lines the same way: `\r\n`, `\r` and `\n` each end one line. */
@@ -65,7 +101,7 @@ function createMarkdownRenderer(): MarkdownIt {
   renderer.renderer.rules.fence = (tokens, index, _options, environment: MarkdownEnvironment) => {
     const token: Token = tokens[index]
     const isClosed: boolean = isFenceClosed({ token, sourceLines: environment.sourceLines })
-    return renderFence({ info: token.info, content: token.content, isClosed })
+    return renderFence({ info: token.info, content: token.content, isClosed, highlighter: environment.highlighter })
   }
   renderer.renderer.rules.link_open = (tokens, index, options, _env, self) => {
     tokens[index].attrSet('target', '_blank')
@@ -146,11 +182,14 @@ function secondWordOf({ info }: { readonly info: string }): string | null {
   return words.length > 1 ? words[1] : null
 }
 
-type FenceParts = FenceKindOptions
+interface FenceParts extends FenceKindOptions {
+  readonly highlighter: CodeHighlighter
+}
 
 const FENCE_RENDERERS: Record<FenceKind, (parts: FenceParts) => string> = {
-  code: ({ info, content }: FenceParts): string => renderCodeCard({ language: languageOf({ info }), code: content }),
-  mermaid: ({ content }: FenceParts): string => renderDiagramSlot({ source: content }),
+  code: ({ info, content, isClosed, highlighter }: FenceParts): string =>
+    renderCodeCard({ code: content, fenceInfo: parseFenceInfo({ text: info }), isClosed, highlighter }),
+  mermaid: ({ content, highlighter }: FenceParts): string => renderDiagramSlot({ source: content, highlighter }),
   diff: ({ info, content }: FenceParts): string =>
     renderCodeDiff({ source: content, defaultLanguage: secondWordOf({ info }) })
 }
@@ -163,35 +202,35 @@ function renderFence(parts: FenceParts): string {
  * The slot the diagram renderer fills: an empty canvas plus the source as a normal code card, which
  * stays visible when the diagram cannot be drawn. The slot holds only the key (113.a.2.10 §3).
  */
-function renderDiagramSlot({ source }: { readonly source: string }): string {
+function renderDiagramSlot({ source, highlighter }: { readonly source: string; readonly highlighter: CodeHighlighter }): string {
   const key: string = diagramSources.register({ source })
   return [
     `<figure class="diagram" ${DIAGRAM_KEY_ATTRIBUTE}="${key}">`,
     '<div class="diagram__canvas"></div>',
     '<div class="diagram__source">',
-    renderCodeCard({ language: 'mermaid', code: source }),
+    renderCodeCard({ code: source, fenceInfo: parseFenceInfo({ text: 'mermaid' }), isClosed: true, highlighter }),
     '</div>',
     '</figure>',
     ''
   ].join('')
 }
 
-function renderCodeCard({ language, code }: { readonly language: string; readonly code: string }): string {
-  const codeHtml: string = highlightCode({ language, code })
-  return [
-    '<figure class="codecard">',
-    '<figcaption class="codecard__bar">',
-    `<span class="lang">${markdown.utils.escapeHtml(language)}</span>`,
-    '<button class="btn btn--ghost" type="button" data-action="copy">Copy</button>',
-    '</figcaption>',
-    `<pre><code class="hljs">${codeHtml}</code></pre>`,
-    '</figure>',
-    ''
-  ].join('')
-}
-
-/** Highlights only languages registered in `highlight.js/lib/common`; anything else is escaped text. */
-function highlightCode({ language, code }: { readonly language: string; readonly code: string }): string {
-  if (hljs.getLanguage(language) === undefined) return markdown.utils.escapeHtml(code)
-  return hljs.highlight(code, { language, ignoreIllegals: true }).value
+/**
+ * A snippet card. A closed fence also asks for its colours: a cached key answers at once, and a missing one
+ * joins or starts the key's single run, so each closed block is tokenised once however often it is rendered.
+ */
+function renderCodeCard({
+  code,
+  fenceInfo,
+  isClosed,
+  highlighter
+}: {
+  readonly code: string
+  readonly fenceInfo: FenceInfo
+  readonly isClosed: boolean
+  readonly highlighter: CodeHighlighter
+}): string {
+  const html: string = renderCodeSnippetHtml({ code, fenceInfo, isClosed, highlighter })
+  if (isClosed) void highlighter.highlight({ code, languageName: fenceInfo.languageName })
+  return html
 }

@@ -1,10 +1,12 @@
 import type {
+  FileVersion,
   NodeId,
   WorkspaceBridge,
   WorkspaceDirectoryListing,
   WorkspaceFile,
   WorkspaceFileIndex,
-  WorkspaceStatItem
+  WorkspaceStatItem,
+  WritePrecondition
 } from '../../../shared/contract'
 import type { FileListing, FileSource } from './fileSource'
 
@@ -31,6 +33,21 @@ export class WorkspaceClient implements FileSource, FileListing {
 
   stat({ paths }: { readonly paths: readonly string[] }): Promise<readonly WorkspaceStatItem[]> {
     return this.bridge.statWorkspacePaths({ sessionId: this.sessionId, nodeId: this.nodeId, paths: [...paths] })
+  }
+
+  // 114.a.5
+  write({
+    path,
+    text,
+    precondition,
+    expectedVersion
+  }: {
+    readonly path: string
+    readonly text: string
+    readonly precondition: WritePrecondition
+    readonly expectedVersion?: FileVersion
+  }): Promise<FileVersion> {
+    return this.bridge.writeWorkspaceFile({ sessionId: this.sessionId, nodeId: this.nodeId, path, text, precondition, expectedVersion })
   }
 
   listDirectory({ directory }: { readonly directory: string }): Promise<WorkspaceDirectoryListing> {

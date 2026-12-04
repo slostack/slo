@@ -45,7 +45,7 @@ function visibleDocumentText(): string | null {
 }
 
 describe('EditorWorkspace (114.a.4 §6.5.3)', () => {
-  it('opens a file as the active tab, read-only, with the session confining the request', async () => {
+  it('opens a file as the active tab, editable (114.a.5), with the session confining the request', async () => {
     const workspace: EditorWorkspace = buildWorkspace()
 
     const outcome = await workspace.open({ path: 'src/auth/session.ts' })
@@ -54,7 +54,7 @@ describe('EditorWorkspace (114.a.4 §6.5.3)', () => {
     expect(workspace.documents().map((document) => document.path)).toEqual(['src/auth/session.ts'])
     expect(workspace.activeDocumentId()).toBe(`${WORKSPACE_KEY}:src/auth/session.ts`)
     expect(visibleDocumentText()).toBe('export const session = 1\n')
-    expect(host.querySelector<HTMLElement>('pre:not([hidden])')?.dataset).toMatchObject({ languageName: 'typescript', readOnly: 'true' })
+    expect(host.querySelector<HTMLElement>('pre:not([hidden])')?.dataset).toMatchObject({ languageName: 'typescript', readOnly: 'false' })
     expect(scripted.callsTo('readWorkspaceFile')[0].input).toEqual({ sessionId: SESSION_ID, nodeId: LOCAL_NODE_ID, path: 'src/auth/session.ts' })
   })
 
@@ -108,6 +108,7 @@ describe('EditorWorkspace (114.a.4 §6.5.3)', () => {
     await workspace.open({ path: 'dist/bundle.js' })
 
     expect(workspace.activeDocument()).toMatchObject({ readOnlyReason: 'over_edit_limit', isEditable: false })
+    expect(host.querySelector<HTMLElement>('pre:not([hidden])')?.dataset.readOnly).toBe('true')
   })
 
   it('answers unsupported for a node whose helper is too old', async () => {

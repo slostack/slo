@@ -52,6 +52,12 @@ function mountSidebar(): SidebarHarness {
     onAddNode: (): void => {
       reported.push({ action: 'add-node' })
     },
+    onOpenSettings: (): void => {
+      reported.push({ action: 'settings' })
+    },
+    onOpenUserSkills: (): void => {
+      reported.push({ action: 'user-skills' })
+    },
     onConnectNode: (input: { readonly nodeId: string }): void => {
       reported.push({ action: 'connect-node', input })
     },

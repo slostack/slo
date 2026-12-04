@@ -74,6 +74,11 @@ export function createUnavailableBridge(): SloDesktopBridge {
     listUserSkillDirectory: rejectUnavailable,
     listUserSkillFiles: rejectUnavailable,
     readUserSkillFile: rejectUnavailable,
-    writeUserSkillFile: rejectUnavailable
+    writeUserSkillFile: rejectUnavailable,
+    // 114.b.S2
+    listSloInstructions: rejectUnavailable,
+    statSloInstructionPaths: rejectUnavailable,
+    readSloInstructionFile: rejectUnavailable,
+    writeSloInstructionFile: rejectUnavailable
   }
 }

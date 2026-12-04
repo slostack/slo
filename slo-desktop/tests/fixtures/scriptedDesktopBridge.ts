@@ -64,7 +64,13 @@ import {
   type UserSkillList,
   type UserSkillPathInput,
   type UserSkillSummary,
-  type WriteUserSkillFileInput
+  type WriteUserSkillFileInput,
+  // 114.b.S2
+  SloInstructionPathSchema,
+  type SloInstructionList,
+  type SloInstructionPathInput,
+  type StatSloInstructionPathsInput,
+  type WriteSloInstructionFileInput
 } from '../../src/shared/contract'
 import { DesktopApp } from '../../src/renderer/src/app/desktopApp'
 
@@ -159,6 +165,13 @@ export interface BridgeScript {
   listUserSkillFiles: (input: SettingsNodeInput) => Promise<WorkspaceFileIndex>
   readUserSkillFile: (input: UserSkillPathInput) => Promise<WorkspaceFile>
   writeUserSkillFile: (input: WriteUserSkillFileInput) => Promise<FileVersion>
+  // 114.b.S2
+  /** The node's `~/.slo` instruction files: text by name (`SLO.md`, `ALWAYS_FOLLOW.md`); absent means no file. */
+  sloInstructionFiles: Record<string, string>
+  listSloInstructions: (input: SettingsNodeInput) => Promise<SloInstructionList>
+  statSloInstructionPaths: (input: StatSloInstructionPathsInput) => Promise<WorkspaceStatItem[]>
+  readSloInstructionFile: (input: SloInstructionPathInput) => Promise<WorkspaceFile>
+  writeSloInstructionFile: (input: WriteSloInstructionFileInput) => Promise<FileVersion>
 }
 
 export interface ScriptedDesktopBridge {
@@ -239,8 +252,8 @@ const DEFAULT_SLO_SETTINGS: readonly SloSetting[] = [
   buildSloSetting({ name: 'SLO_OPENROUTER_API_KEY', label: 'OpenRouter API key', group: 'Models and providers', kind: 'secret', isSecret: true })
 ]
 
-/** The scripted skill writes reuse the workspace write; the session id is a placeholder the helper never sees. */
-const SCRIPTED_SKILLS_SESSION_ID: string = '00000000-0000-4000-8000-000000000000'
+/** Scripted skill and instruction writes reuse the workspace write; the session id is a placeholder the helper never sees. */
+const SCRIPTED_FOLDER_SESSION_ID: string = '00000000-0000-4000-8000-000000000000'
 
 const SCRIPTED_REMOTE_NODE_ID: string = '0b7e6c52-9f1a-4d4e-8c2b-3a5f6e7d8c90'
 
@@ -442,7 +455,22 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     listUserSkillFiles: async (): Promise<WorkspaceFileIndex> => ({ paths: Object.keys(script.userSkillFiles).sort(), truncated: false }),
     readUserSkillFile: async ({ path }: UserSkillPathInput): Promise<WorkspaceFile> => readScriptedFile({ files: script.userSkillFiles, path }),
     writeUserSkillFile: async (input: WriteUserSkillFileInput): Promise<FileVersion> =>
-      writeScriptedFile({ files: script.userSkillFiles, input: { ...input, sessionId: SCRIPTED_SKILLS_SESSION_ID } })
+      writeScriptedFile({ files: script.userSkillFiles, input: { ...input, sessionId: SCRIPTED_FOLDER_SESSION_ID } }),
+    // 114.b.S2
+    sloInstructionFiles: {},
+    listSloInstructions: async (): Promise<SloInstructionList> => ({
+      folder: '/home/me/.slo',
+      documents: SloInstructionPathSchema.options.map((path) => ({
+        path,
+        role: path === 'SLO.md' ? ('global' as const) : ('always_follow' as const),
+        exists: script.sloInstructionFiles[path] !== undefined
+      }))
+    }),
+    statSloInstructionPaths: async ({ paths }: StatSloInstructionPathsInput): Promise<WorkspaceStatItem[]> =>
+      paths.map((path: string): WorkspaceStatItem => statScriptedFile({ files: script.sloInstructionFiles, path })),
+    readSloInstructionFile: async ({ path }: SloInstructionPathInput): Promise<WorkspaceFile> => readScriptedFile({ files: script.sloInstructionFiles, path }),
+    writeSloInstructionFile: async (input: WriteSloInstructionFileInput): Promise<FileVersion> =>
+      writeScriptedFile({ files: script.sloInstructionFiles, input: { ...input, sessionId: SCRIPTED_FOLDER_SESSION_ID } })
   }
   const followLog: string[] = []
   const openFollows: { readonly sessionId: string; readonly onUpdate: (update: HistoryFollowUpdate) => void }[] = []
@@ -539,6 +567,11 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     listUserSkillFiles: (input) => record('listUserSkillFiles', input, () => script.listUserSkillFiles(input)),
     readUserSkillFile: (input) => record('readUserSkillFile', input, () => script.readUserSkillFile(input)),
     writeUserSkillFile: (input) => record('writeUserSkillFile', input, () => script.writeUserSkillFile(input)),
+    // 114.b.S2
+    listSloInstructions: (input) => record('listSloInstructions', input, () => script.listSloInstructions(input)),
+    statSloInstructionPaths: (input) => record('statSloInstructionPaths', input, () => script.statSloInstructionPaths(input)),
+    readSloInstructionFile: (input) => record('readSloInstructionFile', input, () => script.readSloInstructionFile(input)),
+    writeSloInstructionFile: (input) => record('writeSloInstructionFile', input, () => script.writeSloInstructionFile(input)),
     onProviderSignInUpdate: (listener: (update: ProviderSignInUpdate) => void) => {
       providerSignInListeners.push(listener)
       return (): void => {

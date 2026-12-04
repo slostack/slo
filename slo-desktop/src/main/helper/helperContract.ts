@@ -86,7 +86,11 @@ import {
   type StatUserSkillPathsInput,
   type UserSkillCreated,
   type UserSkillDirectoryInput,
-  type UserSkillList
+  type UserSkillList,
+  // 114.b.S2
+  SloInstructionListSchema,
+  type SloInstructionList,
+  type StatSloInstructionPathsInput
 } from '../../shared/contract'
 
 /** Version written into every request and checked on every response and event. */
@@ -138,6 +142,11 @@ export interface HelperOperationShapes {
   readonly user_skills_list_files: { readonly payload: EmptyHelperPayload; readonly result: WorkspaceFileIndex }
   readonly user_skills_read: { readonly payload: Omit<WorkspaceReadChunkInput, 'sessionId'>; readonly result: WorkspaceReadChunk }
   readonly user_skills_write: { readonly payload: Omit<WorkspaceWriteInput, 'sessionId'>; readonly result: WorkspaceWriteResult }
+  // 114.b.S2
+  readonly slo_instructions_list: { readonly payload: EmptyHelperPayload; readonly result: SloInstructionList }
+  readonly slo_instructions_stat: { readonly payload: Omit<StatSloInstructionPathsInput, 'nodeId'>; readonly result: WorkspaceStatItem[] }
+  readonly slo_instructions_read: { readonly payload: Omit<WorkspaceReadChunkInput, 'sessionId'>; readonly result: WorkspaceReadChunk }
+  readonly slo_instructions_write: { readonly payload: Omit<WorkspaceWriteInput, 'sessionId'>; readonly result: WorkspaceWriteResult }
 }
 
 /** Wire operation names. */
@@ -812,6 +821,23 @@ const helperCodecs: { readonly [TOperation in HelperOperation]: HelperCodec<TOpe
     decodeResult: (payload) => toWorkspaceReadChunk(WireWorkspaceReadSchema.parse(payload))
   },
   user_skills_write: {
+    encodePayload: encodeWritePayload,
+    decodeResult: decodeWriteResult
+  },
+  // 114.b.S2. The list's keys are single words, the same in snake_case and camelCase, so the contract schema reads the wire.
+  slo_instructions_list: {
+    encodePayload: () => ({}),
+    decodeResult: (payload) => SloInstructionListSchema.parse(payload)
+  },
+  slo_instructions_stat: {
+    encodePayload: ({ paths }) => ({ paths }),
+    decodeResult: (payload) => toWorkspaceStatItems(WireWorkspaceStatSchema.parse(payload))
+  },
+  slo_instructions_read: {
+    encodePayload: ({ path, offsetBytes, maxBytes }) => ({ path, offset_bytes: offsetBytes, max_bytes: maxBytes }),
+    decodeResult: (payload) => toWorkspaceReadChunk(WireWorkspaceReadSchema.parse(payload))
+  },
+  slo_instructions_write: {
     encodePayload: encodeWritePayload,
     decodeResult: decodeWriteResult
   }

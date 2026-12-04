@@ -371,7 +371,7 @@ Source: `Specifications/projects/slo/specifications/114-desktop-components/featu
   45's V8 (`ELECTRON_RUN_AS_NODE=1 electron script.mjs`): warm 500 lines of real TypeScript ≈ 210 ms (gate 60 ms),
   cold first use ≈ 480 ms (gate 250 ms); 30 lines ≈ 20 ms. `codeToTokensWithThemes` tokenises once **per theme**,
   so two themes double the cost. The Oniguruma engine is ≈ 65 ms but needs WASM (gate G-a5). highlight.js
-  `lib/common` is ≈ 5 ms. Slice 4 therefore uses Monaco's built-in `vs` / `vs-dark` themes, not Shiki colours.
+  `lib/common` is ≈ 5 ms. Slice 4 therefore themes Monaco from the app's highlight.js colours (114.a.4 PR 2), not from Shiki.
 - Shiki 4.6.0 API names in the spec are correct (`createHighlighterCore` from `shiki/core`,
   `createJavaScriptRegexEngine` from `shiki/engine/javascript`, `codeToTokensWithThemes` → `variants.light/dark`
   `{ color, fontStyle }`, `@shikijs/langs/<id>`, `@shikijs/themes/light-plus|dark-plus`). Default-foreground
@@ -408,8 +408,8 @@ Source: `Specifications/projects/slo/specifications/114-desktop-components/featu
 
 The editor reads files of the **viewed session's** worktree on its node: renderer → preload → main
 (`registerWorkspaceIpc`, routed by `nodeId`) → that node's helper (`workspace_stat`, `workspace_list`,
-`workspace_list_files`, `workspace_read`). PR 1 draws files with a plain `<pre>` engine behind the
-`CodeEditorEngine` port; Monaco arrives in PR 2 behind the same port.
+`workspace_list_files`, `workspace_read`). PR 1 drew files with a plain `<pre>` engine behind the
+`CodeEditorEngine` port; PR 2 replaced it with Monaco behind the same port (section "Monaco engine (PR 2)").
 
 ### Spike S1b: Monaco under the CSP (2026-12-04, monaco-editor 0.57.0, Electron 45.5.0, built page from file://)
 
@@ -437,9 +437,57 @@ holds); the codicon font loads under `font-src 'self'`. No custom protocol is ne
 default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; worker-src 'self'
 ```
 
-`script-src` stays `'self'`: injected markup still cannot run script. Until PR 2, `index.html` keeps the old string
-(the plain engine needs none of the new sources). `npm run build && npx electron scripts/cspSmoke.mjs` checks the built
-page loads with the expected CSP and no violation.
+`script-src` stays `'self'`: injected markup still cannot run script. PR 2 put this string into `index.html` and
+`EXPECTED_CSP`. `npm run build && npx electron scripts/cspSmoke.mjs` checks the built page loads with the expected CSP
+and no violation. With the old `style-src 'self'` the smoke fails with 53 violations (negative control, PR 2).
+
+### Monaco engine (PR 2)
+
+- **`monaco-editor` 0.57.0, pinned exactly** (the spike's version). Shiki and `@shikijs/monaco` are **not** used (S1a).
+- **Layout.** `editor/monaco/monacoEngine.ts` (`MonacoEngine`, the port adapter) is in the first chunk and holds no
+  Monaco code: `start()` does `import('./monacoSurface')`, so `monacoSurface.ts` and the whole of `monaco-editor`
+  (the full `monaco-editor` entry: every Monarch language, lazily split, plus the CSS/HTML/JSON/TS services) are one
+  lazy chunk. The chat start pays nothing; the main `index-*.js` chunk contains no Monaco code.
+  `MonacoSurface` owns one editor view, one model per document (URI `slo-document:/<documentId>`; the id ends with the
+  file path, so the TS worker sees `.tsx`), each document's view state, a `ResizeObserver` on the host calling
+  `layout()` (`automaticLayout: false`) and a `MutationObserver` on `data-theme`.
+- **Workers.** `monacoWorkers.ts` imports `monaco-editor/editor/editor.worker?worker` and
+  `monaco-editor/language/{json,css,html,typescript}/…worker?worker` (the package `exports` map `./*` to
+  `./esm/vs/*.js`, so the `esm/vs/` prefix must be left out). `electron.vite.config.ts` sets `renderer.worker.format:
+  'es'`. Labels: json; css/scss/less; html/handlebars/razor; typescript/javascript; anything else → editor worker.
+- **Bundle (unminified; electron-vite does not minify the renderer).** `monacoSurface-*.js` ≈ 7.8 MB and
+  `monacoSurface-*.css` ≈ 248 KB, `codicon-*.ttf` 153 KB; workers: ts 12.9 MB, css 1.8 MB, html 1.2 MB, json 0.84 MB,
+  editor 0.56 MB. All load only when the editor first opens (the TS worker only for a TS/JS file).
+- **Theme mapping (G1 not met, recorded).** `monacoTheme.ts` defines `slo-dark` (base `vs-dark`) and `slo-light`
+  (base `vs`) from the **same CSS variables** the highlight.js classes use in `tokens.css`, read with
+  `getComputedStyle` when the theme is (re)applied: comment → `--slo-fg-muted` italic; keyword → `--slo-violet`;
+  string/regexp/attribute.value → `--slo-success`; number → `--slo-orange`; type/annotation/metatag → `--slo-accent-2`;
+  tag → `--slo-accent`; identifier/variable/delimiter/attribute.name/`string.key.json` → `--slo-fg`; invalid →
+  `--slo-error`. Chrome: background/gutter/minimap `--slo-surface`, line numbers `--slo-fg-faint`/`--slo-fg-muted`,
+  selection `--app-sel-bg`, current line `--slo-hair-soft`, cursor `--app-sel-marker`. Monaco accepts only `#rrggbb(aa)`,
+  so a non-hex variable is left to the base theme. Parity is by token *type*: Monarch and highlight.js tokenise
+  differently (e.g. Monarch gives function names no own token, so they stay foreground, where highlight.js colours
+  `.hljs-title.function_` with `--slo-accent`).
+- **Theme switch.** A `MutationObserver` on `<html data-theme>` re-reads the palette and re-defines and re-sets the
+  Monaco theme (themes are global to Monaco). Nothing in the app sets `data-theme` yet; the smoke flips it.
+- **Diagnostics.** TS/JS `noSemanticValidation: true`: a single file cannot resolve its imports, so semantic checks
+  would mark every import. Syntax errors still show.
+- **Language.** `editor/languageName.ts` (`languageNameOf({ path })`) maps extensions and well-known file names to
+  Monaco language ids (a `Map`, so `x.constructor` is not a hit); unknown → `null` → `plaintext`.
+- **Revealed line.** `revealLine` clamps to the file, moves the cursor, centres the line and marks it with a
+  whole-line decoration `.monaco-revealed-line` (`styles/editor.css`).
+- **Tests.** Monaco does not run in jsdom (`CSS.escape` is undefined in `StandaloneThemeService`), so jsdom tests use
+  `tests/fixtures/fakeCodeEditorEngine.ts` (data attributes: language, read-only, revealed line);
+  `desktopApp.editor.test.ts` swaps it in with `vi.mock` of `monacoEngine`. The real engine is proven by the smoke:
+  it imports the built `monacoSurface` chunk (adding its CSS `<link>`, which the app gets from Vite's preload helper),
+  opens a TS file, and requires ≥ 5 token colours in dark and light, a background change on `data-theme`, and a
+  `typescript` marker from the TS worker. The chunk's exports are minified, so the smoke finds `MonacoSurface` and the
+  `editor` namespace by shape, not by name.
+- **⌘W fixed.** `src/main/appMenu.ts` replaces Electron's default menu (installed in `startDesktop`): same roles,
+  but File and Window are spelled out because the `fileMenu`/`windowMenu` roles bind Close Window to CmdOrCtrl+W.
+  Close Window is now ⇧⌘W (as in VS Code); ⌘W reaches the page, and the editor panel closes its active tab. With
+  focus outside the panel, ⌘W does nothing. `before-input-event` was not used: `preventDefault` there also hides the
+  key from the page.
 
 ### Confinement rules (`slo/src/utils/worktree_path.py`, one owner)
 
@@ -473,6 +521,5 @@ carry no paths; the renderer adds the path to "File not found: {path}" itself (`
   (`load_for` stops at the folder when no repo root exists).
 - `WorkspaceSupportBook` is keyed by helper object: a remote reconnect forgets "too old"; the local node keeps one
   helper object across Reconnect, so an updated local Slo is seen again only after an app restart.
-- Known gap: the default Electron menu binds ⌘W to Close Window on macOS, so in the packaged app ⌘W closes the window
-  before the panel sees it (the panel binding works in tests and in `dev:web`). ⌘P is free.
+- ⌘W: PR 1's gap (the default menu's Close Window took it) is fixed in PR 2 (see "Monaco engine (PR 2)"). ⌘P is free.
 - `/code` is a window command (`chat/windowCommands.ts`, table entries may be functions of the argument).

@@ -50,13 +50,13 @@
 .composer-foot__action { flex: none; padding: 2px 10px; font-size: 12px; }
 .composer-foot__action[hidden] { display: none; }
 
-/* Spawn chips in a spawning tool row (114 §5.7). */
-.spawn-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+/* Spawn chips in the summary line of a spawning tool row (114 §5.7, 114.b.D: visible while the row is folded). */
+.spawn-chips { display: inline-flex; flex: 0 1 auto; min-width: 0; flex-wrap: wrap; gap: 6px; margin: 0; }
 .spawn-chip {
-  display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px;
-  border: 1px solid var(--app-rule); border-radius: 12px; background: var(--slo-panel);
-  color: var(--slo-fg); font: 12px var(--slo-font-mono); cursor: pointer;
+  display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 10px;
+  border: 1px solid var(--slo-violet); border-radius: 999px; background: var(--slo-panel);
+  color: var(--slo-violet); font: inherit; font-size: 12px; white-space: nowrap; cursor: pointer;
 }
-.spawn-chip:hover:not(:disabled) { border-color: var(--slo-accent); }
-.spawn-chip:disabled { color: var(--slo-fg-faint); cursor: default; }
+.spawn-chip:hover:not(:disabled) { background: var(--app-hover); }
+.spawn-chip:disabled { border-color: var(--app-rule); color: var(--slo-fg-faint); cursor: default; }
 .spawn-chip .st { width: 10px; height: 10px; }

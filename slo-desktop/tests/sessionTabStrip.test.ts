@@ -46,6 +46,7 @@ function rows(overrides: Partial<SessionTabRows> = {}): SessionTabRows {
     rowOne: [MAIN, ORCHESTRATOR, LINT],
     rowTwo: null,
     breadcrumb: [],
+    groupOverview: null,
     selectedGroupId: 'main',
     activeSessionId: 'main',
     totalCount: 5,
@@ -111,6 +112,20 @@ describe('SessionTabStrip', () => {
     expect(tabButtons(strip, 1)[0].querySelector('.tab__unread')).not.toBeNull()
     expect(tabButtons(strip, 1)[1].querySelector('.tab__unread')).toBeNull()
     expect(strip.element.querySelector('.tabs__crumb')?.getAttribute('data-session-id')).toBe('orch')
+  })
+
+  it('starts row two with the group overview tab, selected while the group itself is active (114.b.D)', () => {
+    const { strip, activated } = mountStrip()
+
+    strip.render({ allTabs: ALL_TABS, rows: rows({ rowTwo: [REVIEWER, TESTER], groupOverview: ORCHESTRATOR, selectedGroupId: 'orch', activeSessionId: 'orch' }) })
+    const rowTwo: HTMLButtonElement[] = tabButtons(strip, 1)
+    rowTwo[1].click()
+    tabButtons(strip, 1)[0].click()
+
+    expect(rowTwo.map((button: HTMLButtonElement): string | undefined => button.dataset.sessionId)).toEqual(['orch', 'review', 'test'])
+    expect(rowTwo[0].textContent).toBe('overview')
+    expect(rowTwo.map((button: HTMLButtonElement): string | null => button.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false'])
+    expect(activated).toEqual(['review', 'orch'])
   })
 
   it('reports a click on a tab or a breadcrumb', () => {

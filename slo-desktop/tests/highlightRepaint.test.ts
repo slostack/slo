@@ -60,6 +60,8 @@ describe('HighlightRepaint (114 §2.4)', () => {
 
     expect(cardsOf({ root })[0].getAttribute('data-wrap')).toBe('on')
     expect(cardsOf({ root })[0].getAttribute('data-line-numbers')).toBe('on')
+    expect(cardsOf({ root })[0].querySelector('[data-action="toggle-wrap"]')?.getAttribute('aria-pressed')).toBe('true')
+    expect(cardsOf({ root })[0].querySelector('[data-action="toggle-lines"]')?.getAttribute('aria-pressed')).toBe('true')
   })
 
   it('colours a pending card rebuilt from stale HTML when its colours are already cached', async () => {

@@ -85,7 +85,7 @@ describe('spawnChipsFor', () => {
   it('gives one chip for the orchestrator of a launch_workflow handle', () => {
     const row: ToolChatRow = toolRow({ toolName: 'launch_workflow', output: JSON.stringify({ workflow_id: 'w1', orchestrator_session_id: FIRST, pid: 4 }) })
 
-    expect(chipsFor(row)).toEqual([{ childSessionId: FIRST, label: 'agent-2', status: 'running' }])
+    expect(chipsFor(row)).toEqual([{ childSessionId: FIRST, label: 'agent-2', status: 'running', role: 'sub_agent' }])
   })
 
   it('gives one chip per result of a finished spawn_sub_agents call', () => {
@@ -122,21 +122,21 @@ describe('spawnChipsFor', () => {
   it('gives one aggregate chip for the running children of Main while the call runs, opening the first', () => {
     const chips: readonly SpawnChip[] = chipsFor(toolRow({ toolName: 'spawn_sub_agents', output: null, state: 'running' }))
 
-    expect(chips).toEqual([{ childSessionId: FIRST, label: 'sub-agents · 2 running', status: 'running' }])
+    expect(chips).toEqual([{ childSessionId: FIRST, label: 'sub-agents · 2 running', status: 'running', role: null }])
   })
 
   it('does not repeat children claimed by earlier spawn rows', () => {
     const claimed: ReadonlySet<string> = new Set([FIRST])
 
     expect(chipsFor(toolRow({ toolName: 'spawn_sub_agents', output: null, state: 'running' }), claimed)).toEqual([
-      { childSessionId: THIRD, label: 'sub-agents · 1 running', status: 'running' }
+      { childSessionId: THIRD, label: 'sub-agents · 1 running', status: 'running', role: null }
     ])
     expect(chipsFor(toolRow({ toolName: 'spawn_sub_agents', output: resultsOutput([FIRST, SECOND]) }), claimed).map((chip) => chip.childSessionId)).toEqual([SECOND])
   })
 
   it('marks a child the list does not show as not listed, labelled by its task id', () => {
     expect(chipsFor(toolRow({ toolName: 'spawn_sub_agents', output: resultsOutput([UNLISTED]) }))).toEqual([
-      { childSessionId: UNLISTED, label: 'task-0', status: 'not_listed' }
+      { childSessionId: UNLISTED, label: 'task-0', status: 'not_listed', role: null }
     ])
   })
 })
@@ -153,6 +153,6 @@ describe('spawnChipsByRowKey', () => {
     const byRowKey: ReadonlyMap<string, readonly SpawnChip[]> = spawnChipsByRowKey({ entries, sessions: SESSIONS, main: MAIN, statusOf })
 
     expect(byRowKey.get('row-1')?.map((chip) => chip.childSessionId)).toEqual([FIRST])
-    expect(byRowKey.get('row-2')).toEqual([{ childSessionId: THIRD, label: 'sub-agents · 1 running', status: 'running' }])
+    expect(byRowKey.get('row-2')).toEqual([{ childSessionId: THIRD, label: 'sub-agents · 1 running', status: 'running', role: null }])
   })
 })

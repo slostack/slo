@@ -193,7 +193,7 @@ describe('DesktopApp sub-agent tabs (114.a.3)', () => {
     scripted.emitFollowUpdateTo({ sessionId: IMPLEMENTER, update: answerUpdate({ sessionId: IMPLEMENTER, text: 'implementing step 2' }) })
 
     tabButton(root, ORCHESTRATOR).click()
-    await vi.waitFor(() => expect(tabIds(root, 1)).toEqual([IMPLEMENTER, REVIEWER]))
+    await vi.waitFor(() => expect(tabIds(root, 1)).toEqual([ORCHESTRATOR, IMPLEMENTER, REVIEWER]))
     tabButton(root, IMPLEMENTER).click()
     await vi.waitFor(() => expect(chatHeadingText(root)).toBe('implementer'))
 
@@ -247,7 +247,7 @@ describe('DesktopApp sub-agent tabs (114.a.3)', () => {
     await vi.waitFor(() => expect(chatHeadingText(root)).toBe('implementer'))
     expect(root.querySelector(`button[data-control="session"][data-session-id="${MAIN}"]`)?.getAttribute('aria-current')).toBe('true')
     await vi.waitFor(() => expect(scripted.script.preferences.selectedSessionId).toBe(MAIN))
-    expect(tabIds(root, 1)).toEqual([IMPLEMENTER, REVIEWER])
+    expect(tabIds(root, 1)).toEqual([ORCHESTRATOR, IMPLEMENTER, REVIEWER])
   })
 
   it('opens the first agent that is not stopped from the sidebar badge, without selecting through the row', async () => {
@@ -261,7 +261,7 @@ describe('DesktopApp sub-agent tabs (114.a.3)', () => {
     expect(tabButton(root, ORCHESTRATOR).getAttribute('aria-selected')).toBe('true')
   })
 
-  it('jumps to a sub-agent tab from the spawn chip of a finished spawn_sub_agents row', async () => {
+  it('shows the spawn chip on the folded row of Main, and jumps to the sub-agent tab without opening the row (114.b.D)', async () => {
     const scripted: ScriptedDesktopBridge = selectedWorkflow()
     scripted.script.historyEvents = {
       [MAIN]: [
@@ -275,14 +275,20 @@ describe('DesktopApp sub-agent tabs (114.a.3)', () => {
       ]
     }
     const root: HTMLElement = await openMainOf(scripted)
-    const chip: HTMLButtonElement | null = await vi.waitFor(() => {
+    const chip: HTMLButtonElement = await vi.waitFor(() => {
       const found: HTMLButtonElement | null = root.querySelector<HTMLButtonElement>('.spawn-chip[data-action="open-session-tab"]')
-      expect(found).not.toBeNull()
+      if (found === null) throw new Error('no spawn chip yet')
       return found
     })
+    const spawnRow: HTMLDetailsElement | null = chip.closest<HTMLDetailsElement>('details.tool')
+    expect(chip.closest('summary')).not.toBeNull()
+    expect(spawnRow?.open).toBe(false)
+    expect(chip.textContent).toBe('sub-agent · lint-fixer · running →')
 
-    chip?.click()
+    const click: MouseEvent = new MouseEvent('click', { bubbles: true, cancelable: true })
+    chip.dispatchEvent(click)
 
+    expect(click.defaultPrevented).toBe(true)
     await vi.waitFor(() => expect(chatHeadingText(root)).toBe('lint-fixer'))
   })
 

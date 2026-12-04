@@ -573,14 +573,17 @@ describe('ChatView code and diff cards (113.a.2.10 §4)', () => {
     const entries: ChatEntry[] = [answerTurn({ text: DIFF_ANSWER })]
     renderEntries({ view, entries })
 
-    buttonOf({ view, action: 'diff-layout' }).click()
+    const layoutButton = (layout: 'unified' | 'split'): HTMLButtonElement =>
+      view.element.querySelector<HTMLButtonElement>(`button[data-action="diff-layout"][data-layout="${layout}"]`)!
+
+    layoutButton('split').click()
 
     expect(view.element.querySelector('.diff-file')?.getAttribute('data-layout')).toBe('split')
     renderEntries({ view, entries })
     expect(view.element.querySelector('.diff-file')?.getAttribute('data-layout')).toBe('split')
-    expect(buttonOf({ view, action: 'diff-layout' }).textContent).toBe('Unified')
+    expect(layoutButton('split').getAttribute('aria-pressed')).toBe('true')
 
-    buttonOf({ view, action: 'diff-layout' }).click()
+    layoutButton('unified').click()
     renderEntries({ view, entries })
     expect(view.element.querySelector('.diff-file')?.getAttribute('data-layout')).toBe('unified')
   })
@@ -732,6 +735,28 @@ describe('ChatView tool-row diffs (114.a.2)', () => {
     expect(card.hasAttribute('data-highlight')).toBe(false)
     expect(card.querySelector('tr.diff-line--add .diff-word--add .hljs-number')?.textContent).toBe('42')
     expect(row.querySelector('pre.tool__out')?.textContent).toBe('Applied 1 edit(s) to src/a.ts')
+  })
+
+  it('WHEN an edit row carries its change THEN its header names the file, not the raw input (114.b.D)', () => {
+    const view: ChatView = new ChatView({ highlighter: freshHighlighter() })
+    const preview: string = '{"path": "src/a.ts", "edits": [{"oldText": "const value = 1", "newText": "const value = 42"}]}'
+    renderEntries({
+      view,
+      entries: [
+        toolTurn({
+          row: {
+            toolName: 'edit',
+            inputPreview: preview,
+            fileChange: { operation: 'edit', path: 'src/a.ts', edits: [{ oldText: 'const value = 1', newText: 'const value = 42' }] }
+          }
+        })
+      ]
+    })
+    const otherView: ChatView = new ChatView({ highlighter: freshHighlighter() })
+    renderEntries({ view: otherView, entries: [toolTurn({ row: { toolName: 'bash', inputPreview: '{"command": "ls"}' } })] })
+
+    expect(rowOf(view).querySelector('.tool__arg')?.textContent).toBe('src/a.ts')
+    expect(rowOf(otherView).querySelector('.tool__arg')?.textContent).toBe('{"command": "ls"}')
   })
 
   it('WHEN a write creates a file THEN every line is an added line numbered from 1', () => {

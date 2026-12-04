@@ -1,4 +1,5 @@
 import { parseFenceInfo } from '../fenceInfo'
+import { copySnippetViewState } from '../snippet/snippetViewState'
 import type { CodeHighlighter, HighlightOutcome } from './types'
 
 /**
@@ -23,7 +24,6 @@ export interface HighlightRepaintOptions {
 
 const PENDING_CARD_SELECTOR: string = '.codecard--snippet[data-highlight="pending"]'
 /** Toggles copied from the replaced card (snippetViewState.ts writes them). */
-const VIEW_ATTRIBUTES: readonly string[] = ['data-line-numbers', 'data-wrap', 'data-collapsed']
 
 export class HighlightRepaint {
   private readonly highlighter: CodeHighlighter
@@ -72,8 +72,8 @@ export class HighlightRepaint {
     // Safe: renderSnippetCard returns sanitized HTML whose text is escaped.
     template.innerHTML = this.renderSnippetCard({ code: snippet.request.code, info: snippet.info })
     const nextCard: Element | null = template.content.firstElementChild
-    if (nextCard === null) return
-    copyViewAttributes({ from: card, to: nextCard })
+    if (!(nextCard instanceof HTMLElement)) return
+    copySnippetViewState({ from: card, to: nextCard })
     card.replaceWith(nextCard)
   }
 }
@@ -87,11 +87,4 @@ function snippetOf({ card }: { readonly card: HTMLElement }): CardSnippet {
   const info: string = card.dataset.fenceInfo ?? ''
   const code: string = card.querySelector('code')?.textContent ?? ''
   return { info, request: { code, languageName: parseFenceInfo({ text: info }).languageName } }
-}
-
-function copyViewAttributes({ from, to }: { readonly from: Element; readonly to: Element }): void {
-  for (const name of VIEW_ATTRIBUTES) {
-    const value: string | null = from.getAttribute(name)
-    if (value !== null && to.hasAttribute(name)) to.setAttribute(name, value)
-  }
 }

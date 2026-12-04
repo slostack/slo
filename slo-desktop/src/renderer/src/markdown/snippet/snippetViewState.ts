@@ -23,6 +23,8 @@ const SNIPPET_CARD_SELECTOR: string = '.codecard--snippet[data-snippet-key]'
 const LINE_NUMBERS_ATTRIBUTE: string = 'data-line-numbers'
 const WRAP_ATTRIBUTE: string = 'data-wrap'
 const COLLAPSED_ATTRIBUTE: string = 'data-collapsed'
+const LINES_BUTTON_SELECTOR: string = '[data-action="toggle-lines"]'
+const WRAP_BUTTON_SELECTOR: string = '[data-action="toggle-wrap"]'
 
 /**
  * The first-paint state of a snippet.
@@ -95,6 +97,16 @@ export class SnippetViewStateStore {
   }
 }
 
+/**
+ * Give a rebuilt card the toggles of the card it replaces (its attributes and its buttons' pressed state).
+ *
+ * @param {HTMLElement} from - The card being replaced.
+ * @param {HTMLElement} to - Its rebuilt copy; a fold applies only when it is foldable.
+ */
+export function copySnippetViewState({ from, to }: { readonly from: HTMLElement; readonly to: HTMLElement }): void {
+  writeViewState({ card: to, state: readViewState({ card: from }) })
+}
+
 function readViewState({ card }: { readonly card: HTMLElement }): SnippetViewState {
   return {
     showLineNumbers: card.getAttribute(LINE_NUMBERS_ATTRIBUTE) === 'on',
@@ -103,10 +115,13 @@ function readViewState({ card }: { readonly card: HTMLElement }): SnippetViewSta
   }
 }
 
+/** Writes the state on the card, and on its Lines and Wrap buttons as `aria-pressed` (114.b.D). */
 function writeViewState({ card, state }: { readonly card: HTMLElement; readonly state: SnippetViewState }): void {
   card.setAttribute(LINE_NUMBERS_ATTRIBUTE, onOff(state.showLineNumbers))
   card.setAttribute(WRAP_ATTRIBUTE, onOff(state.wrapLines))
   if (card.hasAttribute(COLLAPSED_ATTRIBUTE)) card.setAttribute(COLLAPSED_ATTRIBUTE, onOff(!state.isExpanded))
+  card.querySelector(LINES_BUTTON_SELECTOR)?.setAttribute('aria-pressed', String(state.showLineNumbers))
+  card.querySelector(WRAP_BUTTON_SELECTOR)?.setAttribute('aria-pressed', String(state.wrapLines))
 }
 
 function onOff(isOn: boolean): 'on' | 'off' {

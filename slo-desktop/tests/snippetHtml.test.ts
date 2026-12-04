@@ -5,6 +5,7 @@ import { createCodeHighlighter } from '../src/renderer/src/markdown/highlighter/
 import { createHighlightJsEngine } from '../src/renderer/src/markdown/highlighter/highlightJsAdapter'
 import type { CodeHighlighter } from '../src/renderer/src/markdown/highlighter/types'
 import { renderCodeSnippetHtml } from '../src/renderer/src/markdown/snippet/renderCodeSnippetHtml'
+import { SnippetViewStateStore } from '../src/renderer/src/markdown/snippet/snippetViewState'
 
 /** 114 §3.4: the card HTML. Uses the real highlight.js engine. */
 
@@ -68,6 +69,17 @@ describe('renderCodeSnippetHtml (114 §3.4)', () => {
   it('turns line numbers off for three lines and on for four', () => {
     expect(renderCard({ code: 'a\nb\nc' }).getAttribute('data-line-numbers')).toBe('off')
     expect(renderCard({ code: 'a\nb\nc\nd' }).getAttribute('data-line-numbers')).toBe('on')
+  })
+
+  it('marks Lines pressed and Wrap not pressed on a four-line card, and a toggle flips the pressed state (114.b.D)', () => {
+    const card: HTMLElement = renderCard({ code: 'a\nb\nc\nd' })
+    const pressedOf = (action: string): string | null => card.querySelector(`[data-action="${action}"]`)?.getAttribute('aria-pressed') ?? null
+    expect([pressedOf('toggle-lines'), pressedOf('toggle-wrap')]).toEqual(['true', 'false'])
+
+    new SnippetViewStateStore().toggle({ card, toggle: 'wrap' })
+    new SnippetViewStateStore().toggle({ card, toggle: 'lines' })
+
+    expect([pressedOf('toggle-lines'), pressedOf('toggle-wrap')]).toEqual(['false', 'true'])
   })
 
   it('folds a 31-line snippet and names the line count on the button, but not a 30-line one', () => {

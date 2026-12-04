@@ -157,7 +157,7 @@ class UnifiedDiffParser {
         removedCount: file.removedCount,
         fullText: null,
         foldedAfter: null,
-        lineEndingNote: null
+        lineEndingNote: isLineEndingOnlyChange({ hunks: file.hunks }) ? 'line_endings_changed' : null
       }
     })
   }
@@ -278,6 +278,44 @@ function bodyKindOf({ line }: { readonly line: string }): 'add' | 'del' | 'ctx' 
 function bodyTextOf({ line, kind }: { readonly line: string; readonly kind: 'add' | 'del' | 'ctx' }): string {
   if (kind === 'ctx') return line.startsWith(' ') ? line.slice(1) : line
   return line.slice(1)
+}
+
+/**
+ * True when every run of removed lines is followed by the same lines added, in order. Carriage returns were dropped
+ * when the text was split, so such a file changed only its line endings (or its final newline) (114 §4.8, 114.b.D).
+ * A line moved to another hunk is a removed run and a separate added run, so it is a real change.
+ */
+function isLineEndingOnlyChange({ hunks }: { readonly hunks: readonly DraftHunk[] }): boolean {
+  const runs: ChangeRun[] = hunks.flatMap((hunk: DraftHunk): ChangeRun[] => changeRunsOf({ lines: hunk.lines }))
+  return runs.length > 0 && runs.every((run: ChangeRun): boolean => run.isRestoredUnchanged())
+}
+
+/** One run of removed lines and the added lines right after it. */
+class ChangeRun {
+  readonly removed: string[] = []
+  readonly added: string[] = []
+
+  /** True when the added lines are the removed lines, in order. */
+  isRestoredUnchanged(): boolean {
+    return this.removed.length === this.added.length && this.removed.every((text: string, index: number): boolean => text === this.added[index])
+  }
+}
+
+/** The change runs of a hunk. A context line ends a run; a no-newline note does not. */
+function changeRunsOf({ lines }: { readonly lines: readonly DiffLine[] }): ChangeRun[] {
+  const runs: ChangeRun[] = []
+  let run: ChangeRun | null = null
+  for (const line of lines) {
+    if (line.kind === 'ctx') run = null
+    if (line.kind !== 'add' && line.kind !== 'del') continue
+    if (run === null || (line.kind === 'del' && run.added.length > 0)) {
+      run = new ChangeRun()
+      runs.push(run)
+    }
+    if (line.kind === 'del') run.removed.push(line.text)
+    else run.added.push(line.text)
+  }
+  return runs
 }
 
 function countOf({ group }: { readonly group: string | undefined }): number {

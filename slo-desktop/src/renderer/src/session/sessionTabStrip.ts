@@ -5,8 +5,9 @@ import type { SessionTab, SessionTabRows, TabStatus } from './sessionTabs'
 
 /**
  * The two-row tab strip of design variant B (114 §5.1). Row one is Main and the root's direct children; row two
- * shows the selected group's sub-agents, after a breadcrumb when the active tab is deep. "All N ▾" lists every
- * tab when a row overflows. A view only: `DesktopApp` decides the rows and acts on `onActivate`.
+ * shows the selected group's "overview" tab and its sub-agents, or a breadcrumb when the active tab is deep.
+ * "All N ▾" lists every tab when the root has more than eight. A view only: `DesktopApp` decides the rows and acts
+ * on `onActivate`.
  */
 
 export interface SessionTabStripOptions {
@@ -22,6 +23,8 @@ export interface SessionTabStripState {
 }
 
 const MAIN_TAB_LABEL: string = 'Main'
+/** The label of a group's own tab at the start of row two (design §1 B). */
+const GROUP_OVERVIEW_LABEL: string = 'overview'
 const STATUS_GLYPH_CLASS: Record<TabStatus, string> = {
   running: 'st--working',
   idle: 'st--idle',
@@ -29,8 +32,8 @@ const STATUS_GLYPH_CLASS: Record<TabStatus, string> = {
   failed: 'st--failed',
   stopped: 'st--idle'
 }
-/** The muted role tag of a tab, as in the sidebar. A primary session has none. */
-const ROLE_TAG_TEXT: Readonly<Partial<Record<SessionRole, string>>> = { headless: 'headless', sub_agent: 'sub-agent' }
+/** The muted role tag of a tab or a spawn chip, as in the sidebar. A primary session has none. */
+export const ROLE_TAG_TEXT: Readonly<Partial<Record<SessionRole, string>>> = { headless: 'headless', sub_agent: 'sub-agent' }
 
 /** Keys that move along one row, by the index they lead to. */
 const KEY_TARGET_INDEX: Readonly<Record<string, (input: { readonly index: number; readonly count: number }) => number>> = {
@@ -180,7 +183,29 @@ function buildRowTwo({ rows, rowTwo }: { readonly rows: SessionTabRows; readonly
     tagName: 'div',
     className: 'tabs tabs--sub',
     attributes: { role: 'tablist', 'aria-label': 'Sub-agents of the selected group' },
-    children: [...crumbs, ...rowTwo.map((tab: SessionTab): HTMLElement => buildTab({ tab, rows, isRowOne: false }))]
+    children: [
+      ...crumbs,
+      ...(rows.groupOverview === null ? [] : [buildGroupOverviewTab({ group: rows.groupOverview, rows })]),
+      ...rowTwo.map((tab: SessionTab): HTMLElement => buildTab({ tab, rows, isRowOne: false }))
+    ]
+  })
+}
+
+/** The group's own tab in row two: plain "overview", selected while the group itself is viewed. */
+function buildGroupOverviewTab({ group, rows }: { readonly group: SessionTab; readonly rows: SessionTabRows }): HTMLElement {
+  const isActive: boolean = group.ref.sessionId === rows.activeSessionId
+  return buildElement({
+    tagName: 'button',
+    className: 'tab tab--overview',
+    attributes: {
+      type: 'button',
+      role: 'tab',
+      'aria-selected': String(isActive),
+      tabindex: '-1',
+      'data-session-id': group.ref.sessionId,
+      title: `${group.label} · ${group.status}`
+    },
+    text: GROUP_OVERVIEW_LABEL
   })
 }
 

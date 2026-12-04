@@ -12,8 +12,8 @@ import type { TabOrderBook } from './tabOrderBook'
 
 export type TabStatus = 'running' | 'idle' | 'done' | 'failed' | 'stopped'
 
-/** Tabs in one row before the strip offers **All N** (114 §5.10). */
-export const TAB_ROW_OVERFLOW_LIMIT: number = 8
+/** Tabs of one root (Main included) before the strip offers **All N** (114 §5.10, 114.b.D). */
+export const TAB_OVERFLOW_LIMIT: number = 8
 
 export interface SessionTab {
   readonly ref: SessionRef
@@ -46,13 +46,18 @@ export interface SessionTabRows {
   readonly rowTwo: readonly SessionTab[] | null
   /** Ancestors between the group and row two when the active tab is deeper than 2; else empty. */
   readonly breadcrumb: readonly SessionTab[]
+  /**
+   * The depth-1 group whose children row two shows, drawn first in row two as its "overview" tab (design §1 B).
+   * Null when there is no row two, or when the breadcrumb already names row two's parent.
+   */
+  readonly groupOverview: SessionTab | null
   /** The row-one tab that owns the active tab (highlighted). */
   readonly selectedGroupId: string
   /** The tab shown in the chat. Main when the requested tab is not in the set. */
   readonly activeSessionId: string
   /** Total tabs, Main included. */
   readonly totalCount: number
-  /** True when either row holds more than {@link TAB_ROW_OVERFLOW_LIMIT} tabs, so the strip offers "All N". */
+  /** True when the root has more than {@link TAB_OVERFLOW_LIMIT} tabs, so the strip offers "All N". */
   readonly isOverflowing: boolean
 }
 
@@ -132,7 +137,8 @@ export function buildSessionTabSet({ root, sessions, statusOf, unreadOf, tabOrde
  *
  * Row one is Main and every depth-1 tab. Row two shows the active tab's children when it is depth 1, or its
  * siblings (itself included) when it is deeper. The breadcrumb holds the ancestors below the depth-1 group down
- * to the row-two parent, so it is empty unless the active tab is depth 3 or deeper.
+ * to the row-two parent, so it is empty unless the active tab is depth 3 or deeper; without a breadcrumb, row two
+ * starts with the group's own "overview" tab. "All N" is offered above {@link TAB_OVERFLOW_LIMIT} tabs in all.
  *
  * @param {object} input - The tab set and the tab the user is viewing.
  * @param {SessionTabSet} input.tabSet - The root's tabs.
@@ -145,14 +151,16 @@ export function layoutTabRows({ tabSet, activeSessionId }: { readonly tabSet: Se
   const path: readonly SessionTab[] = pathTo({ tabSet, tab: active })
   const rowOne: readonly SessionTab[] = [tabSet.main, ...tabSet.descendants.filter((tab: SessionTab): boolean => tab.depth === 1)]
   const rowTwo: readonly SessionTab[] | null = rowTwoFor({ tabSet, active })
+  const breadcrumb: readonly SessionTab[] = active.depth >= 3 ? path.slice(2, active.depth) : []
   return {
     rowOne,
     rowTwo,
-    breadcrumb: active.depth >= 3 ? path.slice(2, active.depth) : [],
+    breadcrumb,
+    groupOverview: rowTwo !== null && breadcrumb.length === 0 ? (path[1] ?? null) : null,
     selectedGroupId: (path[1] ?? tabSet.main).ref.sessionId,
     activeSessionId: active.ref.sessionId,
     totalCount: allTabs.length,
-    isOverflowing: rowOne.length > TAB_ROW_OVERFLOW_LIMIT || (rowTwo?.length ?? 0) > TAB_ROW_OVERFLOW_LIMIT
+    isOverflowing: allTabs.length > TAB_OVERFLOW_LIMIT
   }
 }
 

@@ -732,3 +732,33 @@ carry no paths; the renderer adds the path to "File not found: {path}" itself (`
   with its own cwd would have opened the root's file (D9).
 - Test fixtures: scripted bridge `script.headFiles` (+ `readWorkspaceHeadText`); `FakeCodeEditorEngine` draws the diff as
   `.fake-diff` with `data-layout`, `data-original-label`, `data-modified-label`, `pre[data-side]`.
+
+## Diff, snippet and tab UI gaps (114.b.D)
+
+Spec: `/private/tmp/slo114/specs/D-diff-snippet-tabs.md` (audit table of every expectation in `code-diff.md`,
+`code-snippet.md`, `sub-agent-view.md` and design §1–3).
+
+- **Diff layout default is live.** `DiffViewState.layout` is the layout a diff opened in, pinned the first time
+  `DiffViewStateStore.stateFor` sees it (the store now saves the default state). A switch sets the per-file choice
+  and the store's default at once (and in `localStorage`). So a switch redraws only its own card, diffs drawn earlier
+  keep their layout, and diffs first drawn later open in the new one. `renderDiffHtml` and `viewKeyOf` no longer take
+  a `layout` option: the view state carries it. Tests that switch the window-wide store must switch back, or later
+  tests open in split.
+- **File header** (design §3): fold, path, `+N −M`, a `Unified | Split` segment (`data-action="diff-layout"` +
+  `data-layout`, the shown one `aria-pressed`; `DiffCardController.switchLayout`), Copy, Open file, Open diff in
+  editor. Copy in a file section copies that file (`toUnifiedFileText`; a one-file document still returns the fence's
+  own text). The card's top bar ("Copy all") is drawn only for two or more files.
+- **Fences:** a file whose every removed run comes back unchanged right after (CR already dropped) gets
+  `line_endings_changed`; a line moved to another hunk is two runs, so it is a real change. A ```diff fence with a
+  `diff --git` header but no `+`/`-` line (binary or rename only) is now a diff, not a code card (`looksLikeDiff`).
+- **Tool rows:** an `edit`/`write` row with a structured change shows its path in the summary, not the JSON preview.
+- **Tabs:** "All N ▾" when the root has more than 8 tabs in all (`TAB_OVERFLOW_LIMIT`), not per row. Row two starts
+  with the group's own "overview" tab (`SessionTabRows.groupOverview`) unless a breadcrumb names row two's parent;
+  it repeats the group's session id, so a lookup by `data-session-id` finds the row-one tab first.
+- **Spawn chips** are a `placement: 'header'` section: they show on a folded row. Text "role · label · status →"
+  (`SpawnChip.role` from the list; the aggregate and not-listed chips have none). `open-session-tab` calls
+  `preventDefault`, as `open-in-editor` does, because a click in `<summary>` would also fold the row.
+- **Snippets:** Lines and Wrap carry `aria-pressed`; `copySnippetViewState` (snippetViewState owns it) gives a
+  repainted card the old card's attributes and pressed states.
+- Not built: Shiki/VS Code parity (D12), an HCL/Terraform grammar (highlight.js has none), and the "Replaced the
+  file" note for `write` (the tool output does not say create vs replace).

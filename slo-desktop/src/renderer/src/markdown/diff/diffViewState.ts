@@ -3,13 +3,21 @@ import type { DiffDocument } from './diffDocument'
 /**
  * Diff view state (114 §4.4): what the user chose on a diff card, by diff key. The chat rebuilds its column on every
  * change, so a card's choices live here and the card is drawn from them again (see `DiffCardController.restore`).
- * The layout a new diff opens with is a global default kept in `localStorage['slo.diff.layout']` (D6).
+ *
+ * The layout a new diff opens with is a global default kept in `localStorage['slo.diff.layout']` (D6). A switch on
+ * any diff makes its layout the default at once (114.b.D). A diff's own layout is pinned the first time it is seen,
+ * so a switch redraws only the switched card: diffs already drawn keep theirs, diffs drawn later open in the new one.
  */
 
 export type DiffLayout = 'unified' | 'split'
 
+/** Every layout, in the order the file header offers them. */
+export const DIFF_LAYOUTS: readonly DiffLayout[] = ['unified', 'split']
+
 export interface DiffViewState {
-  /** Layout the user chose per file (by file index as text). A file not listed uses the store's default layout. */
+  /** The layout the diff opened in: the default when it was first seen. Files without their own choice show it. */
+  readonly layout: DiffLayout
+  /** Layout the user chose per file (by file index as text). A file not listed shows {@link DiffViewState.layout}. */
   readonly layoutByFileKey: ReadonlyMap<string, DiffLayout>
   /** Folded runs the user expanded, as `<file index>:<region index>`. */
   readonly expandedRegionKeys: ReadonlySet<string>
@@ -38,9 +46,10 @@ export interface DiffViewStateStoreOptions {
 
 const STORE_CAPACITY: number = 500
 
-/** A diff's state before the user touched it. Tool rows start folded; fences never fold. */
-export function defaultDiffViewState({ document }: { readonly document: DiffDocument }): DiffViewState {
+/** A diff's state before the user touched it: the given layout; tool rows start folded, fences never fold. */
+export function defaultDiffViewState({ document, layout }: { readonly document: DiffDocument; readonly layout: DiffLayout }): DiffViewState {
   return {
+    layout,
     layoutByFileKey: new Map<string, DiffLayout>(),
     expandedRegionKeys: new Set<string>(),
     collapsedFileKeys: new Set<string>(),
@@ -50,33 +59,33 @@ export function defaultDiffViewState({ document }: { readonly document: DiffDocu
 
 /** The view states of every diff card in the window, least recently used dropped first. */
 export class DiffViewStateStore {
-  /** The layout files open with unless the user chose another. Read once, when the store is built. */
-  readonly defaultLayout: DiffLayout
   private readonly storage: DiffLayoutStorage | null
   private readonly stateByDiffKey: Map<string, DiffViewState> = new Map<string, DiffViewState>()
+  /** The layout diffs first seen from now on open in. Read from storage at start; every switch replaces it. */
+  private currentDefaultLayout: DiffLayout
 
   constructor({ storage = windowStorage() }: DiffViewStateStoreOptions = {}) {
     this.storage = storage
-    this.defaultLayout = readLayout({ storage })
+    this.currentDefaultLayout = readLayout({ storage })
   }
 
-  /** The state of a diff: what the user chose, else its default. */
+  /** The layout a diff first seen now opens in. */
+  get defaultLayout(): DiffLayout {
+    return this.currentDefaultLayout
+  }
+
+  /** The state of a diff: what the user chose, else its default, which is kept from now on (pins its layout). */
   stateFor({ diffKey, document }: { readonly diffKey: string; readonly document: DiffDocument }): DiffViewState {
-    const state: DiffViewState | undefined = this.stateByDiffKey.get(diffKey)
-    if (state === undefined) return defaultDiffViewState({ document })
+    const state: DiffViewState = this.stateByDiffKey.get(diffKey) ?? defaultDiffViewState({ document, layout: this.currentDefaultLayout })
     this.save({ diffKey, state })
     return state
   }
 
-  /** The layout one file shows. */
-  layoutOf({ state, fileKey }: { readonly state: DiffViewState; readonly fileKey: string }): DiffLayout {
-    return state.layoutByFileKey.get(fileKey) ?? this.defaultLayout
-  }
-
-  /** Show one file in a layout, and make that layout the default for diffs opened after the next start. */
+  /** Show one file in a layout, and make that layout the default now and after the next start. */
   setFileLayout({ diffKey, document, fileKey, layout }: DiffStateChange & { readonly fileKey: string; readonly layout: DiffLayout }): void {
     const state: DiffViewState = this.stateFor({ diffKey, document })
     this.save({ diffKey, state: { ...state, layoutByFileKey: new Map([...state.layoutByFileKey, [fileKey, layout]]) } })
+    this.currentDefaultLayout = layout
     writeLayout({ storage: this.storage, layout })
   }
 

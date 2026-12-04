@@ -7,15 +7,32 @@ from its own ``session.json``. So the renderer can never choose the confinement 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Protocol
 
 from src.agents.slo_agent.history.dao import SessionHistoryMetadataDAO
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.desktop.protocol import DesktopRequestError
 from src.desktop.sessions.dao import is_canonical_session_id
 
-__all__ = ["SessionWorkdirResolver"]
+__all__ = ["SessionWorkdirResolver", "WorkdirSource"]
 
 _SESSION_NOT_FOUND_MESSAGE: str = "The session was not found."
+
+
+class WorkdirSource(Protocol):
+    """The root folder a ``WorkspaceFileService`` confines every path to (114.b.S).
+
+    ``SessionWorkdirResolver`` gives a session's worktree; ``UserSkillsFolder`` gives the user skills folder,
+    so the settings tab's skill editor reuses every workspace rule unchanged.
+    """
+
+    async def workdir_of(self, *, session_id: str) -> Path:
+        """Return the root folder for the request's ``session_id``.
+
+        Raises:
+            DesktopRequestError: When there is no usable root.
+        """
+        ...
 
 
 class SessionWorkdirResolver:

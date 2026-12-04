@@ -200,9 +200,31 @@ describe('when the git status is read (114.b.E)', () => {
     expect(scripted.callsTo('readWorkspaceGitStatus')).toHaveLength(2)
   })
 
-  it('asks once for two refreshes at the same time', async () => {
-    await Promise.all([workspace.refreshGitStatus(), workspace.refreshGitStatus()])
+  it('queues one read behind a read in flight, shared by every refresh asked meanwhile', async () => {
+    await Promise.all([workspace.refreshGitStatus(), workspace.refreshGitStatus(), workspace.refreshGitStatus()])
 
-    expect(scripted.callsTo('readWorkspaceGitStatus')).toHaveLength(1)
+    expect(scripted.callsTo('readWorkspaceGitStatus')).toHaveLength(2)
+  })
+
+  it('sees a change made while an earlier read was in flight', async () => {
+    let answerFirstRead: () => void = (): void => undefined
+    const readDefault = scripted.script.readWorkspaceGitStatus
+    scripted.script.readWorkspaceGitStatus = async (input): Promise<WorkspaceGitStatus> => {
+      const status: WorkspaceGitStatus = await readDefault(input)
+      scripted.script.readWorkspaceGitStatus = readDefault
+      await new Promise<void>((resolve) => {
+        answerFirstRead = resolve
+      })
+      return status
+    }
+    const firstRead: Promise<void> = workspace.refreshGitStatus()
+    await vi.waitFor(() => expect(scripted.callsTo('readWorkspaceGitStatus')).toHaveLength(1))
+    scripted.script.workspaceFiles['src/clean.ts'] = 'edited\n'
+
+    const readAfterChange: Promise<void> = workspace.refreshGitStatus()
+    answerFirstRead()
+    await Promise.all([firstRead, readAfterChange])
+
+    expect(workspace.gitStatus()?.changes.map((changedFile) => changedFile.path)).toContain('src/clean.ts')
   })
 })

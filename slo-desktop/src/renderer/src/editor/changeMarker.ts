@@ -16,6 +16,7 @@ const CHANGE_MARKER_BY_KIND: Readonly<Record<WorkingTreeChange, ChangeMarker>> =
   untracked: { letter: 'U', label: 'Untracked' }
 }
 
+/** The letter and words of one kind of change. */
 export function changeMarkerOf({ change }: { readonly change: WorkingTreeChange }): ChangeMarker {
   return CHANGE_MARKER_BY_KIND[change]
 }

@@ -1,4 +1,4 @@
-import type { WorkspaceGitStatus } from '../../../shared/contract'
+import type { WorkspaceChangedFile, WorkspaceGitStatus } from '../../../shared/contract'
 import { buildElement } from '../dom/buildElement'
 import { ChangesList } from './changesList'
 import type { CaretReport } from './codeEditorEngine'
@@ -24,6 +24,8 @@ const DIFF_LAYOUT_BUTTON_LABEL: Readonly<Record<ShownDiff['layout'], string>> = 
 /** What the left column shows (114.b.E): the file tree or the Changes list. */
 type SidebarView = 'files' | 'changes'
 const DETACHED_HEAD_LABEL: string = 'detached HEAD'
+/** One shared empty list, so the explorer sees "no change" as the same answer on every redraw and skips its redraw. */
+const NO_CHANGES: readonly WorkspaceChangedFile[] = []
 
 export interface EditorPanelOptions {
   /** A file chosen in the explorer or quick open. The owner opens it and reports failures. */
@@ -173,9 +175,10 @@ export class EditorPanel {
   // 114.b.E
   /** The header's path and branch, the explorer markers, and the Files / Changes switch with its count. */
   private renderGitStatus({ gitStatus }: { readonly gitStatus: WorkspaceGitStatus | null }): void {
-    this.locationElement.textContent = locationTextOf({ worktreePath: this.workspace?.worktreePath ?? null, gitStatus })
-    this.locationElement.title = this.locationElement.textContent
-    this.explorer?.showChanges({ changes: gitStatus?.changes ?? [] })
+    const locationText: string = locationTextOf({ worktreePath: this.workspace?.worktreePath ?? null, gitStatus })
+    this.locationElement.textContent = locationText
+    this.locationElement.title = locationText
+    this.explorer?.showChanges({ changes: gitStatus?.changes ?? NO_CHANGES })
     const hasChangesList: boolean = gitStatus?.isRepository === true && this.options.onOpenDiff !== undefined
     if (!hasChangesList) this.sidebarView = 'files'
     this.sidebarTabs.hidden = !hasChangesList

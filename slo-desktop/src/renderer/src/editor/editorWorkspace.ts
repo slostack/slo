@@ -131,8 +131,10 @@ export class EditorWorkspace {
   private lastGitStatus: WorkspaceGitStatus | null = null
   /** When the last read finished (answered or failed); null before the first. */
   private gitStatusReadAtMs: number | null = null
-  /** The read in flight; a second refresh joins it instead of asking again. */
+  /** The read in flight; null when none. */
   private gitStatusReading: Promise<void> | null = null
+  /** The one read queued behind the one in flight (which may predate the change that asked); null when none. */
+  private gitStatusFollowing: Promise<void> | null = null
 
   constructor({
     key,
@@ -354,16 +356,22 @@ export class EditorWorkspace {
   }
 
   /**
-   * Reads the git status now and redraws through `onDocumentsChanged`. A read already in flight is joined, not
-   * repeated. Never rejects: a failed read keeps the last answer. Nothing happens for a source without git status.
+   * Reads the git status and redraws through `onDocumentsChanged`. A read already in flight may have been sent before
+   * the change that asks now (a save), so one more read is queued behind it; every caller meanwhile shares that one.
+   * Never rejects: a failed read keeps the last answer. Nothing happens for a source without git status.
+   *
+   * @returns {Promise<void>} Settles once a read sent after this call has finished.
    */
   refreshGitStatus(): Promise<void> {
     const source: WorkingTreeStatusSource | undefined = this.gitStatusSource
     if (source === undefined) return Promise.resolve()
-    this.gitStatusReading ??= this.readGitStatus({ source }).finally((): void => {
-      this.gitStatusReading = null
+    const running: Promise<void> | null = this.gitStatusReading
+    if (running === null) return this.startGitStatusRead({ source })
+    this.gitStatusFollowing ??= running.then((): Promise<void> => {
+      this.gitStatusFollowing = null
+      return this.gitStatusReading ?? this.startGitStatusRead({ source })
     })
-    return this.gitStatusReading
+    return this.gitStatusFollowing
   }
 
   /** Stats the open files and reloads or marks the ones the disk changed (the first half of {@link checkDisk}). */
@@ -508,6 +516,13 @@ export class EditorWorkspace {
   // 114.b.E
   private isGitStatusOutdated(): boolean {
     return this.gitStatusReadAtMs === null || this.now() - this.gitStatusReadAtMs >= GIT_STATUS_MAX_AGE_MS
+  }
+
+  private startGitStatusRead({ source }: { readonly source: WorkingTreeStatusSource }): Promise<void> {
+    this.gitStatusReading = this.readGitStatus({ source }).finally((): void => {
+      this.gitStatusReading = null
+    })
+    return this.gitStatusReading
   }
 
   private async readGitStatus({ source }: { readonly source: WorkingTreeStatusSource }): Promise<void> {

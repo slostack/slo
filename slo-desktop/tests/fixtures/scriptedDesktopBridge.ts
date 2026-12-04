@@ -47,7 +47,8 @@ import {
   type WorkspaceStatItem,
   type FileVersion,
   type WriteWorkspaceFileInput,
-  type WorkspaceHeadText
+  type WorkspaceHeadText,
+  type SlashCommand
 } from '../../src/shared/contract'
 import { DesktopApp } from '../../src/renderer/src/app/desktopApp'
 
@@ -115,6 +116,9 @@ export interface BridgeScript {
   followSessionHistory: (input: FollowSessionHistoryInput) => Promise<void>
   /** Events `readSessionHistory` returns per session id. A session without an entry reads as empty. */
   historyEvents: Record<string, HistoryEventView[]>
+  // 114.b.P
+  /** What `listSlashCommands` does. Defaults to {@link SCRIPTED_SLASH_COMMANDS}, the same list for every node. */
+  listSlashCommands: (input: { readonly nodeId: NodeId }) => Promise<SlashCommand[]>
 }
 
 export interface ScriptedDesktopBridge {
@@ -143,6 +147,24 @@ export interface ScriptedDesktopBridge {
   /** `start:<id>` when a follow is asked for and `stop:<id>` when one is released, in order. */
   readonly followLog: readonly string[]
 }
+
+/** One registry command as the helper lists it (114.b.P). Tests override only the fields they read. */
+export function buildSlashCommand(input: Partial<SlashCommand> & { readonly name: string }): SlashCommand {
+  return { description: `${input.name} command`, aliases: [], argumentMode: 'none', usage: null, argumentHint: null, argumentChoices: [], ...input }
+}
+
+/** A cut of the real registry: one command per menu action (114.b.P §5.3), in display order. */
+export const SCRIPTED_SLASH_COMMANDS: readonly SlashCommand[] = [
+  buildSlashCommand({ name: 'help', description: 'this message', aliases: ['h', '?'] }),
+  buildSlashCommand({ name: 'clear', description: 'clear the transcript' }),
+  buildSlashCommand({ name: 'exit', description: 'quit the TUI', aliases: ['quit', 'q'] }),
+  buildSlashCommand({ name: 'code', description: 'open a file', argumentMode: 'free_text', usage: '/code <path>', argumentHint: 'path' }),
+  buildSlashCommand({ name: 'model', description: 'list, refresh, or switch supported models', argumentMode: 'enumerated', argumentChoices: ['refresh'] }),
+  buildSlashCommand({ name: 'reasoning', description: 'list or switch reasoning level', argumentMode: 'enumerated' }),
+  buildSlashCommand({ name: 'tree', description: 'show session history as a tree', argumentMode: 'enumerated', argumentChoices: ['textual', 'markdown', 'html'] }),
+  buildSlashCommand({ name: 'compact', description: 'compact session history now' }),
+  buildSlashCommand({ name: 'rename', description: 'rename the current session', argumentMode: 'free_text', argumentHint: 'session name' })
+]
 
 export interface CreateScriptedBridgeOptions {
   readonly sessions: readonly SidebarSession[]
@@ -326,7 +348,8 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
       return { path: relative, existsInHead: text !== undefined, text: text ?? null, isBinary: false, reason: null }
     },
     followSessionHistory: async (): Promise<void> => undefined,
-    historyEvents: {}
+    historyEvents: {},
+    listSlashCommands: async (): Promise<SlashCommand[]> => SCRIPTED_SLASH_COMMANDS.map((command) => ({ ...command }))
   }
   const followLog: string[] = []
   const openFollows: { readonly sessionId: string; readonly onUpdate: (update: HistoryFollowUpdate) => void }[] = []
@@ -410,6 +433,7 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     readWorkspaceFile: (input) => record('readWorkspaceFile', input, () => script.readWorkspaceFile(input)),
     writeWorkspaceFile: (input) => record('writeWorkspaceFile', input, () => script.writeWorkspaceFile(input)),
     readWorkspaceHeadText: (input) => record('readWorkspaceHeadText', input, () => script.readWorkspaceHeadText(input)),
+    listSlashCommands: (input) => record('listSlashCommands', input, () => script.listSlashCommands({ nodeId: input?.nodeId ?? LOCAL_NODE_ID })),
     onProviderSignInUpdate: (listener: (update: ProviderSignInUpdate) => void) => {
       providerSignInListeners.push(listener)
       return (): void => {

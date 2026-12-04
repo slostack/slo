@@ -70,7 +70,10 @@ import {
   // 114.a.6
   HeadTextReasonSchema,
   type HeadTextReason,
-  type WorkspacePathInput
+  type WorkspacePathInput,
+  // 114.b.P
+  SlashArgumentModeSchema,
+  type SlashCommand
 } from '../../shared/contract'
 
 /** Version written into every request and checked on every response and event. */
@@ -107,6 +110,8 @@ export interface HelperOperationShapes {
   readonly workspace_write: { readonly payload: WorkspaceWriteInput; readonly result: WorkspaceWriteResult }
   // 114.a.6
   readonly workspace_head_text: { readonly payload: WorkspacePathInput; readonly result: WorkspaceHeadTextResult }
+  // 114.b.P
+  readonly list_slash_commands: { readonly payload: EmptyHelperPayload; readonly result: SlashCommand[] }
 }
 
 /** Wire operation names. */
@@ -269,6 +274,19 @@ const WireModelOptionSchema = z.object({
 })
 
 const WireModelListSchema = z.object({ models: z.array(WireModelOptionSchema) })
+
+// 114.b.P: one command of slo/src/desktop/commands/dao.py SlashCommandViewDAO.
+const WireSlashCommandSchema = z.object({
+  name: z.string().min(1),
+  description: z.string(),
+  aliases: z.array(z.string()),
+  argument_mode: SlashArgumentModeSchema,
+  usage: z.string().nullable(),
+  argument_hint: z.string().nullable(),
+  argument_choices: z.array(z.string())
+})
+
+const WireSlashCommandListSchema = z.object({ commands: z.array(WireSlashCommandSchema) })
 
 const WireSessionSettingsSchema = z.object({
   model_name: z.string().nullable(),
@@ -650,6 +668,11 @@ const helperCodecs: { readonly [TOperation in HelperOperation]: HelperCodec<TOpe
       const wire = WireWorkspaceHeadTextSchema.parse(payload)
       return { path: wire.path, existsInHead: wire.exists_in_head, contentBase64: wire.content_base64, isBinary: wire.is_binary, reason: wire.reason }
     }
+  },
+  // 114.b.P
+  list_slash_commands: {
+    encodePayload: () => ({}),
+    decodeResult: (payload) => WireSlashCommandListSchema.parse(payload).commands.map(toSlashCommand)
   }
 }
 
@@ -840,6 +863,18 @@ function toModelOption(wire: WireModelOption): ModelOption {
     provider: wire.provider,
     reasoningLevels: wire.reasoning_levels,
     defaultReasoningLevel: wire.default_reasoning_level
+  }
+}
+
+function toSlashCommand(wire: z.infer<typeof WireSlashCommandSchema>): SlashCommand {
+  return {
+    name: wire.name,
+    description: wire.description,
+    aliases: wire.aliases,
+    argumentMode: wire.argument_mode,
+    usage: wire.usage,
+    argumentHint: wire.argument_hint,
+    argumentChoices: wire.argument_choices
   }
 }
 

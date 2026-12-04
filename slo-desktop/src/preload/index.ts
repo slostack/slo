@@ -39,7 +39,9 @@ import {
   type IpcChannelName,
   type NodeView,
   type ProviderSignInUpdate,
-  type SloDesktopPreloadBridge
+  type SloDesktopPreloadBridge,
+  // 114.b.P
+  SlashCommandSchema
 } from '../shared/contract'
 
 const MALFORMED_RESPONSE: BridgeResult<never> = {
@@ -206,7 +208,9 @@ const bridge: SloDesktopPreloadBridge = {
   writeWorkspaceFile: (input) => invoke({ channel: IpcChannel.writeWorkspaceFile, payload: input, resultSchema: FileVersionSchema }),
   // 114.a.6
   readWorkspaceHeadText: (input) =>
-    invoke({ channel: IpcChannel.readWorkspaceHeadText, payload: input, resultSchema: WorkspaceHeadTextSchema })
+    invoke({ channel: IpcChannel.readWorkspaceHeadText, payload: input, resultSchema: WorkspaceHeadTextSchema }),
+  // 114.b.P
+  listSlashCommands: (input) => invoke({ channel: IpcChannel.listSlashCommands, payload: input, resultSchema: z.array(SlashCommandSchema) })
 }
 
 contextBridge.exposeInMainWorld('sloDesktop', bridge)

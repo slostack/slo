@@ -82,6 +82,8 @@ export interface DesktopAppOptions {
   readonly root: HTMLElement
   /** How a pending settings change is followed. Tests pass short real values; production uses the defaults. */
   readonly settingsTimings?: SettingsChangeTimings
+  /** 114.b.S2: milliseconds since the epoch, read on every sidebar render. Defaults to `Date.now`; tests fix it. */
+  readonly clock?: () => number
 }
 
 /**
@@ -183,10 +185,13 @@ export class DesktopApp {
   private readonly unsubscribeBridgeListeners: (() => void)[] = []
   private refreshTimerId: number | null = null
   private readonly handleWindowFocus = (): void => void this.refreshSessions()
+  /** The render instant of the sidebar's 40-day window (114.b.S2). */
+  private readonly clock: () => number
 
-  constructor({ bridge, root, settingsTimings }: DesktopAppOptions) {
+  constructor({ bridge, root, settingsTimings, clock = Date.now }: DesktopAppOptions) {
     this.bridge = bridge
     this.root = root
+    this.clock = clock
     this.followManager = new SessionFollowManager({ bridge })
     this.chatView = new ChatView({
       copyText: (input: { readonly text: string }): Promise<void> => bridge.copyText(input),
@@ -1090,7 +1095,8 @@ export class DesktopApp {
       errorMessage: this.sidebarErrorMessage,
       isStartingSession: this.isStartingSession,
       showHidden: this.showHidden,
-      hiddenSessions: this.hiddenSessions
+      hiddenSessions: this.hiddenSessions,
+      nowMs: this.clock()
     })
   }
 

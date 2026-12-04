@@ -13,6 +13,7 @@ import {
 import { buildElement } from '../dom/buildElement'
 import { isSameSessionRef } from '../nodes/sessionRef'
 import { buildNodeHeader } from './nodeSection'
+import { SIDEBAR_ACTIVITY_WINDOW_DAYS, isRootShown } from './sessionRecency'
 import { listSidebarRoots, type SidebarRoot } from './sessionTree'
 
 /**
@@ -63,6 +64,8 @@ export interface SessionSidebarState {
   readonly showHidden: boolean
   /** Read only while `showHidden` is true. */
   readonly hiddenSessions: readonly LocalSessionSummary[]
+  /** 114.b.S2: the render instant (ms since the epoch); roots quiet for 40 days before it lose their rows. */
+  readonly nowMs: number
 }
 
 interface ProjectGroup {
@@ -374,7 +377,7 @@ export class SessionSidebar {
     if (node.nodeId === LOCAL_NODE_ID) return this.buildLocalBody({ sessions, state })
     if (node.state !== 'connected') return []
     if (sessions.length === 0) return [buildElement({ tagName: 'p', className: 'side-empty', text: 'No sessions on this node.' })]
-    return this.buildProjectNodes({ nodeId: node.nodeId, sessions, selectedSession: state.selectedSession })
+    return this.buildProjectNodes({ nodeId: node.nodeId, sessions, state })
   }
 
   private buildLocalBody({ sessions, state }: { readonly sessions: readonly SidebarSession[]; readonly state: SessionSidebarState }): Node[] {
@@ -383,21 +386,31 @@ export class SessionSidebar {
       bodyNodes.push(buildElement({ tagName: 'p', className: 'side-error', text: `Could not refresh sessions: ${state.errorMessage}` }))
     }
     if (sessions.length === 0) bodyNodes.push(buildEmptyState())
-    return [...bodyNodes, ...this.buildProjectNodes({ nodeId: LOCAL_NODE_ID, sessions, selectedSession: state.selectedSession })]
+    return [...bodyNodes, ...this.buildProjectNodes({ nodeId: LOCAL_NODE_ID, sessions, state })]
   }
 
+  /**
+   * The node's project groups of shown roots (114.b.S2: quiet roots leave, see `isRootShown`), then a note with how
+   * many roots were left out when any were.
+   */
   private buildProjectNodes({
     nodeId,
     sessions,
-    selectedSession
+    state
   }: {
     readonly nodeId: string
     readonly sessions: readonly SidebarSession[]
-    readonly selectedSession: SessionRef | null
+    readonly state: SessionSidebarState
   }): HTMLElement[] {
-    return groupRootsByProject({ roots: listSidebarRoots({ sessions }) }).map(
-      (group: ProjectGroup): HTMLElement => this.buildProjectNode({ nodeId, group, selectedSession })
+    const roots: readonly SidebarRoot[] = listSidebarRoots({ sessions })
+    const shownRoots: readonly SidebarRoot[] = roots.filter((root: SidebarRoot): boolean =>
+      isRootShown({ root, nowMs: state.nowMs, isSelected: isSameSessionRef({ left: state.selectedSession, right: root.session }) })
     )
+    const projectNodes: HTMLElement[] = groupRootsByProject({ roots: shownRoots }).map(
+      (group: ProjectGroup): HTMLElement => this.buildProjectNode({ nodeId, group, selectedSession: state.selectedSession })
+    )
+    const quietRootCount: number = roots.length - shownRoots.length
+    return quietRootCount === 0 ? projectNodes : [...projectNodes, buildQuietRootsNote({ quietRootCount })]
   }
 
   private buildProjectNode({
@@ -607,6 +620,16 @@ function buildHiddenRow({ session }: { readonly session: LocalSessionSummary }):
         text: 'Restore'
       })
     ]
+  })
+}
+
+/** 114.b.S2: says how many roots of a node the 40-day window left out, so a missing session is not a surprise. */
+function buildQuietRootsNote({ quietRootCount }: { readonly quietRootCount: number }): HTMLElement {
+  const sessionsText: string = quietRootCount === 1 ? '1 older session' : `${quietRootCount} older sessions`
+  return buildElement({
+    tagName: 'p',
+    className: 'side-note',
+    text: `${sessionsText} not shown (no activity in ${SIDEBAR_ACTIVITY_WINDOW_DAYS} days).`
   })
 }
 

@@ -26,6 +26,10 @@ const REMOTE_PARENT_ID: string = '3c2b1a00-9d8e-4f7a-8b6c-5d4e3f2a1b0c'
 const REMOTE_CHILD_ID: string = '3c2b1a00-9d8e-4f7a-8b6c-5d4e3f2a1b0d'
 const EARLIER: string = '2026-11-28T09:00:00Z'
 const LATER: string = '2026-11-28T11:00:00Z'
+/** 114.b.S2: the render instant; every fixture time above is inside its 40-day window. */
+const SIDEBAR_NOW_MS: number = Date.parse('2026-12-04T12:00:00Z')
+/** 41 days before {@link SIDEBAR_NOW_MS}: outside the window. */
+const QUIET: string = '2026-10-24T12:00:00Z'
 
 interface ReportedAction {
   readonly action: string
@@ -96,7 +100,8 @@ function stateWith({
     errorMessage: null,
     isStartingSession: false,
     showHidden: false,
-    hiddenSessions: []
+    hiddenSessions: [],
+    nowMs: SIDEBAR_NOW_MS
   }
 }
 
@@ -322,5 +327,62 @@ describe('SessionSidebar roots with an agent badge (114 §5.5)', () => {
 
     expect(badgeOf({ element, sessionId: REMOTE_PARENT_ID })?.textContent).toBe('1 agent')
     expect(reported).toEqual([{ action: 'open-agents', input: { nodeId: REMOTE_NODE_ID, sessionId: REMOTE_PARENT_ID } }])
+  })
+})
+
+describe('SessionSidebar 40-day activity window (114.b.S2)', () => {
+  it('WHEN a root and its tree have been quiet for over 40 days THEN its row is gone and the node says how many are hidden', () => {
+    const { sidebar, element } = mountSidebar()
+    sidebar.render(
+      stateWith({
+        sessions: [
+          buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Recent', availability: 'stopped', updatedAt: LATER }),
+          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Quiet', availability: 'stopped', updatedAt: QUIET })
+        ]
+      })
+    )
+
+    expect(sessionRowsOf({ element }).map((row: HTMLElement): string | null => labelOf({ row }))).toEqual(['Recent'])
+    expect(element.querySelector('.side-note')?.textContent).toBe('1 older session not shown (no activity in 40 days).')
+  })
+
+  it('WHEN a quiet root has a sub-agent updated inside the window THEN the root stays, with its badge', () => {
+    const { sidebar, element } = mountSidebar()
+    sidebar.render(
+      stateWith({
+        sessions: [
+          buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Quiet parent', availability: 'stopped', updatedAt: QUIET }),
+          buildSidebarSession({
+            sessionId: SUB_AGENT_ID,
+            label: 'Recent child',
+            availability: 'stopped',
+            parentSessionId: PRIMARY_ID,
+            sessionRole: 'sub_agent',
+            updatedAt: LATER
+          })
+        ]
+      })
+    )
+
+    expect(sessionRowsOf({ element }).map((row: HTMLElement): string | null => labelOf({ row }))).toEqual(['Quiet parent'])
+    expect(badgeOf({ element, sessionId: PRIMARY_ID })?.textContent).toBe('1 agent')
+    expect(element.querySelector('.side-note')).toBeNull()
+  })
+
+  it('WHEN a quiet root is selected or still runs THEN it stays', () => {
+    const { sidebar, element } = mountSidebar()
+    sidebar.render(
+      stateWith({
+        sessions: [
+          buildSidebarSession({ sessionId: PRIMARY_ID, label: 'Quiet selected', availability: 'stopped', updatedAt: QUIET }),
+          buildSidebarSession({ sessionId: HEADLESS_ID, label: 'Quiet running', availability: 'live', updatedAt: QUIET }),
+          buildSidebarSession({ sessionId: ORPHAN_ID, label: 'Quiet stopped', availability: 'stopped', updatedAt: QUIET })
+        ],
+        selectedSession: { nodeId: LOCAL_NODE_ID, sessionId: PRIMARY_ID }
+      })
+    )
+
+    expect(sessionRowsOf({ element }).map((row: HTMLElement): string | null => labelOf({ row }))).toEqual(['Quiet selected', 'Quiet running'])
+    expect(element.querySelector('.side-note')?.textContent).toBe('1 older session not shown (no activity in 40 days).')
   })
 })

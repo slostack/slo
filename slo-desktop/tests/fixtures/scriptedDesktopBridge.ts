@@ -711,10 +711,21 @@ function listScriptedDirectory({ files, directory }: { readonly files: Record<st
   )
 }
 
+/**
+ * 114.b.S2: the instant the mounted app renders its sidebar at. Fixed, so the fixture sessions (late November 2026)
+ * stay inside the 40-day window whatever day the tests run.
+ */
+export const SCRIPTED_NOW_MS: number = Date.parse('2026-12-04T12:00:00Z')
+
 export function mountDesktopApp({ bridge }: { readonly bridge: SloDesktopBridge }): MountedDesktopApp {
   const root: HTMLElement = document.createElement('div')
   document.body.append(root)
-  const app: DesktopApp = new DesktopApp({ bridge, root, settingsTimings: { pollIntervalMs: 5, giveUpAfterMs: 5_000 } })
+  const app: DesktopApp = new DesktopApp({
+    bridge,
+    root,
+    settingsTimings: { pollIntervalMs: 5, giveUpAfterMs: 5_000 },
+    clock: (): number => SCRIPTED_NOW_MS
+  })
   app.start()
   return {
     root,

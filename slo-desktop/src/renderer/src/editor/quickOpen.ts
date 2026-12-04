@@ -35,7 +35,8 @@ export class QuickOpen {
     this.element = buildElement({
       tagName: 'div',
       className: 'quick-open',
-      attributes: { role: 'dialog', 'aria-label': 'Go to file' },
+      // No dialog role: it is a popup of the panel, and the window's one dialog is the provider dialog.
+      attributes: { 'aria-label': 'Go to file' },
       children: [this.inputElement, this.listElement, this.noteElement]
     })
     this.element.hidden = true

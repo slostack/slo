@@ -44,7 +44,8 @@ export interface SettingsChipsOptions {
   readonly loadModels: () => Promise<ModelOption[]>
 }
 
-type ChipName = 'model' | 'reasoning'
+/** The two chips. The command menu names one to open its picker (114.b.P §5.3). */
+export type SettingsChipName = 'model' | 'reasoning'
 
 const MISSING_VALUE: string = '—'
 const PENDING_MARK: string = '…'
@@ -66,7 +67,7 @@ export class SettingsChips {
   private readonly chipRow: HTMLElement
   private readonly menuHost: HTMLElement
   private state: SettingsChipsState = { settings: null, pending: null, canChange: false, availability: 'stopped', readOnlyReason: null }
-  private openMenu: ChipName | null = null
+  private openMenu: SettingsChipName | null = null
   private modelList: ModelListState = { kind: 'none' }
   /** Numbers each model load. Answers can arrive out of order, so only the newest applies. */
   private latestModelLoad: number = 0
@@ -96,6 +97,18 @@ export class SettingsChips {
     this.refreshOpenMenu()
   }
 
+  /**
+   * Open one chip's menu, as a click on the chip would; an open menu stays open (114.b.P §5.3).
+   *
+   * @returns {boolean} True when that menu is open now; false when the chip cannot change the session.
+   */
+  open({ name }: { readonly name: SettingsChipName }): boolean {
+    if (this.openMenu === name) return true
+    if (!this.isChipOpenable({ chip: name })) return false
+    this.openMenuFor({ name })
+    return true
+  }
+
   /** Closes the open menu when its chip can no longer open one, else re-renders its items. */
   private refreshOpenMenu(): void {
     if (this.openMenu !== null && !this.isChipOpenable({ chip: this.openMenu })) {
@@ -109,7 +122,7 @@ export class SettingsChips {
     this.chipRow.replaceChildren(this.buildChip({ name: 'model' }), this.buildChip({ name: 'reasoning' }))
   }
 
-  private buildChip({ name }: { readonly name: ChipName }): HTMLButtonElement {
+  private buildChip({ name }: { readonly name: SettingsChipName }): HTMLButtonElement {
     const chip: HTMLButtonElement = buildElement({
       tagName: 'button',
       className: 'settings-chip',
@@ -128,7 +141,7 @@ export class SettingsChips {
     return chip
   }
 
-  private chipLabel({ name }: { readonly name: ChipName }): string {
+  private chipLabel({ name }: { readonly name: SettingsChipName }): string {
     const settings: SessionSettings | null = this.state.settings
     const requested: string | undefined =
       name === 'model' ? this.state.pending?.choice.modelName : this.state.pending?.choice.reasoningLevel
@@ -137,12 +150,12 @@ export class SettingsChips {
     return current ?? MISSING_VALUE
   }
 
-  private isPending({ name }: { readonly name: ChipName }): boolean {
+  private isPending({ name }: { readonly name: SettingsChipName }): boolean {
     const choice: SettingsChoice | undefined = this.state.pending?.choice
     return name === 'model' ? choice?.modelName !== undefined : choice?.reasoningLevel !== undefined
   }
 
-  private chipTitle({ name }: { readonly name: ChipName }): string {
+  private chipTitle({ name }: { readonly name: SettingsChipName }): string {
     if (this.isPending({ name })) return PENDING_TITLE
     if (this.state.settings === null) return LOADING_TITLE
     if (this.state.readOnlyReason !== null) return this.state.readOnlyReason
@@ -153,7 +166,7 @@ export class SettingsChips {
   }
 
   /** Read-only states, and a model whose levels are known to be empty, cannot open a menu. */
-  private isChipOpenable({ chip }: { readonly chip: ChipName }): boolean {
+  private isChipOpenable({ chip }: { readonly chip: SettingsChipName }): boolean {
     if (this.state.settings === null) return false
     if (this.state.readOnlyReason !== null) return false
     if (this.state.availability === 'headless') return false
@@ -175,16 +188,15 @@ export class SettingsChips {
     return this.modelList.models.find((model: ModelOption): boolean => model.modelName === modelName)?.reasoningLevels ?? []
   }
 
-  private toggleMenu({ name }: { readonly name: ChipName }): void {
+  private toggleMenu({ name }: { readonly name: SettingsChipName }): void {
     if (this.openMenu === name) {
       this.closeMenu()
       return
     }
-    if (!this.isChipOpenable({ chip: name })) return
-    this.openMenuFor({ name })
+    this.open({ name })
   }
 
-  private openMenuFor({ name }: { readonly name: ChipName }): void {
+  private openMenuFor({ name }: { readonly name: SettingsChipName }): void {
     this.closeMenu()
     this.openMenu = name
     document.addEventListener('keydown', this.closeMenuOnEscape)
@@ -205,7 +217,7 @@ export class SettingsChips {
     this.renderChips()
   }
 
-  private buildMenuShell({ name }: { readonly name: ChipName }): HTMLElement {
+  private buildMenuShell({ name }: { readonly name: SettingsChipName }): HTMLElement {
     const list: HTMLElement = buildElement({ tagName: 'div', className: 'settings-menu__list' })
     this.menuList = list
     const children: Node[] = []
@@ -252,7 +264,7 @@ export class SettingsChips {
     list.replaceChildren(...this.buildMenuNodes({ name: this.openMenu }))
   }
 
-  private buildMenuNodes({ name }: { readonly name: ChipName }): Node[] {
+  private buildMenuNodes({ name }: { readonly name: SettingsChipName }): Node[] {
     switch (this.modelList.kind) {
       case 'none':
       case 'loading':

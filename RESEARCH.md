@@ -306,6 +306,10 @@ Why: the SSH retry loop started several `slo desktop-helper` processes on a real
 
 ### Session hierarchy in the sidebar (113.a.2.12)
 
+> **Superseded in part by 114.a.3.** The sidebar no longer nests sessions: it lists roots with an "N agents"
+> badge, and sub-agents open as tabs (see "Sub-agent tabs (114.a.3)"). The wire fields, tolerant parse, forest,
+> cut rule, root ordering and project groups below still hold; the collapse state, depth classes and toggle are gone.
+
 - **Wire fields.** `list_sessions` rows carry `parent_session_id` (UUID or null) and `session_role`
   (`primary` | `headless` | `sub_agent`). `helperContract.ts` maps them to `parentSessionId` / `sessionRole`; both are optional
   on the wire (older helper → `null` / `primary`, so the list draws flat) and required in `shared/contract.ts`.
@@ -330,6 +334,9 @@ Why: the SSH retry loop started several `slo desktop-helper` processes on a real
   must build its sessions itself; importing that fixture needs `// @vitest-environment jsdom`.
 
 ## Desktop sidebar: finished sub-agent filter (113.a.2.12 follow-up)
+
+> **Removed in 114.a.3** with the nested rows: no filter toggle, no `+K hidden`, no default-expansion rule.
+> `isSessionInProgress` remains (agent badge dot, aggregate spawn chip).
 
 ### Session states
 
@@ -403,3 +410,49 @@ Source: `Specifications/projects/slo/specifications/114-desktop-components/featu
 - Chat seams for later slices: clicks go through `ChatActionRegistry` (`chat/actions/*`, one module per area;
   a second registration of one action throws); tool-row bodies through `ToolRowSections`
   (`chat/sections/*`; output 100, error 200; a throwing section is left out and reported).
+
+### Sub-agent tabs (114.a.3)
+
+- **Selected root vs viewed tab.** `DesktopApp.selectedSession` is always a root (sidebar highlight, saved
+  preference, prompts, Stop, settings chips). The viewed tab is `viewedSession()`: the root's entry in
+  `activeTabByRootKey`, falling back to Main. Transcript, chat header, `/clear`, spawn chips and follow notices
+  use the viewed tab. `resolveSelection` turns any ref (row, saved child id from an older build, chip) into
+  root + tab. Later slices that act on "the open session" (slice 4 `editorWiring`, slice 6 `openInEditor`)
+  must use `viewedSession()`, because a child may run in another `cwd`.
+- **Follows.** `SessionFollowManager` is the only owner of follows; `desktopApp` never calls
+  `followSessionHistory` itself. After a list refresh, a tab change, a read and a reconnect the app runs
+  `reconcileFollows()`: `planTabFollows` (active, Main, running newest first, other live tabs; stopped tabs
+  — `stopped`/`done`/`failed` — never in the background) under `budgetFor({ nodeId })` (6), then
+  `reconcile` (all stops before any start, version guard per follow). A tab whose first read is in flight is
+  left out of the plan, so its follow starts after the read with the page's revision (113.a.2.1 §5.5).
+  `too_many_subscriptions` lowers that node's budget by one (floor 1) and the app replans at once; the budget
+  resets on `releaseNode` (node or local helper drop). A follow that fails or is ended by the helper is
+  *halted*: no automatic retry until the user opens that tab again (`retry`) or the node reconnects.
+  All of this is subscriptions on the node's **one** helper; nothing here can start a helper process.
+- **Helper tick skip (D15).** `FilesystemSessionHistoryStore.observation_stamp` = `dev:ino:size:mtime_ns` of
+  `events.jsonl` from no-follow `os.stat` (None when missing). `SessionHistoryReader.follow` stamps before each
+  read and skips the tick when the stamp equals the last *usable* read's (an `unavailable` window keeps the old
+  stamp, so the next tick reads again). A missing file is never read. `window_reads` counts follow reads.
+  Consequence: a permission change on an unchanged file is noticed only when the file next changes (the reader
+  test that simulated it now appends first).
+- **Status and unread.** `done`/`failed` need the transcript's last turn; a stopped tab never opened stays
+  `stopped` (D8). Unread compares the transcript sequence while followed, else the list `updatedAt` (first list
+  value is the baseline). Background follows start at sequence 0 without a read, so a running child that already
+  has output shows the dot until opened.
+- **Tab order** is first-seen per root (`TabOrderBook`); a first batch is offered oldest `updatedAt` first per
+  parent. Siblings with equal `updatedAt` have no defined first order: tests must give distinct times.
+- **Spawn chips** come from the tool-row seam (`spawnChipsSection`, order 50). They live in the row body, so a
+  collapsed tool row hides them until opened (the row summary belongs to slice 1). Chips per row are computed
+  once per chat render (`spawnChipsByRowKey`), finished rows claiming their children before a later running row
+  counts the aggregate. `model_dump_json` writes `"session_id":"…"` without spaces; the scan regex allows both.
+- **Composer.** `composerAvailabilityFor({ isSubAgentTab })` returns the sub-agent note first, with
+  `actionLabel: 'Back to Main'`; `Composer` shows `.composer-foot__action` only while disabled with an action.
+  Resume and Stop hide via `ChatActionsState.isSubAgentTab`; chips get the same note as their read-only reason.
+  Drafts and settings lines are taken only while Main is viewed.
+- **Sidebar.** `listSidebarRoots` (forest per node; orphans are roots with the `parent <id>` tag; badge counts
+  every descendant on the same node). The badge is a sibling `<button data-control="open-agents">`, never inside
+  the row button.
+- **Measured (jsdom, this machine).** Tab strip for 50 tabs: median 3.3 ms (cold 9.8 ms). Tab switch to a
+  followed tab with 500 events: 15–19 ms warm, 55 ms on the first render of that transcript (Markdown cache cold).
+- **Test fixture.** `scriptedDesktopBridge` now has `script.followSessionHistory` (delay or refuse a follow),
+  `script.historyEvents` (per-session read pages), `emitFollowUpdateTo`, `openFollowSessionIds` and `followLog`.

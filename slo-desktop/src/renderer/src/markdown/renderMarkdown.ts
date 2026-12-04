@@ -44,12 +44,18 @@ export interface RenderMarkdownOptions {
    * the cache by it too.
    */
   readonly worktreePath?: string | null
+  /**
+   * 114.b.P: true keeps every single line break as `<br>`, as a prompt the user typed reads. False (the default)
+   * joins soft breaks, as Markdown answers expect. Callers that cache the HTML must key the cache by it too.
+   */
+  readonly keepLineBreaks?: boolean
 }
 
-/** Returns sanitized HTML for one block of assistant text. Never throws for untrusted input. */
-export function renderMarkdown({ source, highlighter = markdownCodeHighlighter, worktreePath = null }: RenderMarkdownOptions): string {
+/** Returns sanitized HTML for one block of assistant or user text. Never throws for untrusted input. */
+export function renderMarkdown({ source, highlighter = markdownCodeHighlighter, worktreePath = null, keepLineBreaks = false }: RenderMarkdownOptions): string {
   const environment: MarkdownEnvironment = { sourceLines: source.split(LINE_BREAK), highlighter, worktreePath }
-  return sanitizeHtml({ html: markdown.render(source, environment) })
+  const renderer: MarkdownIt = keepLineBreaks ? markdownKeepingLineBreaks : markdown
+  return sanitizeHtml({ html: renderer.render(source, environment) })
 }
 
 export interface RenderSnippetCardOptions {
@@ -106,10 +112,12 @@ markdownPurifier.addHook('uponSanitizeAttribute', (_node: Element, data: UponSan
   }
 })
 
-const markdown: MarkdownIt = createMarkdownRenderer()
+const markdown: MarkdownIt = createMarkdownRenderer({ breaks: false })
+/** 114.b.P: the same rules, with every single line break kept (user prompts). */
+const markdownKeepingLineBreaks: MarkdownIt = createMarkdownRenderer({ breaks: true })
 
-function createMarkdownRenderer(): MarkdownIt {
-  const renderer: MarkdownIt = new MarkdownIt({ html: false, linkify: true })
+function createMarkdownRenderer({ breaks }: { readonly breaks: boolean }): MarkdownIt {
+  const renderer: MarkdownIt = new MarkdownIt({ html: false, linkify: true, breaks })
   // Rejects javascript:, data: and relative targets for links and images alike.
   renderer.validateLink = (url: string): boolean => ALLOWED_URL_PATTERN.test(url.trim())
   renderer.renderer.rules.table_open = (): string => '<table class="md-table">\n'

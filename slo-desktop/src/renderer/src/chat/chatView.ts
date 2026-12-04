@@ -334,7 +334,7 @@ export class ChatView {
     switch (entry.kind) {
       case 'user':
       case 'pending-user':
-        return buildUserTurn({ text: entry.text, delivery: entry.delivery })
+        return this.buildUserTurn({ text: entry.text, delivery: entry.delivery })
       case 'assistant':
         return this.buildAssistantTurn({ turn: entry, sessionKey })
       case 'command-result':
@@ -369,6 +369,16 @@ export class ChatView {
       attributes: { 'aria-label': 'Command result', 'data-status': entry.status },
       children: [body]
     })
+  }
+
+  /** A user bubble (114.b.P §5.1): the prompt as Markdown with its line breaks kept, then its delivery state, if any. */
+  private buildUserTurn({ text, delivery }: { readonly text: string; readonly delivery: PromptDelivery | null }): HTMLElement {
+    const bubble: HTMLElement = buildElement({ tagName: 'div', className: 'bubble md' })
+    // Safe: renderMarkdown output is sanitized by DOMPurify and raw HTML in the source is escaped.
+    bubble.innerHTML = this.answerHtml({ source: text, keepLineBreaks: true })
+    const children: Node[] = [bubble]
+    if (delivery !== null) children.push(buildPromptState({ delivery }))
+    return buildElement({ tagName: 'article', className: 'turn turn--user', attributes: { 'aria-label': 'You' }, children })
   }
 
   private buildAssistantTurn({ turn, sessionKey }: { readonly turn: AssistantChatTurn; readonly sessionKey: string | null }): HTMLElement {
@@ -471,12 +481,14 @@ export class ChatView {
     })
   }
 
-  private answerHtml({ source }: { readonly source: string }): string {
+  /** Sanitized Markdown HTML for an answer, a command result or (114.b.P) a user prompt, cached by worktree and mode. */
+  private answerHtml({ source, keepLineBreaks = false }: { readonly source: string; readonly keepLineBreaks?: boolean }): string {
     const worktreePath: string | null = this.worktreePath()
-    const cacheKey: string = `${worktreePath ?? ''}\u0000${source}`
+    const cacheKey: string = `${worktreePath ?? ''}\u0000${keepLineBreaks ? 'lines' : 'soft'}\u0000${source}`
     const cachedHtml: string | undefined = this.answerHtmlBySource.get(cacheKey)
     if (cachedHtml !== undefined) return cachedHtml
-    const html: string = renderMarkdown({ source, highlighter: this.highlighter, worktreePath })
+    // markdown-it ends each block with a newline; trimmed, a bubble's text is exactly what the user wrote.
+    const html: string = renderMarkdown({ source, highlighter: this.highlighter, worktreePath, keepLineBreaks }).trim()
     if (this.answerHtmlBySource.size >= ANSWER_HTML_CACHE_LIMIT) this.answerHtmlBySource.clear()
     this.answerHtmlBySource.set(cacheKey, html)
     return html
@@ -576,18 +588,6 @@ export class ChatView {
  */
 function openStateKeyOf({ scope, blockKey }: { readonly scope: OpenStateScope; readonly blockKey: string }): string {
   return JSON.stringify([scope.sessionKey, scope.turnKey, blockKey])
-}
-
-/** A user bubble. A bubble with a delivery state shows that state under the text. */
-function buildUserTurn({ text, delivery }: { readonly text: string; readonly delivery: PromptDelivery | null }): HTMLElement {
-  const children: Node[] = [buildElement({ tagName: 'div', className: 'bubble', text })]
-  if (delivery !== null) children.push(buildPromptState({ delivery }))
-  return buildElement({
-    tagName: 'article',
-    className: 'turn turn--user',
-    attributes: { 'aria-label': 'You' },
-    children
-  })
 }
 
 function buildPromptState({ delivery }: { readonly delivery: PromptDelivery }): HTMLElement {

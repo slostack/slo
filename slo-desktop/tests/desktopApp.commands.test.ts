@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { LOCAL_NODE_ID, type HistoryEventView, type HistoryFollowUpdate } from '../src/shared/contract'
+import { LOCAL_NODE_ID, type HistoryEventView, type HistoryFollowUpdate, type ModelOption } from '../src/shared/contract'
 import {
   buildSidebarSession,
   composerTextarea,
   createScriptedBridge,
   mountDesktopApp,
   pressEnterWithDraft,
+  SCRIPTED_SLASH_COMMANDS,
   type MountedDesktopApp,
   type ScriptedDesktopBridge
 } from './fixtures/scriptedDesktopBridge'
@@ -157,5 +158,80 @@ describe('DesktopApp command results (113.a.2.6 §6.2)', () => {
 
     await vi.waitFor(() => expect(root.querySelector('.command-result')).not.toBeNull())
     expect(composerTextarea(root).value).toBe('')
+  })
+})
+
+/** 114.b.P §5.2, §5.3: the composer offers the selected node's commands; the `/` menu runs them like typed lines. */
+describe('DesktopApp slash autocomplete and command menu (114.b.P)', () => {
+  const OPUS: ModelOption = { modelName: 'claude-opus-5-5', displayName: 'Claude Opus 5.5', provider: 'anthropic', reasoningLevels: ['low', 'high'], defaultReasoningLevel: 'high' }
+
+  function typeIntoComposer({ root, text }: { readonly root: HTMLElement; readonly text: string }): void {
+    const textarea: HTMLTextAreaElement = composerTextarea(root)
+    textarea.value = text
+    textarea.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+
+  function popupLabels(root: HTMLElement): string[] {
+    return [...root.querySelectorAll('.slash-popup .slash-popup__label')].map((label: Element): string => label.textContent ?? '')
+  }
+
+  async function pickFromCommandMenu({ root, name }: { readonly root: HTMLElement; readonly name: string }): Promise<void> {
+    root.querySelector<HTMLButtonElement>('.command-menu__button')?.click()
+    await vi.waitFor(() => expect(root.querySelector(`.command-menu [data-command="${name}"]`)).not.toBeNull())
+    root.querySelector<HTMLButtonElement>(`.command-menu [data-command="${name}"]`)?.click()
+  }
+
+  it("lists the selected node's commands while a slash line is typed, loading them once", async () => {
+    const { scripted, root } = await mountSelectedSession()
+
+    typeIntoComposer({ root, text: '/' })
+    await vi.waitFor(() => expect(popupLabels(root)).toHaveLength(SCRIPTED_SLASH_COMMANDS.length))
+    typeIntoComposer({ root, text: '/co' })
+
+    await vi.waitFor(() => expect(popupLabels(root)).toEqual(['/code', '/compact']))
+    expect(scripted.callsTo('listSlashCommands')).toEqual([{ method: 'listSlashCommands', input: { nodeId: LOCAL_NODE_ID } }])
+  })
+
+  it('offers the signed-in models after /model and the model levels after /reasoning', async () => {
+    const { scripted, root } = await mountSelectedSession()
+    scripted.script.models = [OPUS]
+
+    typeIntoComposer({ root, text: '/model ' })
+    await vi.waitFor(() => expect(popupLabels(root)).toEqual(['refresh', 'claude-opus-5-5']))
+    typeIntoComposer({ root, text: '/reasoning ' })
+
+    await vi.waitFor(() => expect(popupLabels(root)).toEqual(['low', 'high']))
+  })
+
+  it('sends a command picked from the menu as a session command', async () => {
+    const { scripted, root } = await mountSelectedSession()
+
+    await pickFromCommandMenu({ root, name: 'compact' })
+
+    await vi.waitFor(() => expect(scripted.callsTo('sendPrompt')).toHaveLength(1))
+    expect(scripted.callsTo('sendPrompt')[0].input).toMatchObject({ sessionId: LIVE_ID, text: '/compact' })
+  })
+
+  it('keeps a window command picked from the menu in the window', async () => {
+    const { scripted, root } = await mountSelectedSession()
+    await vi.waitFor(() => expect(scripted.openFollowCount()).toBe(1))
+    scripted.emitFollowUpdate(followUpdate([slashCommandEvent({ text: '/cwd', resultText: '/work/slo' })]))
+    await vi.waitFor(() => expect(root.querySelector('.command-result')).not.toBeNull())
+
+    await pickFromCommandMenu({ root, name: 'clear' })
+
+    await vi.waitFor(() => expect(root.querySelector('.chat-cleared')).not.toBeNull())
+    expect(scripted.callsTo('sendPrompt')).toHaveLength(0)
+  })
+
+  it('opens the model chip menu for /model', async () => {
+    const { scripted, root } = await mountSelectedSession()
+    scripted.script.models = [OPUS]
+    await vi.waitFor(() => expect(root.querySelector<HTMLButtonElement>('[data-chip="model"]')?.disabled).toBe(false))
+
+    await pickFromCommandMenu({ root, name: 'model' })
+
+    await vi.waitFor(() => expect(root.querySelector('.settings-menu--model [data-model-name="claude-opus-5-5"]')).not.toBeNull())
+    expect(scripted.callsTo('sendPrompt')).toHaveLength(0)
   })
 })

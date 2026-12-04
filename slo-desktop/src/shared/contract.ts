@@ -379,6 +379,31 @@ export const SettingsReceiptSchema = z.object({
 })
 export type SettingsReceipt = z.infer<typeof SettingsReceiptSchema>
 
+// ── Slash commands (114.b.P) ───────────────────────────────────────────────────
+
+/** How a command takes its argument, from the TUI registry (`SlashArgumentMode`). */
+export const SlashArgumentModeSchema = z.enum(['none', 'free_text', 'enumerated'])
+export type SlashArgumentMode = z.infer<typeof SlashArgumentModeSchema>
+
+/**
+ * One slash command of a node's Slo, as its helper lists it from the TUI registry. The composer's
+ * autocomplete and command menu offer it; running it stays the job of 113.a.2.6.
+ */
+export const SlashCommandSchema = z.object({
+  /** Canonical name without the leading slash. */
+  name: z.string().min(1),
+  description: z.string(),
+  /** Other names that run the same command, such as `q` for `exit`. */
+  aliases: z.array(z.string()),
+  argumentMode: SlashArgumentModeSchema,
+  /** Null when the command takes no argument. */
+  usage: z.string().nullable(),
+  argumentHint: z.string().nullable(),
+  /** Whole argument strings the command accepts, in menu order. Empty for free text or session-dependent arguments. */
+  argumentChoices: z.array(z.string())
+})
+export type SlashCommand = z.infer<typeof SlashCommandSchema>
+
 // ── Provider authentication (113.a.2.8) ────────────────────────────────────────
 
 export const ProviderIdSchema = z.enum(['anthropic', 'openai', 'kimi_for_coding', 'openrouter'])
@@ -814,6 +839,8 @@ export const IpcChannel = {
   openAuthorizationPage: 'slo:auth:open-page',
   copyAuthorizationLink: 'slo:auth:copy-link',
   providerSignInUpdate: 'slo:auth:update', // main → renderer
+  // 114.b.P
+  listSlashCommands: 'slo:commands:list',
   // 114.a.4
   ...WorkspaceIpcChannel
 } as const
@@ -880,6 +907,9 @@ export interface SloDesktopBridge extends WorkspaceBridge {
   /** Main copies the page link to the clipboard; same error as above. */
   copyAuthorizationLink(input: ProviderSignInReferenceInput): Promise<void>
   onProviderSignInUpdate(listener: (update: ProviderSignInUpdate) => void): () => void
+  // 114.b.P
+  /** The node's slash commands in display order. Defaults to the local node. */
+  listSlashCommands(input?: NodeReferenceInput): Promise<SlashCommand[]>
 }
 
 /**

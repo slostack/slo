@@ -730,3 +730,52 @@ describe('helper contract for workspace_head_text (114.a.6)', () => {
     expect(noRepository).toEqual({ path: 'a.ts', existsInHead: false, contentBase64: null, isBinary: false, reason: 'not_a_repository' })
   })
 })
+
+/** 114.b.P §4.2: the slash-command list converts at the same boundary. */
+describe('helper contract for list_slash_commands (114.b.P)', () => {
+  const wireTree = {
+    name: 'tree',
+    description: 'show session history as a tree',
+    aliases: [],
+    argument_mode: 'enumerated',
+    usage: '/tree [textual|markdown|html]',
+    argument_hint: 'format',
+    argument_choices: ['textual', 'markdown', 'html']
+  }
+
+  it('sends an empty payload', () => {
+    expect(encodeHelperRequest({ requestId: REQUEST_ID, operation: 'list_slash_commands', payload: {} }).payload).toEqual({})
+  })
+
+  it('decodes each command into camelCase in the helper order', () => {
+    const commands = decodeHelperResult({
+      operation: 'list_slash_commands',
+      payload: { commands: [wireTree, { ...wireTree, name: 'exit', aliases: ['quit', 'q'], argument_mode: 'none', usage: null, argument_hint: null, argument_choices: [] }] }
+    })
+
+    expect(commands).toEqual([
+      {
+        name: 'tree',
+        description: 'show session history as a tree',
+        aliases: [],
+        argumentMode: 'enumerated',
+        usage: '/tree [textual|markdown|html]',
+        argumentHint: 'format',
+        argumentChoices: ['textual', 'markdown', 'html']
+      },
+      {
+        name: 'exit',
+        description: 'show session history as a tree',
+        aliases: ['quit', 'q'],
+        argumentMode: 'none',
+        usage: null,
+        argumentHint: null,
+        argumentChoices: []
+      }
+    ])
+  })
+
+  it('rejects a command whose argument mode breaks the contract', () => {
+    expect(() => decodeHelperResult({ operation: 'list_slash_commands', payload: { commands: [{ ...wireTree, argument_mode: 'menu' }] } })).toThrow()
+  })
+})

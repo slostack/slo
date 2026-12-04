@@ -27,7 +27,13 @@ import { ChatView } from '../chat/chatView'
 import { interpretCommandLine, type CommandLineInterpretation, type WindowCommandAction } from '../chat/windowCommands'
 import { Composer, type ComposerAvailability, type ComposerSubmission } from '../chat/composer'
 import { SettingsChangeTracker, type SettingsChangeTimings } from '../chat/settingsChangeTracker'
-import { SettingsChips, type PendingSettingsChange, type SettingsChipsState, type SettingsChoice } from '../chat/settingsChips'
+import {
+  SettingsChips,
+  type PendingSettingsChange,
+  type SettingsChipName,
+  type SettingsChipsState,
+  type SettingsChoice
+} from '../chat/settingsChips'
 import { buildElement } from '../dom/buildElement'
 import { AddNodePanel } from '../nodes/addNodeForm'
 import { NodeRoster, type NodeTransition } from '../nodes/nodeRoster'
@@ -54,6 +60,7 @@ import { UnreadTracker, type TabActivityMarker } from '../session/unreadTracker'
 import { SessionSidebar } from '../sidebar/sessionSidebar'
 import { describeError } from './bridgeErrors'
 import { EditorWiring } from './editorWiring'
+import { buildComposerSlashCommands } from './composerSlashCommands'
 import { SUB_AGENT_READ_ONLY_REASON, composerAvailabilityFor, remoteReadOnlyReasonOf } from './composerAvailability'
 import { HelperBanner } from './helperBanner'
 import { PromptDispatcher, type PromptDispatchOutcome } from './promptDispatcher'
@@ -218,7 +225,14 @@ export class DesktopApp {
     this.composer = new Composer({
       root: this.chatView.composerRoot(),
       onSubmit: (submission: ComposerSubmission): Promise<void> => this.submitPrompt(submission),
-      onAction: (): void => void this.showMainTab()
+      onAction: (): void => void this.showMainTab(),
+      // 114.b.P
+      slashCommands: buildComposerSlashCommands({
+        bridge,
+        selectedSession: (): SidebarSession | null => this.selectedSession,
+        selectedModelName: (): string | null => this.selectedPendingSettings()?.choice.modelName ?? this.selectedSessionSettings()?.modelName ?? null,
+        openSettingsPicker: ({ picker }: { readonly picker: SettingsChipName }): boolean => this.settingsChips.open({ name: picker })
+      })
     })
     this.settingsChips = new SettingsChips({
       root: this.chatView.settingsRoot(),
@@ -1172,12 +1186,8 @@ export class DesktopApp {
     const session: SidebarSession | null = this.selectedSession
     this.chatView.settingsRoot().hidden = session === null
     if (session === null) return
-    const settings: SessionSettings | null =
-      this.sessionSettings !== null && isSameSessionRef({ left: this.sessionSettings.session, right: session })
-        ? this.sessionSettings.settings
-        : null
-    const pending: PendingSettingsChange | null =
-      this.pendingSettings !== null && isSameSessionRef({ left: this.pendingSettings.session, right: session }) ? this.pendingSettings : null
+    const settings: SessionSettings | null = this.selectedSessionSettings()
+    const pending: PendingSettingsChange | null = this.selectedPendingSettings()
     const state: SettingsChipsState = {
       settings,
       pending,
@@ -1192,6 +1202,20 @@ export class DesktopApp {
     if (signature === this.appliedSettingsChipsSignature) return
     this.appliedSettingsChipsSignature = signature
     this.settingsChips.update(state)
+  }
+
+  /** The last settings read, while its session is still the selected one. */
+  private selectedSessionSettings(): SessionSettings | null {
+    const session: SidebarSession | null = this.selectedSession
+    if (this.sessionSettings === null || !isSameSessionRef({ left: this.sessionSettings.session, right: session })) return null
+    return this.sessionSettings.settings
+  }
+
+  /** The requested settings change, while its session is still the selected one. */
+  private selectedPendingSettings(): PendingSettingsChange | null {
+    const session: SidebarSession | null = this.selectedSession
+    if (this.pendingSettings === null || !isSameSessionRef({ left: this.pendingSettings.session, right: session })) return null
+    return this.pendingSettings
   }
 
   /** Sends the composer its availability only when it changed, so typing is not reset by a refresh. */

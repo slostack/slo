@@ -54,7 +54,18 @@ export function createDesktopBridge({ preload }: { preload: SloDesktopPreloadBri
     // 114.a.5
     writeWorkspaceFile: (input) => unwrapBridgeResult({ result: preload.writeWorkspaceFile(input) }),
     // 114.a.6
-    readWorkspaceHeadText: (input) => unwrapBridgeResult({ result: preload.readWorkspaceHeadText(input) })
+    readWorkspaceHeadText: (input) => unwrapBridgeResult({ result: preload.readWorkspaceHeadText(input) }),
+    // 114.b.S
+    readSloSettings: (input) => unwrapBridgeResult({ result: preload.readSloSettings(input) }),
+    saveSloSettings: (input) => unwrapBridgeResult({ result: preload.saveSloSettings(input) }),
+    revealSloSetting: (input) => unwrapBridgeResult({ result: preload.revealSloSetting(input) }),
+    listUserSkills: (input) => unwrapBridgeResult({ result: preload.listUserSkills(input) }),
+    createUserSkill: (input) => unwrapBridgeResult({ result: preload.createUserSkill(input) }),
+    statUserSkillPaths: (input) => unwrapBridgeResult({ result: preload.statUserSkillPaths(input) }),
+    listUserSkillDirectory: (input) => unwrapBridgeResult({ result: preload.listUserSkillDirectory(input) }),
+    listUserSkillFiles: (input) => unwrapBridgeResult({ result: preload.listUserSkillFiles(input) }),
+    readUserSkillFile: (input) => unwrapBridgeResult({ result: preload.readUserSkillFile(input) }),
+    writeUserSkillFile: (input) => unwrapBridgeResult({ result: preload.writeUserSkillFile(input) })
   }
 }
 

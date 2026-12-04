@@ -70,7 +70,17 @@ import {
   // 114.a.6
   HeadTextReasonSchema,
   type HeadTextReason,
-  type WorkspacePathInput
+  type WorkspacePathInput,
+  // 114.b.S
+  SloSettingKindSchema,
+  type CreateUserSkillInput,
+  type RevealSloSettingInput,
+  type SaveSloSettingsInput,
+  type SloSettingsView,
+  type StatUserSkillPathsInput,
+  type UserSkillCreated,
+  type UserSkillDirectoryInput,
+  type UserSkillList
 } from '../../shared/contract'
 
 /** Version written into every request and checked on every response and event. */
@@ -107,6 +117,17 @@ export interface HelperOperationShapes {
   readonly workspace_write: { readonly payload: WorkspaceWriteInput; readonly result: WorkspaceWriteResult }
   // 114.a.6
   readonly workspace_head_text: { readonly payload: WorkspacePathInput; readonly result: WorkspaceHeadTextResult }
+  // 114.b.S
+  readonly slo_settings_read: { readonly payload: EmptyHelperPayload; readonly result: SloSettingsView }
+  readonly slo_settings_write: { readonly payload: Omit<SaveSloSettingsInput, 'nodeId'>; readonly result: SloSettingsView }
+  readonly slo_settings_reveal: { readonly payload: Omit<RevealSloSettingInput, 'nodeId'>; readonly result: string | null }
+  readonly user_skills_list: { readonly payload: EmptyHelperPayload; readonly result: UserSkillList }
+  readonly user_skill_create: { readonly payload: Omit<CreateUserSkillInput, 'nodeId'>; readonly result: UserSkillCreated }
+  readonly user_skills_stat: { readonly payload: Omit<StatUserSkillPathsInput, 'nodeId'>; readonly result: WorkspaceStatItem[] }
+  readonly user_skills_list_directory: { readonly payload: Omit<UserSkillDirectoryInput, 'nodeId'>; readonly result: WorkspaceDirectoryListing }
+  readonly user_skills_list_files: { readonly payload: EmptyHelperPayload; readonly result: WorkspaceFileIndex }
+  readonly user_skills_read: { readonly payload: Omit<WorkspaceReadChunkInput, 'sessionId'>; readonly result: WorkspaceReadChunk }
+  readonly user_skills_write: { readonly payload: Omit<WorkspaceWriteInput, 'sessionId'>; readonly result: WorkspaceWriteResult }
 }
 
 /** Wire operation names. */
@@ -469,6 +490,72 @@ const WireWorkspaceHeadTextSchema = z.object({
   reason: HeadTextReasonSchema.nullable()
 })
 
+// 114.b.S
+// Wire shapes of slo/src/desktop/slo_settings/dao.py and slo/src/desktop/user_skills/dao.py.
+const WireSloSettingSchema = z.object({
+  name: z.string(),
+  label: z.string(),
+  group: z.string(),
+  description: z.string(),
+  kind: SloSettingKindSchema,
+  choices: z.array(z.string()),
+  default_hint: z.string(),
+  is_secret: z.boolean(),
+  saved_value: z.string().nullable(),
+  has_saved_value: z.boolean(),
+  environment_value: z.string().nullable(),
+  is_set_by_environment: z.boolean()
+})
+const WireSloSettingsViewSchema = z.object({
+  settings_file: z.string(),
+  revision: z.string().nullable(),
+  settings: z.array(WireSloSettingSchema)
+})
+const WireSloSettingRevealedSchema = z.object({ name: z.string(), value: z.string().nullable() })
+const WireUserSkillListSchema = z.object({
+  folder: z.string(),
+  skills: z.array(z.object({ slug: z.string(), path: z.string(), name: z.string(), description: z.string() })),
+  truncated: z.boolean()
+})
+
+function toSloSettingsView(wire: z.infer<typeof WireSloSettingsViewSchema>): SloSettingsView {
+  return {
+    settingsFile: wire.settings_file,
+    revision: wire.revision,
+    settings: wire.settings.map((setting) => ({
+      name: setting.name,
+      label: setting.label,
+      group: setting.group,
+      description: setting.description,
+      kind: setting.kind,
+      choices: setting.choices,
+      defaultHint: setting.default_hint,
+      isSecret: setting.is_secret,
+      savedValue: setting.saved_value,
+      hasSavedValue: setting.has_saved_value,
+      environmentValue: setting.environment_value,
+      isSetByEnvironment: setting.is_set_by_environment
+    }))
+  }
+}
+
+/** The write payload of `workspace_write` and `user_skills_write`, without the session. */
+function encodeWritePayload({ path, contentBase64, precondition, expectedVersion }: Omit<WorkspaceWriteInput, 'sessionId'>): Record<string, unknown> {
+  return {
+    path,
+    content_base64: contentBase64,
+    precondition,
+    ...(expectedVersion === undefined
+      ? {}
+      : { expected_version: { mtime_ns: expectedVersion.mtimeNs, size_bytes: expectedVersion.sizeBytes, sha256: expectedVersion.sha256 } })
+  }
+}
+
+function decodeWriteResult(payload: unknown): WorkspaceWriteResult {
+  const wire = WireWorkspaceWriteSchema.parse(payload)
+  return { path: wire.path, version: toFileVersion(wire.version) }
+}
+
 function toFileStamp(wire: z.infer<typeof WireFileStampSchema>): FileStamp {
   return { mtimeNs: wire.mtime_ns, sizeBytes: wire.size_bytes }
 }
@@ -629,19 +716,8 @@ const helperCodecs: { readonly [TOperation in HelperOperation]: HelperCodec<TOpe
   },
   // 114.a.5
   workspace_write: {
-    encodePayload: ({ sessionId, path, contentBase64, precondition, expectedVersion }) => ({
-      session_id: sessionId,
-      path,
-      content_base64: contentBase64,
-      precondition,
-      ...(expectedVersion === undefined
-        ? {}
-        : { expected_version: { mtime_ns: expectedVersion.mtimeNs, size_bytes: expectedVersion.sizeBytes, sha256: expectedVersion.sha256 } })
-    }),
-    decodeResult: (payload) => {
-      const wire = WireWorkspaceWriteSchema.parse(payload)
-      return { path: wire.path, version: toFileVersion(wire.version) }
-    }
+    encodePayload: ({ sessionId, ...write }) => ({ session_id: sessionId, ...encodeWritePayload(write) }),
+    decodeResult: decodeWriteResult
   },
   // 114.a.6
   workspace_head_text: {
@@ -650,6 +726,50 @@ const helperCodecs: { readonly [TOperation in HelperOperation]: HelperCodec<TOpe
       const wire = WireWorkspaceHeadTextSchema.parse(payload)
       return { path: wire.path, existsInHead: wire.exists_in_head, contentBase64: wire.content_base64, isBinary: wire.is_binary, reason: wire.reason }
     }
+  },
+  // 114.b.S
+  slo_settings_read: {
+    encodePayload: () => ({}),
+    decodeResult: (payload) => toSloSettingsView(WireSloSettingsViewSchema.parse(payload))
+  },
+  slo_settings_write: {
+    encodePayload: ({ revision, changes }) => ({ revision, changes: changes.map(({ name, value }) => ({ name, value })) }),
+    decodeResult: (payload) => toSloSettingsView(WireSloSettingsViewSchema.parse(payload))
+  },
+  slo_settings_reveal: {
+    encodePayload: ({ name }) => ({ name }),
+    decodeResult: (payload) => WireSloSettingRevealedSchema.parse(payload).value
+  },
+  user_skills_list: {
+    encodePayload: () => ({}),
+    decodeResult: (payload) => WireUserSkillListSchema.parse(payload)
+  },
+  user_skill_create: {
+    encodePayload: ({ slug, description }) => ({ slug, description }),
+    decodeResult: decodeWriteResult
+  },
+  user_skills_stat: {
+    encodePayload: ({ paths }) => ({ paths }),
+    decodeResult: (payload) => toWorkspaceStatItems(WireWorkspaceStatSchema.parse(payload))
+  },
+  user_skills_list_directory: {
+    encodePayload: ({ directory }) => ({ directory }),
+    decodeResult: (payload) => {
+      const wire = WireWorkspaceListingSchema.parse(payload)
+      return { directory: wire.directory, entries: wire.entries.map(toWorkspaceEntry), truncated: wire.truncated }
+    }
+  },
+  user_skills_list_files: {
+    encodePayload: () => ({}),
+    decodeResult: (payload) => WireWorkspaceIndexSchema.parse(payload)
+  },
+  user_skills_read: {
+    encodePayload: ({ path, offsetBytes, maxBytes }) => ({ path, offset_bytes: offsetBytes, max_bytes: maxBytes }),
+    decodeResult: (payload) => toWorkspaceReadChunk(WireWorkspaceReadSchema.parse(payload))
+  },
+  user_skills_write: {
+    encodePayload: encodeWritePayload,
+    decodeResult: decodeWriteResult
   }
 }
 

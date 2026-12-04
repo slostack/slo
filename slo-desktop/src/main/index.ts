@@ -17,6 +17,7 @@ import { registerCatalogIpc } from './ipc/registerCatalogIpc'
 import { registerNodeIpc } from './ipc/registerNodeIpc'
 import { registerSessionHostIpc } from './ipc/registerSessionHostIpc'
 import { registerSessionIpc } from './ipc/registerSessionIpc'
+import { registerSettingsIpc } from './ipc/registerSettingsIpc'
 import { registerWorkspaceIpc } from './ipc/registerWorkspaceIpc'
 import { guardSingleInstance } from './singleInstance'
 
@@ -94,7 +95,9 @@ function openMainWindow(services: DesktopRuntime): void {
     registerCatalogIpc({ window, catalog: services.catalog }),
     registerSessionHostIpc({ window, supervisor: services.hosts, catalog: services.catalog }),
     registerNodeIpc({ window, nodes: services.nodes }),
-    registerWorkspaceIpc({ window, helperFor: (input) => services.nodes.helperFor(input) })
+    registerWorkspaceIpc({ window, helperFor: (input) => services.nodes.helperFor(input) }),
+    // 114.b.S
+    registerSettingsIpc({ window, helperFor: (input) => services.nodes.helperFor(input) })
   ]
   const authHandle: AuthIpcHandle = registerAuthIpc({ window, helper: () => services.helper })
   disposers.push(authHandle.dispose)

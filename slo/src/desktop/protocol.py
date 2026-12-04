@@ -108,6 +108,11 @@ DesktopOperation = Literal[
     "user_skills_list_files",
     "user_skills_read",
     "user_skills_write",
+    # SLO.md tabs: the node's global SLO.md and always-follow prompts (114.b.S2)
+    "slo_instructions_list",
+    "slo_instructions_stat",
+    "slo_instructions_read",
+    "slo_instructions_write",
 ]
 
 DesktopErrorCode = Literal[

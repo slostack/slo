@@ -4,11 +4,17 @@ import { buildElement } from '../dom/buildElement'
 import { UserSkillsSection } from '../skills/userSkillsSection'
 import { EnvironmentSection } from './environmentSection'
 import type { SettingsNode, SettingsSection } from './settingsSection'
+import { SloInstructionsSection } from './sloInstructionsSection'
 
 /** The sections of the Settings page, in nav order. */
-export type SettingsSectionName = 'environment' | 'user_skills'
+export type SettingsSectionName = 'environment' | 'slo_instructions' | 'user_skills'
 
-const SECTION_LABELS: Readonly<Record<SettingsSectionName, string>> = { environment: 'Environment', user_skills: 'User skills' }
+const SECTION_LABELS: Readonly<Record<SettingsSectionName, string>> = {
+  environment: 'Environment',
+  // 114.b.S2
+  slo_instructions: 'SLO.md',
+  user_skills: 'User skills'
+}
 const LOCAL_NODE: SettingsNode = { nodeId: LOCAL_NODE_ID, label: 'Local' }
 
 export interface SettingsViewOptions {
@@ -17,8 +23,8 @@ export interface SettingsViewOptions {
 }
 
 /**
- * The Settings page (114.b.S): a full-window page over the app with a node picker, a section nav (Environment, User
- * skills) and one status line the sections report to. Settings and skills belong to a node; the picker lists the
+ * The Settings page (114.b.S): a full-window page over the app with a node picker, a section nav (Environment, SLO.md
+ * (114.b.S2), User skills) and one status line the sections report to. Settings and skills belong to a node; the picker lists the
  * local node and every connected remote node, and each request goes to that node's one helper.
  *
  * WHO: `DesktopApp` mounts it once; the sidebar's Settings and User skills buttons {@link open} it on a section.
@@ -27,6 +33,7 @@ export class SettingsView {
   readonly element: HTMLElement
   private readonly sections: Readonly<Record<SettingsSectionName, SettingsSection>>
   private readonly userSkills: UserSkillsSection
+  private readonly sloInstructions: SloInstructionsSection
   private readonly bridge: SettingsViewOptions['bridge']
   private readonly nodePicker: HTMLSelectElement = buildElement({
     tagName: 'select',
@@ -45,7 +52,12 @@ export class SettingsView {
       this.statusElement.textContent = message
     }
     this.userSkills = new UserSkillsSection({ bridge, report, isVisible: (): boolean => !this.element.hidden && this.shownSection === 'user_skills' })
-    this.sections = { environment: new EnvironmentSection({ bridge, report }), user_skills: this.userSkills }
+    this.sloInstructions = new SloInstructionsSection({
+      bridge,
+      report,
+      isVisible: (): boolean => !this.element.hidden && this.shownSection === 'slo_instructions'
+    })
+    this.sections = { environment: new EnvironmentSection({ bridge, report }), slo_instructions: this.sloInstructions, user_skills: this.userSkills }
     this.navElement = buildElement({
       tagName: 'nav',
       className: 'settings-view__nav',
@@ -100,6 +112,7 @@ export class SettingsView {
 
   dispose(): void {
     this.userSkills.dispose()
+    this.sloInstructions.dispose()
   }
 
   private handleClick({ event }: { readonly event: MouseEvent }): void {

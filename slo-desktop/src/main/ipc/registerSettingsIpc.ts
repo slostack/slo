@@ -1,12 +1,13 @@
 /**
- * Registers the IPC channels of the settings tab (114.b.S §5.3): the node's saved Slo settings and its user skills.
+ * Registers the IPC channels of the settings tab (114.b.S §5.3): the node's saved Slo settings, its user skills and
+ * (114.b.S2) its global instruction files.
  * Every handler answers through {@link answerBridgeRequest} (sender check, input schema, BridgeResult envelope) and
  * routes by node exactly like the workspace channels: `splitNodeId` → `helperFor({ nodeId })` → request. Main checks
  * shape only; the helper owns the catalog, the values and the confinement of skill paths.
  *
- * Skill files are read and saved with the editor's own main-side owners: {@link createWorkspaceFileReader} joins the
- * chunks of `user_skills_read`, and {@link createWorkspaceWriteVerifier} sends one `user_skills_write` and settles a
- * timed-out save by reading the file back, never by sending it again.
+ * Skill and instruction files are read and saved with the editor's own main-side owners: {@link createWorkspaceFileReader}
+ * joins the chunks of `user_skills_read` / `slo_instructions_read`, and {@link createWorkspaceWriteVerifier} sends one
+ * write and settles a timed-out save by reading the file back, never by sending it again.
  */
 import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron'
 import type { z } from 'zod'
@@ -21,6 +22,10 @@ import {
   UserSkillPathInputSchema,
   WORKSPACE_READ_CHUNK_BYTES,
   WriteUserSkillFileInputSchema,
+  // 114.b.S2
+  SloInstructionPathInputSchema,
+  StatSloInstructionPathsInputSchema,
+  WriteSloInstructionFileInputSchema,
   type BridgeResult,
   type NodeId
 } from '../../shared/contract'
@@ -116,6 +121,31 @@ export function registerSettingsIpc({ window, helperFor }: RegisterSettingsIpcOp
         readFile: (input) => skillFileReaderOf({ helper }).read(input)
       }).write(helperInput)
   })
+  // 114.b.S2
+  handle({
+    channel: SettingsIpcChannel.listSloInstructions,
+    schema: SettingsNodeInputSchema,
+    action: ({ helper }) => helper.request({ operation: 'slo_instructions_list', payload: {} })
+  })
+  handle({
+    channel: SettingsIpcChannel.statSloInstructionPaths,
+    schema: StatSloInstructionPathsInputSchema,
+    action: ({ helper, helperInput }) => helper.request({ operation: 'slo_instructions_stat', payload: helperInput })
+  })
+  handle({
+    channel: SettingsIpcChannel.readSloInstructionFile,
+    schema: SloInstructionPathInputSchema,
+    action: ({ helper, helperInput }) => instructionFileReaderOf({ helper }).read({ path: helperInput.path })
+  })
+  handle({
+    channel: SettingsIpcChannel.writeSloInstructionFile,
+    schema: WriteSloInstructionFileInputSchema,
+    action: ({ helper, helperInput }) =>
+      createWorkspaceWriteVerifier({
+        sendWrite: (input) => helper.request({ operation: 'slo_instructions_write', payload: input }),
+        readFile: (input) => instructionFileReaderOf({ helper }).read(input)
+      }).write(helperInput)
+  })
 
   return (): void => {
     Object.values(SettingsIpcChannel).forEach((channel: SettingsChannelName) => {
@@ -129,5 +159,13 @@ function skillFileReaderOf({ helper }: { readonly helper: WorkspaceHelper }): Wo
   return createWorkspaceFileReader({
     readChunk: ({ path, offsetBytes }): Promise<WorkspaceReadChunk> =>
       helper.request({ operation: 'user_skills_read', payload: { path, offsetBytes, maxBytes: WORKSPACE_READ_CHUNK_BYTES } })
+  })
+}
+
+/** Reads a whole instruction file in chunks, like {@link skillFileReaderOf} (114.b.S2). */
+function instructionFileReaderOf({ helper }: { readonly helper: WorkspaceHelper }): WorkspaceFileReader {
+  return createWorkspaceFileReader({
+    readChunk: ({ path, offsetBytes }): Promise<WorkspaceReadChunk> =>
+      helper.request({ operation: 'slo_instructions_read', payload: { path, offsetBytes, maxBytes: WORKSPACE_READ_CHUNK_BYTES } })
   })
 }

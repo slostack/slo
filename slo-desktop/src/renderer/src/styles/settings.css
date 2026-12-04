@@ -1,5 +1,5 @@
 /* ===========================================================================
- * The Settings page (114.b.S): environment settings and user skills of one node.
+ * The Settings page (114.b.S): environment settings, SLO.md tabs (114.b.S2) and user skills of one node.
  * A full-window page over the app. Colours come from tokens.css only.
  * ========================================================================= */
 
@@ -52,7 +52,7 @@
 
 /* Environment */
 .environment-section { flex: 1; min-height: 0; overflow: auto; padding: 18px 24px 24px; }
-.environment-section[hidden], .skills-section[hidden] { display: none; }
+.environment-section[hidden], .skills-section[hidden], .instructions-section[hidden] { display: none; }
 .settings-groups { display: flex; flex-direction: column; gap: 18px; max-width: 820px; }
 .settings-group { margin: 0; padding: 4px 16px 12px; border: 1px solid var(--app-rule); border-radius: 10px; background: var(--slo-surface); }
 .settings-group legend { padding: 0 6px; font-family: var(--slo-font-display); font-size: 13px; font-weight: 620; color: var(--slo-fg-bright); }
@@ -108,8 +108,32 @@
 .skill-front-matter dt { font-family: var(--slo-font-mono); color: var(--app-inline-code); }
 .skill-front-matter dd { margin: 0; color: var(--slo-fg); overflow-wrap: anywhere; }
 
+/* SLO.md tabs (114.b.S2) */
+.instructions-section { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.instructions-head { flex: none; display: flex; align-items: center; gap: 16px; padding: 14px 24px 10px; border-bottom: 1px solid var(--app-rule); }
+.instructions-head .settings-heading { margin: 0; }
+.instructions-tabs { flex: 1; display: flex; gap: 4px; }
+.instructions-tab {
+  border: 1px solid transparent; border-radius: 7px; padding: 5px 12px;
+  background: none; color: var(--app-text-muted); font: inherit; font-size: 13.5px; cursor: pointer;
+}
+.instructions-tab:hover { background: var(--app-hover); color: var(--slo-fg-bright); }
+.instructions-tab[aria-selected="true"] { background: var(--app-sel-bg); border-color: var(--app-sel-marker); color: var(--app-sel-text); }
+.instructions-modes { display: flex; gap: 4px; }
+.instructions-modes [aria-pressed="true"] { background: var(--app-sel-bg); border-color: var(--app-sel-marker); }
+.instructions-caption { flex: none; padding: 10px 24px 0; max-width: 820px; }
+.instructions-detail { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.instructions-detail__reader { flex: 1; min-height: 0; overflow: auto; padding: 4px 24px 18px; }
+.instructions-detail__reader[hidden] { display: none; }
+.instruction-reader { max-width: 800px; }
+p.instruction-reader { font-size: 13px; color: var(--app-text-dim); }
+
 /* The 114 editor panel inside the page: it fills the detail column instead of docking right of the chat. */
-.skill-detail .editor-panel { flex: 1; width: auto; border-left: 0; }
+.skill-detail .editor-panel,
+.instructions-detail .editor-panel { flex: 1; width: auto; border-left: 0; }
 .skill-detail .editor-panel__resizer,
 .skill-detail .editor-panel__action[data-panel-action="close"],
-.skill-detail .editor-panel__action[data-panel-action="maximise"] { display: none; }
+.skill-detail .editor-panel__action[data-panel-action="maximise"],
+.instructions-detail .editor-panel__resizer,
+.instructions-detail .editor-panel__action[data-panel-action="close"],
+.instructions-detail .editor-panel__action[data-panel-action="maximise"] { display: none; }

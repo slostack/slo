@@ -10,6 +10,8 @@ import { buildLocalNodeView, buildSidebarSession } from './fixtures/scriptedDesk
 
 /** 113.a.2.9 §7.1 and A18, A19: one section per node, the actions of each state, and the rows of each node. */
 
+/** 114.b.S2: the render instant; the fixture times are inside its 40-day window. */
+const SIDEBAR_NOW_MS: number = Date.parse('2026-12-04T12:00:00Z')
 const DEVBOX_NODE_ID: string = '5e1d3f20-7c4b-4a9e-8f6d-2b1a0c9e8d71'
 const GPU_NODE_ID: string = '9a4c2e7b-1d3f-4b8a-a5e6-7c8d9e0f1a2b'
 const SHARED_SESSION_ID: string = '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f61'
@@ -90,7 +92,8 @@ function stateWith({
     errorMessage: null,
     isStartingSession: false,
     showHidden: false,
-    hiddenSessions: []
+    hiddenSessions: [],
+    nowMs: SIDEBAR_NOW_MS
   }
 }
 

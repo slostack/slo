@@ -184,6 +184,18 @@ describe('buildSessionForest (113.a.2.12 §4)', () => {
 })
 
 describe('listSidebarRoots (114 §5.5)', () => {
+  it('WHEN a descendant was updated after its root THEN the row carries the newest update of the tree (114.b.S2)', () => {
+    const roots = listSidebarRoots({
+      sessions: [
+        sessionWith({ sessionId: PRIMARY_ID, label: 'Primary', updatedAt: EARLIER }),
+        sessionWith({ sessionId: HEADLESS_ID, label: 'Run', parentSessionId: PRIMARY_ID, updatedAt: LATEST }),
+        sessionWith({ sessionId: SUB_AGENT_ID, label: 'Agent', parentSessionId: HEADLESS_ID, updatedAt: LATER })
+      ]
+    })
+
+    expect(roots.map((root) => [root.session.sessionId, root.latestUpdatedAt])).toEqual([[PRIMARY_ID, LATEST]])
+  })
+
   it('WHEN a root has descendants at any depth THEN it is the only row and counts them all', () => {
     const roots = listSidebarRoots({
       sessions: [

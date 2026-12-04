@@ -158,3 +158,50 @@ describe('helper contract for user skills (114.b.S)', () => {
     expect(written).toEqual({ path: 'review/SKILL.md', version: VERSION })
   })
 })
+
+describe('helper contract for the SLO.md tabs (114.b.S2)', () => {
+  it('decodes the instruction list into camelCase documents', () => {
+    const list = decodeHelperResult({
+      operation: 'slo_instructions_list',
+      payload: {
+        folder: '/home/me/.slo',
+        documents: [
+          { path: 'SLO.md', role: 'global', exists: true },
+          { path: 'ALWAYS_FOLLOW.md', role: 'always_follow', exists: false }
+        ]
+      }
+    })
+
+    expect(list).toEqual({
+      folder: '/home/me/.slo',
+      documents: [
+        { path: 'SLO.md', role: 'global', exists: true },
+        { path: 'ALWAYS_FOLLOW.md', role: 'always_follow', exists: false }
+      ]
+    })
+  })
+
+  it('refuses a document the tabs do not know', () => {
+    expect(() =>
+      decodeHelperResult({ operation: 'slo_instructions_list', payload: { folder: '/home/me/.slo', documents: [{ path: 'settings.json', role: 'global', exists: true }] } })
+    ).toThrow()
+  })
+
+  it('encodes the editor operations without a session id and decodes them like their workspace twins', () => {
+    const encode = (request: { readonly payload: unknown }): unknown => request.payload
+    expect(encode(encodeHelperRequest({ requestId: REQUEST_ID, operation: 'slo_instructions_stat', payload: { paths: ['SLO.md'] } }))).toEqual({ paths: ['SLO.md'] })
+    expect(
+      encode(encodeHelperRequest({ requestId: REQUEST_ID, operation: 'slo_instructions_read', payload: { path: 'ALWAYS_FOLLOW.md', offsetBytes: 0, maxBytes: 786_432 } }))
+    ).toEqual({ path: 'ALWAYS_FOLLOW.md', offset_bytes: 0, max_bytes: 786_432 })
+    expect(
+      encode(
+        encodeHelperRequest({
+          requestId: REQUEST_ID,
+          operation: 'slo_instructions_write',
+          payload: { path: 'SLO.md', contentBase64: '', precondition: 'must_not_exist' }
+        })
+      )
+    ).toEqual({ path: 'SLO.md', content_base64: '', precondition: 'must_not_exist' })
+    expect(decodeHelperResult({ operation: 'slo_instructions_write', payload: { path: 'SLO.md', version: VERSION_WIRE } })).toEqual({ path: 'SLO.md', version: VERSION })
+  })
+})

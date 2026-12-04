@@ -64,6 +64,12 @@ from src.desktop.commands.catalog import DesktopSlashCommandCatalog
 from src.desktop.settings.catalog import DesktopModelCatalog
 from src.desktop.settings.dao import SessionSettingsViewDAO, SettingsReceiptDAO
 from src.desktop.settings.sender import DesktopSettingsSender
+from src.desktop.slo_instructions.dao import (
+    SloInstructionsReadPayloadDAO,
+    SloInstructionsStatPayloadDAO,
+    SloInstructionsWritePayloadDAO,
+)
+from src.desktop.slo_instructions.folder import SloInstructionsFolder
 from src.desktop.slo_settings.dao import SloSettingRevealPayloadDAO, SloSettingsWritePayloadDAO
 from src.desktop.slo_settings.service import SloSettingsService
 from src.desktop.user_skills.catalog import UserSkillCatalog
@@ -160,6 +166,8 @@ class DesktopHelper:
         slo_settings: Optional[SloSettingsService] = None,
         user_skills: Optional[UserSkillCatalog] = None,
         user_skill_files: Optional[WorkspaceFileService] = None,
+        slo_instructions: Optional[SloInstructionsFolder] = None,
+        slo_instruction_files: Optional[WorkspaceFileService] = None,
     ) -> None:
         """Compose the helper from its collaborators.
 
@@ -184,6 +192,11 @@ class DesktopHelper:
                 Defaults to the configured user skills folder.
             user_skill_files (Optional[WorkspaceFileService]): Serves the skill editor's file operations, confined
                 to the user skills folder. Defaults to a workspace service over that folder.
+            slo_instructions (Optional[SloInstructionsFolder]): Serves ``slo_instructions_list`` (114.b.S2).
+                Defaults to the node's global instructions folder, ``~/.slo``.
+            slo_instruction_files (Optional[WorkspaceFileService]): Serves the SLO.md tabs' file operations,
+                confined to that folder; their payloads allow only the two instruction files. Defaults to a
+                workspace service over ``slo_instructions``.
         """
         self._finder: LiveSessionFinder = finder
         self._reader: SessionHistoryReader = reader
@@ -200,6 +213,10 @@ class DesktopHelper:
         self._user_skills: UserSkillCatalog = user_skills or UserSkillCatalog(folder=UserSkillsFolder())
         self._user_skill_files: WorkspaceFileService = user_skill_files or WorkspaceFileService(
             workdirs=UserSkillsFolder()
+        )
+        self._slo_instructions: SloInstructionsFolder = slo_instructions or SloInstructionsFolder()
+        self._slo_instruction_files: WorkspaceFileService = slo_instruction_files or WorkspaceFileService(
+            workdirs=self._slo_instructions
         )
         self._subscriptions: _FollowSubscriptions = _FollowSubscriptions()
         # Tasks that cancel an attempt whose event could not be written. Held so they are not collected early.
@@ -455,6 +472,27 @@ class DesktopHelper:
                 return (
                     await self._user_skill_files.write_file(
                         payload=_payload_of(model=UserSkillsWritePayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            # 114.b.S2
+            case "slo_instructions_list":
+                return (await self._slo_instructions.list_documents()).model_dump(mode="json")
+            case "slo_instructions_stat":
+                return (
+                    await self._slo_instruction_files.stat(
+                        payload=_payload_of(model=SloInstructionsStatPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "slo_instructions_read":
+                return (
+                    await self._slo_instruction_files.read_chunk(
+                        payload=_payload_of(model=SloInstructionsReadPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "slo_instructions_write":
+                return (
+                    await self._slo_instruction_files.write_file(
+                        payload=_payload_of(model=SloInstructionsWritePayloadDAO, request=request)
                     )
                 ).model_dump(mode="json")
             case _:

@@ -178,3 +178,62 @@ describe('Settings: User skills (114.b.S)', () => {
     expect(scripted.script.userSkillFiles['review/SKILL.md']).toBe(REVIEW_SKILL)
   })
 })
+
+describe('Settings: SLO.md tabs (114.b.S2)', () => {
+  async function openInstructions(): Promise<void> {
+    await openSettings({ control: 'settings' })
+    click({ selector: '[data-settings-section="slo_instructions"]' })
+    await vi.waitFor(() => expect(root().querySelector<HTMLElement>('.instructions-section')?.hidden).toBe(false))
+  }
+
+  function selectedTab(): string | null {
+    return root().querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.dataset.instructionPath ?? null
+  }
+
+  it('reads the node’s SLO.md as Markdown and says how Slo reads it', async () => {
+    const scripted: ScriptedDesktopBridge = mount()
+    scripted.script.sloInstructionFiles = { 'SLO.md': '# House rules\n\n- Keep changes **small**.\n' }
+
+    await openInstructions()
+
+    await vi.waitFor(() => expect(root().querySelector('.instruction-reader .md h1')?.textContent).toBe('House rules'))
+    expect(root().querySelector('.instruction-reader .md strong')?.textContent).toBe('small')
+    expect(selectedTab()).toBe('SLO.md')
+    expect(root().querySelector('.instructions-caption')?.textContent).toContain('/home/me/.slo/SLO.md')
+    expect(scripted.callsTo('readSloInstructionFile').map((call) => call.input)).toEqual([{ nodeId: 'local', path: 'SLO.md' }])
+  })
+
+  it('creates the always-follow file on Edit, then saves the edit with the version it read', async () => {
+    const scripted: ScriptedDesktopBridge = mount()
+    await openInstructions()
+    await vi.waitFor(() => expect(root().querySelector('[data-instruction-path="ALWAYS_FOLLOW.md"]')).not.toBeNull())
+    click({ selector: '[data-instruction-path="ALWAYS_FOLLOW.md"]' })
+    await vi.waitFor(() => expect(root().querySelector('.instruction-reader')?.textContent).toBe('No ALWAYS_FOLLOW.md yet. Choose Edit to write one.'))
+    expect(selectedTab()).toBe('ALWAYS_FOLLOW.md')
+
+    click({ selector: '[data-instruction-mode="edit"]' })
+    await vi.waitFor(() => expect(root().querySelector('.instructions-section .editor-panel pre[data-document-id]')).not.toBeNull())
+    const documentId: string = root().querySelector<HTMLElement>('.instructions-section .editor-panel pre[data-document-id]')!.dataset.documentId!
+    FakeCodeEditorEngine.latest!.typeText({ documentId, text: 'Never push without running the tests.\n' })
+    FakeCodeEditorEngine.latest!.requestSave({ documentId })
+
+    await vi.waitFor(() => expect(scripted.script.sloInstructionFiles['ALWAYS_FOLLOW.md']).toBe('Never push without running the tests.\n'))
+    expect(scripted.callsTo('writeSloInstructionFile').map((call) => call.input)).toMatchObject([
+      { nodeId: 'local', path: 'ALWAYS_FOLLOW.md', text: '', precondition: 'must_not_exist' },
+      { nodeId: 'local', path: 'ALWAYS_FOLLOW.md', precondition: 'version_matches' }
+    ])
+    click({ selector: '[data-instruction-mode="read"]' })
+    await vi.waitFor(() => expect(root().querySelector('.instruction-reader .md p')?.textContent).toBe('Never push without running the tests.'))
+  })
+
+  it('tells the user when the node’s Slo is too old for the SLO.md tabs', async () => {
+    const scripted: ScriptedDesktopBridge = mount()
+    scripted.script.listSloInstructions = async () => {
+      throw new DesktopBridgeError({ code: 'unknown_operation', message: 'This helper does not serve that operation.' })
+    }
+
+    await openInstructions()
+
+    await vi.waitFor(() => expect(statusText()).toBe('The Slo on Local is too old for settings. Update Slo there to use them.'))
+  })
+})

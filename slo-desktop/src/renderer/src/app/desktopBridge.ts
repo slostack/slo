@@ -69,7 +69,12 @@ export function createDesktopBridge({ preload }: { preload: SloDesktopPreloadBri
     listUserSkillDirectory: (input) => unwrapBridgeResult({ result: preload.listUserSkillDirectory(input) }),
     listUserSkillFiles: (input) => unwrapBridgeResult({ result: preload.listUserSkillFiles(input) }),
     readUserSkillFile: (input) => unwrapBridgeResult({ result: preload.readUserSkillFile(input) }),
-    writeUserSkillFile: (input) => unwrapBridgeResult({ result: preload.writeUserSkillFile(input) })
+    writeUserSkillFile: (input) => unwrapBridgeResult({ result: preload.writeUserSkillFile(input) }),
+    // 114.b.S2
+    listSloInstructions: (input) => unwrapBridgeResult({ result: preload.listSloInstructions(input) }),
+    statSloInstructionPaths: (input) => unwrapBridgeResult({ result: preload.statSloInstructionPaths(input) }),
+    readSloInstructionFile: (input) => unwrapBridgeResult({ result: preload.readSloInstructionFile(input) }),
+    writeSloInstructionFile: (input) => unwrapBridgeResult({ result: preload.writeSloInstructionFile(input) })
   }
 }
 

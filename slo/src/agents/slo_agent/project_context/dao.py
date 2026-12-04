@@ -17,7 +17,8 @@ class ContextFileEntryDAO(BaseModel):
         content: Full UTF-8 file content.
         tier: ``'global'`` for user-level (``~/.slo/``) files loaded first;
             ``'project'`` for files found walking up from cwd;
-            ``'workspace_folder'`` for files found walking up from a workspace folder.
+            ``'workspace_folder'`` for files found walking up from a workspace folder;
+            ``'always_follow'`` for ``~/.slo/ALWAYS_FOLLOW.md``, loaded last (114.b.S2).
         workspace_folder_root: Absolute root path of the workspace folder whose
             lineage walk produced this entry. ``None`` for non-workspace tiers.
         workspace_folder_display_name: Optional display name from
@@ -28,6 +29,6 @@ class ContextFileEntryDAO(BaseModel):
 
     path: str
     content: str
-    tier: Literal["global", "project", "workspace_folder"] = "project"
+    tier: Literal["global", "project", "workspace_folder", "always_follow"] = "project"
     workspace_folder_root: Optional[str] = None
     workspace_folder_display_name: Optional[str] = None

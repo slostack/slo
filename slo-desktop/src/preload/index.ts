@@ -38,6 +38,8 @@ import {
   SloSettingsViewSchema,
   UserSkillCreatedSchema,
   UserSkillListSchema,
+  // 114.b.S2
+  SloInstructionListSchema,
   type BridgeResult,
   type HelperStatus,
   type HostStoppedNotice,
@@ -231,7 +233,13 @@ const bridge: SloDesktopPreloadBridge = {
     invoke({ channel: IpcChannel.listUserSkillDirectory, payload: input, resultSchema: WorkspaceDirectoryListingSchema }),
   listUserSkillFiles: (input) => invoke({ channel: IpcChannel.listUserSkillFiles, payload: input, resultSchema: WorkspaceFileIndexSchema }),
   readUserSkillFile: (input) => invoke({ channel: IpcChannel.readUserSkillFile, payload: input, resultSchema: WorkspaceFileSchema }),
-  writeUserSkillFile: (input) => invoke({ channel: IpcChannel.writeUserSkillFile, payload: input, resultSchema: FileVersionSchema })
+  writeUserSkillFile: (input) => invoke({ channel: IpcChannel.writeUserSkillFile, payload: input, resultSchema: FileVersionSchema }),
+  // 114.b.S2
+  listSloInstructions: (input) => invoke({ channel: IpcChannel.listSloInstructions, payload: input, resultSchema: SloInstructionListSchema }),
+  statSloInstructionPaths: (input) =>
+    invoke({ channel: IpcChannel.statSloInstructionPaths, payload: input, resultSchema: z.array(WorkspaceStatItemSchema) }),
+  readSloInstructionFile: (input) => invoke({ channel: IpcChannel.readSloInstructionFile, payload: input, resultSchema: WorkspaceFileSchema }),
+  writeSloInstructionFile: (input) => invoke({ channel: IpcChannel.writeSloInstructionFile, payload: input, resultSchema: FileVersionSchema })
 }
 
 contextBridge.exposeInMainWorld('sloDesktop', bridge)

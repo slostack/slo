@@ -937,6 +937,51 @@ export const WriteUserSkillFileInputSchema = WriteWorkspaceFileInputSchema.inner
   })
 export type WriteUserSkillFileInput = z.infer<typeof WriteUserSkillFileInputSchema>
 
+// 114.b.S2
+// The SLO.md tabs: a node's `~/.slo/SLO.md` (read first in every prompt) and `~/.slo/ALWAYS_FOLLOW.md` (read last).
+// The helper confines every request to these two files; the path enum only checks shape early.
+
+/** The two instruction files the tabs edit, relative to the node's `~/.slo`. */
+export const SloInstructionPathSchema = z.enum(['SLO.md', 'ALWAYS_FOLLOW.md'])
+export type SloInstructionPath = z.infer<typeof SloInstructionPathSchema>
+
+/** How Slo reads a file: `global` first in every prompt, `always_follow` last. */
+export const SloInstructionRoleSchema = z.enum(['global', 'always_follow'])
+export type SloInstructionRole = z.infer<typeof SloInstructionRoleSchema>
+
+export const SloInstructionDocumentSchema = z.object({
+  path: SloInstructionPathSchema,
+  role: SloInstructionRoleSchema,
+  /** A blank file exists, but Slo skips it. */
+  exists: z.boolean()
+})
+export type SloInstructionDocument = z.infer<typeof SloInstructionDocumentSchema>
+
+export const SloInstructionListSchema = z.object({
+  /** The node's `~/.slo`, shown to the user. */
+  folder: z.string(),
+  /** SLO.md first, then ALWAYS_FOLLOW.md. */
+  documents: z.array(SloInstructionDocumentSchema)
+})
+export type SloInstructionList = z.infer<typeof SloInstructionListSchema>
+
+export const SloInstructionPathInputSchema = z.object({ nodeId: NodeIdSchema.optional(), path: SloInstructionPathSchema })
+export type SloInstructionPathInput = z.infer<typeof SloInstructionPathInputSchema>
+
+export const StatSloInstructionPathsInputSchema = z.object({
+  nodeId: NodeIdSchema.optional(),
+  paths: z.array(SloInstructionPathSchema).min(1).max(SloInstructionPathSchema.options.length)
+})
+export type StatSloInstructionPathsInput = z.infer<typeof StatSloInstructionPathsInputSchema>
+
+export const WriteSloInstructionFileInputSchema = WriteWorkspaceFileInputSchema.innerType()
+  .omit({ sessionId: true })
+  .extend({ path: SloInstructionPathSchema })
+  .refine((input): boolean => input.precondition !== 'version_matches' || input.expectedVersion !== undefined, {
+    message: 'version_matches needs expectedVersion.'
+  })
+export type WriteSloInstructionFileInput = z.infer<typeof WriteSloInstructionFileInputSchema>
+
 /** IPC channels of the settings tab (114.b.S §5.3). Spread into {@link IpcChannel}. */
 export const SettingsIpcChannel = {
   readSloSettings: 'slo:slo-settings:read',
@@ -948,7 +993,12 @@ export const SettingsIpcChannel = {
   listUserSkillDirectory: 'slo:user-skills:list-directory',
   listUserSkillFiles: 'slo:user-skills:list-files',
   readUserSkillFile: 'slo:user-skills:read-file',
-  writeUserSkillFile: 'slo:user-skills:write-file'
+  writeUserSkillFile: 'slo:user-skills:write-file',
+  // 114.b.S2
+  listSloInstructions: 'slo:slo-instructions:list',
+  statSloInstructionPaths: 'slo:slo-instructions:stat',
+  readSloInstructionFile: 'slo:slo-instructions:read-file',
+  writeSloInstructionFile: 'slo:slo-instructions:write-file'
 } as const
 
 /** The settings tab's methods of the renderer bridge (114.b.S §5.3). Each request goes to the named node's helper. */
@@ -966,6 +1016,12 @@ export interface SettingsBridge {
   listUserSkillFiles(input: SettingsNodeInput): Promise<WorkspaceFileIndex>
   readUserSkillFile(input: UserSkillPathInput): Promise<WorkspaceFile>
   writeUserSkillFile(input: WriteUserSkillFileInput): Promise<FileVersion>
+  // 114.b.S2
+  listSloInstructions(input: SettingsNodeInput): Promise<SloInstructionList>
+  statSloInstructionPaths(input: StatSloInstructionPathsInput): Promise<WorkspaceStatItem[]>
+  readSloInstructionFile(input: SloInstructionPathInput): Promise<WorkspaceFile>
+  /** Saves the whole text against `expectedVersion`, or creates the file with `must_not_exist`. */
+  writeSloInstructionFile(input: WriteSloInstructionFileInput): Promise<FileVersion>
 }
 
 // ── IPC envelope ───────────────────────────────────────────────────────────────

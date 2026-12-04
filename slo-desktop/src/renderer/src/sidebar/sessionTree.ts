@@ -33,6 +33,8 @@ export interface SidebarRoot {
   readonly hasRunningAgent: boolean
   /** The missing parent of an orphan root, for the muted `parent <short id>` hint. Null otherwise. */
   readonly orphanParentId: string | null
+  /** 114.b.S2: the newest `updatedAt` of the root and every descendant, as listed (ISO-8601). */
+  readonly latestUpdatedAt: string
 }
 
 /**
@@ -88,7 +90,8 @@ export function listSidebarRoots({ sessions }: { readonly sessions: readonly Sid
           session: root.session,
           agentCount: descendants.length,
           hasRunningAgent: descendants.some((session: SidebarSession): boolean => isSessionInProgress({ session })),
-          orphanParentId: root.orphanParentId
+          orphanParentId: root.orphanParentId,
+          latestUpdatedAt: [root.session, ...descendants].sort(compareNewestFirst)[0].updatedAt
         }
       }
     )

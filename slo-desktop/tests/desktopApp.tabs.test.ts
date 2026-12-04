@@ -349,3 +349,40 @@ describe('DesktopApp sub-agent tabs (114.a.3)', () => {
     expect(scripted.openFollowSessionIds()).toEqual([MAIN])
   })
 })
+
+describe('DesktopApp sidebar 40-day window (114.b.S2)', () => {
+  const QUIET_ROOT: string = '10000000-0000-4000-8000-000000000007'
+  const QUIET_CHILD: string = '10000000-0000-4000-8000-000000000008'
+  /** 41 days before the scripted clock (SCRIPTED_NOW_MS, 2026-12-04T12:00Z). */
+  const QUIET: string = '2026-10-24T12:00:00Z'
+
+  function sessionsWithQuietRoot(): SidebarSession[] {
+    return [
+      ...workflowSessions(),
+      buildSidebarSession({ sessionId: QUIET_ROOT, label: 'Old spike', availability: 'stopped', updatedAt: QUIET }),
+      buildSidebarSession({ sessionId: QUIET_CHILD, label: 'old helper', availability: 'stopped', parentSessionId: MAIN, sessionRole: 'sub_agent', updatedAt: QUIET })
+    ]
+  }
+
+  function rowSessionIds(root: HTMLElement): string[] {
+    return [...root.querySelectorAll<HTMLElement>('li.session-row [data-control="session"]')].map((row: HTMLElement): string => row.dataset.sessionId ?? '')
+  }
+
+  it('drops a quiet root from the sidebar but keeps a quiet sub-agent as a tab of its recent root', async () => {
+    const scripted: ScriptedDesktopBridge = createScriptedBridge({ sessions: sessionsWithQuietRoot(), preferences: { selectedSessionId: MAIN, sidebarWidthPx: 300 } })
+    const root: HTMLElement = await openMainOf(scripted)
+
+    expect(rowSessionIds(root)).toEqual([MAIN])
+    expect(root.querySelector('.side-note')?.textContent).toBe('1 older session not shown (no activity in 40 days).')
+    await vi.waitFor(() => expect(tabIds(root, 0)).toContain(QUIET_CHILD))
+  })
+
+  it('keeps a quiet root in the sidebar while it is the selected session', async () => {
+    const scripted: ScriptedDesktopBridge = createScriptedBridge({ sessions: sessionsWithQuietRoot(), preferences: { selectedSessionId: QUIET_ROOT, sidebarWidthPx: 300 } })
+    const root: HTMLElement = mountWith(scripted)
+
+    await vi.waitFor(() => expect(chatHeadingText(root)).toBe('Old spike'))
+    expect(rowSessionIds(root)).toEqual([MAIN, QUIET_ROOT])
+    expect(root.querySelector('.side-note')).toBeNull()
+  })
+})

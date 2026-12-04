@@ -732,3 +732,37 @@ carry no paths; the renderer adds the path to "File not found: {path}" itself (`
   with its own cwd would have opened the root's file (D9).
 - Test fixtures: scripted bridge `script.headFiles` (+ `readWorkspaceHeadText`); `FakeCodeEditorEngine` draws the diff as
   `.fake-diff` with `data-layout`, `data-original-label`, `data-modified-label`, `pre[data-side]`.
+
+## Markdown prompts, slash autocomplete and the command menu (114.b.P)
+
+Source: `114-desktop-components/primary.md`; spec section `114.b.P` (P-primary.md).
+
+- **The command list comes from each node's helper** (`list_slash_commands`, `src/desktop/commands/`), read from
+  `build_default_registry()`. The TUI registry stays the one source of truth, and a remote node lists what its own Slo
+  runs. Plugin commands are **not** listed: they register inside a running session, which the helper never runs; typed,
+  they still work (113.a.2.6). An older helper answers `unknown_operation`: autocomplete then offers nothing and the
+  menu says "Could not load commands"; the renderer retries on the next ask (a failed load is not cached).
+- `SlashCommandSpecDAO.argument_choices` holds whole argument strings (`tree` formats, `schedules disabled`,
+  `plugins trust|reload`, `preferences clear`, `model refresh`, `workflows tui show|tui dismiss`, `queue resume|cancel all`).
+  Session-dependent choices are added in the renderer: signed-in models after `/model`, the selected session's model
+  levels (pending model first) after `/reasoning` — the same lists the chips use. The TUI suggestion engine does not read
+  `argument_choices` yet.
+- `DesktopHelper` takes the catalog as an **optional** keyword (default: shipped registry), so the CLI and the test
+  construction sites did not change.
+- **Enter semantics** (`slashCompletion.ts`): Tab always accepts; Enter accepts the highlighted row unless the draft is
+  already a whole line (`isDraftComplete`: a command name, an empty argument, or a whole choice) and the user has not
+  moved the highlight. So `/compact`↵ and `/tree`↵ send, `/tr`↵ completes. Rows equal to the draft are dropped, so a
+  finished line hides the popup. Escape closes it until the draft changes.
+- **Command menu** (`/` button in the composer bar): `/model` and `/reasoning` open the existing chip menus
+  (`SettingsChips.open({ name })` returns false when the chip cannot open, e.g. reasoning on a stopped session; the menu
+  then drafts `/reasoning `). Commands with choices show the bare command plus each choice; `none` commands send at once;
+  free-text commands are drafted. Menu sends go through `Composer.submitText` → `onSubmit` → `submitPrompt`, so window
+  commands stay local, and they leave the user's draft untouched.
+- **User bubble Markdown**: `renderMarkdown({ keepLineBreaks: true })` (markdown-it `breaks: true`, second instance, same
+  rules and DOMPurify). `ChatView.answerHtml` keys its cache by worktree, mode and source, and trims the HTML — existing
+  tests compare the bubble's `textContent` with the prompt text exactly. `.bubble.md` resets `white-space: pre-wrap`.
+- Test fixture: `pressEnterWithDraft` sets the value **without** an `input` event, so it never opens the autocomplete;
+  tests of the autocomplete must dispatch `input`. The scripted bridge serves `SCRIPTED_SLASH_COMMANDS` (one command per
+  menu action) through `script.listSlashCommands`.
+- Known limits: no arrow-key navigation inside the command menu (Tab moves between its buttons); `/model refresh` is
+  reachable by typing only (the menu's `/model` opens the chip); no Electron visual check was run for the popup layout.

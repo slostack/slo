@@ -1,44 +1,48 @@
 import '../styles/editor.css'
-import type { NodeId, SettingsBridge } from '../../../shared/contract'
+import type { NodeId } from '../../../shared/contract'
 import type { CodeEditorEngine } from '../editor/codeEditorEngine'
 import type { OpenInEditorOutcome } from '../editor/editorIntent'
 import { EditorPanel } from '../editor/editorPanel'
+import type { FileListing, FileSource } from '../editor/fileSource'
 import { EditorWorkspace } from '../editor/editorWorkspace'
 import { MonacoEngine } from '../editor/monaco/monacoEngine'
 import { WorkspaceChangeWatcher } from '../editor/workspaceChangeWatcher'
-import type { SettingsNode } from '../settings/settingsSection'
-import { UserSkillSource } from './userSkillSource'
+import type { SettingsNode } from './settingsSection'
 
-export interface SkillEditorOptions {
-  readonly bridge: SettingsBridge
-  /** Whether the editor is on screen; the change watcher checks open skills only then. */
+/** One node's folder as an editor file source: the user skills folder (114.b.S) or the instructions folder (114.b.S2). */
+export type NodeFolderSource = FileSource & FileListing
+
+export interface NodeFileEditorOptions {
+  /** Builds the source of a node's folder; called once per node. */
+  readonly sourceOf: (input: { readonly nodeId: NodeId }) => NodeFolderSource
+  /** Whether the editor is on screen; the change watcher checks open files only then. */
   readonly isVisible: () => boolean
   /** Shows a failure the user caused in the panel (a file chosen in the explorer that cannot open). */
   readonly showNotice: (input: { readonly message: string }) => void
 }
 
 /**
- * The settings tab's skill editor (114.b.S): the 114 editor — {@link EditorPanel}, {@link EditorWorkspace} and its own
- * Monaco engine — over each node's user skills folder ({@link UserSkillSource}) instead of a worktree. Saves, conflicts,
+ * A Settings page editor (114.b.S, 114.b.S2): the 114 editor — {@link EditorPanel}, {@link EditorWorkspace} and its
+ * own Monaco engine — over a folder of each node (a {@link NodeFolderSource}) instead of a worktree. Saves, conflicts,
  * reloads and the change watcher are the editor's own; nothing here forks them.
  *
- * WHO: `UserSkillsSection` holds one for the window.
- * WHEN: Monaco loads the first time a skill opens for editing; the editor lives until the window closes.
+ * WHO: `UserSkillsSection` holds one over the user skills folder; `SloInstructionsSection` holds one over `~/.slo`.
+ * WHEN: Monaco loads the first time a file opens for editing; the editor lives until the window closes.
  */
-export class SkillEditor {
-  private readonly bridge: SettingsBridge
+export class NodeFileEditor {
+  private readonly sourceOf: NodeFileEditorOptions['sourceOf']
   private readonly showNotice: (input: { readonly message: string }) => void
   private readonly panel: EditorPanel
   private readonly engine: CodeEditorEngine = new MonacoEngine()
   private readonly watcher: WorkspaceChangeWatcher
-  /** One workspace per node: open skills of a node stay open while another node is shown. */
+  /** One workspace per node: open files of a node stay open while another node is shown. */
   private readonly workspaceByNodeId: Map<NodeId, EditorWorkspace> = new Map()
   private shownWorkspace: EditorWorkspace | null = null
   private isEngineStarted: boolean = false
   private readonly unsubscribeEngine: readonly (() => void)[]
 
-  constructor({ bridge, isVisible, showNotice }: SkillEditorOptions) {
-    this.bridge = bridge
+  constructor({ sourceOf, isVisible, showNotice }: NodeFileEditorOptions) {
+    this.sourceOf = sourceOf
     this.showNotice = showNotice
     this.panel = new EditorPanel({
       onOpenFile: ({ path }: { readonly path: string }): void => void this.openInShownWorkspace({ path }),
@@ -57,16 +61,16 @@ export class SkillEditor {
     this.watcher.start()
   }
 
-  /** The editor panel; hidden until a skill opens. */
+  /** The editor panel; hidden until a file opens. */
   get element(): HTMLElement {
     return this.panel.element
   }
 
   /**
-   * Opens one skill file of a node in the editor, or focuses its tab.
+   * Opens one file of a node's folder in the editor, or focuses its tab.
    *
-   * @param {{ node: SettingsNode; folder: string; path: string }} options - The node, its user skills folder (names the
-   *   panel) and the file relative to that folder.
+   * @param {{ node: SettingsNode; folder: string; path: string }} options - The node, its folder (names the panel) and
+   *   the file relative to that folder.
    * @returns {Promise<OpenInEditorOutcome>} `opened`, or the refusal the user should see.
    */
   async open({ node, folder, path }: { readonly node: SettingsNode; readonly folder: string; readonly path: string }): Promise<OpenInEditorOutcome> {
@@ -81,7 +85,7 @@ export class SkillEditor {
   }
 
   /**
-   * The text of a skill as the editor holds it, unsaved edits included; null when it is not open in the editor.
+   * The text of a file as the editor holds it, unsaved edits included; null when it is not open in the editor.
    *
    * @returns {string | null} The buffer, or null.
    */
@@ -91,7 +95,7 @@ export class SkillEditor {
     return documentId === undefined ? null : this.engine.readText({ documentId })
   }
 
-  /** Hides the panel (Read mode); open skills, their edits and their tabs stay. */
+  /** Hides the panel (Read mode); open files, their edits and their tabs stay. */
   hide(): void {
     this.panel.close()
   }
@@ -128,7 +132,7 @@ export class SkillEditor {
   private workspaceOf({ node, folder }: { readonly node: SettingsNode; readonly folder: string }): EditorWorkspace {
     const known: EditorWorkspace | undefined = this.workspaceByNodeId.get(node.nodeId)
     if (known !== undefined) return known
-    const source: UserSkillSource = new UserSkillSource({ bridge: this.bridge, nodeId: node.nodeId })
+    const source: NodeFolderSource = this.sourceOf({ nodeId: node.nodeId })
     const workspace: EditorWorkspace = new EditorWorkspace({
       key: `${node.nodeId}:${folder}`,
       files: source,

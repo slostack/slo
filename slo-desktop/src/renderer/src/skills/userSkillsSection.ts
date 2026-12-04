@@ -1,9 +1,10 @@
-import type { SettingsBridge, UserSkillCreated, UserSkillList, UserSkillSummary } from '../../../shared/contract'
+import type { NodeId, SettingsBridge, UserSkillCreated, UserSkillList, UserSkillSummary } from '../../../shared/contract'
 import { buildElement } from '../dom/buildElement'
 import type { OpenInEditorOutcome } from '../editor/editorIntent'
+import { NodeFileEditor } from '../settings/nodeFileEditor'
 import { describeSettingsFailure, type ReportStatus, type SettingsNode, type SettingsSection } from '../settings/settingsSection'
-import { SkillEditor } from './skillEditor'
 import { renderSkillDocument } from './skillReader'
+import { UserSkillSource } from './userSkillSource'
 
 /** How the selected skill is shown: the Markdown reader, or the 114 editor. */
 type SkillMode = 'read' | 'edit'
@@ -21,13 +22,13 @@ export interface UserSkillsSectionOptions {
  * The User skills section of the Settings page (114.b.S): the node's skills by name and description, a form for a
  * new skill, and the selected skill in a Markdown reader or the 114 editor.
  *
- * Tell, don't ask: the section tells the bridge to list, create and read, and tells the {@link SkillEditor} to open a
+ * Tell, don't ask: the section tells the bridge to list, create and read, and tells the {@link NodeFileEditor} to open a
  * skill; saving, conflicts and reloads are the editor's.
  */
 export class UserSkillsSection implements SettingsSection {
   readonly element: HTMLElement
   private readonly options: UserSkillsSectionOptions
-  private readonly editor: SkillEditor
+  private readonly editor: NodeFileEditor
   private readonly folderElement: HTMLElement = buildElement({ tagName: 'p', className: 'skills-folder' })
   private readonly listElement: HTMLElement = buildElement({ tagName: 'ul', className: 'skill-list', attributes: { 'aria-label': 'User skills' } })
   private readonly createForm: HTMLFormElement = buildCreateForm()
@@ -43,7 +44,11 @@ export class UserSkillsSection implements SettingsSection {
 
   constructor(options: UserSkillsSectionOptions) {
     this.options = options
-    this.editor = new SkillEditor({ bridge: options.bridge, isVisible: options.isVisible, showNotice: options.report })
+    this.editor = new NodeFileEditor({
+      sourceOf: ({ nodeId }: { readonly nodeId: NodeId }): UserSkillSource => new UserSkillSource({ bridge: options.bridge, nodeId }),
+      isVisible: options.isVisible,
+      showNotice: options.report
+    })
     this.element = buildElement({
       tagName: 'section',
       className: 'skills-section',

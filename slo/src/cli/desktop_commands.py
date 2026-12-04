@@ -32,6 +32,8 @@ from src.desktop.protocol import MAX_FRAME_BYTES
 from src.desktop.sessions.finder import LiveSessionFinder
 from src.desktop.settings.catalog import DesktopModelCatalog
 from src.desktop.settings.sender import DesktopSettingsSender
+from src.desktop.workspace.service import WorkspaceFileService
+from src.desktop.workspace.session_workdir import SessionWorkdirResolver
 from src.utils.json_line_stdio import FrameWriter, connect_stdin
 
 __all__ = [
@@ -150,5 +152,6 @@ async def run_default_helper(*, finder_class: type[LiveSessionFinder] = LiveSess
         settings=settings,
         models=model_catalog,
         authentication=DesktopAuthenticationService.create_default(),
+        workspace=WorkspaceFileService(workdirs=SessionWorkdirResolver(history_store=history_store)),
     )
     return await helper.serve(reader=await connect_stdin(), writer=writer)

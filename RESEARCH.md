@@ -732,3 +732,49 @@ carry no paths; the renderer adds the path to "File not found: {path}" itself (`
   with its own cwd would have opened the root's file (D9).
 - Test fixtures: scripted bridge `script.headFiles` (+ `readWorkspaceHeadText`); `FakeCodeEditorEngine` draws the diff as
   `.fake-diff` with `data-layout`, `data-original-label`, `data-modified-label`, `pre[data-side]`.
+
+## Settings tab: saved Slo settings and user skills (114.b.S)
+
+Spec section: `/private/tmp/slo114/specs/S-settings.md` (to be merged into the 114 spec).
+
+- **Where settings persist.** `~/.slo/settings.json` on the node (`SLO_SETTINGS_FILE` overrides; never under `$SLO_HOME`,
+  because `SLO_HOME` is itself a setting). JSON `{"format": 1, "values": {...}}`, mode 0600, written only by the
+  desktop helper (`SloSettingsService`) through `write_text_atomically`, against the sha256 revision the page read
+  (re-checked right before `os.replace`; mismatch → `file_changed`).
+- **How Slo processes see them.** `config.cfg` calls `apply_saved_settings(environ=os.environ)` before it reads any
+  variable; `src/cli/__init__.py` imports `config.cfg` first. Precedence: **process environment > saved file > default.**
+  The file never overrides an explicit export (tests, the scheduler worker and sub-agent launchers pass deliberate
+  values such as a temporary `SLO_HOME`). `cfg.SAVED_SETTINGS.applied_names` says which names came from the file; the
+  page shows every other set name as "Set by the environment of Slo on {node}".
+- **Known gap: installer shells.** `~/.slo/shell/environment.sh` exports `SLO_HOME`, `SLO_SKILLS_DIR`, `SLO_KB_DIR`
+  defaults in login shells, so a TUI started from such a shell keeps those three from the shell; saved values apply to
+  Finder-launched desktops, ssh helpers and anything started without them. Fix needs `install.sh` to source the saved
+  file before its defaults (not done).
+- **Catalog has one owner:** `config/settings_catalog.py` (stdlib, like `cfg.py`): which `SLO_*` names are settings,
+  their kind (`path` absolute, `text`, `secret`, `integer`, `number` > 0, `flag` 0/1, `choice`) and validation. The
+  loader applies only catalog names with valid values (a hand-edited file cannot set `PATH`; a bad value never breaks
+  start). Per-process names (session, parent, capture, channel ids) are deliberately absent.
+- **Secrets.** Reads carry `saved_value`/`environment_value` = null for `secret` rows; only `slo_settings_reveal`
+  (the Show button) returns a saved value. DAOs use `repr=False` + `hide_input_in_errors`; validation messages name the
+  label, never the value; logs carry setting names only (`desktop_slo_settings_saved count=… names=…`).
+- **User skills.** Folder = `cfg.resolve_user_skills_dir()` (call time: `SLO_USER_SKILLS_DIR`, else
+  `$SLO_HOME/user_skills`), created on first use. A skill is `<slug>/SKILL.md`; the list parses front matter with
+  `SkillsLoader.extract_frontmatter` (made public, one rule). Create writes the `create-user-skill` template with
+  `yaml.safe_dump` front matter, `must_not_exist`; an existing slug → `user_skill_exists` (new code, both lists).
+- **Editor reuse, no fork.** The skill editor's file operations (`user_skills_{stat,list_directory,list_files,read,write}`)
+  run a second `WorkspaceFileService(workdirs=UserSkillsFolder())`; `WorkdirSource` (Protocol in `session_workdir.py`)
+  is the port. Their payload DAOs subclass the workspace ones with `session_id: Literal["user_skills"]` defaulted and
+  absent on the wire (another value → `invalid_request`), so refusal logs read `session_id=user_skills`. Main reuses
+  `createWorkspaceFileReader` / `createWorkspaceWriteVerifier`; the renderer's `SkillEditor` is `EditorPanel` +
+  `EditorWorkspace` + its own `MonacoEngine` over `UserSkillSource` (the 114 §6.9 `FileSource`). A second Monaco
+  surface in the window is fine (themes are global). `path_outside_worktree` keeps its worktree wording for skills.
+- **Renderer.** `SettingsView` is a full-window page (`.settings-view`, z-index 80) mounted once by `DesktopApp`;
+  sidebar footer buttons `data-control="settings"` / `"user-skills"`. One status line (`.settings-status`) for both
+  sections. Older helpers answer `unknown_operation` → "The Slo on {node} is too old for settings…". The node picker
+  lists the local node plus connected remote nodes, re-read on every open.
+- **Test traps.** A node-environment test must not import `tests/fixtures/scriptedDesktopBridge.ts` (it imports the DOM
+  app); build rows locally. markdown-it runs with `html: false`, so raw HTML in a skill is shown as text: assert "no
+  element", not "no substring". `tests/desktop/test_desktop_helper_settings_journey.py` proves persistence by starting a
+  fresh interpreter with the test's `HOME` and reading `config.cfg.SLO_KB_DIR`.
+- **Not done:** deleting or renaming skills; user workflows; restarting the node's helper after a `SLO_HOME` change
+  (the page says new processes use it); the request's "Tabs for Slo.md" and "Sidebar renders all sessions" parts.

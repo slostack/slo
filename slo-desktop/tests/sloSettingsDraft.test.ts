@@ -1,9 +1,26 @@
 import { describe, expect, it } from 'vitest'
-import type { SloSettingsView } from '../src/shared/contract'
+import type { SloSetting, SloSettingsView } from '../src/shared/contract'
 import { SloSettingsDraft } from '../src/renderer/src/settings/sloSettingsDraft'
-import { buildSloSetting } from './fixtures/scriptedDesktopBridge'
 
 /** 114.b.S: what a save sends is decided against the view at save time, so a draft survives a conflict reload. */
+
+/** A row built here: the scripted bridge fixture imports the DOM app and cannot load in this node test. */
+function buildSloSetting(input: Partial<SloSetting> & { readonly name: string }): SloSetting {
+  return {
+    label: input.name,
+    group: 'Folders',
+    description: '',
+    kind: 'text',
+    choices: [],
+    defaultHint: '',
+    isSecret: false,
+    savedValue: null,
+    hasSavedValue: false,
+    environmentValue: null,
+    isSetByEnvironment: false,
+    ...input
+  }
+}
 
 const VIEW: SloSettingsView = {
   settingsFile: '/home/me/.slo/settings.json',

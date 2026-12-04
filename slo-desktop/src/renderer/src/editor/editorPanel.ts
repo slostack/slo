@@ -1,4 +1,6 @@
+import type { WorkspaceGitStatus } from '../../../shared/contract'
 import { buildElement } from '../dom/buildElement'
+import { ChangesList } from './changesList'
 import { ConflictBanner, type BannerAction, type BannerPrompt } from './conflictBanner'
 import type { EditorWorkspace, OpenDocument, ShownDiff } from './editorWorkspace'
 import { FileExplorer } from './fileExplorer'
@@ -17,6 +19,9 @@ type PanelAction = 'maximise' | 'close' | 'wrap'
 /** A button of the diff bar (114.a.6). */
 type DiffBarAction = 'layout' | 'close'
 const DIFF_LAYOUT_BUTTON_LABEL: Readonly<Record<ShownDiff['layout'], string>> = { side_by_side: 'Inline', inline: 'Side by side' }
+/** What the left column shows (114.b.E): the file tree or the Changes list. */
+type SidebarView = 'files' | 'changes'
+const DETACHED_HEAD_LABEL: string = 'detached HEAD'
 
 export interface EditorPanelOptions {
   /** A file chosen in the explorer or quick open. The owner opens it and reports failures. */
@@ -27,6 +32,8 @@ export interface EditorPanelOptions {
   readonly onCompare?: (input: { readonly workspace: EditorWorkspace; readonly documentId: string }) => void
   /** The Wrap button (114.a.6): long lines wrap in the file and diff views, or stop wrapping. */
   readonly onWordWrapChanged?: (input: { readonly isOn: boolean }) => void
+  /** 114.b.E: a row of the Changes list was chosen; the owner shows its diff against HEAD. Absent hides the list. */
+  readonly onOpenDiff?: (input: { readonly path: string }) => void
 }
 
 /**
@@ -43,8 +50,14 @@ export class EditorPanel {
   readonly element: HTMLElement
   private readonly options: EditorPanelOptions
   private readonly titleElement: HTMLElement = buildElement({ tagName: 'span', className: 'editor-panel__title', text: 'Editor' })
+  /** 114.b.E: the worktree's path and branch beside the title. */
+  private readonly locationElement: HTMLElement = buildElement({ tagName: 'span', className: 'editor-panel__location' })
   private readonly surfaceElement: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__surface' })
-  private readonly explorerSlot: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__explorer' })
+  private readonly explorerSlot: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__files' })
+  // 114.b.E
+  private readonly sidebarTabs: HTMLElement = buildSidebarTabs()
+  private readonly changesList: ChangesList
+  private sidebarView: SidebarView = 'files'
   private readonly diffBar: HTMLElement = buildDiffBar()
   private readonly wrapButton: HTMLButtonElement = buildPanelButton({ action: 'wrap', label: 'Wrap' })
   private readonly tabs: FileTabs
@@ -65,6 +78,11 @@ export class EditorPanel {
       showsCompare: options.onCompare !== undefined,
       onAction: ({ action, documentId }: { readonly action: BannerAction; readonly documentId: string }): void =>
         void this.runBannerAction({ action, documentId })
+    })
+    this.changesList = new ChangesList({ onOpenDiff: (input: { readonly path: string }): void => this.options.onOpenDiff?.(input) })
+    this.sidebarTabs.addEventListener('click', (event: MouseEvent): void => {
+      const tab: HTMLElement | null = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-sidebar-view]') : null
+      if (tab !== null) this.showSidebarView({ view: tab.dataset.sidebarView as SidebarView })
     })
     this.quickOpen = new QuickOpen({
       listFiles: () => this.requireWorkspace().listFiles(),
@@ -134,6 +152,33 @@ export class EditorPanel {
       nodeLabel: workspace?.nodeLabel ?? ''
     })
     this.renderDiffBar({ diff: workspace?.shownDiff() ?? null })
+    this.renderGitStatus({ gitStatus: workspace?.gitStatus() ?? null })
+  }
+
+  // 114.b.E
+  /** The header's path and branch, the explorer markers, and the Files / Changes switch with its count. */
+  private renderGitStatus({ gitStatus }: { readonly gitStatus: WorkspaceGitStatus | null }): void {
+    this.locationElement.textContent = locationTextOf({ worktreePath: this.workspace?.worktreePath ?? null, gitStatus })
+    this.locationElement.title = this.locationElement.textContent
+    this.explorer?.showChanges({ changes: gitStatus?.changes ?? [] })
+    const hasChangesList: boolean = gitStatus?.isRepository === true && this.options.onOpenDiff !== undefined
+    if (!hasChangesList) this.sidebarView = 'files'
+    this.sidebarTabs.hidden = !hasChangesList
+    if (gitStatus !== null) this.changesList.render({ gitStatus })
+    const countElement: Element | null = this.sidebarTabs.querySelector('.editor-panel__sidebar-count')
+    if (countElement !== null) countElement.textContent = changeCountTextOf({ gitStatus })
+    for (const tab of this.sidebarTabs.querySelectorAll<HTMLElement>('[data-sidebar-view]')) {
+      tab.setAttribute('aria-selected', String(tab.dataset.sidebarView === this.sidebarView))
+    }
+    this.explorerSlot.hidden = this.sidebarView !== 'files'
+    this.changesList.element.hidden = this.sidebarView !== 'changes'
+  }
+
+  /** Switches the left column; opening the Changes list reads the status again, so it shows the disk as it is now. */
+  private showSidebarView({ view }: { readonly view: SidebarView }): void {
+    this.sidebarView = view
+    if (view === 'changes') void this.workspace?.refreshGitStatus()
+    this.render()
   }
 
   // 114.a.6
@@ -264,7 +309,7 @@ export class EditorPanel {
     const head: HTMLElement = buildElement({
       tagName: 'header',
       className: 'editor-panel__head',
-      children: [this.titleElement, this.wrapButton, buildPanelButton({ action: 'maximise', label: 'Maximise' }), buildPanelButton({ action: 'close', label: 'Close' })]
+      children: [this.titleElement, this.locationElement, this.wrapButton, buildPanelButton({ action: 'maximise', label: 'Maximise' }), buildPanelButton({ action: 'close', label: 'Close' })]
     })
     head.addEventListener('click', (event: MouseEvent): void => {
       const button: HTMLElement | null = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-panel-action]') : null
@@ -275,8 +320,14 @@ export class EditorPanel {
       tagName: 'aside',
       className: 'editor-panel',
       attributes: { 'aria-label': 'Editor' },
-      children: [resizer, head, buildElement({ tagName: 'div', className: 'editor-panel__body', children: [this.explorerSlot, main] }), this.quickOpen.element]
+      children: [resizer, head, buildElement({ tagName: 'div', className: 'editor-panel__body', children: [this.buildSidebar(), main] }), this.quickOpen.element]
     })
+  }
+
+  /** The left column (114.b.E): the Files / Changes switch above the explorer or the Changes list. */
+  private buildSidebar(): HTMLElement {
+    this.changesList.element.hidden = true
+    return buildElement({ tagName: 'div', className: 'editor-panel__explorer', children: [this.sidebarTabs, this.explorerSlot, this.changesList.element] })
   }
 
   /** Dragging the left edge: the panel's width is the distance from the pointer to the window's right edge. */
@@ -328,6 +379,40 @@ function buildDiffBar(): HTMLElement {
   })
   bar.hidden = true
   return bar
+}
+
+// 114.b.E
+/** The Files / Changes switch, hidden until the shown worktree turns out to be a git repository. */
+function buildSidebarTabs(): HTMLElement {
+  const tabs: HTMLElement = buildElement({
+    tagName: 'div',
+    className: 'editor-panel__sidebar-tabs',
+    attributes: { role: 'tablist' },
+    children: [
+      buildElement({ tagName: 'button', className: 'editor-panel__sidebar-tab', text: 'Files', attributes: { type: 'button', role: 'tab', 'data-sidebar-view': 'files' } }),
+      buildElement({
+        tagName: 'button',
+        className: 'editor-panel__sidebar-tab',
+        attributes: { type: 'button', role: 'tab', 'data-sidebar-view': 'changes' },
+        children: ['Changes', buildElement({ tagName: 'span', className: 'editor-panel__sidebar-count' })]
+      })
+    ]
+  })
+  tabs.hidden = true
+  return tabs
+}
+
+/** `path · branch`, `path · detached HEAD`, or the path alone for a worktree without git (or before the status is known). */
+function locationTextOf({ worktreePath, gitStatus }: { readonly worktreePath: string | null; readonly gitStatus: WorkspaceGitStatus | null }): string {
+  const branchText: string | null = gitStatus?.isRepository === true ? (gitStatus.branch ?? DETACHED_HEAD_LABEL) : null
+  return [worktreePath, branchText].filter((part: string | null): part is string => part !== null).join(' · ')
+}
+
+/** The count after "Changes": empty for none, `2000+` when the list was cut. */
+function changeCountTextOf({ gitStatus }: { readonly gitStatus: WorkspaceGitStatus | null }): string {
+  const count: number = gitStatus?.changes.length ?? 0
+  if (count === 0) return ''
+  return ` ${count}${gitStatus?.truncated === true ? '+' : ''}`
 }
 
 /** The last folder of the worktree path in a workspace key (`nodeId:projectPath`). */

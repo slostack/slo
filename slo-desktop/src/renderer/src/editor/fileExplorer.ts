@@ -1,8 +1,10 @@
-import type { WorkspaceDirectoryListing, WorkspaceEntry } from '../../../shared/contract'
+import type { WorkingTreeChange, WorkspaceChangedFile, WorkspaceDirectoryListing, WorkspaceEntry } from '../../../shared/contract'
 import { buildElement } from '../dom/buildElement'
+import { changeMarkerOf, type ChangeMarker } from './changeMarker'
 
 const TRUNCATED_NOTE: string = 'Showing the first 2,000 entries.'
 const REVEALED_CLASS: string = 'file-explorer__row--revealed'
+const CHANGED_CLASS: string = 'file-explorer__row--changed'
 
 export interface FileExplorerOptions {
   /** One folder of the worktree; '' is the root. The helper hides `.git` and gitignored entries. */
@@ -20,7 +22,8 @@ interface FolderState {
 
 /**
  * The worktree tree (114 §6.5.4). Folders load lazily: each is listed the first time it is expanded and kept
- * until Refresh. Rows are buttons with `data-path`, so the whole tree works from the keyboard.
+ * until Refresh. Rows are buttons with `data-path`, so the whole tree works from the keyboard. 114.b.E: a file that
+ * differs from HEAD carries its change letter (`M`, `A`, `U`) and `data-change`.
  */
 export class FileExplorer {
   readonly element: HTMLElement
@@ -28,6 +31,10 @@ export class FileExplorer {
   private readonly treeElement: HTMLElement = buildElement({ tagName: 'div', className: 'file-explorer__tree', attributes: { role: 'tree' } })
   private readonly folders: Map<string, FolderState> = new Map()
   private revealedPath: string | null = null
+  /** 114.b.E: the change of each file that differs from HEAD, by path; drawn as row markers. */
+  private changeByPath: ReadonlyMap<string, WorkingTreeChange> = new Map()
+  /** The changes drawn last, so a redraw of the same answer is skipped. */
+  private shownChanges: readonly WorkspaceChangedFile[] = []
 
   constructor(options: FileExplorerOptions) {
     this.options = options
@@ -71,6 +78,15 @@ export class FileExplorer {
       ;(await this.ensureListed({ directory: parts.slice(0, depth).join('/') })).isExpanded = true
     }
     this.revealedPath = parts.join('/')
+    this.draw()
+  }
+
+  // 114.b.E
+  /** Marks the files that differ from HEAD; a repeat of the changes shown last changes nothing. */
+  showChanges({ changes }: { readonly changes: readonly WorkspaceChangedFile[] }): void {
+    if (changes === this.shownChanges) return
+    this.shownChanges = changes
+    this.changeByPath = new Map(changes.map((changedFile: WorkspaceChangedFile) => [changedFile.path, changedFile.change]))
     this.draw()
   }
 
@@ -121,13 +137,26 @@ export class FileExplorer {
 
   private buildRow({ entry, depth }: { readonly entry: WorkspaceEntry; readonly depth: number }): HTMLElement {
     const isExpanded: boolean = this.folders.get(entry.path)?.isExpanded === true
+    const change: WorkingTreeChange | undefined = entry.kind === 'file' ? this.changeByPath.get(entry.path) : undefined
+    const marker: ChangeMarker | null = change === undefined ? null : changeMarkerOf({ change })
     const classes: string[] = ['file-explorer__row', `file-explorer__row--${entry.kind}`]
     if (entry.path === this.revealedPath) classes.push(REVEALED_CLASS)
+    if (marker !== null) classes.push(CHANGED_CLASS)
     const row: HTMLButtonElement = buildElement({
       tagName: 'button',
       className: classes.join(' '),
-      text: entry.kind === 'directory' ? `${isExpanded ? '▾' : '▸'} ${entry.name}` : entry.name,
-      attributes: { type: 'button', role: 'treeitem', title: entry.path, 'data-path': entry.path, 'data-kind': entry.kind }
+      attributes: {
+        type: 'button',
+        role: 'treeitem',
+        title: marker === null ? entry.path : `${entry.path} — ${marker.label}`,
+        'data-path': entry.path,
+        'data-kind': entry.kind,
+        ...(change === undefined ? {} : { 'data-change': change })
+      },
+      children: [
+        entry.kind === 'directory' ? `${isExpanded ? '▾' : '▸'} ${entry.name}` : entry.name,
+        ...(marker === null ? [] : [buildElement({ tagName: 'span', className: 'file-explorer__marker', text: marker.letter, attributes: { 'aria-hidden': 'true' } })])
+      ]
     })
     // Indentation goes through CSSOM: the CSP allows inline styles for Monaco alone (D17), not for our markup.
     row.style.setProperty('--depth', String(depth))

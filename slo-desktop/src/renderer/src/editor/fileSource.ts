@@ -3,6 +3,7 @@ import type {
   WorkspaceDirectoryListing,
   WorkspaceFile,
   WorkspaceFileIndex,
+  WorkspaceGitStatus,
   WorkspaceHeadText,
   WorkspaceStatItem,
   WritePrecondition
@@ -37,4 +38,11 @@ export interface FileListing {
 export interface HeadTextSource {
   /** The file as HEAD has it. The path may be deleted on disk. */
   readHeadText(options: { readonly path: string }): Promise<WorkspaceHeadText>
+}
+
+// 114.b.E
+/** How a source's files differ from its last commit: the editor's branch, explorer markers and Changes list. */
+export interface WorkingTreeStatusSource {
+  /** The branch and the changed files. A source without git answers `isRepository: false`; a failure rejects. */
+  readGitStatus(): Promise<WorkspaceGitStatus>
 }

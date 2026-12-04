@@ -1,6 +1,6 @@
 import type { NodeId, SidebarSession, WorkspaceBridge } from '../../../shared/contract'
 import type { CodeEditorEngine } from './codeEditorEngine'
-import type { OpenInEditorOutcome, OpenInEditorRequest } from './editorIntent'
+import type { EditorOpenMode, OpenInEditorOutcome, OpenInEditorRequest } from './editorIntent'
 import type { EditorPanel } from './editorPanel'
 import { EditorWorkspace } from './editorWorkspace'
 import { WorkspaceClient } from './workspaceClient'
@@ -56,10 +56,19 @@ export class EditorController {
     return this.openInWorkspace({ workspace: this.workspaceOf({ session }), request })
   }
 
-  /** Opens a file chosen in the panel, in the worktree the panel shows. */
-  async openFromPanel({ path }: { readonly path: string }): Promise<OpenInEditorOutcome> {
+  /**
+   * Opens a file chosen in the panel, in the worktree the panel shows: the file (explorer, quick open) or, 114.b.E,
+   * its diff against HEAD (the Changes list).
+   */
+  async openFromPanel({ path, mode = 'file' }: { readonly path: string; readonly mode?: EditorOpenMode }): Promise<OpenInEditorOutcome> {
     if (this.shownWorkspace === null) return { kind: 'refused', code: 'session_not_found', message: NO_SESSION_MESSAGE }
-    return this.openInWorkspace({ workspace: this.shownWorkspace, request: { path, mode: 'file' } })
+    return this.openInWorkspace({ workspace: this.shownWorkspace, request: { path, mode } })
+  }
+
+  // 114.b.E
+  /** Reads the git status of the worktree the panel shows again (the agent changed files there). Never rejects. */
+  async refreshShownGitStatus(): Promise<void> {
+    await this.shownWorkspace?.refreshGitStatus()
   }
 
   // 114.a.6
@@ -115,10 +124,13 @@ export class EditorController {
     return isFolder ? { kind: 'opened' } : outcome
   }
 
+  /** Shows a worktree in the panel. 114.b.E: a worktree that was not in view reads its git status once. */
   private show({ workspace }: { readonly workspace: EditorWorkspace }): void {
+    const isComingIntoView: boolean = this.shownWorkspace !== workspace || !this.options.panel.isOpen()
     this.shownWorkspace = workspace
     this.options.panel.showWorkspace({ workspace })
     this.options.panel.open()
+    if (isComingIntoView) void workspace.refreshGitStatus()
   }
 
   private async startEngineOnce(): Promise<void> {
@@ -142,6 +154,8 @@ export class EditorController {
       files: client,
       listing: client,
       history: client,
+      gitStatus: client,
+      worktreePath: session.projectPath,
       engine: this.options.engine,
       nodeLabel: this.options.nodeLabelOf({ nodeId }),
       isConnected: (): boolean => this.options.isNodeConnected?.({ nodeId }) ?? true,

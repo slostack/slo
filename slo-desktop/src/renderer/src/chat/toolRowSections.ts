@@ -1,5 +1,8 @@
+import type { CodeHighlighter } from '../markdown/highlighter/types'
+import { markdownCodeHighlighter } from '../markdown/renderMarkdown'
 import type { ToolChatRow } from './chatTranscript'
 import { errorSection } from './sections/errorSection'
+import { createFileChangeDiffSection } from './sections/fileChangeDiffSection'
 import { outputSection } from './sections/outputSection'
 
 /**
@@ -12,7 +15,7 @@ import { outputSection } from './sections/outputSection'
 export interface ToolRowSection {
   /** Unique within one `ToolRowSections`; used in the failure report. */
   readonly name: string
-  /** Position in the body, lower first. Today: output 100, error 200. */
+  /** Position in the body, lower first. Today: fileChangeDiff 50, output 100, error 200. */
   readonly order: number
   /** The nodes this section adds for a row. Empty when it has nothing to show. */
   build(input: { readonly row: ToolChatRow }): readonly Node[]
@@ -39,14 +42,19 @@ export class ToolRowSections {
   }
 }
 
+export interface CreateChatToolRowSectionsOptions {
+  /** Colours file-change diffs. Defaults to the window's shared highlighter. */
+  readonly highlighter?: CodeHighlighter
+}
+
 /**
  * Build the chat's tool-row sections.
  *
- * @returns {ToolRowSections} Today's sections: the plain output, then the error message.
+ * @returns {ToolRowSections} Today's sections: the file-change diff, the plain output, then the error message.
  */
-export function createChatToolRowSections(): ToolRowSections {
+export function createChatToolRowSections({ highlighter = markdownCodeHighlighter }: CreateChatToolRowSectionsOptions = {}): ToolRowSections {
   const sections: ToolRowSections = new ToolRowSections()
-  for (const section of [outputSection, errorSection]) sections.register({ section })
+  for (const section of [createFileChangeDiffSection({ highlighter }), outputSection, errorSection]) sections.register({ section })
   return sections
 }
 

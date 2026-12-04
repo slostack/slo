@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
-import { rawDiffFor, restoreDiffLayouts, toggleDiffLayout } from '../src/renderer/src/markdown/codeDiff'
-import { renderMarkdown } from '../src/renderer/src/markdown/renderMarkdown'
+import { DiffCardController, renderCodeDiff } from '../src/renderer/src/markdown/codeDiff'
+import { renderDiffCardHtml } from '../src/renderer/src/markdown/diff/diffCardController'
+import { DiffDocumentRegistry } from '../src/renderer/src/markdown/diff/diffDocumentRegistry'
+import { diffFromTexts } from '../src/renderer/src/markdown/diff/diffFromTexts'
+import { DiffViewStateStore } from '../src/renderer/src/markdown/diff/diffViewState'
+import { markdownCodeHighlighter, renderMarkdown } from '../src/renderer/src/markdown/renderMarkdown'
 
 /**
  * Renders a diff body as one fenced block through renderMarkdown, so the assertions read the
@@ -9,8 +13,44 @@ import { renderMarkdown } from '../src/renderer/src/markdown/renderMarkdown'
  */
 function renderDiffFence({ info = 'diff', body }: { readonly info?: string; readonly body: string }): HTMLElement {
   const container: HTMLDivElement = document.createElement('div')
+  container.className = 'md-test-root'
   container.innerHTML = renderMarkdown({ source: '```' + info + '\n' + body + '\n```\n' })
   return container
+}
+
+/**
+ * Run one step with the controller a chat would own for these cards, then stop it listening. A button of a card
+ * that was replaced since has no root any more; its card still names the diff, so the step still applies.
+ */
+function withCards<TResult>({ root, step }: { readonly root: Element | null; readonly step: (cards: DiffCardController) => TResult }): TResult {
+  const cards: DiffCardController = new DiffCardController({ root: root ?? document.createElement('div'), highlighter: markdownCodeHighlighter })
+  try {
+    return step(cards)
+  } finally {
+    cards.dispose()
+  }
+}
+
+/** Switch a file of a card between Split and Unified, as a click on its button does. */
+function toggleDiffLayout({ button }: { readonly button: HTMLElement }): void {
+  withCards({ root: button.closest('.md-test-root'), step: (cards) => cards.toggleLayout({ button }) })
+}
+
+/** Put every card under the root back in the view the user chose, as the chat does after a rebuild. */
+function restoreDiffLayouts({ root }: { readonly root: HTMLElement }): void {
+  withCards({ root, step: (cards) => cards.restore() })
+}
+
+/** The text Copy would put on the clipboard. */
+function rawDiffFor({ button }: { readonly button: HTMLElement }): string | null {
+  return withCards({ root: button.closest('.md-test-root'), step: (cards) => cards.unifiedTextOf({ element: button }) })
+}
+
+/** Render, wait for the colours, and render again: the second render reads the filled cache. */
+async function renderColouredDiffFence({ info = 'diff', body }: { readonly info?: string; readonly body: string }): Promise<HTMLElement> {
+  renderDiffFence({ info, body })
+  await markdownCodeHighlighter.settled()
+  return renderDiffFence({ info, body })
 }
 
 function sectionsOf({ container }: { readonly container: HTMLElement }): HTMLElement[] {
@@ -110,14 +150,14 @@ describe('unified diff rows (113.a.2.10 A4)', () => {
     expect(betaRow.querySelector('.diff-word--del')).toBeNull()
   })
 
-  it('WHEN the file extension names a known language THEN the code cells carry syntax classes for that language', () => {
-    const container: HTMLElement = renderDiffFence({ body: APP_DIFF })
+  it('WHEN the file extension names a known language THEN the code cells carry syntax classes for that language', async () => {
+    const container: HTMLElement = await renderColouredDiffFence({ body: APP_DIFF })
 
     const keepRow: HTMLTableRowElement = unifiedRowsOf({ section: sectionsOf({ container })[0] })[0]
     expect(keepRow.querySelector('.diff-code .hljs-keyword')?.textContent).toBe('const')
   })
 
-  it('WHEN the path has no known extension and the fence names a language THEN the fence language is used', () => {
+  it('WHEN the path has no known extension and the fence names a language THEN the fence language is used', async () => {
     const body: string = [
       'diff --git a/script.zzz b/script.zzz',
       '--- a/script.zzz',
@@ -126,8 +166,8 @@ describe('unified diff rows (113.a.2.10 A4)', () => {
       '+def run():'
     ].join('\n')
 
-    const named: HTMLElement = renderDiffFence({ info: 'diff python', body })
-    const plain: HTMLElement = renderDiffFence({ info: 'diff', body })
+    const named: HTMLElement = await renderColouredDiffFence({ info: 'diff python', body })
+    const plain: HTMLElement = await renderColouredDiffFence({ info: 'diff', body })
 
     expect(unifiedRowsOf({ section: sectionsOf({ container: named })[0] })[0].querySelector('.hljs-keyword')?.textContent).toBe('def')
     expect(unifiedRowsOf({ section: sectionsOf({ container: plain })[0] })[0].querySelector('.hljs-keyword')).toBeNull()
@@ -209,42 +249,75 @@ describe('multi-file diffs (113.a.2.10 A5)', () => {
   })
 })
 
-describe('Split and Unified layout (113.a.2.10 A6)', () => {
+describe('Split and Unified layout (113.a.2.10 A6, 114 §4.4)', () => {
+  function toggleOf({ container }: { readonly container: HTMLElement }): HTMLButtonElement {
+    return container.querySelector<HTMLButtonElement>('button[data-action="diff-layout"]')!
+  }
+
   it('WHEN the Split button is pressed THEN the section switches layout and keeps the same rows', () => {
     const container: HTMLElement = renderDiffFence({ body: APP_DIFF })
+    const unifiedRows: string[][] = unifiedRowsOf({ section: sectionsOf({ container })[0] }).map((row) => cellTextsOf({ row }))
+    expect(toggleOf({ container }).getAttribute('aria-pressed')).toBe('false')
+
+    toggleDiffLayout({ button: toggleOf({ container }) })
+
     const section: HTMLElement = sectionsOf({ container })[0]
-    const unifiedBody: Element | null = section.querySelector('tbody.diff-rows--unified')
-    const toggle: HTMLButtonElement = section.querySelector<HTMLButtonElement>('button[data-action="diff-layout"]')!
-    expect(toggle.getAttribute('aria-pressed')).toBe('false')
-
-    toggleDiffLayout({ button: toggle })
-
     expect(section.getAttribute('data-layout')).toBe('split')
-    expect(toggle.textContent).toBe('Unified')
-    expect(toggle.getAttribute('aria-pressed')).toBe('true')
-    expect(section.querySelector('tbody.diff-rows--unified')).toBe(unifiedBody)
+    expect(toggleOf({ container }).textContent).toBe('Unified')
+    expect(toggleOf({ container }).getAttribute('aria-pressed')).toBe('true')
+    expect(splitRowsOf({ section })).toHaveLength(unifiedRows.length - 1)
+    toggleDiffLayout({ button: toggleOf({ container }) })
   })
 
   it('WHEN the Unified button is pressed again THEN the section returns to the unified layout', () => {
     const container: HTMLElement = renderDiffFence({ body: APP_DIFF })
-    const section: HTMLElement = sectionsOf({ container })[0]
-    const toggle: HTMLButtonElement = section.querySelector<HTMLButtonElement>('button[data-action="diff-layout"]')!
 
-    toggleDiffLayout({ button: toggle })
-    toggleDiffLayout({ button: toggle })
+    toggleDiffLayout({ button: toggleOf({ container }) })
+    toggleDiffLayout({ button: toggleOf({ container }) })
 
-    expect(section.getAttribute('data-layout')).toBe('unified')
-    expect(toggle.textContent).toBe('Split')
-    expect(toggle.getAttribute('aria-pressed')).toBe('false')
+    expect(sectionsOf({ container })[0].getAttribute('data-layout')).toBe('unified')
+    expect(toggleOf({ container }).textContent).toBe('Split')
+    expect(toggleOf({ container }).getAttribute('aria-pressed')).toBe('false')
   })
 
   it('WHEN the split view is built THEN a removed line and its paired added line share one row', () => {
     const container: HTMLElement = renderDiffFence({ body: APP_DIFF })
+    toggleDiffLayout({ button: toggleOf({ container }) })
 
     const rows: HTMLTableRowElement[] = splitRowsOf({ section: sectionsOf({ container })[0] })
     expect(rows).toHaveLength(3)
     expect(rows[1].querySelector('.diff-code--del')?.textContent).toBe('const value = 1')
     expect(rows[1].querySelector('.diff-code--add')?.textContent).toBe('const value = 42')
+    toggleDiffLayout({ button: toggleOf({ container }) })
+  })
+
+  it('WHEN a layout is shown THEN only that layout is in the DOM', () => {
+    const container: HTMLElement = renderDiffFence({ body: APP_DIFF })
+    expect(container.querySelector('tbody.diff-rows--split')).toBeNull()
+
+    toggleDiffLayout({ button: toggleOf({ container }) })
+
+    expect(container.querySelector('tbody.diff-rows--unified')).toBeNull()
+    expect(container.querySelector('tbody.diff-rows--split')).not.toBeNull()
+    toggleDiffLayout({ button: toggleOf({ container }) })
+  })
+
+  it('WHEN one card switches layout THEN only that card is replaced and its neighbours keep their elements', () => {
+    const container: HTMLElement = document.createElement('div')
+    container.className = 'md-test-root'
+    const otherDiff: string = APP_DIFF.replace(/app\.ts/g, 'neighbour.ts')
+    container.innerHTML = renderMarkdown({ source: 'Before.\n\n```diff\n' + APP_DIFF + '\n```\n\nBetween.\n\n```diff\n' + otherDiff + '\n```\n' })
+    const [firstCard, secondCard]: HTMLElement[] = Array.from(container.querySelectorAll<HTMLElement>('.codecard--diff'))
+    const paragraphs: HTMLElement[] = Array.from(container.querySelectorAll<HTMLElement>('p'))
+
+    toggleDiffLayout({ button: firstCard.querySelector<HTMLButtonElement>('button[data-action="diff-layout"]')! })
+
+    const cardsAfter: HTMLElement[] = Array.from(container.querySelectorAll<HTMLElement>('.codecard--diff'))
+    expect(cardsAfter[0]).not.toBe(firstCard)
+    expect(cardsAfter[0].querySelector('.diff-file')?.getAttribute('data-layout')).toBe('split')
+    expect(cardsAfter[1]).toBe(secondCard)
+    expect(Array.from(container.querySelectorAll<HTMLElement>('p'))).toEqual(paragraphs)
+    toggleDiffLayout({ button: cardsAfter[0].querySelector<HTMLButtonElement>('button[data-action="diff-layout"]')! })
   })
 })
 
@@ -255,7 +328,7 @@ describe('layout kept across re-renders (113.a.2.10 A6)', () => {
     return container.querySelector<HTMLButtonElement>('button[data-action="diff-layout"]')!
   }
 
-  it('WHEN a section was switched to split and the diff is rendered again THEN restoring shows it split', () => {
+  it('WHEN a section was switched to split and the diff is rendered again THEN it shows split', () => {
     toggleDiffLayout({ button: toggleOf({ container: renderDiffFence({ body: APP_DIFF }) }) })
     const rerendered: HTMLElement = renderDiffFence({ body: APP_DIFF })
     const otherDiff: HTMLElement = renderDiffFence({ body: OTHER_DIFF })
@@ -416,4 +489,91 @@ describe('truncation (113.a.2.10 §5)', () => {
     expect(section.querySelector('tbody.diff-rows--unified tr.diff-line--truncated')?.textContent).toContain('Diff truncated')
     expect(rawDiffFor({ button: copyButtonOf({ container }) })?.length).toBeLessThanOrEqual(1_048_576)
   })
+})
+
+describe('diff card views (114 §4.4)', () => {
+  it('WHEN a diff touches three files THEN a file list with each path and its counts comes first', () => {
+    const body: string = ['a', 'b', 'c'].map((name: string): string => APP_DIFF.replace(/app\.ts/g, `${name}.ts`)).join('\n')
+
+    const container: HTMLElement = renderDiffFence({ body })
+
+    const items: string[] = Array.from(container.querySelectorAll('ul.diff-filelist li'), (item: Element): string => item.textContent ?? '')
+    expect(items).toEqual(['src/a.ts+1−1', 'src/b.ts+1−1', 'src/c.ts+1−1'])
+  })
+
+  it('WHEN a diff touches two files THEN there is no file list', () => {
+    const container: HTMLElement = renderDiffFence({ body: APP_DIFF + '\n' + APP_DIFF.replace(/app\.ts/g, 'two.ts') })
+
+    expect(container.querySelector('ul.diff-filelist')).toBeNull()
+  })
+
+  it('WHEN a file is collapsed THEN its rows leave the DOM and come back when it is opened again', () => {
+    const body: string = APP_DIFF.replace(/app\.ts/g, 'collapse.ts')
+    const container: HTMLElement = renderDiffFence({ body })
+    const toggleFile = (): void =>
+      withCards({ root: container, step: (cards) => cards.toggleFile({ button: container.querySelector<HTMLElement>('[data-action="toggle-file"]')! }) })
+
+    toggleFile()
+
+    expect(sectionsOf({ container })[0].getAttribute('data-collapsed')).toBe('on')
+    expect(container.querySelector('tbody')).toBeNull()
+    toggleFile()
+    expect(unifiedRowsOf({ section: sectionsOf({ container })[0] })).toHaveLength(4)
+  })
+
+  it('WHEN a folded run of unchanged lines is expanded THEN its lines appear in place with both numbers', () => {
+    const oldText: string = Array.from({ length: 20 }, (_: unknown, index: number): string => `line ${index + 1}`).join('\n') + '\n'
+    const newText: string = oldText.replace('line 18\n', 'line eighteen\n')
+    const container: HTMLElement = document.createElement('div')
+    const documents: DiffDocumentRegistry = new DiffDocumentRegistry()
+    const viewStates: DiffViewStateStore = new DiffViewStateStore({ storage: null })
+    container.innerHTML = renderDiffCardHtml({
+      input: 'texts',
+      buildDocument: () => diffFromTexts({ path: 'notes.txt', oldText, newText }),
+      highlighter: markdownCodeHighlighter,
+      documents,
+      viewStates
+    })
+    const cards: DiffCardController = new DiffCardController({ root: container, highlighter: markdownCodeHighlighter, documents, viewStates })
+    const foldButton: HTMLElement = container.querySelector<HTMLElement>('[data-action="expand-region"]')!
+    expect(foldButton.textContent).toBe('⋯ Expand 14 unchanged lines')
+
+    cards.toggleRegion({ button: foldButton })
+    cards.dispose()
+
+    const rows: string[][] = unifiedRowsOf({ section: sectionsOf({ container })[0] }).map((row) => cellTextsOf({ row }))
+    expect(rows.slice(0, 2)).toEqual([
+      ['1', '1', '', 'line 1'],
+      ['2', '2', '', 'line 2']
+    ])
+    expect(rows).toHaveLength(21)
+    expect(container.querySelector('[data-action="expand-region"]')).toBeNull()
+  })
+
+  it('WHEN a 4,800-line diff is rendered THEN its HTML is at most 1.3 MB and a rebuild of it is a cache lookup', async () => {
+    const body: string = [
+      '--- a/src/big.ts',
+      '+++ b/src/big.ts',
+      '@@ -1,3600 +1,3600 @@',
+      ...Array.from({ length: 1_200 }, (_: unknown, index: number): string[] => [
+        ` const keep${index} = ${index}`,
+        `-const value${index} = ${index}`,
+        `+const value${index} = ${index + 1}`,
+        ` export { value${index} }`
+      ]).flat()
+    ].join('\n')
+    const coloured: HTMLElement = await renderColouredDiffFence({ body })
+
+    const started: number = performance.now()
+    // The fence body as markdown-it hands it over: ending in a line break.
+    const rebuilt: string = renderCodeDiff({ source: body + '\n', defaultLanguage: null, highlighter: markdownCodeHighlighter })
+    const rebuildMs: number = performance.now() - started
+
+    expect(coloured.querySelectorAll('tr.diff-line:not(.diff-line--hunk)')).toHaveLength(4_800)
+    expect(coloured.querySelector('.codecard--diff')?.hasAttribute('data-highlight')).toBe(false)
+    expect(new TextEncoder().encode(coloured.innerHTML).length).toBeLessThanOrEqual(1_300_000)
+    expect(rebuilt).toContain('data-diff-key')
+    // Budget 5 ms (114 §7.2), with the ×3 margin of the other timing tests: the hash of the input and two lookups.
+    expect(rebuildMs).toBeLessThan(15)
+  }, 20_000)
 })

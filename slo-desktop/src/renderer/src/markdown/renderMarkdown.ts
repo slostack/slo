@@ -190,8 +190,8 @@ const FENCE_RENDERERS: Record<FenceKind, (parts: FenceParts) => string> = {
   code: ({ info, content, isClosed, highlighter }: FenceParts): string =>
     renderCodeCard({ code: content, fenceInfo: parseFenceInfo({ text: info }), isClosed, highlighter }),
   mermaid: ({ content, highlighter }: FenceParts): string => renderDiagramSlot({ source: content, highlighter }),
-  diff: ({ info, content }: FenceParts): string =>
-    renderCodeDiff({ source: content, defaultLanguage: secondWordOf({ info }) })
+  diff: ({ info, content, highlighter }: FenceParts): string =>
+    renderCodeDiff({ source: content, defaultLanguage: secondWordOf({ info }), highlighter })
 }
 
 function renderFence(parts: FenceParts): string {

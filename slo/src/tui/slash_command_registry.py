@@ -6,6 +6,8 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.tui.tree_export_format import TreeExportFormat
+
 __all__ = [
     "SlashArgumentMode",
     "SlashCommandRegistry",
@@ -41,6 +43,10 @@ class SlashCommandSpecDAO(BaseModel):
         display_order (int): Stable ordering for ``/help`` and menus.
         shows_activity (bool): Whether the TUI shows a live activity indicator
             while the command runs. Only long-running commands set this.
+        argument_choices (list[str]): Whole argument strings the command
+            accepts, in menu order (114.b.P). The desktop offers them as a
+            picker. Empty when the arguments are free text or depend on the
+            session (``/reasoning`` levels depend on the model).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -53,6 +59,7 @@ class SlashCommandSpecDAO(BaseModel):
     argument_hint: Optional[str] = None
     display_order: int = 0
     shows_activity: bool = False
+    argument_choices: list[str] = Field(default_factory=list)
 
 
 class SlashCommandRegistry:
@@ -204,6 +211,7 @@ _DEFAULT_COMMANDS: list[SlashCommandSpecDAO] = [
         argument_mode="free_text",
         usage="/queue [resume | cancel <n|all> | edit <n> | force <n>] (bare: list)",
         argument_hint="resume | cancel <n|all> | edit <n> | force <n>",
+        argument_choices=["resume", "cancel all"],
         display_order=55,
     ),
     SlashCommandSpecDAO(
@@ -238,6 +246,7 @@ _DEFAULT_COMMANDS: list[SlashCommandSpecDAO] = [
         argument_mode="enumerated",
         usage=WORKFLOWS_USAGE,
         argument_hint="abort <id> | dismiss <id> | resume <id> | tui dismiss [<id>]",
+        argument_choices=["tui show", "tui dismiss"],
         display_order=75,
     ),
     SlashCommandSpecDAO(
@@ -246,6 +255,7 @@ _DEFAULT_COMMANDS: list[SlashCommandSpecDAO] = [
         argument_mode="enumerated",
         usage="/schedules [disabled]",
         argument_hint="disabled",
+        argument_choices=["disabled"],
         display_order=78,
     ),
     SlashCommandSpecDAO(
@@ -254,6 +264,7 @@ _DEFAULT_COMMANDS: list[SlashCommandSpecDAO] = [
         argument_mode="enumerated",
         usage="/model [refresh|name]",
         argument_hint="model name",
+        argument_choices=["refresh"],
         display_order=80,
     ),
     SlashCommandSpecDAO(
@@ -275,6 +286,7 @@ _DEFAULT_COMMANDS: list[SlashCommandSpecDAO] = [
         argument_mode="enumerated",
         usage="/tree [textual|markdown|html]",
         argument_hint="format",
+        argument_choices=[tree_format.value for tree_format in TreeExportFormat],
         display_order=93,
     ),
     SlashCommandSpecDAO(
@@ -318,6 +330,7 @@ _DEFAULT_COMMANDS: list[SlashCommandSpecDAO] = [
         name="plugins",
         description="list plugins; trust or reload plugin registrations",
         argument_mode="enumerated",
+        argument_choices=["trust", "reload"],
         display_order=98,
     ),
     SlashCommandSpecDAO(
@@ -326,6 +339,7 @@ _DEFAULT_COMMANDS: list[SlashCommandSpecDAO] = [
         argument_mode="enumerated",
         usage="/preferences  |  /preferences clear",
         argument_hint="clear",
+        argument_choices=["clear"],
         display_order=105,
     ),
 ]

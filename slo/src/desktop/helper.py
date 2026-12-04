@@ -59,6 +59,7 @@ from src.desktop.protocol import (
 )
 from src.desktop.sessions.dao import LocalSessionSummaryDAO
 from src.desktop.sessions.finder import LiveSessionFinder
+from src.desktop.commands.catalog import DesktopSlashCommandCatalog
 from src.desktop.settings.catalog import DesktopModelCatalog
 from src.desktop.settings.dao import SessionSettingsViewDAO, SettingsReceiptDAO
 from src.desktop.settings.sender import DesktopSettingsSender
@@ -142,6 +143,7 @@ class DesktopHelper:
         models: DesktopModelCatalog,
         authentication: DesktopAuthenticationService,
         workspace: WorkspaceFileService,
+        slash_commands: Optional[DesktopSlashCommandCatalog] = None,
     ) -> None:
         """Compose the helper from its collaborators.
 
@@ -158,6 +160,8 @@ class DesktopHelper:
                 and cancels its running attempt when the helper stops.
             workspace (WorkspaceFileService): Serves the workspace operations (114.a.4 reads, 114.a.5 writes,
                 114.a.6 HEAD text).
+            slash_commands (Optional[DesktopSlashCommandCatalog]): Serves list_slash_commands (114.b.P).
+                Defaults to the shipped registry.
         """
         self._finder: LiveSessionFinder = finder
         self._reader: SessionHistoryReader = reader
@@ -167,6 +171,9 @@ class DesktopHelper:
         self._models: DesktopModelCatalog = models
         self._authentication: DesktopAuthenticationService = authentication
         self._workspace: WorkspaceFileService = workspace
+        self._slash_commands: DesktopSlashCommandCatalog = (
+            slash_commands if slash_commands is not None else DesktopSlashCommandCatalog()
+        )
         self._subscriptions: _FollowSubscriptions = _FollowSubscriptions()
         # Tasks that cancel an attempt whose event could not be written. Held so they are not collected early.
         self._sign_in_teardowns: set[asyncio.Task[None]] = set()
@@ -362,6 +369,8 @@ class DesktopHelper:
                         payload=_payload_of(model=WorkspaceHeadTextPayloadDAO, request=request)
                     )
                 ).model_dump(mode="json")
+            case "list_slash_commands":
+                return self._slash_commands.list_commands().model_dump(mode="json")
             case _:
                 raise DesktopRequestError(
                     code="unknown_operation", message="This helper does not serve that operation."

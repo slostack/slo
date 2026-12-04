@@ -92,6 +92,8 @@ DesktopOperation = Literal[
     "workspace_write",
     # Workspace, HEAD text for the diff editor (114.a.6)
     "workspace_head_text",
+    # Slash commands for the composer's autocomplete and command menu (114.b.P)
+    "list_slash_commands",
 ]
 
 DesktopErrorCode = Literal[

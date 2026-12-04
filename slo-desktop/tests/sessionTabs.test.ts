@@ -198,11 +198,14 @@ describe('layoutTabRows', () => {
 
     expect(idsOf(layout.rowTwo)).toEqual([IMPLEMENTER, REVIEWER])
     expect(layout.selectedGroupId).toBe(ORCHESTRATOR)
+    expect(layout.groupOverview?.ref.sessionId).toBe(ORCHESTRATOR)
   })
 
-  it('has no row two when a depth-1 tab without children is active', () => {
+  it('has no row two and no group overview when Main or a depth-1 tab without children is active', () => {
     expect(rows(LINT).rowTwo).toBeNull()
+    expect(rows(LINT).groupOverview).toBeNull()
     expect(rows(LINT).selectedGroupId).toBe(LINT)
+    expect(rows(MAIN).groupOverview).toBeNull()
   })
 
   it('shows the siblings and no breadcrumb when a depth-2 tab is active', () => {
@@ -211,6 +214,7 @@ describe('layoutTabRows', () => {
     expect(idsOf(layout.rowTwo)).toEqual([IMPLEMENTER, REVIEWER])
     expect(layout.breadcrumb).toEqual([])
     expect(layout.selectedGroupId).toBe(ORCHESTRATOR)
+    expect(layout.groupOverview?.ref.sessionId).toBe(ORCHESTRATOR)
   })
 
   it('shows a breadcrumb down to the row-two parent when a depth-3 or deeper tab is active', () => {
@@ -218,6 +222,7 @@ describe('layoutTabRows', () => {
     expect(idsOf(rows(DEEP).breadcrumb)).toEqual([REVIEWER])
     expect(idsOf(rows(DEEPER).breadcrumb)).toEqual([REVIEWER, DEEP])
     expect(rows(DEEPER).selectedGroupId).toBe(ORCHESTRATOR)
+    expect(rows(DEEP).groupOverview).toBeNull()
   })
 
   it('falls back to Main for an active id that is not a tab', () => {
@@ -235,6 +240,18 @@ describe('layoutTabRows', () => {
     expect(atLimit.isOverflowing).toBe(false)
     expect(overLimit.totalCount).toBe(9)
     expect(overLimit.isOverflowing).toBe(true)
+  })
+
+  it('overflows when the root has nine tabs even though no row holds more than eight (114.b.D)', () => {
+    const groupChildren: SidebarSession[] = Array.from({ length: 4 }, (_: unknown, index: number): SidebarSession =>
+      session({ sessionId: `d000000${index}-0000-4000-8000-000000000000`, parentSessionId: ORCHESTRATOR, updatedAt: `2026-12-01T11:0${index}:00Z` })
+    )
+    const layout: SessionTabRows = layoutTabRows({ tabSet: tabSetOf({ sessions: [...WORKFLOW, ...groupChildren] }), activeSessionId: ORCHESTRATOR })
+
+    expect(layout.totalCount).toBeGreaterThan(8)
+    expect(layout.rowOne.length).toBeLessThanOrEqual(8)
+    expect(layout.rowTwo?.length ?? 0).toBeLessThanOrEqual(8)
+    expect(layout.isOverflowing).toBe(true)
   })
 })
 

@@ -20,7 +20,7 @@ export type ToolRowSectionPlacement = 'header' | 'body'
 export interface ToolRowSection {
   /** Unique within one `ToolRowSections`; used in the failure report. */
   readonly name: string
-  /** Position in its place, lower first. Body today: fileChangeDiff 50, output 100, error 200. Header: openFile 10. */
+  /** Position in its place, lower first. Body today: fileChangeDiff 50, output 100, error 200. Header: openFile 10, spawnChips 50. */
   readonly order: number
   /** 114.a.6: `header` puts the nodes in the row's summary line (after its state), `body` (the default) under it. */
   readonly placement?: ToolRowSectionPlacement

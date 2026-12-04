@@ -1,4 +1,4 @@
-import { SessionIdSchema, type SessionRef, type SidebarSession } from '../../../shared/contract'
+import { SessionIdSchema, type SessionRef, type SessionRole, type SidebarSession } from '../../../shared/contract'
 import type { ChatBlock, ChatEntry, ToolChatRow } from '../chat/chatTranscript'
 import { isSessionInProgress } from '../sidebar/sessionVisibility'
 import type { TabStatus } from './sessionTabs'
@@ -15,6 +15,8 @@ export interface SpawnChip {
   /** The child's label from the list; falls back to the task id, then to "sub-agent". */
   readonly label: string
   readonly status: TabStatus | 'not_listed'
+  /** The listed child's role, for the chip's tag (114.b.D). Null for the aggregate chip and a child not listed. */
+  readonly role: SessionRole | null
 }
 
 export interface SpawnChipContext {
@@ -103,15 +105,15 @@ function aggregateChipFor({
     (session: SidebarSession): boolean => isSessionInProgress({ session }) && !claimedChildIds.has(session.sessionId)
   )
   if (running.length === 0) return []
-  return [{ childSessionId: running[0].sessionId, label: `sub-agents · ${running.length} running`, status: 'running' }]
+  return [{ childSessionId: running[0].sessionId, label: `sub-agents · ${running.length} running`, status: 'running', role: null }]
 }
 
 function exactChipFor({ child, context }: { readonly child: NamedChild; readonly context: SpawnChipContext }): SpawnChip {
   const listed: SidebarSession | undefined = context.sessions.find(
     (session: SidebarSession): boolean => session.nodeId === context.main.nodeId && session.sessionId === child.sessionId
   )
-  if (listed === undefined) return { childSessionId: child.sessionId, label: child.taskId ?? FALLBACK_LABEL, status: 'not_listed' }
-  return { childSessionId: child.sessionId, label: listed.label, status: context.statusOf({ session: listed }) }
+  if (listed === undefined) return { childSessionId: child.sessionId, label: child.taskId ?? FALLBACK_LABEL, status: 'not_listed', role: null }
+  return { childSessionId: child.sessionId, label: listed.label, status: context.statusOf({ session: listed }), role: listed.sessionRole }
 }
 
 /** The children a finished result names. An output that does not parse is scanned, keeping only listed children of Main. */

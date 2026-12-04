@@ -15,7 +15,9 @@ export function registerSessionActions({ registry, copySessionId, openSessionTab
   registry.register({ action: 'copy-session-id', handler: (): Promise<void> => copySessionId() })
   registry.register({
     action: 'open-session-tab',
-    handler: ({ trigger }: ChatActionContext): void => {
+    handler: ({ trigger, event }: ChatActionContext): void => {
+      // The chip sits in a tool row's <summary> (114.b.D), where a click would also fold or unfold the row.
+      event.preventDefault()
       const sessionId: string | undefined = trigger.dataset.sessionId
       if (sessionId !== undefined) openSessionTab({ sessionId })
     }

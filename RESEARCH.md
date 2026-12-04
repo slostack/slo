@@ -359,3 +359,76 @@ A session is in progress when `availability !== 'stopped' && activity !== 'idle'
 ### Known failure modes
 
 - Test fixtures default to `activity: 'idle'`. An idle child is finished, so its parent starts collapsed. A test that needs a child row visible must pass `activity: 'working'` on that child, or press the parent's toggle first.
+
+## Desktop editor, read-only path (114.a.4 PR 1)
+
+The editor reads files of the **viewed session's** worktree on its node: renderer → preload → main
+(`registerWorkspaceIpc`, routed by `nodeId`) → that node's helper (`workspace_stat`, `workspace_list`,
+`workspace_list_files`, `workspace_read`). PR 1 draws files with a plain `<pre>` engine behind the
+`CodeEditorEngine` port; Monaco arrives in PR 2 behind the same port.
+
+### Spike S1b: Monaco under the CSP (2026-12-04, monaco-editor 0.57.0, Electron 45.5.0, built page from file://)
+
+- Every dynamic style in Monaco goes through `createStyleSheet` (`vs/base/browser/domStylesheets.js`): a `<style>`
+  element. Call sites: standaloneThemeService (theme + token colours), editorDom (`RefCountedCssRule`), sash, list,
+  table, tree, menu, contextview, selectBoxCustom, quickInputController, inlineSuggestionsView
+  (`createStyleSheetFromObservable`). `createCSSRule` / `removeCSSRulesContainingSelector` use `style.sheet?.insertRule`
+  / `deleteRule` (quickInputUtils icons, zoneWidget arrow): with a blocked `<style>` these silently do nothing.
+- Monaco also renders **inline `style=` attributes** in HTML strings (line numbers `left/width`, `current-line` width,
+  cursor/decoration `cdr`/`cldr` positions, indent guides, diff view-zone `top/height/line-height`, `delete-sign`).
+
+| Step | Result |
+|---|---|
+| 1 strict CSP + `worker-src 'self'` + `font-src 'self'` | Fails: 1 token colour, transparent background; `style-src-elem` and `style-src-attr` violations |
+| 2 MutationObserver → constructed sheet | Colours back, but `style-src-attr` stays blocked (15 kinds of positioning attributes) and `insertRule` sites are lost |
+| 3 `protocol.handle` page + per-load nonce on every `<style>` | `<style>` violations gone; `style-src-attr` stays: **a nonce never covers style attributes** |
+| 4 `'unsafe-inline'` in `style-src` only (pre-approved, D17) | **Taken.** 9 token colours, find and suggest widgets, TS worker, diff computed; zero violations |
+
+Workers built by Vite `?worker` with `worker.format: 'es'` load from `file://` under `worker-src 'self'` (assumption 3
+holds); the codicon font loads under `font-src 'self'`. No custom protocol is needed.
+
+**Final production CSP (PR 2 writes it into `src/renderer/index.html` and into `EXPECTED_CSP` of `scripts/cspSmoke.mjs`):**
+
+```text
+default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; worker-src 'self'
+```
+
+`script-src` stays `'self'`: injected markup still cannot run script. Until PR 2, `index.html` keeps the old string
+(the plain engine needs none of the new sources). `npm run build && npx electron scripts/cspSmoke.mjs` checks the built
+page loads with the expected CSP and no violation.
+
+### Confinement rules (`slo/src/utils/worktree_path.py`, one owner)
+
+The worktree is the session's own `session.json` `workdir` (`SessionWorkdirResolver`); the renderer never sends a
+folder. `WorktreeConfinement.resolve_inside` applies, in order:
+
+1. Non-empty, ≤ 4,096 characters, no character below U+0020 → else `path_invalid`.
+2. No `~` expansion (`~/x` is a relative name).
+3. A relative path with a `..` component is refused even when it stays inside → `path_outside_worktree`.
+4. Join to the real root, `resolve(strict=False)` (all symlinks followed); the result must be the root or under it →
+   else `path_outside_worktree` (covers absolute outside paths and escaping symlinks).
+5. Any `.git` component of the resolved relative path → `path_invalid`.
+6. Missing (or, for a new file, missing parent) → `file_not_found`.
+
+Refusals log only `desktop_workspace_path_refused` with the code; paths and content are never logged. Error messages
+carry no paths; the renderer adds the path to "File not found: {path}" itself (`editor/editorIntent.ts`).
+
+### Wire facts and limits
+
+- `mtime_ns` travels as **decimal text** (`FileStampDAO` serializer): nanoseconds since the epoch (~1.7e18) exceed
+  2^53 and main parses frames with `JSON.parse`, which would round an integer before any codec saw it.
+- Every operation stays short for the serial helper (10 s timer starts at send): walks stop at 2 s, 2,000 entries,
+  15,000 paths or 1.5 MiB of encoded paths (`truncated: true`); reads are 768 KiB chunks; files over 5 MiB are cut;
+  a NUL in the first 8 KiB means binary (no bytes sent). The helper hashes the first `min(size, 5 MiB)` bytes and
+  reuses the hash while `(mtime_ns, size)` is unchanged (LRU of 8).
+- Main (`WorkspaceFileReader`) restarts a read once when chunk versions differ or the sha256 of the joined bytes
+  differs from `version.sha256`, then fails with `file_changed`. Invalid UTF-8 → read-only `not_utf8`; a truncated
+  file's split last character is dropped, not reported as invalid; a BOM is kept in the text.
+- `GitignoreFilter.is_ignored(..., is_directory=True)`: directory-only patterns (`build/`) match only a path with a
+  trailing slash. Listing a sub-folder of a worktree **without** `.git` does not see the root's `.gitignore`
+  (`load_for` stops at the folder when no repo root exists).
+- `WorkspaceSupportBook` is keyed by helper object: a remote reconnect forgets "too old"; the local node keeps one
+  helper object across Reconnect, so an updated local Slo is seen again only after an app restart.
+- Known gap: the default Electron menu binds ⌘W to Close Window on macOS, so in the packaged app ⌘W closes the window
+  before the panel sees it (the panel binding works in tests and in `dev:web`). ⌘P is free.
+- `/code` is a window command (`chat/windowCommands.ts`, table entries may be functions of the argument).

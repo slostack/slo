@@ -4,7 +4,7 @@ import type { CodeEditorEngine } from '../editor/codeEditorEngine'
 import { EditorController } from '../editor/editorController'
 import type { OpenInEditorOutcome, OpenInEditorRequest } from '../editor/editorIntent'
 import { EditorPanel } from '../editor/editorPanel'
-import { PlainTextEngine } from '../editor/plainTextEngine'
+import { MonacoEngine } from '../editor/monaco/monacoEngine'
 
 export interface EditorWiringOptions {
   readonly bridge: WorkspaceBridge
@@ -19,11 +19,11 @@ export interface EditorWiringOptions {
  * chat, and calls {@link open} for `/code`. Everything else about the editor stays behind it, so the app file
  * (owned by 114.a.3) changes by a few lines only.
  *
- * PR 1 draws files with the plain-text engine; PR 2 swaps in the Monaco engine here.
+ * Files are drawn by Monaco, which loads the first time the editor opens.
  */
 export class EditorWiring {
   private readonly panel: EditorPanel
-  private readonly engine: CodeEditorEngine = new PlainTextEngine()
+  private readonly engine: CodeEditorEngine = new MonacoEngine()
   private readonly controller: EditorController
   private readonly showNotice: (input: { readonly message: string }) => void
 

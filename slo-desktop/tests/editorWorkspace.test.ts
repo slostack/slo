@@ -2,13 +2,13 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { DesktopBridgeError, LOCAL_NODE_ID, type WorkspaceFile } from '../src/shared/contract'
 import { EditorWorkspace } from '../src/renderer/src/editor/editorWorkspace'
-import { PlainTextEngine } from '../src/renderer/src/editor/plainTextEngine'
 import { WorkspaceClient } from '../src/renderer/src/editor/workspaceClient'
+import { FakeCodeEditorEngine } from './fixtures/fakeCodeEditorEngine'
 import { createScriptedBridge, type ScriptedDesktopBridge } from './fixtures/scriptedDesktopBridge'
 
 /**
  * 114.a.4 §6.5.3: one EditorWorkspace per worktree owns the open files. It runs over the real WorkspaceClient
- * and the real plain-text engine (PR 1's engine); the scripted bridge stands in for the process boundary.
+ * and the jsdom engine stand-in (Monaco cannot run in jsdom); the scripted bridge stands in for the process boundary.
  */
 
 const SESSION_ID: string = '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f61'
@@ -16,7 +16,7 @@ const WORKSPACE_KEY: string = `${LOCAL_NODE_ID}:/work/slo`
 
 let host: HTMLElement
 let scripted: ScriptedDesktopBridge
-let engine: PlainTextEngine
+let engine: FakeCodeEditorEngine
 
 beforeEach(async () => {
   host = document.createElement('div')
@@ -26,7 +26,7 @@ beforeEach(async () => {
     'src/app.ts': Array.from({ length: 60 }, (_unused: unknown, index: number) => `line ${index + 1}`).join('\n'),
     'src/auth/session.ts': 'export const session = 1\n'
   }
-  engine = new PlainTextEngine()
+  engine = new FakeCodeEditorEngine()
   await engine.start({ host })
 })
 
@@ -54,6 +54,7 @@ describe('EditorWorkspace (114.a.4 §6.5.3)', () => {
     expect(workspace.documents().map((document) => document.path)).toEqual(['src/auth/session.ts'])
     expect(workspace.activeDocumentId()).toBe(`${WORKSPACE_KEY}:src/auth/session.ts`)
     expect(visibleDocumentText()).toBe('export const session = 1\n')
+    expect(host.querySelector<HTMLElement>('pre:not([hidden])')?.dataset).toMatchObject({ languageName: 'typescript', readOnly: 'true' })
     expect(scripted.callsTo('readWorkspaceFile')[0].input).toEqual({ sessionId: SESSION_ID, nodeId: LOCAL_NODE_ID, path: 'src/auth/session.ts' })
   })
 
@@ -63,7 +64,7 @@ describe('EditorWorkspace (114.a.4 §6.5.3)', () => {
     await workspace.open({ path: 'src/app.ts', line: 40 })
 
     const shown: HTMLElement | null = host.querySelector<HTMLElement>('pre:not([hidden])')
-    expect(shown?.style.getPropertyValue('--revealed-line')).toBe('39')
+    expect(shown?.dataset.revealedLine).toBe('40')
   })
 
   it('focuses the open tab when the same file is opened again under another spelling', async () => {

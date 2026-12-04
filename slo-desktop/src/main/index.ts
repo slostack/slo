@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, session, shell, type BrowserWindowConstructorOptions } from 'electron'
+import { app, BrowserWindow, dialog, Menu, session, shell, type BrowserWindowConstructorOptions } from 'electron'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
@@ -8,6 +8,7 @@ import {
   type IpcChannelName,
   type NodeView
 } from '../shared/contract'
+import { appMenuTemplate } from './appMenu'
 import { isExternalLinkUrl } from './externalLinks'
 import { createDesktopRuntime, type DesktopRuntime } from './desktopRuntime'
 import type { SloHelperProcess } from './helper/sloHelperProcess'
@@ -30,6 +31,7 @@ let quitState: 'running' | 'stopping' | 'stopped' = 'running'
 
 function startDesktop(): void {
   denyBrowserPermissions()
+  Menu.setApplicationMenu(Menu.buildFromTemplate(appMenuTemplate({ platform: process.platform })))
   const services: DesktopRuntime = createDesktopRuntime({
     catalogFilePath: join(app.getPath('userData'), 'desktop.db'),
     onHelperEvent: (frame) => {

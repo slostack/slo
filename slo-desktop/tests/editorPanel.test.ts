@@ -3,8 +3,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { LOCAL_NODE_ID, type WorkspaceFile } from '../src/shared/contract'
 import { EditorPanel, EDITOR_WIDTH_STORAGE_KEY } from '../src/renderer/src/editor/editorPanel'
 import { EditorWorkspace } from '../src/renderer/src/editor/editorWorkspace'
-import { PlainTextEngine } from '../src/renderer/src/editor/plainTextEngine'
 import { WorkspaceClient } from '../src/renderer/src/editor/workspaceClient'
+import { FakeCodeEditorEngine } from './fixtures/fakeCodeEditorEngine'
 import { createScriptedBridge, type ScriptedDesktopBridge } from './fixtures/scriptedDesktopBridge'
 
 /** 114.a.4 §6.5.1: the panel's tabs, keys, resize, maximise and close. */
@@ -15,7 +15,7 @@ const VIEWPORT_WIDTH_PX: number = 1_000
 let scripted: ScriptedDesktopBridge
 let panel: EditorPanel
 let workspace: EditorWorkspace
-let engine: PlainTextEngine
+let engine: FakeCodeEditorEngine
 let openedFromPanel: string[]
 
 beforeEach(async () => {
@@ -28,7 +28,7 @@ beforeEach(async () => {
     viewportWidthPx: (): number => VIEWPORT_WIDTH_PX
   })
   document.body.append(panel.element)
-  engine = new PlainTextEngine()
+  engine = new FakeCodeEditorEngine()
   await engine.start({ host: panel.surfaceHost() })
   const client: WorkspaceClient = new WorkspaceClient({ bridge: scripted.bridge, sessionId: SESSION_ID, nodeId: LOCAL_NODE_ID })
   workspace = new EditorWorkspace({ key: 'local:/work/slo', files: client, listing: client, engine, nodeLabel: 'Local' })

@@ -129,7 +129,7 @@ export class FileExplorer {
       text: entry.kind === 'directory' ? `${isExpanded ? '▾' : '▸'} ${entry.name}` : entry.name,
       attributes: { type: 'button', role: 'treeitem', title: entry.path, 'data-path': entry.path, 'data-kind': entry.kind }
     })
-    // Indentation goes through CSSOM, which `style-src 'self'` allows (an inline style attribute would be blocked).
+    // Indentation goes through CSSOM: the CSP allows inline styles for Monaco alone (D17), not for our markup.
     row.style.setProperty('--depth', String(depth))
     return row
   }

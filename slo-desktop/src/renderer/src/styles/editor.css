@@ -1,7 +1,7 @@
 /* ===========================================================================
  * The editor panel right of the chat (114.a.4 §6.5.1). Imported by app/editorWiring.ts.
- * Widths and the revealed line come from custom properties set through CSSOM
- * (`--editor-w`, `--depth`, `--revealed-line`): `style-src 'self'` blocks inline style attributes.
+ * Widths come from custom properties set through CSSOM (`--editor-w`, `--depth`), never from style attributes:
+ * the CSP's `'unsafe-inline'` exists for Monaco alone (D17, RESEARCH.md), not for the app's own markup.
  * ========================================================================= */
 
 .app:has(> .editor-panel:not([hidden])) {
@@ -73,20 +73,10 @@
 .file-tab__close { border: 0; background: transparent; color: inherit; cursor: pointer; border-radius: 4px; padding: 0 4px; }
 .file-tab__close:hover { background: var(--app-hover-strong); }
 
-/* PR 1's plain-text surface. PR 2 replaces it with Monaco. */
-.code-surface { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; }
-.code-surface__document {
-  --code-line-height: 18px;
-  position: relative; flex: 1; margin: 0; overflow: auto; padding: 8px 12px;
-  font-family: var(--slo-font-mono); font-size: 12.5px; line-height: var(--code-line-height);
-  color: var(--slo-fg); background: var(--slo-surface); white-space: pre; tab-size: 4;
-}
-.code-surface__document[hidden] { display: none; }
-.code-surface__document--revealed::before {
-  content: ""; position: absolute; left: 0; right: 0; pointer-events: none;
-  top: calc(8px + var(--revealed-line, 0) * var(--code-line-height)); height: var(--code-line-height);
-  background: var(--app-sel-bg); opacity: .55;
-}
+/* Monaco fills the surface; MonacoSurface re-measures it on every resize (automaticLayout is off). */
+.monaco-host { flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+/* The line `/code path:line` revealed. */
+.monaco-revealed-line { background: var(--app-sel-bg); opacity: .55; }
 
 /* Quick open */
 .quick-open {

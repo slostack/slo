@@ -183,7 +183,7 @@ export class EditorPanel {
     return Math.round(Math.min(maxPx, Math.max(EDITOR_WIDTH_MIN_PX, widthPx)))
   }
 
-  /** CSSOM, not a style attribute: `style-src 'self'` blocks inline style attributes. */
+  /** CSSOM, not a style attribute: the CSP allows inline styles for Monaco alone (D17), not for our markup. */
   private applyWidth({ widthPx }: { readonly widthPx: number }): void {
     this.element.style.setProperty('--editor-w', `${this.clampWidth({ widthPx })}px`)
   }

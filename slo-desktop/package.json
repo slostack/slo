@@ -27,6 +27,7 @@
     "highlight.js": "^11.11.1",
     "markdown-it": "^14.1.0",
     "mermaid": "^12.3.0",
+    "monaco-editor": "0.57.0",
     "zod": "^3.25.76"
   }
 }

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ChatView, type ChatViewState } from '../src/renderer/src/chat/chatView'
-import type { AssistantChatTurn, ChatEntry, CommandResultChatEntry, PendingPromptState, SettingsLineChatEntry } from '../src/renderer/src/chat/chatTranscript'
+import type { AssistantChatTurn, ChatEntry, CommandResultChatEntry, PendingPromptState, SettingsLineChatEntry, ToolChatRow } from '../src/renderer/src/chat/chatTranscript'
 import { createCodeHighlighter } from '../src/renderer/src/markdown/highlighter/codeHighlighter'
 import { createHighlightJsEngine } from '../src/renderer/src/markdown/highlighter/highlightJsAdapter'
 import type { CodeHighlighter } from '../src/renderer/src/markdown/highlighter/types'
@@ -533,6 +533,8 @@ describe('ChatView code and diff cards (113.a.2.10 §4)', () => {
     const copied: string[] = []
     const view: ChatView = new ChatView({ copyText: async ({ text }) => void copied.push(text) })
     renderEntries({ view, entries: [answerTurn({ text: DIFF_ANSWER })] })
+    // A diff card is repainted once when its colours arrive (114 §4.4), which resets its button like a rebuild does.
+    await markdownCodeHighlighter.settled()
 
     buttonOf({ view, action: 'copy-diff' }).click()
     await copySettled()
@@ -544,6 +546,7 @@ describe('ChatView code and diff cards (113.a.2.10 §4)', () => {
   it('WHEN the bridge refuses a diff copy THEN the button says Copy failed', async () => {
     const view: ChatView = new ChatView({ copyText: failingCopy })
     renderEntries({ view, entries: [answerTurn({ text: DIFF_ANSWER })] })
+    await markdownCodeHighlighter.settled()
 
     buttonOf({ view, action: 'copy-diff' }).click()
     await copySettled()
@@ -672,5 +675,133 @@ describe('ChatView snippet cards (114 §3)', () => {
     expect(highlighter.stats().tokenizeCalls).toBe(blocks.length)
     expect(view.element.querySelectorAll('.codecard--snippet .hljs-keyword').length).toBeGreaterThan(0)
     expect(view.element.querySelectorAll('[data-highlight="pending"]')).toHaveLength(0)
+  })
+})
+
+/** 114 §4.6: an edit or write row shows its change as a diff card; other rows are as before. */
+describe('ChatView tool-row diffs (114.a.2)', () => {
+  function toolTurn({ row }: { readonly row: Partial<ToolChatRow> & Pick<ToolChatRow, 'toolName'> }): AssistantChatTurn {
+    const toolRow: ToolChatRow = {
+      kind: 'tool',
+      key: `tool:${row.toolCallId ?? 'call-1'}`,
+      toolCallId: 'call-1',
+      inputPreview: null,
+      output: null,
+      errorMessage: null,
+      state: 'done',
+      fileChange: null,
+      ...row
+    }
+    return { kind: 'assistant', key: 'turn:tools', turnId: 'tools', state: 'completed', failureMessage: null, blocks: [toolRow] }
+  }
+
+  function freshHighlighter(): CodeHighlighter {
+    return createCodeHighlighter({ engine: createHighlightJsEngine() })
+  }
+
+  function rowOf(view: ChatView): HTMLElement {
+    return view.element.querySelector<HTMLElement>('details.tool')!
+  }
+
+  it('WHEN an edit row is shown THEN its body is a coloured diff card and its header keeps the tool name and state', async () => {
+    const highlighter: CodeHighlighter = freshHighlighter()
+    const view: ChatView = new ChatView({ highlighter })
+    renderEntries({
+      view,
+      entries: [
+        toolTurn({
+          row: {
+            toolName: 'edit',
+            inputPreview: '{"path": "src/a.ts"}',
+            output: 'Applied 1 edit(s) to src/a.ts',
+            fileChange: { operation: 'edit', path: 'src/a.ts', edits: [{ oldText: 'const value = 1', newText: 'const value = 42' }] }
+          }
+        })
+      ]
+    })
+
+    await highlighter.settled()
+
+    const row: HTMLElement = rowOf(view)
+    expect(row.querySelector('.tool__verb')?.textContent).toBe('edit')
+    expect(row.querySelector('.tool__meta')?.textContent).toBe('done')
+    const card: HTMLElement = row.querySelector<HTMLElement>('.codecard--diff')!
+    expect(card.querySelector('.diff-file__path')?.textContent).toBe('src/a.ts')
+    expect(card.querySelector('.diff-hunk')?.textContent).toBe('edit 1 of 1')
+    expect(card.hasAttribute('data-highlight')).toBe(false)
+    expect(card.querySelector('tr.diff-line--add .diff-word--add .hljs-number')?.textContent).toBe('42')
+    expect(row.querySelector('pre.tool__out')?.textContent).toBe('Applied 1 edit(s) to src/a.ts')
+  })
+
+  it('WHEN a write creates a file THEN every line is an added line numbered from 1', () => {
+    const view: ChatView = new ChatView({ highlighter: freshHighlighter() })
+    renderEntries({ view, entries: [toolTurn({ row: { toolName: 'write', fileChange: { operation: 'write', path: 'notes/new.md', content: 'one\ntwo\n' } } })] })
+
+    const rows: HTMLTableRowElement[] = Array.from(rowOf(view).querySelectorAll<HTMLTableRowElement>('tr.diff-line'))
+    expect(rows.map((tableRow: HTMLTableRowElement): string[] => Array.from(tableRow.cells, (cell) => cell.textContent ?? ''))).toEqual([
+      ['', '1', '+', 'one'],
+      ['', '2', '+', 'two']
+    ])
+  })
+
+  it('WHEN a tool diff has more than 40 lines THEN it is folded with Show all, and stays unfolded after a rebuild once clicked', () => {
+    const view: ChatView = new ChatView({ highlighter: freshHighlighter() })
+    const content: string = Array.from({ length: 60 }, (_: unknown, index: number): string => `line ${index}`).join('\n')
+    const entries: ChatEntry[] = [toolTurn({ row: { toolName: 'write', fileChange: { operation: 'write', path: 'long.txt', content } } })]
+    renderEntries({ view, entries })
+    const card = (): HTMLElement => rowOf(view).querySelector<HTMLElement>('.codecard--diff')!
+    expect(card().getAttribute('data-collapsed')).toBe('on')
+    expect(card().querySelector('[data-action="expand-diff"]')?.textContent).toBe('Show all 60 lines')
+
+    card().querySelector<HTMLElement>('[data-action="expand-diff"]')!.click()
+    renderEntries({ view, entries })
+
+    expect(card().hasAttribute('data-collapsed')).toBe(false)
+    expect(card().querySelector('[data-action="expand-diff"]')).toBeNull()
+  })
+
+  it('WHEN an edit failed THEN the diff of the attempt shows under Not applied and the error text follows', () => {
+    const view: ChatView = new ChatView({ highlighter: freshHighlighter() })
+    renderEntries({
+      view,
+      entries: [
+        toolTurn({
+          row: {
+            toolName: 'edit',
+            state: 'failed',
+            output: 'Error in edits[0]: oldText not found',
+            fileChange: { operation: 'edit', path: 'a.py', edits: [{ oldText: 'x = 1', newText: 'x = 2' }] }
+          }
+        })
+      ]
+    })
+
+    const body: Element[] = Array.from(rowOf(view).children).slice(1)
+    expect(body.map((element: Element): string => element.className)).toEqual(['tool__note tool__note--failed', 'codecard codecard--diff', 'tool__out'])
+    expect(body[0].textContent).toBe('Not applied')
+    expect(body[2].textContent).toBe('Error in edits[0]: oldText not found')
+  })
+
+  it('WHEN the helper sent no change for a large edit THEN the row says the change is too large and keeps its output', () => {
+    const view: ChatView = new ChatView({ highlighter: freshHighlighter() })
+    renderEntries({ view, entries: [toolTurn({ row: { toolName: 'edit', inputPreview: '{"path": "a", "edits": [' + 'x'.repeat(2_000), output: 'Applied 1 edit(s) to a' } })] })
+
+    expect(rowOf(view).querySelector('.codecard--diff')).toBeNull()
+    expect(rowOf(view).querySelector('.tool__note')?.textContent).toBe('Change too large to show here.')
+    expect(rowOf(view).querySelector('pre.tool__out')?.textContent).toBe('Applied 1 edit(s) to a')
+  })
+
+  it('WHEN an older helper sent no change for a small edit THEN the row is as before', () => {
+    const view: ChatView = new ChatView({ highlighter: freshHighlighter() })
+    renderEntries({ view, entries: [toolTurn({ row: { toolName: 'edit', inputPreview: '{"path": "a"}', output: 'Applied 1 edit(s) to a' } })] })
+
+    expect(Array.from(rowOf(view).children).slice(1).map((element: Element): string => element.className)).toEqual(['tool__out'])
+  })
+
+  it('WHEN a row is of another tool THEN it has no diff and no note', () => {
+    const view: ChatView = new ChatView({ highlighter: freshHighlighter() })
+    renderEntries({ view, entries: [toolTurn({ row: { toolName: 'bash', inputPreview: 'x'.repeat(2_000), output: 'ok' } })] })
+
+    expect(Array.from(rowOf(view).children).slice(1).map((element: Element): string => element.className)).toEqual(['tool__out'])
   })
 })

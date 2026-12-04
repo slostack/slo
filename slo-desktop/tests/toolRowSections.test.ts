@@ -14,7 +14,8 @@ function toolRow({ output = null, errorMessage = null }: { readonly output?: str
     inputPreview: 'ls',
     state: errorMessage === null ? 'done' : 'failed',
     output,
-    errorMessage
+    errorMessage,
+    fileChange: null
   }
 }
 

@@ -1,8 +1,8 @@
 import type { SessionActivity, SidebarSession } from '../../../shared/contract'
 import { buildElement } from '../dom/buildElement'
-import { restoreDiffLayouts } from '../markdown/codeDiff'
 import { DiagramRenderer } from '../markdown/diagramRenderer'
 import { DiagramViewer } from '../markdown/diagramViewer'
+import { DiffCardController } from '../markdown/diff/diffCardController'
 import { HighlightRepaint } from '../markdown/highlighter/highlightRepaint'
 import type { CodeHighlighter } from '../markdown/highlighter/types'
 import { markdownCodeHighlighter, renderMarkdown, renderSnippetCardHtml } from '../markdown/renderMarkdown'
@@ -130,6 +130,8 @@ export class ChatView {
   private readonly snippetViewStates: SnippetViewStateStore = new SnippetViewStateStore()
   /** Colours snippet cards drawn before their colours were cached (114 §2.4). */
   private readonly highlightRepaint: HighlightRepaint
+  /** Owns the diff cards: their layout, folds and late colours, each re-rendered alone (114 §4.4). */
+  private readonly diffCards: DiffCardController
   /** Every click in the chat that names a `data-action` (114 §3.5). */
   private readonly actionRegistry: ChatActionRegistry = new ChatActionRegistry()
   private readonly toolRowSections: ToolRowSections
@@ -138,7 +140,11 @@ export class ChatView {
   private copyFeedbackTimerId: ReturnType<typeof setTimeout> | null = null
   private elapsedTimerId: ReturnType<typeof setInterval> | null = null
 
-  constructor({ copyText = rejectCopy, highlighter = markdownCodeHighlighter, toolRowSections = createChatToolRowSections() }: ChatViewOptions = {}) {
+  constructor({
+    copyText = rejectCopy,
+    highlighter = markdownCodeHighlighter,
+    toolRowSections = createChatToolRowSections({ highlighter })
+  }: ChatViewOptions = {}) {
     this.copyText = copyText
     this.highlighter = highlighter
     this.toolRowSections = toolRowSections
@@ -166,6 +172,11 @@ export class ChatView {
         renderSnippetCardHtml({ code, info, highlighter }),
       applyLateChange: (change: () => void): void => this.keepTail({ change })
     })
+    this.diffCards = new DiffCardController({
+      root: this.columnElement,
+      highlighter,
+      applyLateChange: (change: () => void): void => this.keepTail({ change })
+    })
     this.registerActions()
     this.element.addEventListener('click', (event: MouseEvent): void => void this.actionRegistry.dispatch({ event }))
     this.transcriptElement.addEventListener('toggle', (event: Event): void => this.rememberOpenState({ event }), true)
@@ -183,7 +194,7 @@ export class ChatView {
     this.renderHeader()
     this.columnElement.replaceChildren(...this.buildColumnNodes({ state }))
     // The rebuilt column starts from cached HTML: put back what the user chose and what was already drawn.
-    restoreDiffLayouts({ root: this.columnElement })
+    this.diffCards.restore()
     // Cached answer HTML may hold cards drawn before their colours were ready; swap them before putting toggles back.
     this.highlightRepaint.repaintReadyCards()
     this.snippetViewStates.restore({ root: this.columnElement })
@@ -467,7 +478,7 @@ export class ChatView {
   private registerActions(): void {
     const registry: ChatActionRegistry = this.actionRegistry
     registerSnippetActions({ registry, copyText: this.copyText, viewStates: this.snippetViewStates })
-    registerDiffActions({ registry, copyText: this.copyText })
+    registerDiffActions({ registry, copyText: this.copyText, diffCards: this.diffCards })
     registerSessionActions({ registry, copySessionId: (): Promise<void> => this.copySessionId() })
     registerDiagramActions({ registry, diagramViewer: this.diagramViewer })
   }

@@ -476,3 +476,56 @@ carry no paths; the renderer adds the path to "File not found: {path}" itself (`
 - Known gap: the default Electron menu binds ⌘W to Close Window on macOS, so in the packaged app ⌘W closes the window
   before the panel sees it (the panel binding works in tests and in `dev:web`). ⌘P is free.
 - `/code` is a window command (`chat/windowCommands.ts`, table entries may be functions of the argument).
+
+### Diff block and tool-call diffs (114.a.2)
+
+- **Helper.** `tool_call` views carry `tool_file_change` (`ToolFileChangeDAO` in `src/desktop/history/dao.py`): the whole
+  edit pairs (stored `oldText`/`newText`, wire `old_text`/`new_text`) or the written content, read with `StrictStr`
+  models so a wrong type gives no change rather than a coerced one. Caps count **UTF-8 bytes** of path + texts: 128 KiB
+  per change, 384 KiB per page (`ToolFileChangeBudget.omit_changes_over_budget`, called in `_page_after` for reads and
+  follow ticks; a smaller later change may still fit). Omissions log `desktop_tool_file_change_omitted` with
+  `reason=over_cap|page_budget`, never the path or text. `tool_input_preview` is unchanged. Measured: a window of eight
+  120 KiB edits of `"`/`\` characters (worst JSON escaping) stays well under `MAX_FRAME_BYTES`.
+- Tools report a refused edit or write as output text starting with `Error` and leave `error_message` empty
+  (`edit.py`, `write.py`), so the transcript marks `edit`/`write` results failed on that prefix too (Q7 answered:
+  only the text). `write` output does not say whether it created or replaced a file, so the spec's "Replaced the
+  file" note cannot be shown; every write is drawn as all added.
+- **The preload parses history pages with `HistoryPageSchema`, and zod drops keys a schema does not declare.** A new
+  field must be on `HistoryEventViewSchema` itself, not only on the main-side mapping, or it silently never reaches the
+  renderer. `toolFileChange` is `.nullable().optional()` there so views built before 114.a.2 (test fixtures) stay valid;
+  main always sets it. The wire schema ends `.optional().catch(null)` (D16): an older helper and an unknown future shape
+  both become null and the page survives.
+- **Renderer model.** Every diff is a `DiffDocument` (`markdown/diff/diffDocument.ts`) from `diffFromUnified` (the old
+  `codeDiff.ts` parser, now also reading added/deleted/renamed/binary), `diffFromTexts` (3 lines of context, folded
+  unchanged runs as `foldedBefore` per hunk plus `foldedAfter` per file, CRLF-only change → `line_endings_changed`) or
+  `diffFromToolChange` (one hunk per edit pair headed `edit i of n` with blank numbers; a write is all added from 1).
+  Additions to the spec's model: `note` line kind (`\ No newline`), `DiffFile.foldedAfter`, `DiffTruncation.totalLines`,
+  `DiffDocument.sourceText` (Copy of a fence returns the original text).
+- **Colouring** (`diffColouring.ts`) tokenises whole blocks through `CodeHighlighter` (highlight.js since S1a) and splits
+  by line: whole old/new text when known, else each hunk's old side (context + removed) and new side (context +
+  added); context lines take the new side. Tokens are used only when they spell the line exactly. One diff reads at
+  most 120 blocks: the highlight cache holds 400, and a diff needing more would evict its own blocks and loop on
+  repaints. A block over the highlighter limit (2,000 lines) colours only its first lines. Word marks are character
+  ranges over the line; the renderer splits tokens at mark edges (`splitTokensAt`), so a mark wraps coloured spans.
+- **One layout in the DOM.** `renderDiffHtml` draws one layout per file. Measured on a 4,800-line coloured diff:
+  1.08 MB of HTML (113.a.2.10: 2.4 MB). jsdom: parse ≈ 4 ms, render ≈ 10–15 ms; the rest of a `renderMarkdown` call
+  (≈ 0.9 s in jsdom) is DOMPurify, which is far faster in Chromium but was not measured there.
+- **Cards** carry `data-diff-key` (cyrb53 of the whole input, 16 hex) and `data-diff-view` (a key of the view). The
+  window has one `DiffDocumentRegistry` (60 documents, plus up to 4 coloured HTML strings each) and one
+  `DiffViewStateStore` (per diff: layout per file, expanded regions, collapsed files, Show all). `DiffCardController`
+  (one per `ChatView`) re-renders one card for every action, repaints pending cards on `onFilled` (batched per
+  microtask, only cards waiting for that key), and `restore()` after each chat rebuild redraws cards whose view key is
+  stale or whose colours have arrived. A cached, coloured rebuild is a lookup (< 15 ms asserted, ≈ 0 ms measured).
+  A repaint resets that card's Copy label, like any rebuild (tests wait for `settled()` before clicking Copy).
+- Layout stays **per file** (113.a.2.10 A6 kept), not per card as §4.4 says; the global default
+  (`localStorage['slo.diff.layout']`) is written on every switch and read once at start, so it changes only diffs
+  opened after the next start.
+- Diff HTML is sanitized by the diff module's own DOMPurify instance (no hooks; no links in diff HTML) before it is
+  cached, so tool rows and controller redraws insert sanitized HTML; a fence is sanitized again with its answer.
+- **Tool rows.** `fileChangeDiff` section, order 50 (before output 100 and error 200). Folded after 40 rows with the
+  snippet card's `codecard__more` button (`.diff-rows > tr:nth-child(n + 41)`; hunk heading rows count). A failed row
+  shows "Not applied" above the diff; the tool's error text follows in the output/error sections. No change for an
+  `edit`/`write` whose preview is cut at 2,000 characters → "Change too large to show here."; a shorter preview means
+  an older helper and the row is as before.
+- Ownership edits outside the slice's list: `chatView.ts` (controller wiring replaces `restoreDiffLayouts`; the tool
+  sections get the view's highlighter) and `toolRowSections.ts` (registers the section; takes `{ highlighter }`).

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
-import type { HistoryEventView, HistoryPage } from '../src/shared/contract'
+import type { HistoryEventView, HistoryPage, ToolFileChange } from '../src/shared/contract'
 import {
   ChatTranscript,
   type AssistantChatTurn,
@@ -853,5 +853,55 @@ describe('ChatTranscript settings line (113.a.2.7 §4)', () => {
 
     expect(transcript.entries()).toHaveLength(1)
     expect(transcript.takeSettingsLines()).toEqual([])
+  })
+})
+
+/** 114 §4.6: a tool row carries the file change of its call, and a refused edit is a failed row. */
+describe('ChatTranscript tool file changes (114.a.2)', () => {
+  const EDIT_CHANGE: ToolFileChange = { operation: 'edit', path: 'src/a.ts', edits: [{ oldText: 'a', newText: 'b' }] }
+
+  function onlyToolRow({ events }: { readonly events: HistoryEventView[] }): ToolChatRow {
+    const transcript: ChatTranscript = new ChatTranscript()
+    transcript.appendEvents(events)
+    const [row]: ToolChatRow[] = toolRows(onlyTurn(transcript.entries()))
+    return row
+  }
+
+  it('WHEN a tool_call carries a file change THEN its row keeps it after the result arrives', () => {
+    const row: ToolChatRow = onlyToolRow({
+      events: [
+        historyEvent({ sequence: 1, kind: 'tool_call', toolCallId: 'call-1', toolName: 'edit', toolFileChange: EDIT_CHANGE }),
+        historyEvent({ sequence: 2, kind: 'tool_result', toolCallId: 'call-1', toolName: 'edit', toolOutput: 'Applied 1 edit(s) to src/a.ts' })
+      ]
+    })
+
+    expect(row).toMatchObject({ fileChange: EDIT_CHANGE, state: 'done' })
+  })
+
+  it('WHEN an edit result is an Error text without an error message THEN the row is failed', () => {
+    const row: ToolChatRow = onlyToolRow({
+      events: [
+        historyEvent({ sequence: 1, kind: 'tool_call', toolCallId: 'call-1', toolName: 'edit', toolFileChange: EDIT_CHANGE }),
+        historyEvent({ sequence: 2, kind: 'tool_result', toolCallId: 'call-1', toolName: 'edit', toolOutput: 'Error in edits[0]: oldText not found' })
+      ]
+    })
+
+    expect(row.state).toBe('failed')
+  })
+
+  it('WHEN another tool prints a line starting with Error THEN its row is still done', () => {
+    const row: ToolChatRow = onlyToolRow({
+      events: [historyEvent({ sequence: 1, kind: 'tool_result', toolCallId: 'call-1', toolName: 'bash', toolOutput: 'Error: grep found it' })]
+    })
+
+    expect(row.state).toBe('done')
+  })
+
+  it('WHEN the helper sends no file change (an older helper) THEN the row has none', () => {
+    const row: ToolChatRow = onlyToolRow({
+      events: [historyEvent({ sequence: 1, kind: 'tool_call', toolCallId: 'call-1', toolName: 'write', toolInputPreview: '{"path": "a"}' })]
+    })
+
+    expect(row.fileChange).toBeNull()
   })
 })

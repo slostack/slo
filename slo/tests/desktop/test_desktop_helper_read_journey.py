@@ -505,6 +505,46 @@ class TestFollowsHistory:
         next_frame: JsonFrame = await desktop_helper.read_frame()
         assert next_frame["request_id"] == listing_request_id
 
+    async def test_six_concurrent_follows_on_one_helper_each_deliver_their_own_events(
+        self,
+        desktop_helper: DesktopHelperProcess,
+        session_history_store: FilesystemSessionHistoryStore,
+        tmp_path: Path,
+    ) -> None:
+        """114.a.3: one window follows up to six sessions on one helper (budget 6 under the cap of 8)."""
+        follow_budget: int = 6
+        subscription_by_session: dict[str, str] = {}
+        for _ in range(follow_budget):
+            session_id: str = str(uuid4())
+            await register_session_metadata(
+                history_store=session_history_store, session_id=session_id, workdir=tmp_path
+            )
+            subscribed: JsonFrame = await desktop_helper.request(
+                operation="follow_session_history",
+                payload={"session_id": session_id, "after_sequence": 0},
+            )
+            assert subscribed["outcome"] == "ok"
+            subscription_by_session[session_id] = subscribed["payload"]["subscription_id"]
+
+        for session_id in subscription_by_session:
+            await append_history_event(
+                history_store=session_history_store,
+                session_id=session_id,
+                kind="user_message",
+                payload=SessionHistoryEventPayloadDAO(role="user", content=f"hello {session_id}"),
+            )
+        text_by_subscription: dict[str, str] = {}
+        while len(text_by_subscription) < follow_budget:
+            frame: JsonFrame = await desktop_helper.read_frame()
+            assert frame["event"] == "history_events"
+            (event,) = frame["payload"]["page"]["events"]
+            text_by_subscription[frame["subscription_id"]] = event["text"]
+
+        assert text_by_subscription == {
+            subscription_id: f"hello {session_id}"
+            for session_id, subscription_id in subscription_by_session.items()
+        }
+
     async def test_ninth_follow_is_refused_while_eight_are_running(
         self,
         desktop_helper: DesktopHelperProcess,

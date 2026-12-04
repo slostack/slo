@@ -64,6 +64,8 @@ class SessionHistoryReader:
         """
         self._history_store: FilesystemSessionHistoryStore = history_store
         self._poll_seconds: float = poll_seconds
+        self.window_reads: int = 0
+        """Windows read by follow ticks. A skipped tick (unchanged file) does not count (114 §5.3)."""
 
     async def ensure_readable(self, *, session_id: str) -> None:
         """Refuse a session id that is not a canonical UUID or has no readable metadata.
@@ -135,9 +137,12 @@ class SessionHistoryReader:
     ) -> AsyncGenerator[HistoryFollowUpdateDAO, None]:
         """Yield history updates for one session until the follow fails or is cancelled.
 
-        WHAT: Each tick reads the newest window and yields at most one update: a reset when
-            the log was rewritten or a gap is visible, otherwise the events newer than the
-            cursor. Unavailable ticks yield nothing and keep the cursor.
+        WHAT: Each tick first stats the events file. When its stamp equals the stamp of the
+            last read, the tick ends there (114 §5.3, decision D15); a missing file is never
+            read. Otherwise the tick reads the newest window and yields at most one update: a
+            reset when the log was rewritten or a gap is visible, otherwise the events newer
+            than the cursor. Unavailable ticks yield nothing, keep the cursor and keep no stamp,
+            so the next tick reads again.
         WHO: The helper starts one task per subscription and forwards every yielded update.
             The desktop passes the revision of the page it read, so a compaction that happened
             between that read and this follow is announced as a reset.
@@ -158,9 +163,8 @@ class SessionHistoryReader:
         cursor: _FollowCursor = _FollowCursor(sequence=after_sequence, revision=revision)
         while True:
             try:
-                window: HistoryObservationWindowDAO = await self._load_window(session_id=session_id)
-                update: Optional[HistoryFollowUpdateDAO] = self._update_for(
-                    session_id=session_id, window=window, cursor=cursor
+                update: Optional[HistoryFollowUpdateDAO] = await self._follow_tick(
+                    session_id=session_id, cursor=cursor
                 )
             except OSError:
                 yield HistoryFollowUpdateDAO.failed(
@@ -180,6 +184,32 @@ class SessionHistoryReader:
             if update is not None:
                 yield update
             await asyncio.sleep(self._poll_seconds)
+
+    async def _follow_tick(
+        self, *, session_id: str, cursor: _FollowCursor
+    ) -> Optional[HistoryFollowUpdateDAO]:
+        """Run one follow tick: skip it when the file is unchanged, else read and decide.
+
+        The stamp is taken before the read, so a write during the read changes the next
+        tick's stamp and is read then.
+
+        Args:
+            session_id (str): Canonical session id.
+            cursor (_FollowCursor): Position of this follow; updated in place.
+
+        Returns:
+            Optional[HistoryFollowUpdateDAO]: The update to yield, or None when nothing is shown.
+
+        Raises:
+            OSError: The events file or its window cannot be read.
+        """
+        stamp: Optional[str] = await self._history_store.observation_stamp(session_id=session_id)
+        if not cursor.needs_read(stamp=stamp):
+            return None
+        window: HistoryObservationWindowDAO = await self._load_window(session_id=session_id)
+        self.window_reads += 1
+        cursor.remember_read(stamp=stamp, window=window)
+        return self._update_for(session_id=session_id, window=window, cursor=cursor)
 
     async def _load_window(self, *, session_id: str) -> HistoryObservationWindowDAO:
         """Observe the newest bounded window of the session's active log.
@@ -282,6 +312,32 @@ class _FollowCursor:
         """
         self.sequence: int = sequence
         self._generation: Optional[str] = None if revision is None else _generation_of(revision=revision)
+        self._read_stamp: Optional[str] = None
+        """Stamp of the events file at the last usable window read; None until one happened."""
+
+    def needs_read(self, *, stamp: Optional[str]) -> bool:
+        """Return whether this tick must read the window.
+
+        Args:
+            stamp (Optional[str]): The events file's stamp now; None when the file is absent.
+
+        Returns:
+            bool: False for an absent file or a stamp equal to the last usable read's; else True.
+        """
+        return stamp is not None and stamp != self._read_stamp
+
+    def remember_read(self, *, stamp: Optional[str], window: HistoryObservationWindowDAO) -> None:
+        """Record the stamp of a window read, unless the window was unavailable.
+
+        An unavailable window (the file changed during the read) keeps the old stamp, so the
+        next tick reads again instead of skipping a state it never saw.
+
+        Args:
+            stamp (Optional[str]): Stamp taken just before the read.
+            window (HistoryObservationWindowDAO): The window that read produced.
+        """
+        if window.availability != "unavailable":
+            self._read_stamp = stamp
 
     def observe_generation(self, *, revision: str) -> bool:
         """Record the log generation of this tick and report whether it replaced the previous one.

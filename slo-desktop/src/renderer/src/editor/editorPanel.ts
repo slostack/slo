@@ -1,7 +1,9 @@
 import type { WorkspaceGitStatus } from '../../../shared/contract'
 import { buildElement } from '../dom/buildElement'
 import { ChangesList } from './changesList'
+import type { CaretReport } from './codeEditorEngine'
 import { ConflictBanner, type BannerAction, type BannerPrompt } from './conflictBanner'
+import { EditorStatusBar } from './editorStatusBar'
 import type { EditorWorkspace, OpenDocument, ShownDiff } from './editorWorkspace'
 import { FileExplorer } from './fileExplorer'
 import { FileTabs } from './fileTabs'
@@ -58,6 +60,7 @@ export class EditorPanel {
   private readonly sidebarTabs: HTMLElement = buildSidebarTabs()
   private readonly changesList: ChangesList
   private sidebarView: SidebarView = 'files'
+  private readonly statusBar: EditorStatusBar = new EditorStatusBar()
   private readonly diffBar: HTMLElement = buildDiffBar()
   private readonly wrapButton: HTMLButtonElement = buildPanelButton({ action: 'wrap', label: 'Wrap' })
   private readonly tabs: FileTabs
@@ -139,7 +142,14 @@ export class EditorPanel {
     await this.explorer?.revealDirectory({ path })
   }
 
-  /** Redraws the tabs and the banner from the shown workspace. */
+  // 114.b.E
+  /** The engine's caret moved (or another document shows): only the status bar redraws. */
+  showCaret({ caret }: { readonly caret: CaretReport }): void {
+    this.statusBar.caretMoved({ caret })
+    this.renderStatusBar()
+  }
+
+  /** Redraws the tabs, the banner, the diff bar, the git status and the status bar from the shown workspace. */
   render(): void {
     const workspace: EditorWorkspace | null = this.workspace
     this.tabs.render({ documents: workspace?.documents() ?? [], activeDocumentId: workspace?.activeDocumentId() ?? null })
@@ -153,6 +163,11 @@ export class EditorPanel {
     })
     this.renderDiffBar({ diff: workspace?.shownDiff() ?? null })
     this.renderGitStatus({ gitStatus: workspace?.gitStatus() ?? null })
+    this.renderStatusBar()
+  }
+
+  private renderStatusBar(): void {
+    this.statusBar.render({ document: this.workspace?.activeDocument() ?? null, nodeLabel: this.workspace?.nodeLabel ?? '' })
   }
 
   // 114.b.E
@@ -315,7 +330,7 @@ export class EditorPanel {
       const button: HTMLElement | null = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-panel-action]') : null
       if (button !== null) this.runAction({ action: button.dataset.panelAction as PanelAction })
     })
-    const main: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__main', children: [this.tabs.element, this.banner.element, this.diffBar, this.surfaceElement] })
+    const main: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__main', children: [this.tabs.element, this.banner.element, this.diffBar, this.surfaceElement, this.statusBar.element] })
     return buildElement({
       tagName: 'aside',
       className: 'editor-panel',

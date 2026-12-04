@@ -1,5 +1,5 @@
 import type { NodeId, SidebarSession, WorkspaceBridge } from '../../../shared/contract'
-import type { CodeEditorEngine } from './codeEditorEngine'
+import type { CaretReport, CodeEditorEngine } from './codeEditorEngine'
 import type { EditorOpenMode, OpenInEditorOutcome, OpenInEditorRequest } from './editorIntent'
 import type { EditorPanel } from './editorPanel'
 import { EditorWorkspace } from './editorWorkspace'
@@ -40,7 +40,9 @@ export class EditorController {
     this.options = options
     this.unsubscribeEngine = [
       options.engine.onDidChangeContent(({ documentId }: { readonly documentId: string }): void => this.workspaceHolding({ documentId })?.contentChanged({ documentId })),
-      options.engine.onSaveRequested(({ documentId }: { readonly documentId: string }): void => void this.workspaceHolding({ documentId })?.save({ documentId }))
+      options.engine.onSaveRequested(({ documentId }: { readonly documentId: string }): void => void this.workspaceHolding({ documentId })?.save({ documentId })),
+      // 114.b.E: the status bar follows the caret; an engine without caret reports leaves it blank.
+      options.engine.onDidMoveCaret?.((caret: CaretReport): void => options.panel.showCaret({ caret })) ?? ((): void => undefined)
     ]
   }
 

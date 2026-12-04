@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { languageNameOf } from '../src/renderer/src/editor/languageName'
+import { languageLabelOf, languageNameOf } from '../src/renderer/src/editor/languageName'
 
 /** 114.a.4 PR 2: the editor picks a file's language (a Monaco language id) from its path. */
 describe('languageNameOf', () => {
@@ -35,5 +35,20 @@ describe('languageNameOf', () => {
 
   it.each([['LICENSE'], ['notes/todo.unknownext'], ['src/folder.ts/README'], ['src/odd.constructor']])('returns null (plain text) for %s', (path: string) => {
     expect(languageNameOf({ path })).toBeNull()
+  })
+})
+
+/** 114.b.E: the status bar names a file's language the way VS Code does. */
+describe('languageLabelOf', () => {
+  it.each([
+    ['src/app.ts', 'TypeScript'],
+    ['package.json', 'JSON'],
+    ['src/main.cpp', 'C++'],
+    ['src/Program.cs', 'C#'],
+    ['scripts/install.sh', 'Shell Script'],
+    ['Dockerfile', 'Dockerfile'],
+    ['LICENSE', 'Plain Text']
+  ])('names the language of %s %s', (path: string, label: string) => {
+    expect(languageLabelOf({ path })).toBe(label)
   })
 })

@@ -1,4 +1,4 @@
-import type { FileStamp, FileVersion, ReadOnlyReason, WorkspaceFile, WritePrecondition } from '../../../shared/contract'
+import type { FileStamp, FileVersion, LineEnding, ReadOnlyReason, WorkspaceFile, WritePrecondition } from '../../../shared/contract'
 
 /**
  * Where one open file stands (114 §6.5.3, §6.6). A document is created from a finished read, so it never shows a
@@ -33,7 +33,13 @@ export type StampReaction = 'none' | 'read'
  */
 export class EditorDocument {
   readonly documentId: string
-  private file: { readonly path: string; readonly version: FileVersion; readonly isEditable: boolean; readonly readOnlyReason: ReadOnlyReason | null }
+  private file: {
+    readonly path: string
+    readonly version: FileVersion
+    readonly isEditable: boolean
+    readonly readOnlyReason: ReadOnlyReason | null
+    readonly lineEnding: LineEnding
+  }
   private currentStatus: DocumentStatus = { kind: 'clean' }
   /** The engine content version whose text equals the disk at {@link version}. */
   private savedContentVersion: number
@@ -72,6 +78,12 @@ export class EditorDocument {
 
   get readOnlyReason(): ReadOnlyReason | null {
     return this.file.readOnlyReason
+  }
+
+  // 114.b.E
+  /** The line endings the file had when it was last read from disk (the status bar's EOL). */
+  get lineEnding(): LineEnding {
+    return this.file.lineEnding
   }
 
   get status(): DocumentStatus {

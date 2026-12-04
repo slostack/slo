@@ -153,3 +153,11 @@
 .quick-open__directory { color: var(--app-text-dim); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .quick-open__note { padding: 4px 14px 8px; font-size: 11px; color: var(--app-text-dim); }
 .quick-open__note[hidden] { display: none; }
+
+/* 114.b.E: the status bar under the editor (design §4). */
+.editor-status-bar {
+  flex: none; display: flex; gap: 14px; padding: 3px 10px; overflow: hidden; white-space: nowrap;
+  font-size: 11.5px; color: var(--slo-fg-muted); background: var(--slo-panel); border-top: 1px solid var(--app-rule);
+}
+.editor-status-bar[hidden] { display: none; }
+.editor-status-bar__item--trailing { margin-left: auto; }

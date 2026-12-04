@@ -2,7 +2,8 @@
  * The editor engine port (114.a.4 §6.5.2): the seam between the editor's state and whatever draws code.
  * `MonacoEngine` (`editor/monaco/`) is the only adapter in the app, so nothing else in the editor imports Monaco;
  * tests use a jsdom stand-in (`tests/fixtures/fakeCodeEditorEngine.ts`). 114.a.5 adds editing: text in and out,
- * content versions, change and save listeners. 114.a.6 adds `showDiff` and `setWordWrap`.
+ * content versions, change and save listeners. 114.a.6 adds `showDiff` and `setWordWrap`. 114.b.E adds the optional
+ * caret report for the status bar; an engine without it leaves the status bar's caret and indentation blank.
  */
 
 // 114.a.6
@@ -15,6 +16,25 @@ export interface DiffSide {
   /** A Monaco language id (`languageNameOf`); null is plain text. */
   readonly languageName: string | null
   readonly label: string
+}
+
+// 114.b.E
+/** How a document indents: what one Tab key press inserts. */
+export interface DocumentIndentation {
+  /** True when Tab inserts a tab character; false when it inserts spaces. */
+  readonly usesTabs: boolean
+  /** Columns per indentation level (the tab size, or the number of spaces). */
+  readonly size: number
+}
+
+/** Where the caret of the shown document is, and how that document indents (the status bar's first two items). */
+export interface CaretReport {
+  readonly documentId: string
+  /** 1-based. */
+  readonly line: number
+  /** 1-based, in characters. */
+  readonly column: number
+  readonly indentation: DocumentIndentation
 }
 
 export interface CodeEditorEngine {
@@ -65,4 +85,11 @@ export interface CodeEditorEngine {
   showDiff(options: { readonly original: DiffSide; readonly modified: DiffSide; readonly layout: DiffViewLayout }): void
   /** Wraps long lines in the document and diff views, or stops wrapping them. */
   setWordWrap(options: { readonly isOn: boolean }): void
+
+  // 114.b.E
+  /**
+   * Called when the caret of the shown document moves, and when another document is shown. Optional, so an engine
+   * written before 114.b.E still fits the port. Returns the unsubscribe function.
+   */
+  onDidMoveCaret?(listener: (caret: CaretReport) => void): () => void
 }

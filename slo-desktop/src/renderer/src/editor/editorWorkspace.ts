@@ -3,6 +3,7 @@ import {
   WORKSPACE_STAT_MAX_PATHS,
   type FileStamp,
   type FileVersion,
+  type LineEnding,
   type ReadOnlyReason,
   type WorkspaceDirectoryListing,
   type WorkspaceFile,
@@ -42,6 +43,8 @@ export interface OpenDocument {
   readonly status: DocumentStatus
   /** Whether closing the tab would lose text the disk does not have. */
   readonly hasUnsavedChanges: boolean
+  /** 114.b.E: the file's line endings as last read (the status bar). Optional, so other document sources still fit. */
+  readonly lineEnding?: LineEnding
 }
 
 /** A choice on the conflict banner. `compare` (114.a.6) shows the disk text beside the buffer and changes no state. */

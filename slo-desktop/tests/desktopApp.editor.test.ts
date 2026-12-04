@@ -398,7 +398,7 @@ describe('open in editor from the chat (114.a.6)', () => {
   })
 })
 
-describe('the worktree git status in the editor (114.b.E)', () => {
+describe('the worktree git status and the status bar in the app (114.b.E)', () => {
   it('shows the branch, lists the changes and opens the HEAD diff of a chosen change', async () => {
     const scripted: ScriptedDesktopBridge = await mountViewedSession()
     scripted.script.gitBranch = 'feat/grace-window'
@@ -429,5 +429,21 @@ describe('the worktree git status in the editor (114.b.E)', () => {
     await vi.waitFor(() => expect(editorPanel().querySelector('.file-tab--active')?.textContent).toContain('session.ts'))
 
     expect(scripted.callsTo('readWorkspaceGitStatus')).toHaveLength(1)
+  })
+
+  it('shows the status bar of the opened file at the requested line', async () => {
+    await mountViewedSession()
+
+    pressEnterWithDraft({ root: mounted!.root, text: '/code src/app.ts:40' })
+
+    await vi.waitFor(() => expect(editorPanel().querySelector('.editor-status-bar__item')?.textContent).toBe('Ln 40, Col 1'))
+    expect([...editorPanel().querySelectorAll('.editor-status-bar__item')].map((item: Element) => item.textContent)).toEqual([
+      'Ln 40, Col 1',
+      'Spaces: 4',
+      'UTF-8',
+      'LF',
+      'TypeScript',
+      'Local · ⌘S save'
+    ])
   })
 })

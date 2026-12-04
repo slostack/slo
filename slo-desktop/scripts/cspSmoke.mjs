@@ -41,7 +41,8 @@ const openInMonaco = `async function openInMonaco() {
   host.style.setProperty('width', '640px'); host.style.setProperty('height', '320px')
   document.body.prepend(host)
   const changedIds = []
-  const surface = new MonacoSurface({ host, onContentChanged: (event) => changedIds.push(event.documentId) })
+  const carets = []
+  const surface = new MonacoSurface({ host, onContentChanged: (event) => changedIds.push(event.documentId), onCaretMoved: (caret) => carets.push(caret) })
   surface.openDocument({ documentId: 'local:/smoke:src/greet.ts', text: ${JSON.stringify(MONACO_SAMPLE)}, languageName: 'typescript', isReadOnly: true })
   surface.showDocument({ documentId: 'local:/smoke:src/greet.ts' })
   const colours = () => new Set([...host.querySelectorAll('.view-line span span')].map((span) => getComputedStyle(span).color)).size
@@ -55,6 +56,9 @@ const openInMonaco = `async function openInMonaco() {
   const monacoEditor = Object.values(chunk).find((value) => typeof value?.getModelMarkers === 'function')
   const workerMarked = await until(() => monacoEditor.getModelMarkers({ owner: 'typescript' }).length > 0)
   const lines = host.querySelectorAll('.view-line').length
+  // 114.b.E: the status bar's caret report: a reveal moves the caret; Monaco detects the sample's 2-space indentation.
+  surface.revealLine({ documentId: 'local:/smoke:src/greet.ts', line: 4 })
+  const caret = carets.at(-1) ?? null
   // 114.a.5: a reload replaces the text as one undoable edit, and an undo returns to the saved content version.
   const editId = 'local:/smoke:src/edit.ts'
   surface.openDocument({ documentId: editId, text: 'a\\nb\\nc', languageName: 'typescript', isReadOnly: false })
@@ -77,7 +81,7 @@ const openInMonaco = `async function openInMonaco() {
   })
   const diffMarked = await until(() => host.querySelector('.monaco-diff-editor .line-insert, .monaco-diff-editor .char-insert') !== null)
   surface.showDocument({ documentId: editId })
-  return { lines, dark, light, workerMarked, edit, diffMarked }
+  return { lines, dark, light, workerMarked, edit, diffMarked, caret }
 }`
 
 // Runs in the page: 35 lines folded to 30, each line holding its own line break; then the Monaco check.
@@ -115,7 +119,10 @@ app.whenReady().then(async () => {
     ...(result.monaco.edit.replacedText === 'new\na\nb\nc' && result.monaco.edit.undoneText === 'a\nb\nc' ? [] : [`Monaco replaceText/undo gave ${JSON.stringify(result.monaco.edit)}`]),
     ...(result.monaco.edit.isBackAtSavedVersion ? [] : ['an undo did not return to the saved content version']),
     ...(result.monaco.edit.changeEvents >= 2 ? [] : ['Monaco did not report the replace and the undo as content changes']),
-    ...(result.monaco.diffMarked ? [] : ['the Monaco diff editor did not mark the changed line'])
+    ...(result.monaco.diffMarked ? [] : ['the Monaco diff editor did not mark the changed line']),
+    ...(JSON.stringify(result.monaco.caret) === JSON.stringify({ documentId: 'local:/smoke:src/greet.ts', line: 4, column: 1, indentation: { usesTabs: false, size: 2 } })
+      ? []
+      : [`Monaco reported the caret as ${JSON.stringify(result.monaco.caret)}, expected line 4, column 1, spaces of 2`])
   ]
   console.log(JSON.stringify({ ...result, cspReports: cspReports.length, failures }, null, 2))
   app.exit(failures.length === 0 ? 0 : 1)

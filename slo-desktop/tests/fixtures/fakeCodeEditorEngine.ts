@@ -1,4 +1,4 @@
-import type { CodeEditorEngine, DiffSide, DiffViewLayout } from '../../src/renderer/src/editor/codeEditorEngine'
+import type { CaretReport, CodeEditorEngine, DiffSide, DiffViewLayout, DocumentIndentation } from '../../src/renderer/src/editor/codeEditorEngine'
 
 /** One document's text history: each entry is a content version and its text; the last one is shown. */
 interface FakeDocument {
@@ -20,6 +20,10 @@ type DocumentListener = (event: { readonly documentId: string }) => void
  * 114.a.6: the diff view is one `.fake-diff` element with `data-layout`, `data-original-label`, `data-modified-label`
  * and `data-language-name`, holding a `pre[data-side="original"]` and a `pre[data-side="modified"]`. The host carries
  * `data-word-wrap`.
+ *
+ * 114.b.E: caret reports like Monaco's: on showing a document, revealing a line, replacing a shown text, and
+ * {@link moveCaret} (the user's click). The column is 1 unless moved; indentation is guessed from the first indented
+ * line (a tab → tabs of 4; n spaces → spaces of n; none → spaces of 4, Monaco's default).
  */
 export class FakeCodeEditorEngine implements CodeEditorEngine {
   /** The engine started last; app tests reach the one the app built through it. */
@@ -30,6 +34,8 @@ export class FakeCodeEditorEngine implements CodeEditorEngine {
   private readonly saveListeners: Set<DocumentListener> = new Set()
   private lastContentVersion: number = 0
   private diffView: HTMLElement | null = null
+  private readonly caretListeners: Set<(caret: CaretReport) => void> = new Set()
+  private shownId: string | null = null
 
   async start({ host }: { readonly host: HTMLElement }): Promise<void> {
     this.host = host
@@ -48,6 +54,8 @@ export class FakeCodeEditorEngine implements CodeEditorEngine {
   showDocument({ documentId }: { readonly documentId: string | null }): void {
     for (const [id, { view }] of this.documents) view.hidden = id !== documentId
     if (this.diffView !== null) this.diffView.hidden = true
+    this.shownId = documentId !== null && this.documents.has(documentId) ? documentId : null
+    if (this.shownId !== null) this.reportCaret({ documentId: this.shownId })
   }
 
   showDiff({ original, modified, layout }: { readonly original: DiffSide; readonly modified: DiffSide; readonly layout: DiffViewLayout }): void {
@@ -78,7 +86,9 @@ export class FakeCodeEditorEngine implements CodeEditorEngine {
 
   revealLine({ documentId, line }: { readonly documentId: string; readonly line: number }): void {
     const view: HTMLPreElement | undefined = this.documents.get(documentId)?.view
-    if (view !== undefined) Object.assign(view.dataset, { revealedLine: String(line), caretLine: String(line) })
+    if (view === undefined) return
+    Object.assign(view.dataset, { revealedLine: String(line), caretLine: String(line), caretColumn: '1' })
+    if (this.shownId === documentId) this.reportCaret({ documentId })
   }
 
   layout(): void {}
@@ -90,6 +100,8 @@ export class FakeCodeEditorEngine implements CodeEditorEngine {
     this.documents.clear()
     this.changeListeners.clear()
     this.saveListeners.clear()
+    this.caretListeners.clear()
+    this.shownId = null
   }
 
   setReadOnly({ documentId, isReadOnly }: { readonly documentId: string; readonly isReadOnly: boolean }): void {
@@ -109,6 +121,19 @@ export class FakeCodeEditorEngine implements CodeEditorEngine {
     const { view } = this.requireDocument({ documentId })
     view.dataset.caretLine = String(mapLine(Number(view.dataset.caretLine)))
     this.pushText({ documentId, text })
+    if (this.shownId === documentId) this.reportCaret({ documentId })
+  }
+
+  // 114.b.E
+  onDidMoveCaret(listener: (caret: CaretReport) => void): () => void {
+    this.caretListeners.add(listener)
+    return (): void => void this.caretListeners.delete(listener)
+  }
+
+  /** The user puts the caret somewhere in the shown document. */
+  moveCaret({ documentId, line, column }: { readonly documentId: string; readonly line: number; readonly column: number }): void {
+    Object.assign(this.requireDocument({ documentId }).view.dataset, { caretLine: String(line), caretColumn: String(column) })
+    if (this.shownId === documentId) this.reportCaret({ documentId })
   }
 
   onDidChangeContent(listener: DocumentListener): () => void {
@@ -147,6 +172,17 @@ export class FakeCodeEditorEngine implements CodeEditorEngine {
     this.emit({ listeners: this.changeListeners, documentId })
   }
 
+  private reportCaret({ documentId }: { readonly documentId: string }): void {
+    const { view } = this.requireDocument({ documentId })
+    const caret: CaretReport = {
+      documentId,
+      line: Number(view.dataset.caretLine ?? '1'),
+      column: Number(view.dataset.caretColumn ?? '1'),
+      indentation: indentationOf({ text: this.readText({ documentId }) })
+    }
+    for (const listener of [...this.caretListeners]) listener(caret)
+  }
+
   private nextContentVersion(): number {
     this.lastContentVersion += 1
     return this.lastContentVersion
@@ -161,4 +197,11 @@ export class FakeCodeEditorEngine implements CodeEditorEngine {
     if (found === undefined) throw new Error(`No document ${documentId}`)
     return found
   }
+}
+
+/** A guess like Monaco's indentation detection, from the first indented line. */
+function indentationOf({ text }: { readonly text: string }): DocumentIndentation {
+  const indent: string | undefined = /^([ \t]+)\S/m.exec(text)?.[1]
+  if (indent === undefined) return { usesTabs: false, size: 4 }
+  return indent.startsWith('\t') ? { usesTabs: true, size: 4 } : { usesTabs: false, size: indent.length }
 }

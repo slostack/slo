@@ -80,8 +80,7 @@ export function renderDiffHtml({ document, highlighter, viewState, diffKey, work
   ].filter((attribute: string): boolean => attribute !== '').join(' ')
   const html: string = [
     `<figure ${cardAttributes}>`,
-    // One file carries Copy in its own header (design §3); a card of several files also copies them all at once.
-    document.files.length === 1 ? '' : '<figcaption class="codecard__bar"><span class="lang">diff</span><button class="btn btn--ghost" type="button" data-action="copy-diff">Copy all</button></figcaption>',
+    copyAllBarHtml({ document }),
     document.files.length >= FILE_LIST_MIN_FILES ? fileListHtml({ files: document.files }) : '',
     ...document.files.map((file: DiffFile, fileIndex: number): string =>
       fileSectionHtml({ document, file, fileIndex, colouring: colourings[fileIndex], viewState, worktreePath })
@@ -92,6 +91,12 @@ export function renderDiffHtml({ document, highlighter, viewState, diffKey, work
     ''
   ].join('')
   return { html, pendingRequests }
+}
+
+/** The top bar with "Copy all", for a card of two or more files. One file carries Copy in its own header (design §3). */
+function copyAllBarHtml({ document }: { readonly document: DiffDocument }): string {
+  if (document.files.length === 1) return ''
+  return '<figcaption class="codecard__bar"><span class="lang">diff</span><button class="btn btn--ghost" type="button" data-action="copy-diff">Copy all</button></figcaption>'
 }
 
 function fileListHtml({ files }: { readonly files: readonly DiffFile[] }): string {
@@ -143,8 +148,8 @@ function fileSectionHtml(input: FileSectionInput): string {
 /** Unified | Split as one segment; the shown layout is pressed, the other switches to itself (114.b.D). */
 function layoutSegmentHtml({ fileLayout }: { readonly fileLayout: DiffLayout }): string {
   const buttons: string = DIFF_LAYOUTS.map(
-      (layout: DiffLayout): string =>
-        `<button class="btn btn--ghost diff-seg__btn" type="button" data-action="diff-layout" data-layout="${layout}" aria-pressed="${layout === fileLayout}">${LAYOUT_BUTTON_LABEL[layout]}</button>`
+    (layout: DiffLayout): string =>
+      `<button class="btn btn--ghost diff-seg__btn" type="button" data-action="diff-layout" data-layout="${layout}" aria-pressed="${layout === fileLayout}">${LAYOUT_BUTTON_LABEL[layout]}</button>`
   ).join('')
   return `<span class="diff-seg" role="group" aria-label="Layout">${buttons}</span>`
 }

@@ -6,7 +6,8 @@ import type { SessionTab, SessionTabRows, TabStatus } from './sessionTabs'
 /**
  * The two-row tab strip of design variant B (114 §5.1). Row one is Main and the root's direct children; row two
  * shows the selected group's "overview" tab and its sub-agents, or a breadcrumb when the active tab is deep.
- * "All N ▾" lists every tab when the root has more than eight. A view only: `DesktopApp` decides the rows and acts on `onActivate`.
+ * "All N ▾" lists every tab when the root has more than eight. A view only: `DesktopApp` decides the rows and acts
+ * on `onActivate`.
  */
 
 export interface SessionTabStripOptions {

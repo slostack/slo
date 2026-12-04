@@ -10,6 +10,10 @@ export const HEADLESS_SEND_REASON: string = 'Running in slo run or a workflow; s
 export const NODE_NOT_CONNECTED_REASON: string = 'This node is not connected.'
 /** 113.a.2.9 §7.3 rule 5: a remote session is stopped; resuming it is not possible from this desktop. */
 export const REMOTE_STOPPED_REASON: string = 'Stopped on a remote node. Resume it there with slo --resume to send from here.'
+/** 114 §5.6 (`sub_agent_read_only`): a sub-agent tab is viewed. Only its orchestrator prompts it. */
+export const SUB_AGENT_READ_ONLY_REASON: string = 'Sub-agents are driven by their orchestrator.'
+/** The composer action of a sub-agent tab: show the root's own tab. */
+export const BACK_TO_MAIN_LABEL: string = 'Back to Main'
 
 export interface ComposerAvailabilityInput {
   readonly session: SidebarSession | null
@@ -22,16 +26,21 @@ export interface ComposerAvailabilityInput {
    * composer: the composer already blocks a second send, and the user may type the next prompt.
    */
   readonly isBusy: boolean
+  /** True while a sub-agent tab of the selected session is viewed (114 §5.6). Defaults to false: Main is viewed. */
+  readonly isSubAgentTab?: boolean
 }
 
 /**
  * Which state disables the composer, and why (113.a.2.3 §2.1, 113.a.2.4 §6.5, 113.a.2.9 §7.3).
+ * A sub-agent tab is read-only before any other rule (114 §5.6).
  * The rules are checked in order; the first one that applies gives the reason. `live` and `stopped`
  * local sessions accept a prompt: a stopped session is resumed on send. A stopped remote session
  * cannot be resumed from here, so it does not accept one. `headless` never accepts one, because its
  * poller does not run queued prompts.
  */
 export function composerAvailabilityFor(input: ComposerAvailabilityInput): ComposerAvailability {
+  // Checked first: the composer of a sub-agent tab never sends, whatever the helper or node says.
+  if (input.isSubAgentTab === true) return { enabled: false, reason: SUB_AGENT_READ_ONLY_REASON, actionLabel: BACK_TO_MAIN_LABEL }
   const reason: string | null = blockingReasonOf(input)
   if (reason !== null) return { enabled: false, reason }
   if (input.isBusy) return { enabled: false, reason: null }

@@ -18,6 +18,8 @@ export interface ComposerAvailability {
   readonly enabled: boolean
   /** Shown under the bar while the composer is disabled. Null shows nothing. */
   readonly reason: string | null
+  /** Label of a button shown beside the reason while disabled, such as "Back to Main" (114 §5.6). Absent shows none. */
+  readonly actionLabel?: string
 }
 
 export interface ComposerOptions {
@@ -28,6 +30,8 @@ export interface ComposerOptions {
    * The composer re-enables once the promise settles, whether it resolved or rejected.
    */
   readonly onSubmit: (submission: ComposerSubmission) => Promise<void>
+  /** The action button beside the reason was clicked. Without it the button does nothing. */
+  readonly onAction?: () => void
 }
 
 export interface RestoreDraftInput {
@@ -45,17 +49,20 @@ export class Composer {
   private readonly textarea: HTMLTextAreaElement
   private readonly sendButton: HTMLButtonElement
   private readonly reasonElement: HTMLElement
+  private readonly actionButton: HTMLButtonElement
   /** Starts disabled, so a composer whose caller never reports availability cannot send. */
   private availability: ComposerAvailability = { enabled: false, reason: null }
   /** True from the moment a submission starts until `onSubmit` settles. Blocks a second send. */
   private isSubmitting: boolean = false
 
-  constructor({ root, onSubmit }: ComposerOptions) {
+  constructor({ root, onSubmit, onAction }: ComposerOptions) {
     this.onSubmit = onSubmit
     const dom: ComposerDom = buildComposerDom()
     this.textarea = dom.textarea
     this.sendButton = dom.sendButton
     this.reasonElement = dom.reasonElement
+    this.actionButton = dom.actionButton
+    this.actionButton.addEventListener('click', (): void => onAction?.())
     root.replaceChildren(dom.form, dom.foot)
 
     dom.form.addEventListener('submit', (event: Event): void => {
@@ -123,7 +130,15 @@ export class Composer {
     this.textarea.disabled = !this.availability.enabled
     this.sendButton.disabled = !this.canSubmit()
     this.reasonElement.textContent = this.reasonText()
+    this.renderAction()
     this.resizeTextarea()
+  }
+
+  /** The action button shows only while the composer is disabled and the availability names an action. */
+  private renderAction(): void {
+    const actionLabel: string | undefined = this.availability.enabled ? undefined : this.availability.actionLabel
+    this.actionButton.hidden = actionLabel === undefined
+    this.actionButton.textContent = actionLabel ?? ''
   }
 
   /** The reason the user cannot send. Availability wins over the draft-length message. */
@@ -146,6 +161,7 @@ interface ComposerDom {
   readonly textarea: HTMLTextAreaElement
   readonly sendButton: HTMLButtonElement
   readonly reasonElement: HTMLElement
+  readonly actionButton: HTMLButtonElement
   readonly foot: HTMLElement
 }
 
@@ -166,6 +182,11 @@ function buildComposerDom(): ComposerDom {
     className: 'composer-foot__reason',
     attributes: { 'aria-live': 'polite' }
   })
+  const actionButton: HTMLButtonElement = buildElement({
+    tagName: 'button',
+    className: 'btn composer-foot__action',
+    attributes: { type: 'button', hidden: '' }
+  })
   const form: HTMLFormElement = buildElement({
     tagName: 'form',
     className: 'composer',
@@ -177,6 +198,7 @@ function buildComposerDom(): ComposerDom {
     className: 'composer-foot',
     children: [
       reasonElement,
+      actionButton,
       buildElement({
         tagName: 'span',
         className: 'keys',
@@ -189,7 +211,7 @@ function buildComposerDom(): ComposerDom {
       })
     ]
   })
-  return { form, textarea, sendButton, reasonElement, foot }
+  return { form, textarea, sendButton, reasonElement, actionButton, foot }
 }
 
 /**

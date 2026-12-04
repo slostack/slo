@@ -218,7 +218,11 @@ class TestFollow:
         session_history_store: FilesystemSessionHistoryStore,
         tmp_path: Path,
     ) -> None:
-        """Once the log cannot be read, the follow yields one follow_failed with a safe code and stops."""
+        """Once the log cannot be read, the follow yields one follow_failed with a safe code and stops.
+
+        Since 114.a.3 a tick reads only a changed file, so the test appends after the first
+        update; the next read is the one that fails.
+        """
         session_id: str = str(uuid4())
         await register_session_metadata(
             history_store=session_history_store, session_id=session_id, workdir=tmp_path
@@ -236,9 +240,17 @@ class TestFollow:
             history_store=unreadable_store, poll_seconds=FOLLOW_POLL_SECONDS
         )
 
-        updates: list[HistoryFollowUpdateDAO] = await _collect_updates(
-            updates=reader.follow(session_id=session_id, after_sequence=0)
+        follow: AsyncGenerator[HistoryFollowUpdateDAO, None] = reader.follow(
+            session_id=session_id, after_sequence=0
         )
+        first: HistoryFollowUpdateDAO = await anext(follow)
+        await append_history_event(
+            history_store=session_history_store,
+            session_id=session_id,
+            kind="user_message",
+            payload=SessionHistoryEventPayloadDAO(role="user", content="after the failure"),
+        )
+        updates: list[HistoryFollowUpdateDAO] = [first, *await _collect_updates(updates=follow)]
 
         assert [update.kind for update in updates] == ["history_events", "follow_failed"]
         failure: HistoryFollowUpdateDAO = updates[-1]

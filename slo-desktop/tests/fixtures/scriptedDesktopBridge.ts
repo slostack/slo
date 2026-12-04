@@ -8,6 +8,7 @@ import {
   type GetPromptReceiptInput,
   type GetSettingsReceiptInput,
   type HelperStatus,
+  type HistoryEventView,
   type HistoryFollowUpdate,
   type HistoryPage,
   type HostStartResult,
@@ -100,6 +101,11 @@ export interface BridgeScript {
   listWorkspaceDirectory: (input: WorkspaceDirectoryInput) => Promise<WorkspaceDirectoryListing>
   listWorkspaceFiles: (input: SessionReferenceInput) => Promise<WorkspaceFileIndex>
   statWorkspacePaths: (input: StatWorkspacePathsInput) => Promise<WorkspaceStatItem[]>
+  // 114.a.3
+  /** Runs before a follow is accepted. Reject to refuse it (for example `too_many_subscriptions`); delay to hold the answer. */
+  followSessionHistory: (input: FollowSessionHistoryInput) => Promise<void>
+  /** Events `readSessionHistory` returns per session id. A session without an entry reads as empty. */
+  historyEvents: Record<string, HistoryEventView[]>
 }
 
 export interface ScriptedDesktopBridge {
@@ -120,6 +126,13 @@ export interface ScriptedDesktopBridge {
   emitFollowUpdate(update: HistoryFollowUpdate): void
   /** Number of follow subscriptions that were opened and not yet released. */
   openFollowCount(): number
+  // 114.a.3
+  /** Delivers a follow update to the open subscriptions of one session only. */
+  emitFollowUpdateTo(input: { readonly sessionId: string; readonly update: HistoryFollowUpdate }): void
+  /** Session ids of the open subscriptions, in the order they opened. */
+  openFollowSessionIds(): string[]
+  /** `start:<id>` when a follow is asked for and `stop:<id>` when one is released, in order. */
+  readonly followLog: readonly string[]
 }
 
 export interface CreateScriptedBridgeOptions {
@@ -295,8 +308,11 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     }),
     listWorkspaceFiles: async (): Promise<WorkspaceFileIndex> => ({ paths: Object.keys(script.workspaceFiles).sort(), truncated: false }),
     statWorkspacePaths: async ({ paths }: StatWorkspacePathsInput): Promise<WorkspaceStatItem[]> =>
-      paths.map((path: string): WorkspaceStatItem => ({ path, outcome: 'ok', entry: null, stamp: { mtimeNs: '1', sizeBytes: 0 }, error: null }))
+      paths.map((path: string): WorkspaceStatItem => ({ path, outcome: 'ok', entry: null, stamp: { mtimeNs: '1', sizeBytes: 0 }, error: null })),
+    followSessionHistory: async (): Promise<void> => undefined,
+    historyEvents: {}
   }
+  const followLog: string[] = []
   const openFollows: { readonly sessionId: string; readonly onUpdate: (update: HistoryFollowUpdate) => void }[] = []
   const helperStatusListeners: ((status: HelperStatus) => void)[] = []
 
@@ -308,19 +324,27 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
   const bridge: SloDesktopBridge = {
     listSessions: () => record('listSessions', undefined, async () => [...script.sessions]),
     readSessionHistory: (input) =>
-      record('readSessionHistory', input, async (): Promise<HistoryPage> => ({
-        sessionId: input.sessionId,
-        events: [],
-        lastSequence: 0,
-        revision: 'rev-1',
-        earlierOmitted: false
-      })),
+      record('readSessionHistory', input, async (): Promise<HistoryPage> => {
+        const events: HistoryEventView[] = script.historyEvents[input.sessionId] ?? []
+        return {
+          sessionId: input.sessionId,
+          events: [...events],
+          lastSequence: events.reduce((highest: number, event: HistoryEventView): number => Math.max(highest, event.sequence), 0),
+          revision: 'rev-1',
+          earlierOmitted: false
+        }
+      }),
     followSessionHistory: (input: FollowSessionHistoryInput & { onUpdate: (update: HistoryFollowUpdate) => void }) =>
       record('followSessionHistory', { sessionId: input.sessionId, nodeId: input.nodeId, afterSequence: input.afterSequence, revision: input.revision }, async () => {
+        followLog.push(`start:${input.sessionId}`)
+        await script.followSessionHistory(input)
         const follow = { sessionId: input.sessionId, onUpdate: input.onUpdate }
         openFollows.push(follow)
         return (): void => {
-          openFollows.splice(openFollows.indexOf(follow), 1)
+          const index: number = openFollows.indexOf(follow)
+          if (index < 0) return
+          followLog.push(`stop:${input.sessionId}`)
+          openFollows.splice(index, 1)
         }
       }),
     reconnect: () => record('reconnect', undefined, () => script.reconnect()),
@@ -410,7 +434,12 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     emitFollowUpdate: (update: HistoryFollowUpdate): void => {
       for (const follow of [...openFollows]) follow.onUpdate(update)
     },
-    openFollowCount: (): number => openFollows.length
+    openFollowCount: (): number => openFollows.length,
+    emitFollowUpdateTo: ({ sessionId, update }: { readonly sessionId: string; readonly update: HistoryFollowUpdate }): void => {
+      for (const follow of openFollows.filter((candidate) => candidate.sessionId === sessionId)) follow.onUpdate(update)
+    },
+    openFollowSessionIds: (): string[] => openFollows.map((follow) => follow.sessionId),
+    followLog
   }
 }
 

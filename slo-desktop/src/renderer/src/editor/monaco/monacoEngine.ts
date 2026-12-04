@@ -1,17 +1,21 @@
 import type { CodeEditorEngine } from '../codeEditorEngine'
 import type { MonacoSurface } from './monacoSurface'
 
+type DocumentListener = (event: { readonly documentId: string }) => void
+
 /**
  * The Monaco adapter of the editor engine port (114 §6.5.2). It is the lazy-load boundary: this class is in the
  * app's first chunk, while `MonacoSurface` and `monaco-editor` are imported by {@link start} the first time the
  * editor opens, so Monaco costs the chat start nothing. Every other call goes to the loaded surface.
  *
- * Every document is shown read-only in 114.a.4 (the workspace passes `isReadOnly: true`); 114.a.5 lifts it.
+ * The change and save listeners live here, not in the surface, so the controller can subscribe before Monaco loads.
  */
 export class MonacoEngine implements CodeEditorEngine {
   /** Null until {@link start} resolves, and again after {@link dispose}. */
   private surface: MonacoSurface | null = null
   private host: HTMLElement | null = null
+  private readonly changeListeners: Set<DocumentListener> = new Set()
+  private readonly saveListeners: Set<DocumentListener> = new Set()
 
   async start({ host }: { readonly host: HTMLElement }): Promise<void> {
     if (this.surface !== null) return
@@ -21,7 +25,11 @@ export class MonacoEngine implements CodeEditorEngine {
     surfaceHost.className = 'monaco-host'
     host.append(surfaceHost)
     this.host = surfaceHost
-    this.surface = new Surface({ host: surfaceHost })
+    this.surface = new Surface({
+      host: surfaceHost,
+      onContentChanged: (event: { readonly documentId: string }): void => emit({ listeners: this.changeListeners, event }),
+      onSaveRequested: (event: { readonly documentId: string }): void => emit({ listeners: this.saveListeners, event })
+    })
   }
 
   openDocument(options: Parameters<CodeEditorEngine['openDocument']>[0]): void {
@@ -44,15 +52,48 @@ export class MonacoEngine implements CodeEditorEngine {
     this.surface?.layout()
   }
 
+  // 114.a.5
+  setReadOnly(options: { readonly documentId: string; readonly isReadOnly: boolean }): void {
+    this.requireSurface().setReadOnly(options)
+  }
+
+  readText(options: { readonly documentId: string }): string {
+    return this.requireSurface().readText(options)
+  }
+
+  contentVersion(options: { readonly documentId: string }): number {
+    return this.requireSurface().contentVersion(options)
+  }
+
+  replaceText(options: Parameters<CodeEditorEngine['replaceText']>[0]): void {
+    this.requireSurface().replaceText(options)
+  }
+
+  onDidChangeContent(listener: DocumentListener): () => void {
+    this.changeListeners.add(listener)
+    return (): void => void this.changeListeners.delete(listener)
+  }
+
+  onSaveRequested(listener: DocumentListener): () => void {
+    this.saveListeners.add(listener)
+    return (): void => void this.saveListeners.delete(listener)
+  }
+
   dispose(): void {
     this.surface?.dispose()
     this.host?.remove()
     this.surface = null
     this.host = null
+    this.changeListeners.clear()
+    this.saveListeners.clear()
   }
 
   private requireSurface(): MonacoSurface {
     if (this.surface === null) throw new Error('MonacoEngine.start must finish before a document is used.')
     return this.surface
   }
+}
+
+function emit({ listeners, event }: { readonly listeners: ReadonlySet<DocumentListener>; readonly event: { readonly documentId: string } }): void {
+  for (const listener of [...listeners]) listener(event)
 }

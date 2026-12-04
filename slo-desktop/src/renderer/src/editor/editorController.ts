@@ -13,6 +13,8 @@ export interface EditorControllerOptions {
   readonly viewedSession: () => SidebarSession | null
   /** A node's label for user-visible text. */
   readonly nodeLabelOf: (input: { readonly nodeId: NodeId }) => string
+  /** Whether a node answers now; a worktree on a disconnected node keeps its text but does not save (114 §6.10). */
+  readonly isNodeConnected?: (input: { readonly nodeId: NodeId }) => boolean
 }
 
 const NO_SESSION_MESSAGE: string = 'Select a session to open files from its worktree.'
@@ -21,7 +23,8 @@ const NO_SESSION_MESSAGE: string = 'Select a session to open files from its work
  * The one implementation of `OpenInEditor` (114 §2.5, §6.5.1).
  *
  * WHAT: Keeps one {@link EditorWorkspace} per worktree (`nodeId:projectPath`), starts the engine on first use,
- * opens the request in the viewed session's workspace, and shows the panel only when something opened.
+ * opens the request in the viewed session's workspace, and shows the panel only when something opened. Routes the
+ * engine's edit and ⌘S events to the workspace that holds the document (114.a.5).
  * WHO: `EditorWiring` holds one for the window; `/code` and the panel's explorer and quick open call it.
  * WHEN: For the window's lifetime.
  */
@@ -30,9 +33,14 @@ export class EditorController {
   private readonly workspaces: Map<string, EditorWorkspace> = new Map()
   private shownWorkspace: EditorWorkspace | null = null
   private isEngineStarted: boolean = false
+  private readonly unsubscribeEngine: readonly (() => void)[]
 
   constructor(options: EditorControllerOptions) {
     this.options = options
+    this.unsubscribeEngine = [
+      options.engine.onDidChangeContent(({ documentId }: { readonly documentId: string }): void => this.workspaceHolding({ documentId })?.contentChanged({ documentId })),
+      options.engine.onSaveRequested(({ documentId }: { readonly documentId: string }): void => void this.workspaceHolding({ documentId })?.save({ documentId }))
+    ]
   }
 
   /**
@@ -51,6 +59,25 @@ export class EditorController {
   async openFromPanel({ path }: { readonly path: string }): Promise<OpenInEditorOutcome> {
     if (this.shownWorkspace === null) return { kind: 'refused', code: 'session_not_found', message: NO_SESSION_MESSAGE }
     return this.openInWorkspace({ workspace: this.shownWorkspace, request: { path, mode: 'file' } })
+  }
+
+  // 114.a.5
+  /** One disk check of the worktree the panel shows (the change watcher's poll). Never rejects. */
+  async checkShownWorkspace(): Promise<void> {
+    await this.shownWorkspace?.checkDisk()
+  }
+
+  /** A node connected or disconnected: the banner's disconnected note and the Save buttons follow. */
+  nodeConnectivityChanged(): void {
+    this.options.panel.render()
+  }
+
+  dispose(): void {
+    for (const unsubscribe of this.unsubscribeEngine) unsubscribe()
+  }
+
+  private workspaceHolding({ documentId }: { readonly documentId: string }): EditorWorkspace | undefined {
+    return [...this.workspaces.values()].find((workspace: EditorWorkspace) => workspace.hasDocument({ documentId }))
   }
 
   private async openInWorkspace({
@@ -90,12 +117,16 @@ export class EditorController {
     const known: EditorWorkspace | undefined = this.workspaces.get(key)
     if (known !== undefined) return known
     const client: WorkspaceClient = new WorkspaceClient({ bridge: this.options.bridge, sessionId: session.sessionId, nodeId: session.nodeId })
+    const { nodeId } = session
     const workspace: EditorWorkspace = new EditorWorkspace({
       key,
       files: client,
       listing: client,
       engine: this.options.engine,
-      nodeLabel: this.options.nodeLabelOf({ nodeId: session.nodeId })
+      nodeLabel: this.options.nodeLabelOf({ nodeId }),
+      isConnected: (): boolean => this.options.isNodeConnected?.({ nodeId }) ?? true,
+      // The panel draws only the workspace it shows, so a change in another one redraws nothing visible.
+      onDocumentsChanged: (): void => this.options.panel.render()
     })
     this.workspaces.set(key, workspace)
     return workspace

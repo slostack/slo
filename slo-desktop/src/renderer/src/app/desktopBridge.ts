@@ -50,7 +50,9 @@ export function createDesktopBridge({ preload }: { preload: SloDesktopPreloadBri
     statWorkspacePaths: (input) => unwrapBridgeResult({ result: preload.statWorkspacePaths(input) }),
     listWorkspaceDirectory: (input) => unwrapBridgeResult({ result: preload.listWorkspaceDirectory(input) }),
     listWorkspaceFiles: (input) => unwrapBridgeResult({ result: preload.listWorkspaceFiles(input) }),
-    readWorkspaceFile: (input) => unwrapBridgeResult({ result: preload.readWorkspaceFile(input) })
+    readWorkspaceFile: (input) => unwrapBridgeResult({ result: preload.readWorkspaceFile(input) }),
+    // 114.a.5
+    writeWorkspaceFile: (input) => unwrapBridgeResult({ result: preload.writeWorkspaceFile(input) })
   }
 }
 

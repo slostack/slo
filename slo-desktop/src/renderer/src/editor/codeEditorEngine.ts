@@ -1,8 +1,8 @@
 /**
  * The editor engine port (114.a.4 §6.5.2): the seam between the editor's state and whatever draws code.
  * `MonacoEngine` (`editor/monaco/`) is the only adapter in the app, so nothing else in the editor imports Monaco;
- * tests use a jsdom stand-in (`tests/fixtures/fakeCodeEditorEngine.ts`). 114.a.5 and 114.a.6 add `replaceText`,
- * `readText`, change and save listeners, `setWordWrap` and `showDiff`.
+ * tests use a jsdom stand-in (`tests/fixtures/fakeCodeEditorEngine.ts`). 114.a.5 adds editing: text in and out,
+ * content versions, change and save listeners. 114.a.6 adds `setWordWrap` and `showDiff`.
  */
 export interface CodeEditorEngine {
   /** Loads the engine (a dynamic import of Monaco) into `host`. Idempotent. */
@@ -22,4 +22,25 @@ export interface CodeEditorEngine {
   /** Re-measures after the panel was resized. */
   layout(): void
   dispose(): void
+
+  // 114.a.5
+  /** Lets the user type in a document, or stops it (a reload that made the file read-only). */
+  setReadOnly(options: { readonly documentId: string; readonly isReadOnly: boolean }): void
+  /** The document's whole text as the user sees it. */
+  readText(options: { readonly documentId: string }): string
+  /**
+   * A number naming the document's content. Every edit gives a new one; an undo back to earlier content gives the
+   * earlier number again (Monaco's alternative version id), so a document is clean again after undoing to its
+   * saved text without comparing whole texts on every keystroke.
+   */
+  contentVersion(options: { readonly documentId: string }): number
+  /**
+   * Replaces the whole text as one undoable edit (a reload from disk) and moves the caret to `mapLine(caretLine)`,
+   * revealing it if it left the view, so the caret stays near the same content.
+   */
+  replaceText(options: { readonly documentId: string; readonly text: string; readonly mapLine: (line: number) => number }): void
+  /** Called after every content change of any document, typed or replaced. Returns the unsubscribe function. */
+  onDidChangeContent(listener: (event: { readonly documentId: string }) => void): () => void
+  /** Called when the user asks to save the shown document (⌘S inside the editor). Returns the unsubscribe function. */
+  onSaveRequested(listener: (event: { readonly documentId: string }) => void): () => void
 }

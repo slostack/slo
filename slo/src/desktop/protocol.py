@@ -87,6 +87,8 @@ DesktopOperation = Literal[
     "workspace_list",
     "workspace_list_files",
     "workspace_read",
+    # Workspace, write side (114.a.5)
+    "workspace_write",
 ]
 
 DesktopErrorCode = Literal[
@@ -116,6 +118,10 @@ DesktopErrorCode = Literal[
     "file_not_found",
     "not_a_file",
     "workspace_unavailable",
+    # Workspace writes (114.a.5 §2.3)
+    "file_too_large",
+    "file_read_only",
+    "file_changed",
 ]
 
 

@@ -61,6 +61,7 @@ from src.desktop.sessions.finder import LiveSessionFinder
 from src.desktop.settings.catalog import DesktopModelCatalog
 from src.desktop.settings.dao import SessionSettingsViewDAO, SettingsReceiptDAO
 from src.desktop.settings.sender import DesktopSettingsSender
+from src.desktop.workspace.dao import WorkspaceWritePayloadDAO
 from src.desktop.workspace.service import WorkspaceFileService
 from src.utils.json_line_stdio import FrameLineReader, FrameWriter, JsonLineTooLargeError
 
@@ -154,7 +155,7 @@ class DesktopHelper:
             models (DesktopModelCatalog): Serves list_models.
             authentication (DesktopAuthenticationService): Serves the provider sign-in operations,
                 and cancels its running attempt when the helper stops.
-            workspace (WorkspaceFileService): Serves the read-side workspace operations (114.a.4).
+            workspace (WorkspaceFileService): Serves the workspace operations (114.a.4 reads, 114.a.5 writes).
         """
         self._finder: LiveSessionFinder = finder
         self._reader: SessionHistoryReader = reader
@@ -345,6 +346,12 @@ class DesktopHelper:
                 return (
                     await self._workspace.read_chunk(
                         payload=_payload_of(model=WorkspaceReadPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "workspace_write":
+                return (
+                    await self._workspace.write_file(
+                        payload=_payload_of(model=WorkspaceWritePayloadDAO, request=request)
                     )
                 ).model_dump(mode="json")
             case _:

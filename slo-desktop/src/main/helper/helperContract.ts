@@ -60,6 +60,7 @@ import {
   type FileVersion,
   type LineEnding,
   type ReadOnlyReason,
+  type WritePrecondition,
   type StatWorkspacePathsInput,
   type WorkspaceDirectoryInput,
   type WorkspaceDirectoryListing,
@@ -98,6 +99,8 @@ export interface HelperOperationShapes {
   readonly workspace_list: { readonly payload: WorkspaceDirectoryInput; readonly result: WorkspaceDirectoryListing }
   readonly workspace_list_files: { readonly payload: SessionReferenceInput; readonly result: WorkspaceFileIndex }
   readonly workspace_read: { readonly payload: WorkspaceReadChunkInput; readonly result: WorkspaceReadChunk }
+  // 114.a.5
+  readonly workspace_write: { readonly payload: WorkspaceWriteInput; readonly result: WorkspaceWriteResult }
 }
 
 /** Wire operation names. */
@@ -424,6 +427,24 @@ const WireWorkspaceReadSchema = z.object({
   line_ending: LineEndingSchema
 })
 
+// 114.a.5
+/** One write request: the whole content, base64, and the precondition it must meet on the helper. */
+export interface WorkspaceWriteInput {
+  readonly sessionId: string
+  readonly path: string
+  readonly contentBase64: string
+  readonly precondition: WritePrecondition
+  readonly expectedVersion?: FileVersion
+}
+
+/** The file after a write: its normalised path and new version. */
+export interface WorkspaceWriteResult {
+  readonly path: string
+  readonly version: FileVersion
+}
+
+const WireWorkspaceWriteSchema = z.object({ path: z.string(), version: WireFileVersionSchema })
+
 function toFileStamp(wire: z.infer<typeof WireFileStampSchema>): FileStamp {
   return { mtimeNs: wire.mtime_ns, sizeBytes: wire.size_bytes }
 }
@@ -581,6 +602,22 @@ const helperCodecs: { readonly [TOperation in HelperOperation]: HelperCodec<TOpe
       max_bytes: maxBytes
     }),
     decodeResult: (payload) => toWorkspaceReadChunk(WireWorkspaceReadSchema.parse(payload))
+  },
+  // 114.a.5
+  workspace_write: {
+    encodePayload: ({ sessionId, path, contentBase64, precondition, expectedVersion }) => ({
+      session_id: sessionId,
+      path,
+      content_base64: contentBase64,
+      precondition,
+      ...(expectedVersion === undefined
+        ? {}
+        : { expected_version: { mtime_ns: expectedVersion.mtimeNs, size_bytes: expectedVersion.sizeBytes, sha256: expectedVersion.sha256 } })
+    }),
+    decodeResult: (payload) => {
+      const wire = WireWorkspaceWriteSchema.parse(payload)
+      return { path: wire.path, version: toFileVersion(wire.version) }
+    }
   }
 }
 

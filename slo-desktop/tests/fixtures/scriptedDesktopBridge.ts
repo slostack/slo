@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import {
   DesktopBridgeError,
   LOCAL_NODE_ID,
@@ -43,7 +44,9 @@ import {
   type WorkspaceFile,
   type WorkspaceFileIndex,
   type WorkspacePathInput,
-  type WorkspaceStatItem
+  type WorkspaceStatItem,
+  type FileVersion,
+  type WriteWorkspaceFileInput
 } from '../../src/shared/contract'
 import { DesktopApp } from '../../src/renderer/src/app/desktopApp'
 
@@ -101,6 +104,8 @@ export interface BridgeScript {
   listWorkspaceDirectory: (input: WorkspaceDirectoryInput) => Promise<WorkspaceDirectoryListing>
   listWorkspaceFiles: (input: SessionReferenceInput) => Promise<WorkspaceFileIndex>
   statWorkspacePaths: (input: StatWorkspacePathsInput) => Promise<WorkspaceStatItem[]>
+  /** 114.a.5: honours the precondition like the helper, then stores the text in `workspaceFiles`. */
+  writeWorkspaceFile: (input: WriteWorkspaceFileInput) => Promise<FileVersion>
   // 114.a.3
   /** Runs before a follow is accepted. Reject to refuse it (for example `too_many_subscriptions`); delay to hold the answer. */
   followSessionHistory: (input: FollowSessionHistoryInput) => Promise<void>
@@ -308,7 +313,8 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     }),
     listWorkspaceFiles: async (): Promise<WorkspaceFileIndex> => ({ paths: Object.keys(script.workspaceFiles).sort(), truncated: false }),
     statWorkspacePaths: async ({ paths }: StatWorkspacePathsInput): Promise<WorkspaceStatItem[]> =>
-      paths.map((path: string): WorkspaceStatItem => ({ path, outcome: 'ok', entry: null, stamp: { mtimeNs: '1', sizeBytes: 0 }, error: null })),
+      paths.map((path: string): WorkspaceStatItem => statScriptedFile({ files: script.workspaceFiles, path })),
+    writeWorkspaceFile: async (input: WriteWorkspaceFileInput): Promise<FileVersion> => writeScriptedFile({ files: script.workspaceFiles, input }),
     followSessionHistory: async (): Promise<void> => undefined,
     historyEvents: {}
   }
@@ -392,6 +398,7 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     listWorkspaceDirectory: (input) => record('listWorkspaceDirectory', input, () => script.listWorkspaceDirectory(input)),
     listWorkspaceFiles: (input) => record('listWorkspaceFiles', input, () => script.listWorkspaceFiles(input)),
     readWorkspaceFile: (input) => record('readWorkspaceFile', input, () => script.readWorkspaceFile(input)),
+    writeWorkspaceFile: (input) => record('writeWorkspaceFile', input, () => script.writeWorkspaceFile(input)),
     onProviderSignInUpdate: (listener: (update: ProviderSignInUpdate) => void) => {
       providerSignInListeners.push(listener)
       return (): void => {
@@ -472,16 +479,48 @@ function readScriptedFile({ files, path }: { readonly files: Record<string, stri
       ? new DesktopBridgeError({ code: 'not_a_file', message: 'That path is a folder, not a file.' })
       : new DesktopBridgeError({ code: 'file_not_found', message: 'File not found.' })
   }
-  const sizeBytes: number = new TextEncoder().encode(text).length
+  const version: FileVersion = scriptedVersionOf({ text })
   return {
     path: relative,
     text,
-    version: { mtimeNs: '1764840000123456789', sizeBytes, sha256: '0'.repeat(64) },
-    totalBytes: sizeBytes,
+    version,
+    totalBytes: version.sizeBytes,
     isEditable: true,
     readOnlyReason: null,
     lineEnding: text.includes('\n') ? 'lf' : 'none'
   }
+}
+
+/**
+ * A scripted file's version, derived from its text alone: any change of the text changes the stamp and the hash, so
+ * a stat sees an "agent edit" made by assigning `script.workspaceFiles[path]`.
+ */
+export function scriptedVersionOf({ text }: { readonly text: string }): FileVersion {
+  const sha256: string = createHash('sha256').update(text, 'utf8').digest('hex')
+  return { mtimeNs: `17648400${BigInt(`0x${sha256.slice(0, 12)}`)}`, sizeBytes: new TextEncoder().encode(text).length, sha256 }
+}
+
+/** Stats a scripted file as the helper would: its stamp, or `file_not_found` in place. */
+function statScriptedFile({ files, path }: { readonly files: Record<string, string>; readonly path: string }): WorkspaceStatItem {
+  const text: string | undefined = files[normaliseScriptedPath({ path })]
+  if (text === undefined) {
+    return { path, outcome: 'error', entry: null, stamp: null, error: { code: 'file_not_found', message: 'File not found.' } }
+  }
+  const { mtimeNs, sizeBytes } = scriptedVersionOf({ text })
+  return { path, outcome: 'ok', entry: null, stamp: { mtimeNs, sizeBytes }, error: null }
+}
+
+/** Writes a scripted file only when its precondition holds, like `workspace_write` (D13). */
+function writeScriptedFile({ files, input }: { readonly files: Record<string, string>; readonly input: WriteWorkspaceFileInput }): FileVersion {
+  const relative: string = normaliseScriptedPath({ path: input.path })
+  const current: string | undefined = files[relative]
+  const holds: boolean =
+    input.precondition === 'must_not_exist'
+      ? current === undefined
+      : current !== undefined && scriptedVersionOf({ text: current }).sha256 === input.expectedVersion?.sha256
+  if (!holds) throw new DesktopBridgeError({ code: 'file_changed', message: 'The file changed on disk after it was opened.' })
+  files[relative] = input.text
+  return scriptedVersionOf({ text: input.text })
 }
 
 /** The direct children of one scripted folder: folders first, then files, by name. */

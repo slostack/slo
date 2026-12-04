@@ -12,7 +12,8 @@ export interface FileTabsOptions {
 
 /**
  * The row of open files (114 §6.5.1). Each tab names its file; its tooltip is the path, or the read-only
- * reason when there is one. Click activates; the × button or a middle click closes.
+ * reason when there is one. A dot marks unsaved text (114.a.5). Click activates; the × button or a middle click
+ * asks to close.
  */
 export class FileTabs {
   readonly element: HTMLElement = buildElement({ tagName: 'div', className: 'file-tabs', attributes: { role: 'tablist' } })
@@ -44,12 +45,14 @@ function buildTab({ document, isActive }: { readonly document: OpenDocument; rea
   const name: string = document.path.slice(document.path.lastIndexOf('/') + 1)
   const tooltip: string =
     document.readOnlyReason === null ? document.path : `${document.path} — ${describeReadOnlyReason({ reason: document.readOnlyReason })}`
+  const classNames: string[] = ['file-tab', ...(isActive ? ['file-tab--active'] : []), ...(document.hasUnsavedChanges ? ['file-tab--dirty'] : [])]
   return buildElement({
     tagName: 'div',
-    className: isActive ? 'file-tab file-tab--active' : 'file-tab',
-    attributes: { role: 'tab', 'aria-selected': String(isActive), title: tooltip, 'data-document-id': document.documentId },
+    className: classNames.join(' '),
+    attributes: { role: 'tab', 'aria-selected': String(isActive), title: tooltip, 'data-document-id': document.documentId, 'data-status': document.status.kind },
     children: [
       buildElement({ tagName: 'span', className: 'file-tab__name', text: name }),
+      ...(document.hasUnsavedChanges ? [buildElement({ tagName: 'span', className: 'file-tab__dirty', text: '●', attributes: { 'aria-label': 'Unsaved changes' } })] : []),
       buildElement({ tagName: 'button', className: 'file-tab__close', text: '×', attributes: { type: 'button', 'aria-label': `Close ${name}` } })
     ]
   })

@@ -1,6 +1,6 @@
 /**
- * Registers the workspace IPC channels of the editor (114.a.4 §6.4): stat, list, the quick-open index and
- * whole-file reads. Every handler answers through {@link answerBridgeRequest}, which checks the sender,
+ * Registers the workspace IPC channels of the editor (114.a.4 §6.4): stat, list, the quick-open index,
+ * whole-file reads and (114.a.5) verified saves. Every handler answers through {@link answerBridgeRequest}, which checks the sender,
  * validates the input and returns a BridgeResult, then routes by node exactly like prompts and history:
  * `splitNodeId` → `helperFor({ nodeId })` → request. Main never decides which paths are allowed; the helper
  * confines every path to the session's worktree.
@@ -17,7 +17,9 @@ import {
   WORKSPACE_READ_CHUNK_BYTES,
   WorkspaceDirectoryInputSchema,
   WorkspacePathInputSchema,
+  WriteWorkspaceFileInputSchema,
   type BridgeResult,
+  type FileVersion,
   type IpcChannelName,
   type NodeId,
   type WorkspaceDirectoryListing,
@@ -26,8 +28,9 @@ import {
   type WorkspaceStatItem
 } from '../../shared/contract'
 import type { HelperOperation, HelperPayload, HelperResult, WorkspaceReadChunk } from '../helper/helperContract'
-import { createWorkspaceFileReader } from '../workspace/workspaceFileReader'
+import { createWorkspaceFileReader, type WorkspaceFileReader } from '../workspace/workspaceFileReader'
 import { WorkspaceSupportBook } from '../workspace/workspaceSupportBook'
+import { createWorkspaceWriteVerifier } from '../workspace/workspaceWriteVerifier'
 import { answerBridgeRequest, parseBridgeInput } from './bridgeRequest'
 import { splitNodeId } from './splitNodeId'
 
@@ -36,7 +39,8 @@ const WORKSPACE_CHANNELS: readonly IpcChannelName[] = [
   IpcChannel.statWorkspacePaths,
   IpcChannel.listWorkspaceDirectory,
   IpcChannel.listWorkspaceFiles,
-  IpcChannel.readWorkspaceFile
+  IpcChannel.readWorkspaceFile,
+  IpcChannel.writeWorkspaceFile
 ]
 
 const WORKSPACE_UNSUPPORTED_MESSAGE: string = 'The Slo on this node is too old for the editor. Update Slo there to use it.'
@@ -77,6 +81,12 @@ export function registerWorkspaceIpc({ window, helperFor }: RegisterWorkspaceIpc
     readonly operation: TOperation
     readonly payload: HelperPayload<TOperation>
   }): Promise<HelperResult<TOperation>> => requestWorkspaceOperation({ helper: helperFor({ nodeId }), nodeId, supportBook, operation, payload })
+  // Each chunk is its own short request with its own 10 s timer, so the serial helper is never held long.
+  const readerOnNode = ({ nodeId, sessionId }: { readonly nodeId: NodeId; readonly sessionId: string }): WorkspaceFileReader =>
+    createWorkspaceFileReader({
+      readChunk: ({ path, offsetBytes }): Promise<WorkspaceReadChunk> =>
+        requestOnNode({ nodeId, operation: 'workspace_read', payload: { sessionId, path, offsetBytes, maxBytes: WORKSPACE_READ_CHUNK_BYTES } })
+    })
 
   ipcMain.handle(
     IpcChannel.statWorkspacePaths,
@@ -125,16 +135,27 @@ export function registerWorkspaceIpc({ window, helperFor }: RegisterWorkspaceIpc
         window,
         action: (): Promise<WorkspaceFile> => {
           const { nodeId, helperInput } = splitNodeId(parseBridgeInput({ schema: WorkspacePathInputSchema, payload }))
-          // Each chunk is its own short request with its own 10 s timer, so the serial helper is never held long.
-          const reader = createWorkspaceFileReader({
-            readChunk: ({ path, offsetBytes }): Promise<WorkspaceReadChunk> =>
-              requestOnNode({
-                nodeId,
-                operation: 'workspace_read',
-                payload: { sessionId: helperInput.sessionId, path, offsetBytes, maxBytes: WORKSPACE_READ_CHUNK_BYTES }
-              })
+          return readerOnNode({ nodeId, sessionId: helperInput.sessionId }).read({ path: helperInput.path })
+        }
+      })
+  )
+
+  // 114.a.5
+  ipcMain.handle(
+    IpcChannel.writeWorkspaceFile,
+    (event: IpcMainInvokeEvent, payload: unknown): Promise<BridgeResult<FileVersion>> =>
+      answerBridgeRequest({
+        event,
+        window,
+        action: (): Promise<FileVersion> => {
+          // The schema refuses text over 1 MiB and a version_matches without its version before any helper is asked.
+          const { nodeId, helperInput } = splitNodeId(parseBridgeInput({ schema: WriteWorkspaceFileInputSchema, payload }))
+          const { sessionId, path, text, precondition, expectedVersion } = helperInput
+          const verifier = createWorkspaceWriteVerifier({
+            sendWrite: (input) => requestOnNode({ nodeId, operation: 'workspace_write', payload: { ...input, sessionId } }),
+            readFile: (input) => readerOnNode({ nodeId, sessionId }).read(input)
           })
-          return reader.read({ path: helperInput.path })
+          return verifier.write({ path, text, precondition, expectedVersion })
         }
       })
   )

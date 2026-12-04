@@ -1,5 +1,5 @@
 import { buildElement } from '../dom/buildElement'
-import { describeReadOnlyReason } from './editorIntent'
+import { ConflictBanner, type BannerAction, type BannerPrompt } from './conflictBanner'
 import type { EditorWorkspace, OpenDocument } from './editorWorkspace'
 import { FileExplorer } from './fileExplorer'
 import { FileTabs } from './fileTabs'
@@ -20,32 +20,43 @@ export interface EditorPanelOptions {
   readonly onOpenFile: (input: { readonly path: string }) => void
   /** Window width for the 70 % limit. Defaults to `window.innerWidth`. */
   readonly viewportWidthPx?: () => number
+  /** Compare on the conflict banner (the slice 6 hook): shows the disk text beside the buffer. Absent hides the button. */
+  readonly onCompare?: (input: { readonly workspace: EditorWorkspace; readonly documentId: string }) => void
 }
 
 /**
- * The editor panel right of the chat (114 §6.5.1): explorer, file tabs, a read-only banner, the engine's
- * surface and quick open. It is layout only: it tells the shown {@link EditorWorkspace} which tab to activate
- * or close and redraws from it.
+ * The editor panel right of the chat (114 §6.5.1): explorer, file tabs, the banner (conflicts, read-only reasons and
+ * questions), the engine's surface and quick open. It is layout only: it tells the shown {@link EditorWorkspace}
+ * what the user chose (activate, save, close, a conflict choice) and redraws from it. The one state it keeps is the
+ * question it is asking (discard before Reload, Save/Discard/Cancel before closing unsaved text).
  *
- * Keys are bound on the panel root, so the composer keeps its own: ⌘P quick open, ⌘W close the active tab.
+ * Keys are bound on the panel root, so the composer keeps its own: ⌘P quick open, ⌘S save the active file (Monaco
+ * also reports ⌘S typed inside it), ⌘W close the active tab.
  */
 export class EditorPanel {
   readonly element: HTMLElement
   private readonly options: EditorPanelOptions
   private readonly titleElement: HTMLElement = buildElement({ tagName: 'span', className: 'editor-panel__title', text: 'Editor' })
-  private readonly bannerElement: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__banner', attributes: { role: 'status' } })
   private readonly surfaceElement: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__surface' })
   private readonly explorerSlot: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__explorer' })
   private readonly tabs: FileTabs
   private readonly quickOpen: QuickOpen
+  private readonly banner: ConflictBanner
   private workspace: EditorWorkspace | null = null
   private explorer: FileExplorer | null = null
+  /** The question the banner asks, and about which document; null when it asks nothing. */
+  private prompt: { readonly documentId: string; readonly kind: BannerPrompt } | null = null
 
   constructor(options: EditorPanelOptions) {
     this.options = options
     this.tabs = new FileTabs({
       onActivate: ({ documentId }: { readonly documentId: string }): void => this.updateWorkspace({ change: (workspace: EditorWorkspace) => workspace.activate({ documentId }) }),
-      onClose: ({ documentId }: { readonly documentId: string }): void => this.updateWorkspace({ change: (workspace: EditorWorkspace) => workspace.close({ documentId }) })
+      onClose: ({ documentId }: { readonly documentId: string }): void => this.requestClose({ documentId })
+    })
+    this.banner = new ConflictBanner({
+      showsCompare: options.onCompare !== undefined,
+      onAction: ({ action, documentId }: { readonly action: BannerAction; readonly documentId: string }): void =>
+        void this.runBannerAction({ action, documentId })
     })
     this.quickOpen = new QuickOpen({
       listFiles: () => this.requireWorkspace().listFiles(),
@@ -98,14 +109,83 @@ export class EditorPanel {
     await this.explorer?.revealDirectory({ path })
   }
 
-  /** Redraws the tabs and the read-only banner from the shown workspace. */
+  /** Redraws the tabs and the banner from the shown workspace. */
   render(): void {
     const workspace: EditorWorkspace | null = this.workspace
     this.tabs.render({ documents: workspace?.documents() ?? [], activeDocumentId: workspace?.activeDocumentId() ?? null })
     const active: OpenDocument | null = workspace?.activeDocument() ?? null
-    const reason: string | null = active?.readOnlyReason == null ? null : describeReadOnlyReason({ reason: active.readOnlyReason })
-    this.bannerElement.hidden = reason === null
-    this.bannerElement.textContent = reason ?? ''
+    if (this.prompt !== null && this.prompt.documentId !== active?.documentId) this.prompt = null
+    this.banner.render({
+      document: active,
+      prompt: this.prompt?.kind ?? null,
+      isConnected: workspace?.isConnected() ?? true,
+      nodeLabel: workspace?.nodeLabel ?? ''
+    })
+  }
+
+  // 114.a.5
+  /** Closes a tab, first asking Save / Discard / Cancel when it holds unsaved text (114 §6.10). */
+  private requestClose({ documentId }: { readonly documentId: string }): void {
+    const workspace: EditorWorkspace | null = this.workspace
+    const closing: OpenDocument | undefined = workspace?.documents().find((document: OpenDocument) => document.documentId === documentId)
+    if (workspace === null || closing === undefined) return
+    if (closing.hasUnsavedChanges) {
+      workspace.activate({ documentId })
+      this.prompt = { documentId, kind: 'unsaved_on_close' }
+    } else {
+      workspace.close({ documentId })
+    }
+    this.render()
+  }
+
+  /** Saves the active document; the workspace ignores a read-only, clean or conflicted one. */
+  private async saveActive(): Promise<void> {
+    const documentId: string | null = this.workspace?.activeDocumentId() ?? null
+    if (documentId !== null) await this.runWorkspace({ change: (workspace: EditorWorkspace) => workspace.save({ documentId }) })
+  }
+
+  private async runBannerAction({ action, documentId }: { readonly action: BannerAction; readonly documentId: string }): Promise<void> {
+    const document: OpenDocument | undefined = this.workspace?.documents().find((open: OpenDocument) => open.documentId === documentId)
+    if (this.workspace === null || document === undefined) return
+    this.prompt = null
+    switch (action) {
+      case 'compare':
+        this.options.onCompare?.({ workspace: this.workspace, documentId })
+        break
+      case 'overwrite':
+        await this.runWorkspace({ change: (workspace: EditorWorkspace) => workspace.resolveConflict({ documentId, choice: 'overwrite' }) })
+        break
+      case 'reload':
+        if (document.hasUnsavedChanges) this.prompt = { documentId, kind: 'discard_on_reload' }
+        else await this.runWorkspace({ change: (workspace: EditorWorkspace) => workspace.resolveConflict({ documentId, choice: 'reload' }) })
+        break
+      case 'confirm_discard':
+        await this.runWorkspace({ change: (workspace: EditorWorkspace) => workspace.resolveConflict({ documentId, choice: 'reload' }) })
+        break
+      case 'keep_buffer':
+        await this.runWorkspace({ change: (workspace: EditorWorkspace) => workspace.resolveConflict({ documentId, choice: 'keep_buffer' }) })
+        break
+      case 'save_then_close':
+        await this.runWorkspace({ change: (workspace: EditorWorkspace) => workspace.save({ documentId }) })
+        if (!document.hasUnsavedChanges) this.workspace.close({ documentId })
+        break
+      case 'close':
+      case 'discard_then_close':
+        this.workspace.close({ documentId })
+        break
+      case 'cancel':
+        break
+    }
+    this.render()
+  }
+
+  /** Runs one workspace action that may take a helper round trip, then redraws. */
+  private async runWorkspace({ change }: { readonly change: (workspace: EditorWorkspace) => Promise<void> }): Promise<void> {
+    if (this.workspace === null) return
+    const running: Promise<void> = change(this.workspace)
+    this.render()
+    await running
+    this.render()
   }
 
   private updateWorkspace({ change }: { readonly change: (workspace: EditorWorkspace) => void }): void {
@@ -127,10 +207,15 @@ export class EditorPanel {
       void this.quickOpen.open().catch((): void => this.quickOpen.close())
       return
     }
+    if (key === 's') {
+      event.preventDefault()
+      void this.saveActive()
+      return
+    }
     const activeId: string | null = this.workspace?.activeDocumentId() ?? null
     if (key === 'w' && activeId !== null) {
       event.preventDefault()
-      this.updateWorkspace({ change: (workspace: EditorWorkspace) => workspace.close({ documentId: activeId }) })
+      this.requestClose({ documentId: activeId })
     }
   }
 
@@ -151,8 +236,7 @@ export class EditorPanel {
       const button: HTMLElement | null = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-panel-action]') : null
       if (button !== null) this.runAction({ action: button.dataset.panelAction as PanelAction })
     })
-    this.bannerElement.hidden = true
-    const main: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__main', children: [this.tabs.element, this.bannerElement, this.surfaceElement] })
+    const main: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__main', children: [this.tabs.element, this.banner.element, this.surfaceElement] })
     return buildElement({
       tagName: 'aside',
       className: 'editor-panel',

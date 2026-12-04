@@ -82,3 +82,29 @@ function refusalText({ code, path, fallback }: { readonly code: DesktopErrorCode
       return fallback
   }
 }
+
+// 114.a.5
+/**
+ * The banner text of a save that failed for a reason other than a conflict (114.a.5 §8.9).
+ *
+ * @param {{ error: unknown; name: string; readOnlyReason: ReadOnlyReason | null }} options - The failure, the file's
+ * name, and its read-only reason when the tab has one.
+ * @returns {string} One line for the banner; the buffer is kept.
+ */
+export function describeSaveFailure({
+  error,
+  name,
+  readOnlyReason
+}: {
+  readonly error: unknown
+  readonly name: string
+  readonly readOnlyReason: ReadOnlyReason | null
+}): string {
+  const code: DesktopErrorCode | null = error instanceof DesktopBridgeError ? error.code : null
+  if (code === 'file_too_large') return "This file is now larger than 1 MiB and can't be saved here."
+  if (code === 'file_read_only') {
+    return readOnlyReason === null ? "This file can't be saved here." : `This file can't be saved here. ${describeReadOnlyReason({ reason: readOnlyReason })}`
+  }
+  const message: string = code === 'helper_timeout' ? 'The Slo helper did not answer in time.' : error instanceof Error ? error.message : 'unknown error'
+  return `Could not save ${name}: ${message}`
+}

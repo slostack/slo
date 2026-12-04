@@ -289,7 +289,10 @@ export const DesktopErrorCodeSchema = z.enum([
   'not_a_file',
   'workspace_unavailable',
   'file_changed',
-  'workspace_unsupported'
+  'workspace_unsupported',
+  // 114.a.5: workspace writes
+  'file_too_large',
+  'file_read_only'
 ])
 export type DesktopErrorCode = z.infer<typeof DesktopErrorCodeSchema>
 
@@ -691,12 +694,37 @@ export const WorkspaceFileSchema = z.object({
 })
 export type WorkspaceFile = z.infer<typeof WorkspaceFileSchema>
 
+// 114.a.5
+/** What a write requires of the file it replaces. There is no blind overwrite (D13). */
+export const WritePreconditionSchema = z.enum(['version_matches', 'must_not_exist'])
+export type WritePrecondition = z.infer<typeof WritePreconditionSchema>
+
+/** One save: the whole text and the exact version it replaces, or `must_not_exist` for a new (or deleted) file. */
+export const WriteWorkspaceFileInputSchema = z
+  .object({
+    sessionId: SessionIdSchema,
+    nodeId: NodeIdSchema.optional(),
+    path: WorkspacePathSchema,
+    /** Whole file text. Its UTF-8 length must be at most WORKSPACE_EDIT_MAX_BYTES, so one helper frame carries it. */
+    text: z
+      .string()
+      .refine((text: string): boolean => new TextEncoder().encode(text).length <= WORKSPACE_EDIT_MAX_BYTES, { message: 'The text is larger than 1 MiB.' }),
+    precondition: WritePreconditionSchema,
+    expectedVersion: FileVersionSchema.optional()
+  })
+  .refine((input): boolean => input.precondition !== 'version_matches' || input.expectedVersion !== undefined, {
+    message: 'version_matches needs expectedVersion.'
+  })
+export type WriteWorkspaceFileInput = z.infer<typeof WriteWorkspaceFileInputSchema>
+
 /** IPC channels of the workspace (114.a.4 §6.4). Spread into {@link IpcChannel}. */
 export const WorkspaceIpcChannel = {
   statWorkspacePaths: 'slo:workspace:stat',
   listWorkspaceDirectory: 'slo:workspace:list',
   listWorkspaceFiles: 'slo:workspace:list-files',
-  readWorkspaceFile: 'slo:workspace:read-file'
+  readWorkspaceFile: 'slo:workspace:read-file',
+  // 114.a.5
+  writeWorkspaceFile: 'slo:workspace:write-file'
 } as const
 
 /** The workspace methods of the renderer bridge (114.a.4 §6.4). Every request names the session whose worktree confines it. */
@@ -706,6 +734,12 @@ export interface WorkspaceBridge {
   listWorkspaceFiles(input: SessionReferenceInput): Promise<WorkspaceFileIndex>
   /** Reads the whole file (up to 5 MiB) in chunks in main; the renderer sees one result. */
   readWorkspaceFile(input: WorkspacePathInput): Promise<WorkspaceFile>
+  // 114.a.5
+  /**
+   * Saves the whole text if the file is still `expectedVersion` (or absent, for `must_not_exist`) and returns the
+   * new version. Fails with `file_changed` otherwise; a save that timed out is verified in main, never resent.
+   */
+  writeWorkspaceFile(input: WriteWorkspaceFileInput): Promise<FileVersion>
 }
 
 // ── IPC envelope ───────────────────────────────────────────────────────────────

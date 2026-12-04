@@ -629,3 +629,52 @@ carry no paths; the renderer adds the path to "File not found: {path}" itself (`
   followed tab with 500 events: 15–19 ms warm, 55 ms on the first render of that transcript (Markdown cache cold).
 - **Test fixture.** `scriptedDesktopBridge` now has `script.followSessionHistory` (delay or refuse a follow),
   `script.historyEvents` (per-session read pages), `emitFollowUpdateTo`, `openFollowSessionIds` and `followLog`.
+
+## Editing, conflicts and reload (114.a.5)
+
+- **No blind overwrite (D13), checked on the helper by hash.** `workspace_write` takes `version_matches` (+ the version
+  it replaces) or `must_not_exist`; any other precondition is `invalid_request`. `version_matches` hashes at most
+  `EDIT_MAX_BYTES + 1` bytes of the target and compares sha256; the stamp is never trusted (a test forces an equal
+  `(mtime_ns, size)` with `os.utime` over different bytes and gets `file_changed`). The check runs again inside
+  `atomic_write.write_text_atomically` right before `os.replace` (temp `.slo-save-*` in the same folder, fchmod to the
+  target's mode or 0o644, fsync, replace onto the **resolved** path so a symlink survives, folder fsync best effort;
+  any `BaseException` unlinks the temp). Accepted race: an agent write between that re-check and `os.replace` is lost
+  (microseconds, no cross-process lock); a later one is seen by the next poll.
+- **`WorkspaceWritePayloadDAO` lives in `workspace/dao.py`, not `protocol.py`**: it carries `FileVersionDAO`, and
+  `dao.py` already imports `protocol` (cycle). The helper imports it from there. `file_changed`, `file_too_large` and
+  `file_read_only` are now in both `DesktopErrorCode` lists. After a write the helper stores the written version in its
+  hash cache, so a same-stamp read never reports the old hash.
+- **A timed-out save is never resent.** `WorkspaceWriteVerifier` (main) sends once; on `helper_timeout` it reads the
+  file once with `WorkspaceFileReader` (queued behind the write on the serial helper): same sha256 as the sent bytes →
+  success with that version; anything else, including a failed read → `file_changed`, which the renderer shows as a
+  conflict. Main refuses text over 1 MiB (UTF-8 bytes) and a `version_matches` without its version before any helper.
+- **State machine.** `EditorDocument` (pure) owns clean / dirty / saving / conflict(diskVersion | 'deleted') / failed.
+  Dirty follows the engine's **content version** (Monaco `getAlternativeVersionId`, which returns to the earlier number
+  after undo), not text comparison. A save records the content version whose text it sent, so typing during a save
+  ends dirty. ⌘S does nothing on read-only, clean, saving or conflicted documents, or on a disconnected node.
+  `file_changed` (or `file_not_found` for a `version_matches` save) reads the disk once: the conflict keeps that file,
+  so Reload applies it without another read (a newer change is picked up by the next poll).
+- **Polling (`WorkspaceChangeWatcher`).** Every 5 s while the panel is open and the window focused (tracked by
+  focus/blur events, initial `document.hasFocus()`), and once on window focus; never two checks at once. Only the
+  **shown** worktree is checked. One `workspace_stat` of up to 32 non-saving documents; each answer is checked against
+  the document's version at send time (stale answers dropped). A changed stamp reads the file: equal bytes only adopt
+  the new stamp (a touch, or the agent reverting, which also clears a conflict); clean → `replaceText` with
+  `mapLineAcrossEdit`; anything else → conflict. A read that lands after the user typed is a conflict, never a replace.
+  A missing file → the deleted banner; Keep buffer makes the next save `must_not_exist`.
+- **Engine port additions** (`codeEditorEngine.ts`): `setReadOnly`, `readText`, `contentVersion`,
+  `replaceText({ documentId, text, mapLine })` (one `pushEditOperations` full-range edit between stack elements, so
+  ⌘Z brings the old text back; caret set to the mapped line and `revealLineInCenterIfOutsideViewport`; a hidden
+  document gets the mapped caret in its saved view state), `onDidChangeContent`, `onSaveRequested` (Monaco
+  `addAction` with CtrlCmd+S, id `slo.save`). Listener sets live on `MonacoEngine`, so the controller subscribes
+  before Monaco loads. `replaceText` fires a content change; the workspace marks the document reloaded right after,
+  synchronously. The CSP smoke proves replace + undo + content-version return in real Monaco.
+- **UI.** `ConflictBanner` draws all one-line notices of the active file, by precedence: pending question
+  (discard-before-Reload, Save/Discard/Cancel-before-close), deleted, conflict, disconnected note, failed save,
+  read-only reason. Compare is hidden unless `EditorPanel` gets `onCompare` (slice 6 hook). Tabs: `.file-tab__dirty`
+  dot and `data-status`. ⌘S on the panel saves the active file; inside Monaco the editor action handles it (a double
+  trigger is harmless: a saving document refuses a second save).
+- **Connectivity.** `DesktopApp` passes `isNodeConnected` (= `canFollowOn`) and calls `editor.nodeConnectivityChanged()`
+  on node and helper status; a disconnected worktree keeps text, shows the note, disables Save/Overwrite, skips polls.
+- **Test fixtures.** The scripted bridge derives a file's version from its text (`scriptedVersionOf`), so assigning
+  `script.workspaceFiles[path]` is an agent edit visible to stat; its `writeWorkspaceFile` honours the precondition.
+  `FakeCodeEditorEngine` has `typeText`, `undo`, `requestSave`, `data-caret-line` and `FakeCodeEditorEngine.latest`.

@@ -13,10 +13,12 @@
  *                       instance lock (113.a.2.11 §3)
  *   ignore-stdin-close  never replies and keeps running after stdin closes (forces SIGTERM)
  *   leak-stdout         exits when stdin closes, but a grandchild keeps the stdout pipe open for a few seconds
+ *   (answer also serves workspace_read: one chunk whose text names the path, so a test sees which helper read it)
  *   sign-in             answers the provider sign-in operations; start_provider_sign_in also emits one browser
  *                       authentication_update that carries an https authorization_page_url (113.a.2.8 §9.2)
  */
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import readline from 'node:readline'
 
 const scenario = process.argv[2] ?? 'answer'
@@ -186,6 +188,9 @@ function answer(request) {
         })
       )
       return
+    case 'workspace_read':
+      answerWorkspaceRead(request)
+      return
     case 'get_settings_receipt':
       writeFrame(
         okResponse(request, {
@@ -222,6 +227,32 @@ function answerSendPrompt(request) {
     })
   }
   writeFrame(okResponse(request, promptReceiptsByClientMessageId.get(clientMessageId)))
+}
+
+/**
+ * Answers one workspace chunk with the whole (tiny) file. Like the real helper it refuses a key it does not know,
+ * so a desktop-only `node_id` would fail here.
+ */
+function answerWorkspaceRead(request) {
+  const hasOnlyWireFields = Object.keys(request.payload).sort().join(',') === 'max_bytes,offset_bytes,path,session_id'
+  if (!hasOnlyWireFields) {
+    writeFrame(errorResponse(request, 'invalid_request', 'Request does not match the protocol.'))
+    return
+  }
+  const bytes = Buffer.from(`read by fake-helper: ${request.payload.path}\n`, 'utf8')
+  writeFrame(
+    okResponse(request, {
+      path: request.payload.path,
+      version: { mtime_ns: '1764840000123456789', size_bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') },
+      total_bytes: bytes.length,
+      offset_bytes: 0,
+      chunk_base64: bytes.toString('base64'),
+      is_last: true,
+      is_binary: false,
+      read_only_reason: null,
+      line_ending: 'lf'
+    })
+  )
 }
 
 /** Answers with the prompt's receipt, now `answered`, or `prompt_not_found` when this process never took the prompt. */

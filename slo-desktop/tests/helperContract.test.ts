@@ -516,3 +516,115 @@ describe('parseHelperFrame for sign-in events (113.a.2.8)', () => {
     expect(frame).toBeNull()
   })
 })
+
+/** 114.a.4 §6.3.4: the four read-side workspace operations convert at this one boundary. */
+describe('helper contract for the workspace read operations (114.a.4)', () => {
+  const VERSION_WIRE = { mtime_ns: '1764840000123456789', size_bytes: 19, sha256: 'b'.repeat(64) }
+
+  it('encodes each payload with exactly the helper keys', () => {
+    const encode = (frame: { readonly payload: Record<string, unknown> }): Record<string, unknown> => frame.payload
+
+    expect(encode(encodeHelperRequest({ requestId: REQUEST_ID, operation: 'workspace_stat', payload: { sessionId: SESSION_ID, paths: ['a.ts'] } }))).toEqual({
+      session_id: SESSION_ID,
+      paths: ['a.ts']
+    })
+    expect(encode(encodeHelperRequest({ requestId: REQUEST_ID, operation: 'workspace_list', payload: { sessionId: SESSION_ID, directory: 'src' } }))).toEqual({
+      session_id: SESSION_ID,
+      directory: 'src'
+    })
+    expect(encode(encodeHelperRequest({ requestId: REQUEST_ID, operation: 'workspace_list_files', payload: { sessionId: SESSION_ID } }))).toEqual({
+      session_id: SESSION_ID
+    })
+    expect(
+      encode(
+        encodeHelperRequest({
+          requestId: REQUEST_ID,
+          operation: 'workspace_read',
+          payload: { sessionId: SESSION_ID, path: 'a.ts', offsetBytes: 786_432, maxBytes: 786_432 }
+        })
+      )
+    ).toEqual({ session_id: SESSION_ID, path: 'a.ts', offset_bytes: 786_432, max_bytes: 786_432 })
+  })
+
+  it('decodes a read chunk into camelCase with the nanosecond time kept as text', () => {
+    const chunk = decodeHelperResult({
+      operation: 'workspace_read',
+      payload: {
+        path: 'src/app.ts',
+        version: VERSION_WIRE,
+        total_bytes: 19,
+        offset_bytes: 0,
+        chunk_base64: 'ZXhwb3J0IGNvbnN0IGEgPSAxCg==',
+        is_last: true,
+        is_binary: false,
+        read_only_reason: null,
+        line_ending: 'lf'
+      }
+    })
+
+    expect(chunk).toEqual({
+      path: 'src/app.ts',
+      version: { mtimeNs: '1764840000123456789', sizeBytes: 19, sha256: 'b'.repeat(64) },
+      totalBytes: 19,
+      offsetBytes: 0,
+      chunkBase64: 'ZXhwb3J0IGNvbnN0IGEgPSAxCg==',
+      isLast: true,
+      isBinary: false,
+      readOnlyReason: null,
+      lineEnding: 'lf'
+    })
+  })
+
+  it('decodes a listing, an index and a stat batch whose items may fail', () => {
+    const listing = decodeHelperResult({
+      operation: 'workspace_list',
+      payload: {
+        directory: '',
+        entries: [{ name: 'src', path: 'src', kind: 'directory', size_bytes: null, is_symlink: false }],
+        truncated: false
+      }
+    })
+    const index = decodeHelperResult({ operation: 'workspace_list_files', payload: { paths: ['a.ts'], truncated: true } })
+    const stat = decodeHelperResult({
+      operation: 'workspace_stat',
+      payload: {
+        items: [
+          {
+            path: 'a.ts',
+            outcome: 'ok',
+            entry: { name: 'a.ts', path: 'a.ts', kind: 'file', size_bytes: 3, is_symlink: false },
+            stamp: { mtime_ns: '17', size_bytes: 3 },
+            error: null
+          },
+          { path: '../x', outcome: 'error', error: { code: 'path_outside_worktree', message: 'Outside.' } }
+        ]
+      }
+    })
+
+    expect(listing).toEqual({
+      directory: '',
+      entries: [{ name: 'src', path: 'src', kind: 'directory', sizeBytes: null, isSymlink: false }],
+      truncated: false
+    })
+    expect(index).toEqual({ paths: ['a.ts'], truncated: true })
+    expect(stat).toEqual([
+      {
+        path: 'a.ts',
+        outcome: 'ok',
+        entry: { name: 'a.ts', path: 'a.ts', kind: 'file', sizeBytes: 3, isSymlink: false },
+        stamp: { mtimeNs: '17', sizeBytes: 3 },
+        error: null
+      },
+      { path: '../x', outcome: 'error', entry: null, stamp: null, error: { code: 'path_outside_worktree', message: 'Outside.' } }
+    ])
+  })
+
+  it('rejects an entry of unknown kind', () => {
+    expect(() =>
+      decodeHelperResult({
+        operation: 'workspace_list',
+        payload: { directory: '', entries: [{ name: 'x', path: 'x', kind: 'socket', size_bytes: null, is_symlink: false }], truncated: false }
+      })
+    ).toThrow()
+  })
+})

@@ -45,7 +45,12 @@ export function createDesktopBridge({ preload }: { preload: SloDesktopPreloadBri
     cancelProviderSignIn: (input) => unwrapBridgeResult({ result: preload.cancelProviderSignIn(input) }),
     openAuthorizationPage: (input) => unwrapBridgeResult({ result: preload.openAuthorizationPage(input) }),
     copyAuthorizationLink: (input) => unwrapBridgeResult({ result: preload.copyAuthorizationLink(input) }),
-    onProviderSignInUpdate: (listener) => preload.onProviderSignInUpdate(listener)
+    onProviderSignInUpdate: (listener) => preload.onProviderSignInUpdate(listener),
+    // 114.a.4
+    statWorkspacePaths: (input) => unwrapBridgeResult({ result: preload.statWorkspacePaths(input) }),
+    listWorkspaceDirectory: (input) => unwrapBridgeResult({ result: preload.listWorkspaceDirectory(input) }),
+    listWorkspaceFiles: (input) => unwrapBridgeResult({ result: preload.listWorkspaceFiles(input) }),
+    readWorkspaceFile: (input) => unwrapBridgeResult({ result: preload.readWorkspaceFile(input) })
   }
 }
 

@@ -50,6 +50,11 @@ export function createUnavailableBridge(): SloDesktopBridge {
     cancelProviderSignIn: rejectUnavailable,
     openAuthorizationPage: rejectUnavailable,
     copyAuthorizationLink: rejectUnavailable,
-    onProviderSignInUpdate: (): (() => void) => (): void => undefined
+    onProviderSignInUpdate: (): (() => void) => (): void => undefined,
+    // 114.a.4
+    statWorkspacePaths: rejectUnavailable,
+    listWorkspaceDirectory: rejectUnavailable,
+    listWorkspaceFiles: rejectUnavailable,
+    readWorkspaceFile: rejectUnavailable
   }
 }

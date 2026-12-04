@@ -27,6 +27,10 @@ import {
   SessionSettingsSchema,
   SettingsReceiptSchema,
   SidebarSessionSchema,
+  WorkspaceDirectoryListingSchema,
+  WorkspaceFileIndexSchema,
+  WorkspaceFileSchema,
+  WorkspaceStatItemSchema,
   type BridgeResult,
   type HelperStatus,
   type HostStoppedNotice,
@@ -187,7 +191,15 @@ const bridge: SloDesktopPreloadBridge = {
   copyAuthorizationLink: (input) => invokeForNothing({ channel: IpcChannel.copyAuthorizationLink, payload: input }),
 
   onProviderSignInUpdate: (listener: (update: ProviderSignInUpdate) => void) =>
-    subscribe({ channel: IpcChannel.providerSignInUpdate, schema: ProviderSignInUpdateSchema, listener })
+    subscribe({ channel: IpcChannel.providerSignInUpdate, schema: ProviderSignInUpdateSchema, listener }),
+
+  // 114.a.4
+  statWorkspacePaths: (input) =>
+    invoke({ channel: IpcChannel.statWorkspacePaths, payload: input, resultSchema: z.array(WorkspaceStatItemSchema) }),
+  listWorkspaceDirectory: (input) =>
+    invoke({ channel: IpcChannel.listWorkspaceDirectory, payload: input, resultSchema: WorkspaceDirectoryListingSchema }),
+  listWorkspaceFiles: (input) => invoke({ channel: IpcChannel.listWorkspaceFiles, payload: input, resultSchema: WorkspaceFileIndexSchema }),
+  readWorkspaceFile: (input) => invoke({ channel: IpcChannel.readWorkspaceFile, payload: input, resultSchema: WorkspaceFileSchema })
 }
 
 contextBridge.exposeInMainWorld('sloDesktop', bridge)

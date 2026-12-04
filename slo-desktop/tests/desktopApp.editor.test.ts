@@ -12,6 +12,11 @@ import {
   type ScriptedDesktopBridge
 } from './fixtures/scriptedDesktopBridge'
 
+// Monaco does not run under jsdom; the app draws files with the jsdom stand-in instead.
+vi.mock('../src/renderer/src/editor/monaco/monacoEngine', async () => ({
+  MonacoEngine: (await import('./fixtures/fakeCodeEditorEngine')).FakeCodeEditorEngine
+}))
+
 /**
  * 114.a.4 journey: `/code path:line` typed in the composer opens the read-only editor for the viewed session,
  * on its node, and never reaches the session. The renderer runs for real; the scripted bridge is the process
@@ -71,7 +76,7 @@ describe('/code opens the read-only editor (114.a.4)', () => {
     ])
     const shown: HTMLElement | null = editorPanel().querySelector('pre:not([hidden])')
     expect(shown?.textContent).toBe(APP_TEXT)
-    expect(shown?.style.getPropertyValue('--revealed-line')).toBe('39')
+    expect(shown?.dataset.revealedLine).toBe('40')
     expect(editorPanel().querySelector('.file-tab--active')?.textContent).toContain('app.ts')
     expect(toastText()).toContain('Opened src/app.ts at line 40 in the editor.')
     expect(scripted.callsTo('sendPrompt')).toEqual([])

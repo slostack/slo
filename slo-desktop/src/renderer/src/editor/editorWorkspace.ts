@@ -8,6 +8,7 @@ import type {
 import type { CodeEditorEngine } from './codeEditorEngine'
 import { describeOpenFailure, type OpenInEditorOutcome } from './editorIntent'
 import type { FileListing, FileSource } from './fileSource'
+import { languageNameOf } from './languageName'
 
 /** How long the quick-open index is reused before it is asked for again (114 §6.5.4). */
 export const FILE_INDEX_CACHE_MS: number = 30_000
@@ -161,7 +162,7 @@ export class EditorWorkspace {
       readOnlyReason: file.readOnlyReason
     })
     // 114.a.4 ships without writing: every view is read-only until 114.a.5 lifts it for editable files.
-    this.engine.openDocument({ documentId, text: file.text, languageName: null, isReadOnly: true })
+    this.engine.openDocument({ documentId, text: file.text, languageName: languageNameOf({ path: file.path }), isReadOnly: true })
   }
 
   private focus({ documentId, line }: { readonly documentId: string; readonly line?: number }): OpenInEditorOutcome {

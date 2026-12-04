@@ -16,20 +16,21 @@ export default defineConfig({
   renderer: {
     plugins: [
       {
-        // Dev server only. The production CSP (index.html) stays strict. The dev page also needs
-        // ws://localhost:9911 for the HMR socket, and 'unsafe-inline' styles because Vite injects
-        // CSS as <style> tags during `electron-vite dev`.
+        // Dev server only: the dev page also needs ws://localhost:9911 for the HMR socket. The production CSP's
+        // `style-src 'unsafe-inline'` (for Monaco, D17) already covers the <style> tags Vite injects in dev.
         name: 'slo-desktop-dev-csp',
         apply: 'serve',
         transformIndexHtml(html: string): string {
           return html.replace(
             /(<meta http-equiv="Content-Security-Policy" content=")([^"]*)(")/,
             (_match: string, open: string, policy: string, close: string): string =>
-              `${open}${policy.replace("style-src 'self'", "style-src 'self' 'unsafe-inline'")}; connect-src ws://localhost:9911 ws://127.0.0.1:9911${close}`
+              `${open}${policy}; connect-src ws://localhost:9911 ws://127.0.0.1:9911${close}`
           )
         }
       }
     ],
+    // Monaco's workers are ES modules emitted as asset files (`?worker`), loaded under `worker-src 'self'`.
+    worker: { format: 'es' },
     server: {
       host: '127.0.0.1',
       port: 9911,

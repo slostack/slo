@@ -1,13 +1,13 @@
 /**
  * The editor engine port (114.a.4 §6.5.2): the seam between the editor's state and whatever draws code.
- * PR 1 ships the plain-text adapter (`PlainTextEngine`); PR 2 adds `MonacoEngine` behind the same port, so
- * nothing else in the editor imports Monaco. 114.a.5 and 114.a.6 add `replaceText`, `readText`, change and
- * save listeners, `setWordWrap` and `showDiff`.
+ * `MonacoEngine` (`editor/monaco/`) is the only adapter in the app, so nothing else in the editor imports Monaco;
+ * tests use a jsdom stand-in (`tests/fixtures/fakeCodeEditorEngine.ts`). 114.a.5 and 114.a.6 add `replaceText`,
+ * `readText`, change and save listeners, `setWordWrap` and `showDiff`.
  */
 export interface CodeEditorEngine {
-  /** Loads the engine (PR 2: dynamic import of Monaco) into `host`. Idempotent. */
+  /** Loads the engine (a dynamic import of Monaco) into `host`. Idempotent. */
   start(options: { readonly host: HTMLElement }): Promise<void>
-  /** Creates a document. `languageName` is null until PR 2 resolves languages. */
+  /** Creates a document. `languageName` is a Monaco language id (`languageNameOf`); null is plain text. */
   openDocument(options: {
     readonly documentId: string
     readonly text: string

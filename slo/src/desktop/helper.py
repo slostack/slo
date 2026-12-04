@@ -51,6 +51,7 @@ from src.desktop.protocol import (
     StartProviderSignInPayloadDAO,
     StopFollowingPayloadDAO,
     SubmitAuthorizationResponsePayloadDAO,
+    WorkspaceGitStatusPayloadDAO,
     WorkspaceHeadTextPayloadDAO,
     WorkspaceListFilesPayloadDAO,
     WorkspaceListPayloadDAO,
@@ -360,6 +361,12 @@ class DesktopHelper:
                 return (
                     await self._workspace.head_text(
                         payload=_payload_of(model=WorkspaceHeadTextPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "workspace_git_status":
+                return (
+                    await self._workspace.git_status(
+                        payload=_payload_of(model=WorkspaceGitStatusPayloadDAO, request=request)
                     )
                 ).model_dump(mode="json")
             case _:

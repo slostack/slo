@@ -48,6 +48,7 @@ __all__ = [
     "StartProviderSignInPayloadDAO",
     "StopFollowingPayloadDAO",
     "SubmitAuthorizationResponsePayloadDAO",
+    "WorkspaceGitStatusPayloadDAO",
     "WorkspaceHeadTextPayloadDAO",
     "WorkspaceListFilesPayloadDAO",
     "WorkspaceListPayloadDAO",
@@ -92,6 +93,8 @@ DesktopOperation = Literal[
     "workspace_write",
     # Workspace, HEAD text for the diff editor (114.a.6)
     "workspace_head_text",
+    # Workspace, working-tree status for the Changes list and explorer markers (114.b.E)
+    "workspace_git_status",
 ]
 
 DesktopErrorCode = Literal[
@@ -444,3 +447,14 @@ class WorkspaceHeadTextPayloadDAO(BaseModel):
 
     session_id: str = Field(description="Session whose workdir confines the path and runs git.")
     path: str = Field(description="Relative to the workdir, or absolute inside it. It may be deleted on disk.")
+
+
+# ── Workspace, working-tree status (114.b.E) ──────────────────────────────────────
+
+
+class WorkspaceGitStatusPayloadDAO(BaseModel):
+    """Payload of ``workspace_git_status``: the branch and changed files of the session's worktree."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    session_id: str = Field(description="Session whose workdir git reads.")

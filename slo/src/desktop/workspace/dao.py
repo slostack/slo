@@ -15,7 +15,10 @@ __all__ = [
     "ReadOnlyReason",
     "WorkspaceEntryDAO",
     "HeadTextReason",
+    "WorkingTreeChange",
+    "WorkspaceChangedFileDAO",
     "WorkspaceFileIndexDAO",
+    "WorkspaceGitStatusResultDAO",
     "WorkspaceHeadTextResultDAO",
     "WorkspaceListResultDAO",
     "WorkspaceReadResultDAO",
@@ -214,4 +217,36 @@ class WorkspaceHeadTextResultDAO(BaseModel):
     is_binary: bool = Field(default=False, description="True when a NUL appears in the first 8 KiB.")
     reason: Optional[HeadTextReason] = Field(
         default=None, description="not_a_repository (or git missing), or over_limit (more than 1 MiB)."
+    )
+
+
+# ── Working-tree status (114.b.E) ─────────────────────────────────────────────
+
+WorkingTreeChange = Literal["modified", "added", "deleted", "untracked"]
+"""How a file differs from HEAD: ``added`` is staged new, ``untracked`` is new and not staged."""
+
+
+class WorkspaceChangedFileDAO(BaseModel):
+    """One file of the worktree that differs from HEAD."""
+
+    model_config = ConfigDict(frozen=True)
+
+    path: str = Field(description="Posix path relative to the workdir.")
+    change: WorkingTreeChange = Field(description="How the file differs from HEAD.")
+
+
+class WorkspaceGitStatusResultDAO(BaseModel):
+    """Response payload of ``workspace_git_status``: the worktree's branch and its changed files."""
+
+    model_config = ConfigDict(frozen=True)
+
+    is_repository: bool = Field(description="False when git is missing or the workdir is in no repository.")
+    branch: Optional[str] = Field(
+        default=None, description="Checked-out branch; None when detached or no repository."
+    )
+    changes: list[WorkspaceChangedFileDAO] = Field(
+        default_factory=list, description="Changed files under the workdir, in git's order."
+    )
+    truncated: bool = Field(
+        default=False, description="True when the change or path-size limit cut the list."
     )

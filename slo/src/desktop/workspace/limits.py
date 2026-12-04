@@ -36,3 +36,13 @@ GIT_SHOW_TIMEOUT_SECONDS: float = 3.0
 """``git show`` for a HEAD version is stopped here, inside the 3 s operation budget (D14, 114.a.6)."""
 HEAD_TEXT_MAX_BYTES: int = EDIT_MAX_BYTES
 """Largest HEAD version sent whole: like a write, it must fit one helper frame (114.a.6)."""
+WORKSPACE_OPERATION_BUDGET_SECONDS: float = 3.0
+"""Longest a workspace operation may hold the serial helper (D14); main's 10 s timer starts at send."""
+GIT_PREFIX_TIMEOUT_SECONDS: float = 1.0
+"""``git rev-parse --show-prefix`` for the working-tree status is stopped here (114.b.E)."""
+GIT_STATUS_TIMEOUT_SECONDS: float = WORKSPACE_OPERATION_BUDGET_SECONDS - GIT_PREFIX_TIMEOUT_SECONDS
+"""``git status`` is stopped here, so both commands together stay inside the operation budget (114.b.E)."""
+GIT_STATUS_MAX_CHANGES: int = 2_000
+"""Changed files one working-tree status reports; more set ``truncated``."""
+GIT_STATUS_MAX_PATH_BYTES: int = 1_572_864
+"""UTF-8 bytes of reported paths, so one status answer stays inside one frame; more set ``truncated``."""

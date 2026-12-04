@@ -477,7 +477,7 @@ carry no paths; the renderer adds the path to "File not found: {path}" itself (`
   before the panel sees it (the panel binding works in tests and in `dev:web`). ⌘P is free.
 - `/code` is a window command (`chat/windowCommands.ts`, table entries may be functions of the argument).
 
-### Diff block and tool-call diffs (114.a.2)
+## Diff block and tool-call diffs (114.a.2)
 
 - **Helper.** `tool_call` views carry `tool_file_change` (`ToolFileChangeDAO` in `src/desktop/history/dao.py`): the whole
   edit pairs (stored `oldText`/`newText`, wire `old_text`/`new_text`) or the written content, read with `StrictStr`

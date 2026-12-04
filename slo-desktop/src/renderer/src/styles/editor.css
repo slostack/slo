@@ -95,10 +95,7 @@
 .file-tab__dirty { color: var(--app-sel-marker); font-size: 10px; line-height: 1; }
 
 /* Monaco fills the surface; MonacoSurface re-measures it on every resize (automaticLayout is off). */
-.monaco-host { flex: 1; min-width: 0; min-height: 0; overflow: hidden; display: flex; }
-/* The code editor and (114.a.6) the diff editor: one pane shows at a time. */
-.monaco-host__pane { flex: 1; min-width: 0; min-height: 0; }
-.monaco-host__pane[hidden] { display: none; }
+.monaco-host { flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 /* The line `/code path:line` revealed. */
 .monaco-revealed-line { background: var(--app-sel-bg); opacity: .55; }
 

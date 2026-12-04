@@ -283,10 +283,15 @@ function applyTheme({ root }: { readonly root: HTMLElement }): string {
   return themeName
 }
 
-/** One child of the host that an editor fills; the CSS gives it the host's whole size. */
+/**
+ * One child of the host that an editor fills, as large as the host. Sized through CSSOM, not app CSS, so the surface
+ * works in any host (the CSP smoke mounts it in a bare element). `hidden` hides it with the browser's own rule.
+ */
 function appendPane({ host, className }: { readonly host: HTMLElement; readonly className: string }): HTMLElement {
   const pane: HTMLElement = document.createElement('div')
   pane.className = className
+  pane.style.setProperty('width', '100%')
+  pane.style.setProperty('height', '100%')
   host.append(pane)
   return pane
 }

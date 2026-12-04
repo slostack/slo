@@ -460,7 +460,8 @@ export class ChatView {
           children: [
             buildElement({ tagName: 'span', className: `st ${TOOL_GLYPH_CLASS[row.state]}`, attributes: { 'aria-hidden': 'true' } }),
             buildElement({ tagName: 'span', className: 'tool__verb', text: row.toolName }),
-            buildElement({ tagName: 'span', className: 'tool__arg', text: row.inputPreview ?? '' }),
+            // 114.b.D: an edit or write names its file; its whole input is drawn as the diff in the body.
+            buildElement({ tagName: 'span', className: 'tool__arg', text: row.fileChange?.path ?? row.inputPreview ?? '' }),
             buildElement({ tagName: 'span', className: 'tool__meta', text: TOOL_STATE_LABEL[row.state] }),
             ...this.toolRowSections.buildHeader({ row })
           ]

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { diffFromToolChange } from '../src/renderer/src/markdown/diff/diffFromToolChange'
 import { diffFromUnified } from '../src/renderer/src/markdown/diff/diffFromUnified'
-import { DIFF_LAYOUT_STORAGE_KEY, DiffViewStateStore, type DiffLayoutStorage } from '../src/renderer/src/markdown/diff/diffViewState'
+import { DIFF_LAYOUT_STORAGE_KEY, DiffViewStateStore, type DiffLayoutStorage, type DiffViewState } from '../src/renderer/src/markdown/diff/diffViewState'
 import type { DiffDocument } from '../src/renderer/src/markdown/diff/diffDocument'
 
 /** 114 §4.4, D6: the layout a diff opens with is a global default in storage; a missing or broken storage means unified. */
@@ -47,15 +47,18 @@ describe('DiffViewStateStore', () => {
     expect(() => broken.setFileLayout({ diffKey: 'k', document: FENCE_DOCUMENT, fileKey: '0', layout: 'split' })).not.toThrow()
   })
 
-  it('WHEN a file is switched THEN only that diff changes now and the choice is the default after the next start', () => {
+  it('WHEN a file is switched THEN the default changes at once: a diff seen before keeps its layout and a diff first seen after opens in it', () => {
     const storage: MemoryStorage = new MemoryStorage()
     const store: DiffViewStateStore = new DiffViewStateStore({ storage })
+    const seenBefore: DiffViewState = store.stateFor({ diffKey: 'seen', document: FENCE_DOCUMENT })
 
     store.setFileLayout({ diffKey: 'k', document: FENCE_DOCUMENT, fileKey: '0', layout: 'split' })
 
+    expect(seenBefore.layout).toBe('unified')
     expect(store.stateFor({ diffKey: 'k', document: FENCE_DOCUMENT }).layoutByFileKey.get('0')).toBe('split')
-    expect(store.stateFor({ diffKey: 'other', document: FENCE_DOCUMENT }).layoutByFileKey.size).toBe(0)
-    expect(store.defaultLayout).toBe('unified')
+    expect(store.stateFor({ diffKey: 'seen', document: FENCE_DOCUMENT }).layout).toBe('unified')
+    expect(store.stateFor({ diffKey: 'new', document: FENCE_DOCUMENT }).layout).toBe('split')
+    expect(store.defaultLayout).toBe('split')
     expect(new DiffViewStateStore({ storage }).defaultLayout).toBe('split')
   })
 

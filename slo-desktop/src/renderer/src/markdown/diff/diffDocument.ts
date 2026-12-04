@@ -166,6 +166,18 @@ export function toUnifiedText({ document }: { readonly document: DiffDocument })
   return document.files.flatMap((file: DiffFile): string[] => unifiedLinesOf({ file })).join('\n')
 }
 
+/**
+ * One file of the document as unified diff text, for the file header's Copy (114.b.D). A one-file document gives
+ * the same text as {@link toUnifiedText}, so a fence still copies the text it was read from.
+ *
+ * @returns {string} The file's headers and hunks; empty text for an index outside the document.
+ */
+export function toUnifiedFileText({ document, fileIndex }: { readonly document: DiffDocument; readonly fileIndex: number }): string {
+  if (document.files.length === 1) return toUnifiedText({ document })
+  const file: DiffFile | undefined = document.files[fileIndex]
+  return file === undefined ? '' : unifiedLinesOf({ file }).join('\n')
+}
+
 const NO_FILE_PATH: string = '/dev/null'
 const UNIFIED_SIGN: Record<Exclude<DiffLineKind, 'note'>, string> = { add: '+', del: '-', ctx: ' ' }
 

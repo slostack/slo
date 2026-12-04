@@ -160,7 +160,8 @@ export interface FenceKindOptions {
 
 /**
  * Mermaid is matched in any letter case. `diff` and `patch` are diffs only when the body has a
- * hunk header or a `+`/`-` line; any other body is an ordinary code card (A8).
+ * hunk header, a `+`/`-` line or a `diff --git` header (a binary or rename-only change has no other, 114.b.D);
+ * any other body is an ordinary code card (A8).
  *
  * An open fence is always code. Its body grows with every streamed piece, and each new body would be
  * drawn as one more half-written diagram, or parsed and highlighted as one more diff view.
@@ -176,9 +177,10 @@ export function fenceKindOf({ info, content, isClosed }: FenceKindOptions): Fenc
 const DIFF_FENCE_LANGUAGES: ReadonlySet<string> = new Set(['diff', 'patch'])
 const HUNK_HEADER_LINE: RegExp = /^@@ /m
 const CHANGE_LINE: RegExp = /^[+-]/m
+const GIT_DIFF_HEADER_LINE: RegExp = /^diff --git /m
 
 function looksLikeDiff({ content }: { readonly content: string }): boolean {
-  return HUNK_HEADER_LINE.test(content) || CHANGE_LINE.test(content)
+  return HUNK_HEADER_LINE.test(content) || CHANGE_LINE.test(content) || GIT_DIFF_HEADER_LINE.test(content)
 }
 
 /** The attribute that carries a mermaid slot's key. The diagram renderer reads it with `diagramSourceFor`. */

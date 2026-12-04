@@ -94,6 +94,21 @@ describe('diffFromUnified', () => {
     expect(lineRows({ file: onlyFile({ document }) })).toEqual(['del:1:-:old', 'note:-:-:No newline at end of file', 'add:-:1:new'])
   })
 
+  it('WHEN removed lines come back unchanged right after THEN the file changed only its line endings (114.b.D)', () => {
+    const document: DiffDocument = diffFromUnified({ source: ['@@ -1,2 +1,2 @@', '-a\r', '-b\r', '+a', '+b', ' c'].join('\n'), defaultLanguageName: null })
+
+    expect(onlyFile({ document }).lineEndingNote).toBe('line_endings_changed')
+  })
+
+  it('WHEN a line moves to another hunk or its text changes THEN it is a real change, not line endings', () => {
+    const moved: DiffDocument = diffFromUnified({ source: ['@@ -1 +0,0 @@', '-a', '@@ -9,0 +9 @@', '+a'].join('\n'), defaultLanguageName: null })
+    const edited: DiffDocument = diffFromUnified({ source: ['@@ -1 +1 @@', '-a', '+b'].join('\n'), defaultLanguageName: null })
+    const added: DiffDocument = diffFromUnified({ source: ['@@ -0,0 +1 @@', '+a'].join('\n'), defaultLanguageName: null })
+    const blankRemoved: DiffDocument = diffFromUnified({ source: ['@@ -1,2 +1 @@', ' a', '-'].join('\n'), defaultLanguageName: null })
+
+    expect([moved, edited, added, blankRemoved].map((document: DiffDocument) => onlyFile({ document }).lineEndingNote)).toEqual([null, null, null, null])
+  })
+
   it('WHEN the path names no known language THEN the fence word is the language', () => {
     const document: DiffDocument = diffFromUnified({ source: ['--- a/run.zzz', '+++ b/run.zzz', '@@ -0,0 +1 @@', '+def run():'].join('\n'), defaultLanguageName: 'python' })
 

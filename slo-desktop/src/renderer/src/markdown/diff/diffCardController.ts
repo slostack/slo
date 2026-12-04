@@ -1,9 +1,9 @@
 import createDOMPurify, { type DOMPurify } from 'dompurify'
 import type { CodeHighlighter, HighlightFilledEvent, HighlightRequest } from '../highlighter/types'
-import { toUnifiedText, type DiffDocument } from './diffDocument'
+import { toUnifiedFileText, toUnifiedText, type DiffDocument } from './diffDocument'
 import { DiffDocumentRegistry, type DiffDocumentEntry } from './diffDocumentRegistry'
 import { DIFF_KEY_ATTRIBUTE, DIFF_VIEW_ATTRIBUTE, renderDiffHtml, viewKeyOf, type RenderedDiffCard } from './renderDiffHtml'
-import { DiffViewStateStore, type DiffLayout, type DiffViewState } from './diffViewState'
+import { DIFF_LAYOUTS, DiffViewStateStore, type DiffLayout, type DiffViewState } from './diffViewState'
 
 /**
  * Diff cards in the chat (114 §4.4). `renderDiffCardHtml` draws a card for a fence or a tool row; `DiffCardController`
@@ -104,15 +104,15 @@ export class DiffCardController {
   }
 
   /**
-   * Switch the file of the pressed button between unified and split; only that card is re-rendered.
+   * Show the file of the pressed button in the button's layout (`data-layout`); only that card is re-rendered, and
+   * the layout becomes the default for diffs drawn from now on.
    *
-   * @param {HTMLElement} options.button - The Split/Unified button of a file section.
+   * @param {HTMLElement} options.button - The Unified or Split button of a file section.
    */
-  toggleLayout({ button }: { readonly button: HTMLElement }): void {
-    const section: HTMLElement | null = button.closest<HTMLElement>(DIFF_FILE_SELECTOR)
-    const fileKey: string | undefined = section?.dataset.fileIndex
-    if (section === null || fileKey === undefined) return
-    const layout: DiffLayout = section.getAttribute('data-layout') === 'split' ? 'unified' : 'split'
+  switchLayout({ button }: { readonly button: HTMLElement }): void {
+    const fileKey: string | undefined = button.closest<HTMLElement>(DIFF_FILE_SELECTOR)?.dataset.fileIndex
+    const layout: DiffLayout | null = layoutOf({ value: button.dataset.layout })
+    if (fileKey === undefined || layout === null) return
     this.changeCard({ trigger: button, change: ({ diffKey, document }) => this.viewStates.setFileLayout({ diffKey, document, fileKey, layout }) })
   }
 
@@ -136,14 +136,16 @@ export class DiffCardController {
   }
 
   /**
-   * The unified text of the card that holds the element, for Copy.
+   * The unified text Copy takes for the element: its file's when it sits in a file section, else the whole card's.
    *
    * @returns {string | null} The text; null outside a card or when the document is no longer kept.
    */
   unifiedTextOf({ element }: { readonly element: HTMLElement }): string | null {
     const card: HTMLElement | null = element.closest<HTMLElement>(DIFF_CARD_SELECTOR)
     const entry: DiffDocumentEntry | null = card === null ? null : this.entryOf({ card })
-    return entry === null ? null : toUnifiedText({ document: entry.document })
+    if (entry === null) return null
+    const fileIndex: string | undefined = element.closest<HTMLElement>(DIFF_FILE_SELECTOR)?.dataset.fileIndex
+    return fileIndex === undefined ? toUnifiedText({ document: entry.document }) : toUnifiedFileText({ document: entry.document, fileIndex: Number(fileIndex) })
   }
 
   /** Stop listening for colour fills. */
@@ -189,7 +191,7 @@ export class DiffCardController {
 
   private isStale({ card, entry }: { readonly card: HTMLElement; readonly entry: DiffDocumentEntry }): boolean {
     const viewState: DiffViewState = this.viewStates.stateFor({ diffKey: entry.diffKey, document: entry.document })
-    const viewKey: string = viewKeyOf({ layout: this.viewStates.defaultLayout, viewState, worktreePath: this.worktreePathOf() })
+    const viewKey: string = viewKeyOf({ viewState, worktreePath: this.worktreePathOf() })
     if (card.getAttribute(DIFF_VIEW_ATTRIBUTE) !== viewKey) return true
     if (card.dataset.highlight !== 'pending') return false
     return entry.pendingRequests.some((request: HighlightRequest): boolean => this.highlighter.highlightNow(request) !== null)
@@ -219,6 +221,11 @@ export class DiffCardController {
   }
 }
 
+/** The layout a button names, or null for a value that is not one. */
+function layoutOf({ value }: { readonly value: string | undefined }): DiffLayout | null {
+  return DIFF_LAYOUTS.find((layout: DiffLayout): boolean => layout === value) ?? null
+}
+
 /** This module's own DOMPurify; diff HTML has no links, so it needs none of the Markdown hooks. */
 const diffPurifier: DOMPurify = createDOMPurify(window)
 
@@ -237,11 +244,10 @@ function drawEntry({
   readonly worktreePath: string | null
 }): string {
   const viewState: DiffViewState = viewStates.stateFor({ diffKey: entry.diffKey, document: entry.document })
-  const layout: DiffLayout = viewStates.defaultLayout
-  const viewKey: string = viewKeyOf({ layout, viewState, worktreePath })
+  const viewKey: string = viewKeyOf({ viewState, worktreePath })
   const cachedHtml: string | null = documents.findHtml({ diffKey: entry.diffKey, viewKey })
   if (cachedHtml !== null) return cachedHtml
-  const rendered: RenderedDiffCard = renderDiffHtml({ document: entry.document, layout, highlighter, viewState, diffKey: entry.diffKey, worktreePath })
+  const rendered: RenderedDiffCard = renderDiffHtml({ document: entry.document, highlighter, viewState, diffKey: entry.diffKey, worktreePath })
   const html: string = diffPurifier.sanitize(rendered.html)
   entry.pendingRequests = rendered.pendingRequests
   for (const request of rendered.pendingRequests) void highlighter.highlight(request)

@@ -31,9 +31,22 @@ function withCards<TResult>({ root, step }: { readonly root: Element | null; rea
   }
 }
 
-/** Switch a file of a card between Split and Unified, as a click on its button does. */
-function toggleDiffLayout({ button }: { readonly button: HTMLElement }): void {
-  withCards({ root: button.closest('.md-test-root'), step: (cards) => cards.toggleLayout({ button }) })
+/** Show a file of a card in the layout of the pressed segment button, as a click on it does. */
+function switchDiffLayout({ button }: { readonly button: HTMLElement }): void {
+  withCards({ root: button.closest('.md-test-root'), step: (cards) => cards.switchLayout({ button }) })
+}
+
+/** The Unified or Split button of the first file section under the element. */
+function layoutButtonOf({ container, layout }: { readonly container: Element; readonly layout: 'unified' | 'split' }): HTMLButtonElement {
+  return container.querySelector<HTMLButtonElement>(`button[data-action="diff-layout"][data-layout="${layout}"]`)!
+}
+
+/** `aria-pressed` of the first file's two layout buttons. */
+function pressedLayoutsOf({ container }: { readonly container: Element }): { readonly unified: string | null; readonly split: string | null } {
+  return {
+    unified: layoutButtonOf({ container, layout: 'unified' }).getAttribute('aria-pressed'),
+    split: layoutButtonOf({ container, layout: 'split' }).getAttribute('aria-pressed')
+  }
 }
 
 /** Put every card under the root back in the view the user chose, as the chat does after a rebuild. */
@@ -249,57 +262,51 @@ describe('multi-file diffs (113.a.2.10 A5)', () => {
   })
 })
 
-describe('Split and Unified layout (113.a.2.10 A6, 114 §4.4)', () => {
-  function toggleOf({ container }: { readonly container: HTMLElement }): HTMLButtonElement {
-    return container.querySelector<HTMLButtonElement>('button[data-action="diff-layout"]')!
-  }
-
-  it('WHEN the Split button is pressed THEN the section switches layout and keeps the same rows', () => {
+describe('Split and Unified layout (113.a.2.10 A6, 114 §4.4, 114.b.D)', () => {
+  it('WHEN Split is pressed THEN the section switches layout, keeps the same rows and the segment shows Split pressed', () => {
     const container: HTMLElement = renderDiffFence({ body: APP_DIFF })
     const unifiedRows: string[][] = unifiedRowsOf({ section: sectionsOf({ container })[0] }).map((row) => cellTextsOf({ row }))
-    expect(toggleOf({ container }).getAttribute('aria-pressed')).toBe('false')
+    expect(pressedLayoutsOf({ container })).toEqual({ unified: 'true', split: 'false' })
 
-    toggleDiffLayout({ button: toggleOf({ container }) })
+    switchDiffLayout({ button: layoutButtonOf({ container, layout: 'split' }) })
 
     const section: HTMLElement = sectionsOf({ container })[0]
     expect(section.getAttribute('data-layout')).toBe('split')
-    expect(toggleOf({ container }).textContent).toBe('Unified')
-    expect(toggleOf({ container }).getAttribute('aria-pressed')).toBe('true')
+    expect(pressedLayoutsOf({ container })).toEqual({ unified: 'false', split: 'true' })
     expect(splitRowsOf({ section })).toHaveLength(unifiedRows.length - 1)
-    toggleDiffLayout({ button: toggleOf({ container }) })
+    switchDiffLayout({ button: layoutButtonOf({ container, layout: 'unified' }) })
   })
 
-  it('WHEN the Unified button is pressed again THEN the section returns to the unified layout', () => {
+  it('WHEN Unified is pressed after Split THEN the section returns to the unified layout', () => {
     const container: HTMLElement = renderDiffFence({ body: APP_DIFF })
 
-    toggleDiffLayout({ button: toggleOf({ container }) })
-    toggleDiffLayout({ button: toggleOf({ container }) })
+    switchDiffLayout({ button: layoutButtonOf({ container, layout: 'split' }) })
+    switchDiffLayout({ button: layoutButtonOf({ container, layout: 'unified' }) })
 
     expect(sectionsOf({ container })[0].getAttribute('data-layout')).toBe('unified')
-    expect(toggleOf({ container }).textContent).toBe('Split')
-    expect(toggleOf({ container }).getAttribute('aria-pressed')).toBe('false')
+    expect(pressedLayoutsOf({ container })).toEqual({ unified: 'true', split: 'false' })
   })
 
   it('WHEN the split view is built THEN a removed line and its paired added line share one row', () => {
     const container: HTMLElement = renderDiffFence({ body: APP_DIFF })
-    toggleDiffLayout({ button: toggleOf({ container }) })
+    switchDiffLayout({ button: layoutButtonOf({ container, layout: 'split' }) })
 
     const rows: HTMLTableRowElement[] = splitRowsOf({ section: sectionsOf({ container })[0] })
     expect(rows).toHaveLength(3)
     expect(rows[1].querySelector('.diff-code--del')?.textContent).toBe('const value = 1')
     expect(rows[1].querySelector('.diff-code--add')?.textContent).toBe('const value = 42')
-    toggleDiffLayout({ button: toggleOf({ container }) })
+    switchDiffLayout({ button: layoutButtonOf({ container, layout: 'unified' }) })
   })
 
   it('WHEN a layout is shown THEN only that layout is in the DOM', () => {
     const container: HTMLElement = renderDiffFence({ body: APP_DIFF })
     expect(container.querySelector('tbody.diff-rows--split')).toBeNull()
 
-    toggleDiffLayout({ button: toggleOf({ container }) })
+    switchDiffLayout({ button: layoutButtonOf({ container, layout: 'split' }) })
 
     expect(container.querySelector('tbody.diff-rows--unified')).toBeNull()
     expect(container.querySelector('tbody.diff-rows--split')).not.toBeNull()
-    toggleDiffLayout({ button: toggleOf({ container }) })
+    switchDiffLayout({ button: layoutButtonOf({ container, layout: 'unified' }) })
   })
 
   it('WHEN one card switches layout THEN only that card is replaced and its neighbours keep their elements', () => {
@@ -310,43 +317,52 @@ describe('Split and Unified layout (113.a.2.10 A6, 114 §4.4)', () => {
     const [firstCard, secondCard]: HTMLElement[] = Array.from(container.querySelectorAll<HTMLElement>('.codecard--diff'))
     const paragraphs: HTMLElement[] = Array.from(container.querySelectorAll<HTMLElement>('p'))
 
-    toggleDiffLayout({ button: firstCard.querySelector<HTMLButtonElement>('button[data-action="diff-layout"]')! })
+    switchDiffLayout({ button: layoutButtonOf({ container: firstCard, layout: 'split' }) })
 
     const cardsAfter: HTMLElement[] = Array.from(container.querySelectorAll<HTMLElement>('.codecard--diff'))
     expect(cardsAfter[0]).not.toBe(firstCard)
     expect(cardsAfter[0].querySelector('.diff-file')?.getAttribute('data-layout')).toBe('split')
     expect(cardsAfter[1]).toBe(secondCard)
+    expect(cardsAfter[1].querySelector('.diff-file')?.getAttribute('data-layout')).toBe('unified')
     expect(Array.from(container.querySelectorAll<HTMLElement>('p'))).toEqual(paragraphs)
-    toggleDiffLayout({ button: cardsAfter[0].querySelector<HTMLButtonElement>('button[data-action="diff-layout"]')! })
+    switchDiffLayout({ button: layoutButtonOf({ container: cardsAfter[0], layout: 'unified' }) })
   })
 })
 
-describe('layout kept across re-renders (113.a.2.10 A6)', () => {
+describe('layout kept across re-renders (113.a.2.10 A6) and the live default (114.b.D)', () => {
   const OTHER_DIFF: string = APP_DIFF.replace(/app\.ts/g, 'other.ts')
-
-  function toggleOf({ container }: { readonly container: HTMLElement }): HTMLButtonElement {
-    return container.querySelector<HTMLButtonElement>('button[data-action="diff-layout"]')!
-  }
+  const SEEN_BEFORE_DIFF: string = APP_DIFF.replace(/app\.ts/g, 'seen.ts')
+  const DRAWN_AFTER_DIFF: string = APP_DIFF.replace(/app\.ts/g, 'later.ts')
 
   it('WHEN a section was switched to split and the diff is rendered again THEN it shows split', () => {
-    toggleDiffLayout({ button: toggleOf({ container: renderDiffFence({ body: APP_DIFF }) }) })
+    switchDiffLayout({ button: layoutButtonOf({ container: renderDiffFence({ body: APP_DIFF }), layout: 'split' }) })
     const rerendered: HTMLElement = renderDiffFence({ body: APP_DIFF })
-    const otherDiff: HTMLElement = renderDiffFence({ body: OTHER_DIFF })
 
     restoreDiffLayouts({ root: rerendered })
-    restoreDiffLayouts({ root: otherDiff })
 
     expect(sectionsOf({ container: rerendered })[0].getAttribute('data-layout')).toBe('split')
-    expect(toggleOf({ container: rerendered }).textContent).toBe('Unified')
-    expect(toggleOf({ container: rerendered }).getAttribute('aria-pressed')).toBe('true')
-    expect(sectionsOf({ container: otherDiff })[0].getAttribute('data-layout')).toBe('unified')
-    toggleDiffLayout({ button: toggleOf({ container: rerendered }) })
+    expect(pressedLayoutsOf({ container: rerendered })).toEqual({ unified: 'false', split: 'true' })
+    switchDiffLayout({ button: layoutButtonOf({ container: rerendered, layout: 'unified' }) })
+  })
+
+  it('WHEN one diff is switched to split THEN a diff drawn before keeps unified and a diff first drawn after opens split', () => {
+    renderDiffFence({ body: SEEN_BEFORE_DIFF })
+    const switched: HTMLElement = renderDiffFence({ body: OTHER_DIFF })
+
+    switchDiffLayout({ button: layoutButtonOf({ container: switched, layout: 'split' }) })
+    const seenBefore: HTMLElement = renderDiffFence({ body: SEEN_BEFORE_DIFF })
+    restoreDiffLayouts({ root: seenBefore })
+    const drawnAfter: HTMLElement = renderDiffFence({ body: DRAWN_AFTER_DIFF })
+
+    expect(sectionsOf({ container: seenBefore })[0].getAttribute('data-layout')).toBe('unified')
+    expect(sectionsOf({ container: drawnAfter })[0].getAttribute('data-layout')).toBe('split')
+    switchDiffLayout({ button: layoutButtonOf({ container: switched, layout: 'unified' }) })
   })
 
   it('WHEN a section was switched back to unified THEN restoring leaves a re-rendered diff unified', () => {
     const first: HTMLElement = renderDiffFence({ body: APP_DIFF })
-    toggleDiffLayout({ button: toggleOf({ container: first }) })
-    toggleDiffLayout({ button: toggleOf({ container: first }) })
+    switchDiffLayout({ button: layoutButtonOf({ container: first, layout: 'split' }) })
+    switchDiffLayout({ button: layoutButtonOf({ container: first, layout: 'unified' }) })
     const rerendered: HTMLElement = renderDiffFence({ body: APP_DIFF })
 
     restoreDiffLayouts({ root: rerendered })
@@ -357,8 +373,7 @@ describe('layout kept across re-renders (113.a.2.10 A6)', () => {
   it('WHEN only the second file of a diff was switched to split THEN restoring leaves the first file unified', () => {
     const twoFiles: string = APP_DIFF + '\n' + OTHER_DIFF
     const first: HTMLElement = renderDiffFence({ body: twoFiles })
-    const secondToggle: HTMLButtonElement = sectionsOf({ container: first })[1].querySelector<HTMLButtonElement>('button[data-action="diff-layout"]')!
-    toggleDiffLayout({ button: secondToggle })
+    switchDiffLayout({ button: layoutButtonOf({ container: sectionsOf({ container: first })[1], layout: 'split' }) })
     const rerendered: HTMLElement = renderDiffFence({ body: twoFiles })
 
     restoreDiffLayouts({ root: rerendered })
@@ -367,7 +382,7 @@ describe('layout kept across re-renders (113.a.2.10 A6)', () => {
       'unified',
       'split'
     ])
-    toggleDiffLayout({ button: secondToggle })
+    switchDiffLayout({ button: layoutButtonOf({ container: sectionsOf({ container: rerendered })[1], layout: 'unified' }) })
   })
 })
 
@@ -390,6 +405,26 @@ describe('copy of the raw diff (113.a.2.10 §4)', () => {
     const container: HTMLElement = renderDiffFence({ body: APP_DIFF })
 
     expect(rawDiffFor({ button: copyButtonOf({ container }) })).toBe(APP_DIFF)
+  })
+
+  it('WHEN a diff touches one file THEN there is no top bar and the file header holds Copy (114.b.D)', () => {
+    const container: HTMLElement = renderDiffFence({ body: APP_DIFF })
+
+    expect(container.querySelector('.codecard--diff > .codecard__bar')).toBeNull()
+    expect(copyButtonOf({ container }).closest('.diff-file__head')).not.toBeNull()
+  })
+
+  it('WHEN a diff touches two files THEN the top bar copies both and each file header copies only its file (114.b.D)', () => {
+    const secondFile: string = APP_DIFF.replace(/app\.ts/g, 'second.ts')
+    const container: HTMLElement = renderDiffFence({ body: APP_DIFF + '\n' + secondFile })
+    const fileCopies: HTMLButtonElement[] = sectionsOf({ container }).map(
+      (section: HTMLElement): HTMLButtonElement => section.querySelector<HTMLButtonElement>('.diff-file__head [data-action="copy-diff"]')!
+    )
+
+    expect(rawDiffFor({ button: container.querySelector<HTMLButtonElement>('.codecard__bar [data-action="copy-diff"]')! })).toBe(APP_DIFF + '\n' + secondFile)
+    expect(rawDiffFor({ button: fileCopies[1] })).toBe(
+      ['--- a/src/second.ts', '+++ b/src/second.ts', '@@ -1,3 +1,3 @@', ' const keep = 1', '-const value = 1', '+const value = 42', ' export {}'].join('\n')
+    )
   })
 
   it('WHEN a diff has Windows line endings THEN the raw diff it copies has no carriage returns', () => {
@@ -492,6 +527,36 @@ describe('truncation (113.a.2.10 §5)', () => {
 })
 
 describe('diff card views (114 §4.4)', () => {
+  it('WHEN a fence names a binary change and a pure rename THEN each file is one note row (114.b.D)', () => {
+    const container: HTMLElement = renderDiffFence({
+      body: [
+        'diff --git a/logo.png b/logo.png',
+        'Binary files a/logo.png and b/logo.png differ',
+        'diff --git a/old.ts b/new.ts',
+        'similarity index 100%',
+        'rename from old.ts',
+        'rename to new.ts'
+      ].join('\n')
+    })
+
+    expect(sectionsOf({ container }).map((section: HTMLElement): string => section.querySelector('tbody')?.textContent ?? '')).toEqual([
+      'Binary file changed',
+      'Renamed old.ts → new.ts'
+    ])
+  })
+
+  it('WHEN the only change of a fence file is its line endings THEN a Line endings changed row comes first and its rows stay (114.b.D)', () => {
+    const container: HTMLElement = renderDiffFence({ body: ['--- a/crlf.txt', '+++ b/crlf.txt', '@@ -1 +1 @@', '-same\r', '+same'].join('\n') })
+
+    const section: HTMLElement = sectionsOf({ container })[0]
+    expect(section.querySelector('tr.diff-line--note')?.textContent).toBe('Line endings changed')
+    expect(unifiedRowsOf({ section }).map((row) => cellTextsOf({ row }).at(-1))).toEqual(['Line endings changed', 'same', 'same'])
+  })
+
+  it('WHEN a fence file has a real change THEN it has no line endings note', () => {
+    expect(renderDiffFence({ body: APP_DIFF.replace(/app\.ts/g, 'real.ts') }).querySelector('tr.diff-line--note')).toBeNull()
+  })
+
   it('WHEN a diff touches three files THEN a file list with each path and its counts comes first', () => {
     const body: string = ['a', 'b', 'c'].map((name: string): string => APP_DIFF.replace(/app\.ts/g, `${name}.ts`)).join('\n')
 
@@ -645,7 +710,7 @@ describe('editor buttons on diff file headers (114.a.6)', () => {
       worktreePathOf: (): string => '/work/slo'
     })
 
-    cards.toggleLayout({ button: container.querySelector<HTMLElement>('[data-action="diff-layout"]')! })
+    cards.switchLayout({ button: layoutButtonOf({ container, layout: 'split' }) })
     cards.dispose()
 
     expect(editorButtonsOf({ container }).map((button) => button.mode)).toEqual(['file', 'diff'])

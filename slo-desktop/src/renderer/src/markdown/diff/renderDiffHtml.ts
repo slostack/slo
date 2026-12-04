@@ -2,7 +2,7 @@ import { isPathLikelyInside } from '../../editor/isPathLikelyInside'
 import type { CodeHighlighter, HighlightedToken, HighlightRequest } from '../highlighter/types'
 import { colourDiffDocument, type ColouredLine, type DiffColouring, type MarkRange } from './diffColouring'
 import { lineCountOf, type DiffDocument, type DiffFile, type DiffHunk, type DiffLine, type DiffTruncation, type FoldedRegion } from './diffDocument'
-import { TOOL_ROW_FOLD_LINES, type DiffLayout, type DiffViewState } from './diffViewState'
+import { DIFF_LAYOUTS, TOOL_ROW_FOLD_LINES, type DiffLayout, type DiffViewState } from './diffViewState'
 
 /**
  * Diff rendering (114 §4.4): one card's HTML in ONE layout. Only the active layout is in the DOM (113.a.2.10 had both,
@@ -16,9 +16,8 @@ import { TOOL_ROW_FOLD_LINES, type DiffLayout, type DiffViewState } from './diff
 
 export interface RenderDiffHtmlOptions {
   readonly document: DiffDocument
-  /** The layout of files the user has not switched (the store's default). */
-  readonly layout: DiffLayout
   readonly highlighter: CodeHighlighter
+  /** The card's choices, its layout included. */
   readonly viewState: DiffViewState
   /** Keys the card and its registry entry: a hash of the whole input. Hex, so it needs no escaping. */
   readonly diffKey: string
@@ -44,24 +43,16 @@ export const DIFF_VIEW_ATTRIBUTE: string = 'data-diff-view'
 const FILE_LIST_MIN_FILES: number = 3
 const UNNAMED_FILE_LABEL: string = 'Changes'
 const MINUS_SIGN: string = '−'
-/** The Split/Unified button names the layout a press switches to. */
-const LAYOUT_BUTTON_LABEL: Record<DiffLayout, string> = { unified: 'Split', split: 'Unified' }
+/** The labels of the file header's layout segment (design §3). */
+const LAYOUT_BUTTON_LABEL: Record<DiffLayout, string> = { unified: 'Unified', split: 'Split' }
 
 /**
  * A text key of everything that changes a card's HTML apart from its colours (including the worktree the editor
  * buttons were judged against, 114.a.6), so a card drawn for another view can be told apart by one attribute.
  */
-export function viewKeyOf({
-  layout,
-  viewState,
-  worktreePath = null
-}: {
-  readonly layout: DiffLayout
-  readonly viewState: DiffViewState
-  readonly worktreePath?: string | null
-}): string {
+export function viewKeyOf({ viewState, worktreePath = null }: { readonly viewState: DiffViewState; readonly worktreePath?: string | null }): string {
   return [
-    layout,
+    viewState.layout,
     worktreePath ?? '',
     [...viewState.layoutByFileKey].map(([fileKey, fileLayout]) => `${fileKey}=${fileLayout}`).join(','),
     [...viewState.expandedRegionKeys].join(','),
@@ -75,7 +66,7 @@ export function viewKeyOf({
  *
  * @returns {RenderedDiffCard} The card HTML and the colour blocks it still waits for.
  */
-export function renderDiffHtml({ document, layout, highlighter, viewState, diffKey, worktreePath = null }: RenderDiffHtmlOptions): RenderedDiffCard {
+export function renderDiffHtml({ document, highlighter, viewState, diffKey, worktreePath = null }: RenderDiffHtmlOptions): RenderedDiffCard {
   const colourings: DiffColouring[] = colourDiffDocument({ document, highlighter })
   const pendingRequests: HighlightRequest[] = colourings.flatMap((colouring: DiffColouring) => [...colouring.pendingRequests])
   const totalLines: number = document.files.reduce((count: number, file: DiffFile): number => count + lineCountOf({ file }), 0)
@@ -83,17 +74,17 @@ export function renderDiffHtml({ document, layout, highlighter, viewState, diffK
   const cardAttributes: string = [
     `class="codecard codecard--diff"`,
     `${DIFF_KEY_ATTRIBUTE}="${diffKey}"`,
-    `${DIFF_VIEW_ATTRIBUTE}="${escapeHtml(viewKeyOf({ layout, viewState, worktreePath }))}"`,
+    `${DIFF_VIEW_ATTRIBUTE}="${escapeHtml(viewKeyOf({ viewState, worktreePath }))}"`,
     pendingRequests.length > 0 ? 'data-highlight="pending"' : '',
     isFolded ? 'data-collapsed="on"' : ''
   ].filter((attribute: string): boolean => attribute !== '').join(' ')
   const html: string = [
     `<figure ${cardAttributes}>`,
-    '<figcaption class="codecard__bar"><span class="lang">diff</span>',
-    '<button class="btn btn--ghost" type="button" data-action="copy-diff">Copy</button></figcaption>',
+    // One file carries Copy in its own header (design §3); a card of several files also copies them all at once.
+    document.files.length === 1 ? '' : '<figcaption class="codecard__bar"><span class="lang">diff</span><button class="btn btn--ghost" type="button" data-action="copy-diff">Copy all</button></figcaption>',
     document.files.length >= FILE_LIST_MIN_FILES ? fileListHtml({ files: document.files }) : '',
     ...document.files.map((file: DiffFile, fileIndex: number): string =>
-      fileSectionHtml({ document, file, fileIndex, colouring: colourings[fileIndex], layout, viewState, worktreePath })
+      fileSectionHtml({ document, file, fileIndex, colouring: colourings[fileIndex], viewState, worktreePath })
     ),
     document.files.length === 0 && document.truncation !== null ? `<p class="diff-notice">${escapeHtml(truncationText({ document }))}</p>` : '',
     isFolded ? `<button class="codecard__more" type="button" data-action="expand-diff">Show all ${totalLines} lines</button>` : '',
@@ -124,7 +115,6 @@ interface FileSectionInput {
   readonly file: DiffFile
   readonly fileIndex: number
   readonly colouring: DiffColouring
-  readonly layout: DiffLayout
   readonly viewState: DiffViewState
   readonly worktreePath: string | null
 }
@@ -132,7 +122,7 @@ interface FileSectionInput {
 function fileSectionHtml(input: FileSectionInput): string {
   const { file, fileIndex, viewState } = input
   const fileKey: string = String(fileIndex)
-  const fileLayout: DiffLayout = viewState.layoutByFileKey.get(fileKey) ?? input.layout
+  const fileLayout: DiffLayout = viewState.layoutByFileKey.get(fileKey) ?? viewState.layout
   const isCollapsed: boolean = viewState.collapsedFileKeys.has(fileKey)
   return [
     `<section class="diff-file" data-layout="${fileLayout}" data-file-index="${fileIndex}"${isCollapsed ? ' data-collapsed="on"' : ''}>`,
@@ -140,13 +130,23 @@ function fileSectionHtml(input: FileSectionInput): string {
     `<button class="btn btn--ghost diff-file__fold" type="button" data-action="toggle-file" aria-expanded="${!isCollapsed}" aria-label="Show or hide this file">${isCollapsed ? '▸' : '▾'}</button>`,
     `<span class="diff-file__path">${escapeHtml(file.path ?? UNNAMED_FILE_LABEL)}</span>`,
     statsHtml({ file }),
+    layoutSegmentHtml({ fileLayout }),
+    '<button class="btn btn--ghost diff-file__copy" type="button" data-action="copy-diff">Copy</button>',
     editorButtonsHtml({ file, worktreePath: input.worktreePath }),
-    `<button class="btn btn--ghost diff-file__toggle" type="button" data-action="diff-layout" aria-pressed="${fileLayout === 'split'}">${LAYOUT_BUTTON_LABEL[fileLayout]}</button>`,
     '</header>',
     isCollapsed ? '' : `<div class="diff-scroll"><table class="diff-table"><tbody class="diff-rows diff-rows--${fileLayout}">${fileRowsHtml({ ...input, fileLayout })}</tbody></table></div>`,
     '</section>',
     ''
   ].join('')
+}
+
+/** Unified | Split as one segment; the shown layout is pressed, the other switches to itself (114.b.D). */
+function layoutSegmentHtml({ fileLayout }: { readonly fileLayout: DiffLayout }): string {
+  const buttons: string = DIFF_LAYOUTS.map(
+      (layout: DiffLayout): string =>
+        `<button class="btn btn--ghost diff-seg__btn" type="button" data-action="diff-layout" data-layout="${layout}" aria-pressed="${layout === fileLayout}">${LAYOUT_BUTTON_LABEL[layout]}</button>`
+  ).join('')
+  return `<span class="diff-seg" role="group" aria-label="Layout">${buttons}</span>`
 }
 
 // 114.a.6

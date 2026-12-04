@@ -303,3 +303,7 @@
 }
 .command-menu__item:hover, .command-menu__item:focus-visible { background: var(--app-hover-strong); outline: none; }
 .command-menu__note { margin: 8px; font: 12px var(--slo-font-mono); color: var(--app-text-dim); }
+
+/* A prompt written in Markdown renders as Markdown in its bubble (114.b.P §5.1). */
+.bubble.md { white-space: normal; font-size: 15px; line-height: 1.6; color: var(--slo-fg-bright); }
+.bubble.md > :last-child { margin-bottom: 0; }

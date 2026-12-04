@@ -40,6 +40,56 @@ function promptStateText(view: ChatView): string | null {
   return view.element.querySelector('.turn--user .prompt-state')?.textContent ?? null
 }
 
+/** 114.b.P §5.1: a prompt written in Markdown shows as Markdown in its bubble, sanitized like an answer. */
+describe('ChatView Markdown in user bubbles (114.b.P)', () => {
+  function userEntry({ text }: { readonly text: string }): ChatEntry {
+    return { kind: 'user', key: 'user:event-md', text, channelMessageId: null, delivery: null }
+  }
+
+  function bubble(view: ChatView): HTMLElement {
+    const element: HTMLElement | null = view.element.querySelector('.turn--user .bubble')
+    if (element === null) throw new Error('No user bubble')
+    return element
+  }
+
+  it('renders emphasis, lists, inline code and links', () => {
+    const view: ChatView = new ChatView()
+
+    renderEntries({ view, entries: [userEntry({ text: 'Fix **the parser**:\n\n- keep `tokens`\n- see https://example.com' })] })
+
+    expect(bubble(view).classList.contains('md')).toBe(true)
+    expect(bubble(view).querySelector('strong')?.textContent).toBe('the parser')
+    expect([...bubble(view).querySelectorAll('li')].map((item: Element): string | null => item.textContent)).toEqual(['keep tokens', 'see https://example.com'])
+    expect(bubble(view).querySelector('code')?.textContent).toBe('tokens')
+    expect(bubble(view).querySelector('a')?.getAttribute('href')).toBe('https://example.com')
+  })
+
+  it('keeps a single line break the user typed', () => {
+    const view: ChatView = new ChatView()
+
+    renderEntries({ view, entries: [userEntry({ text: 'first line\nsecond line' })] })
+
+    expect(bubble(view).querySelectorAll('br')).toHaveLength(1)
+  })
+
+  it('renders a fenced block as a snippet card', () => {
+    const view: ChatView = new ChatView()
+
+    renderEntries({ view, entries: [userEntry({ text: '```ts\nconst answer = 42\n```' })] })
+
+    expect(bubble(view).querySelector('.codecard--snippet')).not.toBeNull()
+  })
+
+  it('shows HTML the user typed as text, never as markup', () => {
+    const view: ChatView = new ChatView()
+
+    renderEntries({ view, entries: [userEntry({ text: '<img src=x onerror=alert(1)> <b>bold</b>' })] })
+
+    expect(bubble(view).querySelector('img, b')).toBeNull()
+    expect(bubble(view).textContent).toBe('<img src=x onerror=alert(1)> <b>bold</b>')
+  })
+})
+
 describe('ChatView pending prompt bubbles (113.a.2.2 §5.6)', () => {
   it.each<{ readonly state: PendingPromptState; readonly label: string }>([
     { state: 'starting', label: 'starting session…' },

@@ -34,7 +34,15 @@ import {
   type SidebarSession,
   type SloDesktopBridge,
   type StartProviderSignInInput,
-  type SubmitAuthorizationResponseInput
+  type SubmitAuthorizationResponseInput,
+  type StatWorkspacePathsInput,
+  type WorkspaceDirectoryInput,
+  type WorkspaceDirectoryListing,
+  type WorkspaceEntry,
+  type WorkspaceFile,
+  type WorkspaceFileIndex,
+  type WorkspacePathInput,
+  type WorkspaceStatItem
 } from '../../src/shared/contract'
 import { DesktopApp } from '../../src/renderer/src/app/desktopApp'
 
@@ -85,6 +93,13 @@ export interface BridgeScript {
   cancelProviderSignIn: (input: ProviderSignInReferenceInput) => Promise<void>
   openAuthorizationPage: (input: ProviderSignInReferenceInput) => Promise<void>
   copyAuthorizationLink: (input: ProviderSignInReferenceInput) => Promise<void>
+  // 114.a.4
+  /** The worktree every session sees: file text by relative posix path. The workspace defaults read from it. */
+  workspaceFiles: Record<string, string>
+  readWorkspaceFile: (input: WorkspacePathInput) => Promise<WorkspaceFile>
+  listWorkspaceDirectory: (input: WorkspaceDirectoryInput) => Promise<WorkspaceDirectoryListing>
+  listWorkspaceFiles: (input: SessionReferenceInput) => Promise<WorkspaceFileIndex>
+  statWorkspacePaths: (input: StatWorkspacePathsInput) => Promise<WorkspaceStatItem[]>
 }
 
 export interface ScriptedDesktopBridge {
@@ -270,7 +285,17 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     submitAuthorizationResponse: async (): Promise<void> => undefined,
     cancelProviderSignIn: async (): Promise<void> => undefined,
     openAuthorizationPage: async (): Promise<void> => undefined,
-    copyAuthorizationLink: async (): Promise<void> => undefined
+    copyAuthorizationLink: async (): Promise<void> => undefined,
+    workspaceFiles: {},
+    readWorkspaceFile: async ({ path }: WorkspacePathInput): Promise<WorkspaceFile> => readScriptedFile({ files: script.workspaceFiles, path }),
+    listWorkspaceDirectory: async ({ directory }: WorkspaceDirectoryInput): Promise<WorkspaceDirectoryListing> => ({
+      directory,
+      entries: listScriptedDirectory({ files: script.workspaceFiles, directory }),
+      truncated: false
+    }),
+    listWorkspaceFiles: async (): Promise<WorkspaceFileIndex> => ({ paths: Object.keys(script.workspaceFiles).sort(), truncated: false }),
+    statWorkspacePaths: async ({ paths }: StatWorkspacePathsInput): Promise<WorkspaceStatItem[]> =>
+      paths.map((path: string): WorkspaceStatItem => ({ path, outcome: 'ok', entry: null, stamp: { mtimeNs: '1', sizeBytes: 0 }, error: null }))
   }
   const openFollows: { readonly sessionId: string; readonly onUpdate: (update: HistoryFollowUpdate) => void }[] = []
   const helperStatusListeners: ((status: HelperStatus) => void)[] = []
@@ -339,6 +364,10 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     cancelProviderSignIn: (input) => record('cancelProviderSignIn', input, () => script.cancelProviderSignIn(input)),
     openAuthorizationPage: (input) => record('openAuthorizationPage', input, () => script.openAuthorizationPage(input)),
     copyAuthorizationLink: (input) => record('copyAuthorizationLink', input, () => script.copyAuthorizationLink(input)),
+    statWorkspacePaths: (input) => record('statWorkspacePaths', input, () => script.statWorkspacePaths(input)),
+    listWorkspaceDirectory: (input) => record('listWorkspaceDirectory', input, () => script.listWorkspaceDirectory(input)),
+    listWorkspaceFiles: (input) => record('listWorkspaceFiles', input, () => script.listWorkspaceFiles(input)),
+    readWorkspaceFile: (input) => record('readWorkspaceFile', input, () => script.readWorkspaceFile(input)),
     onProviderSignInUpdate: (listener: (update: ProviderSignInUpdate) => void) => {
       providerSignInListeners.push(listener)
       return (): void => {
@@ -392,6 +421,55 @@ export interface MountedDesktopApp {
 }
 
 /** Starts a real `DesktopApp` in a detached-from-test root, and returns a disposer that removes it. */
+/** The worktree root of every scripted session (`buildSidebarSession` sets it as `projectPath`). */
+const SCRIPTED_PROJECT_PATH: string = '/work/slo'
+
+/** The helper's path normalisation, enough for renderer tests: `./x`, `x` and the absolute spelling are one file. */
+function normaliseScriptedPath({ path }: { readonly path: string }): string {
+  const withoutRoot: string = path.startsWith(`${SCRIPTED_PROJECT_PATH}/`) ? path.slice(SCRIPTED_PROJECT_PATH.length + 1) : path
+  return withoutRoot.replace(/^(\.\/)+/, '')
+}
+
+/** Reads a scripted file as the helper and main would: not found, a folder, or the whole text. */
+function readScriptedFile({ files, path }: { readonly files: Record<string, string>; readonly path: string }): WorkspaceFile {
+  const relative: string = normaliseScriptedPath({ path })
+  if (path.split('/').includes('..')) {
+    throw new DesktopBridgeError({ code: 'path_outside_worktree', message: "This path is outside the session's worktree." })
+  }
+  const text: string | undefined = files[relative]
+  if (text === undefined) {
+    const isFolder: boolean = Object.keys(files).some((filePath: string) => filePath.startsWith(`${relative}/`))
+    throw isFolder
+      ? new DesktopBridgeError({ code: 'not_a_file', message: 'That path is a folder, not a file.' })
+      : new DesktopBridgeError({ code: 'file_not_found', message: 'File not found.' })
+  }
+  const sizeBytes: number = new TextEncoder().encode(text).length
+  return {
+    path: relative,
+    text,
+    version: { mtimeNs: '1764840000123456789', sizeBytes, sha256: '0'.repeat(64) },
+    totalBytes: sizeBytes,
+    isEditable: true,
+    readOnlyReason: null,
+    lineEnding: text.includes('\n') ? 'lf' : 'none'
+  }
+}
+
+/** The direct children of one scripted folder: folders first, then files, by name. */
+function listScriptedDirectory({ files, directory }: { readonly files: Record<string, string>; readonly directory: string }): WorkspaceEntry[] {
+  const prefix: string = directory === '' ? '' : `${directory}/`
+  const children: Map<string, WorkspaceEntry> = new Map()
+  for (const filePath of Object.keys(files)) {
+    if (!filePath.startsWith(prefix)) continue
+    const [name, ...rest] = filePath.slice(prefix.length).split('/')
+    const kind: WorkspaceEntry['kind'] = rest.length > 0 ? 'directory' : 'file'
+    children.set(name, { name, path: `${prefix}${name}`, kind, sizeBytes: kind === 'file' ? files[filePath].length : null, isSymlink: false })
+  }
+  return [...children.values()].sort(
+    (left: WorkspaceEntry, right: WorkspaceEntry) => Number(left.kind === 'file') - Number(right.kind === 'file') || left.name.localeCompare(right.name)
+  )
+}
+
 export function mountDesktopApp({ bridge }: { readonly bridge: SloDesktopBridge }): MountedDesktopApp {
   const root: HTMLElement = document.createElement('div')
   document.body.append(root)

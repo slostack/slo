@@ -51,12 +51,17 @@ from src.desktop.protocol import (
     StartProviderSignInPayloadDAO,
     StopFollowingPayloadDAO,
     SubmitAuthorizationResponsePayloadDAO,
+    WorkspaceListFilesPayloadDAO,
+    WorkspaceListPayloadDAO,
+    WorkspaceReadPayloadDAO,
+    WorkspaceStatPayloadDAO,
 )
 from src.desktop.sessions.dao import LocalSessionSummaryDAO
 from src.desktop.sessions.finder import LiveSessionFinder
 from src.desktop.settings.catalog import DesktopModelCatalog
 from src.desktop.settings.dao import SessionSettingsViewDAO, SettingsReceiptDAO
 from src.desktop.settings.sender import DesktopSettingsSender
+from src.desktop.workspace.service import WorkspaceFileService
 from src.utils.json_line_stdio import FrameLineReader, FrameWriter, JsonLineTooLargeError
 
 __all__ = ["DesktopHelper"]
@@ -134,6 +139,7 @@ class DesktopHelper:
         settings: DesktopSettingsSender,
         models: DesktopModelCatalog,
         authentication: DesktopAuthenticationService,
+        workspace: WorkspaceFileService,
     ) -> None:
         """Compose the helper from its collaborators.
 
@@ -148,6 +154,7 @@ class DesktopHelper:
             models (DesktopModelCatalog): Serves list_models.
             authentication (DesktopAuthenticationService): Serves the provider sign-in operations,
                 and cancels its running attempt when the helper stops.
+            workspace (WorkspaceFileService): Serves the read-side workspace operations (114.a.4).
         """
         self._finder: LiveSessionFinder = finder
         self._reader: SessionHistoryReader = reader
@@ -156,6 +163,7 @@ class DesktopHelper:
         self._settings: DesktopSettingsSender = settings
         self._models: DesktopModelCatalog = models
         self._authentication: DesktopAuthenticationService = authentication
+        self._workspace: WorkspaceFileService = workspace
         self._subscriptions: _FollowSubscriptions = _FollowSubscriptions()
         # Tasks that cancel an attempt whose event could not be written. Held so they are not collected early.
         self._sign_in_teardowns: set[asyncio.Task[None]] = set()
@@ -315,6 +323,30 @@ class DesktopHelper:
                 return await self._cancel_provider_sign_in(
                     payload=_payload_of(model=CancelProviderSignInPayloadDAO, request=request)
                 )
+            case "workspace_stat":
+                return (
+                    await self._workspace.stat(
+                        payload=_payload_of(model=WorkspaceStatPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "workspace_list":
+                return (
+                    await self._workspace.list_directory(
+                        payload=_payload_of(model=WorkspaceListPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "workspace_list_files":
+                return (
+                    await self._workspace.list_files(
+                        payload=_payload_of(model=WorkspaceListFilesPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "workspace_read":
+                return (
+                    await self._workspace.read_chunk(
+                        payload=_payload_of(model=WorkspaceReadPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
             case _:
                 raise DesktopRequestError(
                     code="unknown_operation", message="This helper does not serve that operation."

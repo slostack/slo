@@ -51,7 +51,20 @@ import {
   type StartProviderSignInInput,
   type SubmitAuthorizationResponseInput,
   type GetSettingsReceiptInput,
-  type StopFollowingInput
+  type StopFollowingInput,
+  // 114.a.4
+  LineEndingSchema,
+  ReadOnlyReasonSchema,
+  type FileStamp,
+  type FileVersion,
+  type LineEnding,
+  type ReadOnlyReason,
+  type StatWorkspacePathsInput,
+  type WorkspaceDirectoryInput,
+  type WorkspaceDirectoryListing,
+  type WorkspaceEntry,
+  type WorkspaceFileIndex,
+  type WorkspaceStatItem
 } from '../../shared/contract'
 
 /** Version written into every request and checked on every response and event. */
@@ -79,6 +92,11 @@ export interface HelperOperationShapes {
   readonly start_provider_sign_in: { readonly payload: StartProviderSignInInput; readonly result: null }
   readonly submit_authorization_response: { readonly payload: SubmitAuthorizationResponseInput; readonly result: null }
   readonly cancel_provider_sign_in: { readonly payload: ProviderSignInReferenceInput; readonly result: null }
+  // 114.a.4
+  readonly workspace_stat: { readonly payload: StatWorkspacePathsInput; readonly result: WorkspaceStatItem[] }
+  readonly workspace_list: { readonly payload: WorkspaceDirectoryInput; readonly result: WorkspaceDirectoryListing }
+  readonly workspace_list_files: { readonly payload: SessionReferenceInput; readonly result: WorkspaceFileIndex }
+  readonly workspace_read: { readonly payload: WorkspaceReadChunkInput; readonly result: WorkspaceReadChunk }
 }
 
 /** Wire operation names. */
@@ -319,6 +337,106 @@ type WireSettingsReceipt = z.infer<typeof WireSettingsReceiptSchema>
 type WireProviderAuthentication = z.infer<typeof WireProviderAuthenticationSchema>
 type WireSignInUpdate = z.infer<typeof WireSignInUpdateSchema>
 
+// ── Workspace (114) ───────────────────────────────────────────────────────────
+// Wire shapes of slo/src/desktop/workspace/dao.py (114.a.4 §6.3.4). 114.a.5 and 114.a.6 add theirs here.
+
+/** One chunk request. Main asks again from `offsetBytes + chunk length` until a chunk says `isLast`. */
+export interface WorkspaceReadChunkInput {
+  readonly sessionId: string
+  readonly path: string
+  readonly offsetBytes: number
+  readonly maxBytes: number
+}
+
+/** One chunk of a file, as main assembles it. It never reaches the renderer. */
+export interface WorkspaceReadChunk {
+  readonly path: string
+  readonly version: FileVersion
+  readonly totalBytes: number
+  readonly offsetBytes: number
+  readonly chunkBase64: string
+  readonly isLast: boolean
+  readonly isBinary: boolean
+  readonly readOnlyReason: ReadOnlyReason | null
+  readonly lineEnding: LineEnding
+}
+
+const WireFileStampSchema = z.object({ mtime_ns: z.string().regex(/^\d+$/), size_bytes: z.number().int().min(0) })
+const WireFileVersionSchema = WireFileStampSchema.extend({ sha256: z.string().regex(/^[0-9a-f]{64}$/) })
+const WireWorkspaceEntrySchema = z.object({
+  name: z.string().min(1),
+  path: z.string(),
+  kind: z.enum(['file', 'directory']),
+  size_bytes: z.number().int().min(0).nullable(),
+  is_symlink: z.boolean()
+})
+const WireWorkspaceStatSchema = z.object({
+  items: z.array(
+    z.object({
+      path: z.string(),
+      outcome: z.enum(['ok', 'error']),
+      entry: WireWorkspaceEntrySchema.nullish(),
+      stamp: WireFileStampSchema.nullish(),
+      error: DesktopErrorSchema.nullish()
+    })
+  )
+})
+const WireWorkspaceListingSchema = z.object({
+  directory: z.string(),
+  entries: z.array(WireWorkspaceEntrySchema),
+  truncated: z.boolean()
+})
+const WireWorkspaceIndexSchema = z.object({ paths: z.array(z.string()), truncated: z.boolean() })
+const WireWorkspaceReadSchema = z.object({
+  path: z.string(),
+  version: WireFileVersionSchema,
+  total_bytes: z.number().int().min(0),
+  offset_bytes: z.number().int().min(0),
+  chunk_base64: z.string(),
+  is_last: z.boolean(),
+  is_binary: z.boolean(),
+  read_only_reason: ReadOnlyReasonSchema.nullable(),
+  line_ending: LineEndingSchema
+})
+
+function toFileStamp(wire: z.infer<typeof WireFileStampSchema>): FileStamp {
+  return { mtimeNs: wire.mtime_ns, sizeBytes: wire.size_bytes }
+}
+
+function toFileVersion(wire: z.infer<typeof WireFileVersionSchema>): FileVersion {
+  return { ...toFileStamp(wire), sha256: wire.sha256 }
+}
+
+function toWorkspaceEntry(wire: z.infer<typeof WireWorkspaceEntrySchema>): WorkspaceEntry {
+  return { name: wire.name, path: wire.path, kind: wire.kind, sizeBytes: wire.size_bytes, isSymlink: wire.is_symlink }
+}
+
+function toWorkspaceStatItems(wire: z.infer<typeof WireWorkspaceStatSchema>): WorkspaceStatItem[] {
+  return wire.items.map(
+    (item): WorkspaceStatItem => ({
+      path: item.path,
+      outcome: item.outcome,
+      entry: item.entry == null ? null : toWorkspaceEntry(item.entry),
+      stamp: item.stamp == null ? null : toFileStamp(item.stamp),
+      error: item.error ?? null
+    })
+  )
+}
+
+function toWorkspaceReadChunk(wire: z.infer<typeof WireWorkspaceReadSchema>): WorkspaceReadChunk {
+  return {
+    path: wire.path,
+    version: toFileVersion(wire.version),
+    totalBytes: wire.total_bytes,
+    offsetBytes: wire.offset_bytes,
+    chunkBase64: wire.chunk_base64,
+    isLast: wire.is_last,
+    isBinary: wire.is_binary,
+    readOnlyReason: wire.read_only_reason,
+    lineEnding: wire.line_ending
+  }
+}
+
 // ── Per-operation codecs ──────────────────────────────────────────────────────
 
 /** Decodes the empty success body of an operation whose result is `null` (start, submit, cancel, stop). */
@@ -413,6 +531,31 @@ const helperCodecs: { readonly [TOperation in HelperOperation]: HelperCodec<TOpe
   cancel_provider_sign_in: {
     encodePayload: ({ attemptId }) => ({ attempt_id: attemptId }),
     decodeResult: decodeEmptyResult
+  },
+  // 114.a.4
+  workspace_stat: {
+    encodePayload: ({ sessionId, paths }) => ({ session_id: sessionId, paths }),
+    decodeResult: (payload) => toWorkspaceStatItems(WireWorkspaceStatSchema.parse(payload))
+  },
+  workspace_list: {
+    encodePayload: ({ sessionId, directory }) => ({ session_id: sessionId, directory }),
+    decodeResult: (payload) => {
+      const wire = WireWorkspaceListingSchema.parse(payload)
+      return { directory: wire.directory, entries: wire.entries.map(toWorkspaceEntry), truncated: wire.truncated }
+    }
+  },
+  workspace_list_files: {
+    encodePayload: ({ sessionId }) => ({ session_id: sessionId }),
+    decodeResult: (payload) => WireWorkspaceIndexSchema.parse(payload)
+  },
+  workspace_read: {
+    encodePayload: ({ sessionId, path, offsetBytes, maxBytes }) => ({
+      session_id: sessionId,
+      path,
+      offset_bytes: offsetBytes,
+      max_bytes: maxBytes
+    }),
+    decodeResult: (payload) => toWorkspaceReadChunk(WireWorkspaceReadSchema.parse(payload))
   }
 }
 

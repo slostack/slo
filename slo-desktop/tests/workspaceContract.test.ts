@@ -1,0 +1,79 @@
+import { describe, expect, it } from 'vitest'
+import {
+  DesktopErrorCodeSchema,
+  FileVersionSchema,
+  IpcChannel,
+  StatWorkspacePathsInputSchema,
+  WORKSPACE_PATH_MAX_CHARS,
+  WorkspaceDirectoryInputSchema,
+  WorkspaceFileSchema,
+  WorkspacePathInputSchema
+} from '../src/shared/contract'
+
+/** 114.a.4 §6.2: main checks the shape of every workspace input; the helper confines the path itself. */
+const SESSION_ID: string = '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f61'
+const SHA256: string = 'a'.repeat(64)
+
+describe('workspace bridge inputs (114.a.4)', () => {
+  it('accepts a relative path on the local node and an absolute one on a remote node', () => {
+    expect(WorkspacePathInputSchema.safeParse({ sessionId: SESSION_ID, path: 'src/app.ts' }).success).toBe(true)
+    expect(
+      WorkspacePathInputSchema.safeParse({
+        sessionId: SESSION_ID,
+        nodeId: '0b7e6c52-9f1a-4d4e-8c2b-3a5f6e7d8c90',
+        path: '/work/slo/src/app.ts'
+      }).success
+    ).toBe(true)
+  })
+
+  it('refuses an empty path, a NUL or newline, and a path over 4,096 characters', () => {
+    for (const path of ['', 'a\u0000b', 'a\nb', 'a'.repeat(WORKSPACE_PATH_MAX_CHARS + 1)]) {
+      expect(WorkspacePathInputSchema.safeParse({ sessionId: SESSION_ID, path }).success).toBe(false)
+    }
+  })
+
+  it('refuses a node id that is neither local nor a uuid', () => {
+    expect(WorkspacePathInputSchema.safeParse({ sessionId: SESSION_ID, nodeId: 'devbox', path: 'a' }).success).toBe(false)
+  })
+
+  it('accepts the root folder as an empty directory', () => {
+    expect(WorkspaceDirectoryInputSchema.safeParse({ sessionId: SESSION_ID, directory: '' }).success).toBe(true)
+  })
+
+  it('asks a stat about 1 to 32 paths', () => {
+    expect(StatWorkspacePathsInputSchema.safeParse({ sessionId: SESSION_ID, paths: [] }).success).toBe(false)
+    expect(StatWorkspacePathsInputSchema.safeParse({ sessionId: SESSION_ID, paths: Array(33).fill('a') }).success).toBe(false)
+    expect(StatWorkspacePathsInputSchema.safeParse({ sessionId: SESSION_ID, paths: ['a'] }).success).toBe(true)
+  })
+})
+
+describe('workspace results (114.a.4)', () => {
+  it('keeps nanosecond times as decimal text, because they exceed 2^53', () => {
+    expect(FileVersionSchema.safeParse({ mtimeNs: '1764840000123456789', sizeBytes: 3, sha256: SHA256 }).success).toBe(true)
+    expect(FileVersionSchema.safeParse({ mtimeNs: 1764840000123456789, sizeBytes: 3, sha256: SHA256 }).success).toBe(false)
+  })
+
+  it('describes a read-only file with its reason', () => {
+    const parsed = WorkspaceFileSchema.safeParse({
+      path: 'logo.png',
+      text: '',
+      version: { mtimeNs: '1', sizeBytes: 10, sha256: SHA256 },
+      totalBytes: 10,
+      isEditable: false,
+      readOnlyReason: 'binary',
+      lineEnding: 'none'
+    })
+
+    expect(parsed.success).toBe(true)
+  })
+
+  it('names the workspace error codes and the four read channels', () => {
+    for (const code of ['path_invalid', 'path_outside_worktree', 'file_not_found', 'not_a_file', 'workspace_unavailable', 'workspace_unsupported']) {
+      expect(DesktopErrorCodeSchema.safeParse(code).success).toBe(true)
+    }
+    expect(IpcChannel.readWorkspaceFile).toBe('slo:workspace:read-file')
+    expect(IpcChannel.listWorkspaceDirectory).toBe('slo:workspace:list')
+    expect(IpcChannel.listWorkspaceFiles).toBe('slo:workspace:list-files')
+    expect(IpcChannel.statWorkspacePaths).toBe('slo:workspace:stat')
+  })
+})

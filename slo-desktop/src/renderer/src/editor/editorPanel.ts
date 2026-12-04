@@ -1,0 +1,221 @@
+import { buildElement } from '../dom/buildElement'
+import { describeReadOnlyReason } from './editorIntent'
+import type { EditorWorkspace, OpenDocument } from './editorWorkspace'
+import { FileExplorer } from './fileExplorer'
+import { FileTabs } from './fileTabs'
+import { QuickOpen } from './quickOpen'
+
+/** Where the panel width is kept between launches (114 §6.10). */
+export const EDITOR_WIDTH_STORAGE_KEY: string = 'slo.editor.widthPx'
+export const EDITOR_WIDTH_MIN_PX: number = 320
+/** Largest share of the window the panel may take when not maximised. */
+export const EDITOR_WIDTH_MAX_RATIO: number = 0.7
+const EDITOR_WIDTH_DEFAULT_PX: number = 560
+const MAXIMISED_CLASS: string = 'editor-panel--maximised'
+
+type PanelAction = 'maximise' | 'close'
+
+export interface EditorPanelOptions {
+  /** A file chosen in the explorer or quick open. The owner opens it and reports failures. */
+  readonly onOpenFile: (input: { readonly path: string }) => void
+  /** Window width for the 70 % limit. Defaults to `window.innerWidth`. */
+  readonly viewportWidthPx?: () => number
+}
+
+/**
+ * The editor panel right of the chat (114 §6.5.1): explorer, file tabs, a read-only banner, the engine's
+ * surface and quick open. It is layout only: it tells the shown {@link EditorWorkspace} which tab to activate
+ * or close and redraws from it.
+ *
+ * Keys are bound on the panel root, so the composer keeps its own: ⌘P quick open, ⌘W close the active tab.
+ */
+export class EditorPanel {
+  readonly element: HTMLElement
+  private readonly options: EditorPanelOptions
+  private readonly titleElement: HTMLElement = buildElement({ tagName: 'span', className: 'editor-panel__title', text: 'Editor' })
+  private readonly bannerElement: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__banner', attributes: { role: 'status' } })
+  private readonly surfaceElement: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__surface' })
+  private readonly explorerSlot: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__explorer' })
+  private readonly tabs: FileTabs
+  private readonly quickOpen: QuickOpen
+  private workspace: EditorWorkspace | null = null
+  private explorer: FileExplorer | null = null
+
+  constructor(options: EditorPanelOptions) {
+    this.options = options
+    this.tabs = new FileTabs({
+      onActivate: ({ documentId }: { readonly documentId: string }): void => this.updateWorkspace({ change: (workspace: EditorWorkspace) => workspace.activate({ documentId }) }),
+      onClose: ({ documentId }: { readonly documentId: string }): void => this.updateWorkspace({ change: (workspace: EditorWorkspace) => workspace.close({ documentId }) })
+    })
+    this.quickOpen = new QuickOpen({
+      listFiles: () => this.requireWorkspace().listFiles(),
+      onOpenFile: (input: { readonly path: string }): void => this.options.onOpenFile(input)
+    })
+    this.element = this.buildLayout()
+    this.element.hidden = true
+    this.element.addEventListener('keydown', (event: KeyboardEvent): void => this.handleShortcut({ event }))
+    this.applyWidth({ widthPx: readSavedWidthPx() ?? EDITOR_WIDTH_DEFAULT_PX })
+  }
+
+  /** The element the engine draws into. */
+  surfaceHost(): HTMLElement {
+    return this.surfaceElement
+  }
+
+  isOpen(): boolean {
+    return !this.element.hidden
+  }
+
+  open(): void {
+    this.element.hidden = false
+  }
+
+  close(): void {
+    this.quickOpen.close()
+    this.element.hidden = true
+  }
+
+  /** Binds the explorer, tabs and quick open to one worktree's workspace and draws it. */
+  showWorkspace({ workspace }: { readonly workspace: EditorWorkspace }): void {
+    if (this.workspace !== workspace) {
+      this.workspace = workspace
+      this.explorer = new FileExplorer({
+        listDirectory: (input: { readonly directory: string }) => workspace.listDirectory(input),
+        onOpenFile: (input: { readonly path: string }): void => this.options.onOpenFile(input),
+        onRefresh: (): void => workspace.refreshListings()
+      })
+      this.explorerSlot.replaceChildren(this.explorer.element)
+      this.titleElement.textContent = worktreeNameOf({ key: workspace.key })
+      this.titleElement.title = workspace.key
+      void this.explorer.load().catch((): void => undefined)
+      workspace.showActive()
+    }
+    this.render()
+  }
+
+  /** Expands the explorer down to a folder and marks it. */
+  async revealDirectory({ path }: { readonly path: string }): Promise<void> {
+    await this.explorer?.revealDirectory({ path })
+  }
+
+  /** Redraws the tabs and the read-only banner from the shown workspace. */
+  render(): void {
+    const workspace: EditorWorkspace | null = this.workspace
+    this.tabs.render({ documents: workspace?.documents() ?? [], activeDocumentId: workspace?.activeDocumentId() ?? null })
+    const active: OpenDocument | null = workspace?.activeDocument() ?? null
+    const reason: string | null = active?.readOnlyReason == null ? null : describeReadOnlyReason({ reason: active.readOnlyReason })
+    this.bannerElement.hidden = reason === null
+    this.bannerElement.textContent = reason ?? ''
+  }
+
+  private updateWorkspace({ change }: { readonly change: (workspace: EditorWorkspace) => void }): void {
+    if (this.workspace === null) return
+    change(this.workspace)
+    this.render()
+  }
+
+  private requireWorkspace(): EditorWorkspace {
+    if (this.workspace === null) throw new Error('The editor panel shows no workspace yet.')
+    return this.workspace
+  }
+
+  private handleShortcut({ event }: { readonly event: KeyboardEvent }): void {
+    if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return
+    const key: string = event.key.toLowerCase()
+    if (key === 'p' && this.workspace !== null) {
+      event.preventDefault()
+      void this.quickOpen.open().catch((): void => this.quickOpen.close())
+      return
+    }
+    const activeId: string | null = this.workspace?.activeDocumentId() ?? null
+    if (key === 'w' && activeId !== null) {
+      event.preventDefault()
+      this.updateWorkspace({ change: (workspace: EditorWorkspace) => workspace.close({ documentId: activeId }) })
+    }
+  }
+
+  private runAction({ action }: { readonly action: PanelAction }): void {
+    if (action === 'close') this.close()
+    else this.element.classList.toggle(MAXIMISED_CLASS)
+  }
+
+  private buildLayout(): HTMLElement {
+    const resizer: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__resizer', attributes: { role: 'separator', 'aria-orientation': 'vertical', 'aria-label': 'Resize the editor' } })
+    resizer.addEventListener('pointerdown', (event: PointerEvent): void => this.startResize({ event }))
+    const head: HTMLElement = buildElement({
+      tagName: 'header',
+      className: 'editor-panel__head',
+      children: [this.titleElement, buildPanelButton({ action: 'maximise', label: 'Maximise' }), buildPanelButton({ action: 'close', label: 'Close' })]
+    })
+    head.addEventListener('click', (event: MouseEvent): void => {
+      const button: HTMLElement | null = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-panel-action]') : null
+      if (button !== null) this.runAction({ action: button.dataset.panelAction as PanelAction })
+    })
+    this.bannerElement.hidden = true
+    const main: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__main', children: [this.tabs.element, this.bannerElement, this.surfaceElement] })
+    return buildElement({
+      tagName: 'aside',
+      className: 'editor-panel',
+      attributes: { 'aria-label': 'Editor' },
+      children: [resizer, head, buildElement({ tagName: 'div', className: 'editor-panel__body', children: [this.explorerSlot, main] }), this.quickOpen.element]
+    })
+  }
+
+  /** Dragging the left edge: the panel's width is the distance from the pointer to the window's right edge. */
+  private startResize({ event }: { readonly event: PointerEvent }): void {
+    event.preventDefault()
+    let widthPx: number = this.clampWidth({ widthPx: this.viewportWidthPx() - event.clientX })
+    const move = (moveEvent: PointerEvent): void => {
+      widthPx = this.clampWidth({ widthPx: this.viewportWidthPx() - moveEvent.clientX })
+      this.applyWidth({ widthPx })
+    }
+    const stop = (): void => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', stop)
+      saveWidthPx({ widthPx })
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', stop)
+  }
+
+  private clampWidth({ widthPx }: { readonly widthPx: number }): number {
+    const maxPx: number = Math.max(EDITOR_WIDTH_MIN_PX, Math.floor(this.viewportWidthPx() * EDITOR_WIDTH_MAX_RATIO))
+    return Math.round(Math.min(maxPx, Math.max(EDITOR_WIDTH_MIN_PX, widthPx)))
+  }
+
+  /** CSSOM, not a style attribute: `style-src 'self'` blocks inline style attributes. */
+  private applyWidth({ widthPx }: { readonly widthPx: number }): void {
+    this.element.style.setProperty('--editor-w', `${this.clampWidth({ widthPx })}px`)
+  }
+
+  private viewportWidthPx(): number {
+    return this.options.viewportWidthPx?.() ?? window.innerWidth
+  }
+}
+
+function buildPanelButton({ action, label }: { readonly action: PanelAction; readonly label: string }): HTMLButtonElement {
+  return buildElement({ tagName: 'button', className: 'editor-panel__action', text: label, attributes: { type: 'button', 'data-panel-action': action } })
+}
+
+/** The last folder of the worktree path in a workspace key (`nodeId:projectPath`). */
+function worktreeNameOf({ key }: { readonly key: string }): string {
+  return key.slice(key.lastIndexOf('/') + 1) || key
+}
+
+/** `localStorage` may throw (blocked storage); a missing or unreadable width falls back to the default. */
+function readSavedWidthPx(): number | null {
+  try {
+    const saved: number = Number.parseInt(window.localStorage.getItem(EDITOR_WIDTH_STORAGE_KEY) ?? '', 10)
+    return Number.isFinite(saved) ? saved : null
+  } catch {
+    return null
+  }
+}
+
+function saveWidthPx({ widthPx }: { readonly widthPx: number }): void {
+  try {
+    window.localStorage.setItem(EDITOR_WIDTH_STORAGE_KEY, String(widthPx))
+  } catch {
+    // The width is a convenience; losing it is harmless.
+  }
+}

@@ -35,6 +35,7 @@ import { NodeRoster, type NodeTransition } from '../nodes/nodeRoster'
 import { isSameSessionRef, sessionKeyOf } from '../nodes/sessionRef'
 import { SessionSidebar } from '../sidebar/sessionSidebar'
 import { describeError } from './bridgeErrors'
+import { EditorWiring } from './editorWiring'
 import { composerAvailabilityFor, remoteReadOnlyReasonOf } from './composerAvailability'
 import { HelperBanner } from './helperBanner'
 import { PromptDispatcher, type PromptDispatchOutcome } from './promptDispatcher'
@@ -98,6 +99,8 @@ export class DesktopApp {
   private readonly nodes: NodeRoster = new NodeRoster()
   /** The "Add remote node" panel (113.a.2.9 §7.2). It is appended to the root when the app starts. */
   private readonly addNodePanel: AddNodePanel
+  /** The editor panel right of the chat (114.a.4); `/code` opens files through it. */
+  private readonly editor: EditorWiring
   /** Numbers each node list read, like the session list. A status event or a removal overtakes the reads in flight. */
   private latestNodeListRequest: number = 0
   private appliedNodeListRequest: number = 0
@@ -186,12 +189,18 @@ export class DesktopApp {
       onChange: (view: ProviderSignInView): void => this.providerDialog.render(view)
     })
     this.providerDialog = new ProviderAuthenticationDialog({ flow: this.providerSignIn })
+    this.editor = new EditorWiring({
+      bridge,
+      viewedSession: (): SidebarSession | null => this.selectedSession,
+      nodeLabelOf: ({ nodeId }: { readonly nodeId: NodeId }): string => this.nodes.labelOf({ nodeId }) ?? 'this node',
+      showNotice: ({ message }: { readonly message: string }): void => this.toast.show({ message })
+    })
   }
 
   start(): void {
     this.root.replaceChildren(
       this.helperBanner.element,
-      buildElement({ tagName: 'div', className: 'app', children: [this.sessionSidebar.element, this.chatView.element] }),
+      buildElement({ tagName: 'div', className: 'app', children: [this.sessionSidebar.element, this.chatView.element, this.editor.element] }),
       this.toast.element,
       this.providerDialog.element,
       this.addNodePanel.element
@@ -218,6 +227,7 @@ export class DesktopApp {
     // Closing the flow cancels a sign-in still running in the helper (113.a.2.8 A10).
     void this.providerSignIn.close()
     this.chatView.dispose()
+    this.editor.dispose()
     for (const unsubscribe of this.unsubscribeBridgeListeners.splice(0)) unsubscribe()
   }
 
@@ -650,6 +660,9 @@ export class DesktopApp {
         return
       case 'open-authentication':
         await this.providerSignIn.open()
+        return
+      case 'open-editor':
+        await this.editor.open({ request: action.request })
         return
     }
   }

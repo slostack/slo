@@ -38,6 +38,8 @@ from src.desktop.protocol import MAX_FRAME_BYTES, DesktopEventFrameDAO, DesktopR
 from src.desktop.sessions.finder import LiveSessionFinder
 from src.desktop.settings.catalog import DesktopModelCatalog
 from src.desktop.settings.sender import DesktopSettingsSender
+from src.desktop.workspace.service import WorkspaceFileService
+from src.desktop.workspace.session_workdir import SessionWorkdirResolver
 from src.utils.json_line_stdio import FrameWriter
 from tests.desktop.auth.conftest import FauxIdentityOAuthFactory
 from tests.desktop.conftest import HELPER_ARGV, DesktopHelperProcess, JsonFrame, desktop_helper_process
@@ -531,6 +533,7 @@ async def build_helper(*, authentication: DesktopAuthenticationService) -> Deskt
         settings=settings,
         models=catalog,
         authentication=authentication,
+        workspace=WorkspaceFileService(workdirs=SessionWorkdirResolver(history_store=history_store)),
     )
 
 

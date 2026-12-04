@@ -50,6 +50,6 @@ describe('interpretCommandLine (113.a.2.6 §6.1)', () => {
   })
 
   it('declares exactly the window commands of the spec', () => {
-    expect(Object.keys(WINDOW_COMMANDS).sort()).toEqual(['auth', 'clear', 'exit', 'new', 'q', 'quit', 'theme'])
+    expect(Object.keys(WINDOW_COMMANDS).sort()).toEqual(['auth', 'clear', 'code', 'exit', 'new', 'q', 'quit', 'theme'])
   })
 })

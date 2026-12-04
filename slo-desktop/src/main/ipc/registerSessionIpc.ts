@@ -38,6 +38,7 @@ import {
 } from '../../shared/contract'
 import { answerBridgeRequest, parseBridgeInput } from './bridgeRequest'
 import { FollowRegistry, type HeldFollow } from './followRegistry'
+import { splitNodeId } from './splitNodeId'
 
 /** Every channel this file registers. Keep in step with the `ipcMain.handle` calls in {@link registerSessionIpc}. */
 const SESSION_CHANNELS: readonly IpcChannelName[] = [
@@ -275,20 +276,6 @@ export function registerSessionIpc({
     })
     void follows.releaseAll()
   }
-}
-
-/**
- * Separates the node from a parsed bridge input. The helper never receives `nodeId` (113.a.2.9 §6), so the
- * payload it gets is the same as before nodes existed. An absent node id means the local node.
- *
- * @param {TInput} input - A bridge input that already passed its schema.
- * @returns {{ nodeId: NodeId; helperInput: Omit<TInput, 'nodeId'> }} The node, and the input without it.
- */
-function splitNodeId<TInput extends { readonly nodeId?: NodeId }>(
-  input: TInput
-): { readonly nodeId: NodeId; readonly helperInput: Omit<TInput, 'nodeId'> } {
-  const { nodeId = LOCAL_NODE_ID, ...helperInput } = input
-  return { nodeId, helperInput }
 }
 
 /**

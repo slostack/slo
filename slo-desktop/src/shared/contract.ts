@@ -258,7 +258,15 @@ export const DesktopErrorCodeSchema = z.enum([
   'node_not_connected',
   'node_already_added',
   'node_limit_reached',
-  'node_action_unsupported'
+  'node_action_unsupported',
+  // Workspace (114.a.4 §2.3): helper codes, then the main-only workspace_unsupported
+  'path_invalid',
+  'path_outside_worktree',
+  'file_not_found',
+  'not_a_file',
+  'workspace_unavailable',
+  'file_changed',
+  'workspace_unsupported'
 ])
 export type DesktopErrorCode = z.infer<typeof DesktopErrorCodeSchema>
 
@@ -550,6 +558,133 @@ export const PreferencesUpdateSchema = z.object({
 })
 export type PreferencesUpdate = z.infer<typeof PreferencesUpdateSchema>
 
+// ── Workspace (114) ───────────────────────────────────────────────────────────
+// The editor's file access (114.a.4 §6.2). The helper confines every path to the session's worktree;
+// these schemas only check shape. 114.a.5 and 114.a.6 add their lines under this header, marked `// 114.a.N`.
+
+export const WORKSPACE_PATH_MAX_CHARS = 4_096
+/** Open limit: larger files open read-only, first 5 MiB (code-editor.md §3). */
+export const WORKSPACE_OPEN_MAX_BYTES = 5_242_880
+/** Edit and save limit: one helper frame carries a write (decision D5). */
+export const WORKSPACE_EDIT_MAX_BYTES = 1_048_576
+/** Raw bytes per read chunk. Base64 of this is under 1 MiB, well inside a 2 MiB frame. */
+export const WORKSPACE_READ_CHUNK_BYTES = 786_432
+/** Paths one stat may ask about. */
+export const WORKSPACE_STAT_MAX_PATHS = 32
+
+export const ReadOnlyReasonSchema = z.enum(['binary', 'not_utf8', 'over_edit_limit', 'truncated_at_open_limit'])
+export type ReadOnlyReason = z.infer<typeof ReadOnlyReasonSchema>
+
+export const LineEndingSchema = z.enum(['lf', 'crlf', 'mixed', 'none'])
+export type LineEnding = z.infer<typeof LineEndingSchema>
+
+/** What stat says about a file. `mtimeNs` is decimal text: nanoseconds since the epoch exceed 2^53. */
+export const FileStampSchema = z.object({
+  mtimeNs: z.string().regex(/^\d+$/),
+  sizeBytes: z.number().int().min(0)
+})
+export type FileStamp = z.infer<typeof FileStampSchema>
+
+/** Identifies the file as it was on disk. `sha256` is of the bytes read, up to the open limit. */
+export const FileVersionSchema = FileStampSchema.extend({
+  sha256: z.string().regex(/^[0-9a-f]{64}$/)
+})
+export type FileVersion = z.infer<typeof FileVersionSchema>
+
+/** A path as the user or the agent wrote it: relative to the worktree, or absolute inside it. */
+export const WorkspacePathSchema = z
+  .string()
+  .min(1)
+  .max(WORKSPACE_PATH_MAX_CHARS)
+  .refine((path: string): boolean => !/[\u0000-\u001f]/.test(path), { message: 'A path may not contain control characters.' })
+
+export const WorkspacePathInputSchema = z.object({
+  sessionId: SessionIdSchema,
+  nodeId: NodeIdSchema.optional(),
+  path: WorkspacePathSchema
+})
+export type WorkspacePathInput = z.infer<typeof WorkspacePathInputSchema>
+
+export const WorkspaceDirectoryInputSchema = z.object({
+  sessionId: SessionIdSchema,
+  nodeId: NodeIdSchema.optional(),
+  /** Relative to the worktree; '' is the worktree itself. */
+  directory: z.union([z.literal(''), WorkspacePathSchema])
+})
+export type WorkspaceDirectoryInput = z.infer<typeof WorkspaceDirectoryInputSchema>
+
+export const StatWorkspacePathsInputSchema = z.object({
+  sessionId: SessionIdSchema,
+  nodeId: NodeIdSchema.optional(),
+  paths: z.array(WorkspacePathSchema).min(1).max(WORKSPACE_STAT_MAX_PATHS)
+})
+export type StatWorkspacePathsInput = z.infer<typeof StatWorkspacePathsInputSchema>
+
+export const WorkspaceEntrySchema = z.object({
+  name: z.string().min(1),
+  /** Posix path relative to the worktree root. */
+  path: z.string(),
+  kind: z.enum(['file', 'directory']),
+  sizeBytes: z.number().int().min(0).nullable(),
+  isSymlink: z.boolean()
+})
+export type WorkspaceEntry = z.infer<typeof WorkspaceEntrySchema>
+
+/** One path of a stat batch. One failed path does not fail the batch. */
+export const WorkspaceStatItemSchema = z.object({
+  path: z.string(),
+  outcome: z.enum(['ok', 'error']),
+  entry: WorkspaceEntrySchema.nullable(),
+  stamp: FileStampSchema.nullable(),
+  error: DesktopErrorSchema.nullable()
+})
+export type WorkspaceStatItem = z.infer<typeof WorkspaceStatItemSchema>
+
+export const WorkspaceDirectoryListingSchema = z.object({
+  directory: z.string(),
+  entries: z.array(WorkspaceEntrySchema),
+  /** True when the entry limit (2,000) or the helper's walk deadline stopped the scan. */
+  truncated: z.boolean()
+})
+export type WorkspaceDirectoryListing = z.infer<typeof WorkspaceDirectoryListingSchema>
+
+/** The quick-open index: every file of the worktree, gitignore-aware and bounded. */
+export const WorkspaceFileIndexSchema = z.object({
+  paths: z.array(z.string()),
+  truncated: z.boolean()
+})
+export type WorkspaceFileIndex = z.infer<typeof WorkspaceFileIndexSchema>
+
+export const WorkspaceFileSchema = z.object({
+  /** Normalised, relative, posix. Two spellings of one file have the same `path`. */
+  path: z.string(),
+  /** '' for a binary file. */
+  text: z.string(),
+  version: FileVersionSchema,
+  totalBytes: z.number().int().min(0),
+  isEditable: z.boolean(),
+  readOnlyReason: ReadOnlyReasonSchema.nullable(),
+  lineEnding: LineEndingSchema
+})
+export type WorkspaceFile = z.infer<typeof WorkspaceFileSchema>
+
+/** IPC channels of the workspace (114.a.4 §6.4). Spread into {@link IpcChannel}. */
+export const WorkspaceIpcChannel = {
+  statWorkspacePaths: 'slo:workspace:stat',
+  listWorkspaceDirectory: 'slo:workspace:list',
+  listWorkspaceFiles: 'slo:workspace:list-files',
+  readWorkspaceFile: 'slo:workspace:read-file'
+} as const
+
+/** The workspace methods of the renderer bridge (114.a.4 §6.4). Every request names the session whose worktree confines it. */
+export interface WorkspaceBridge {
+  statWorkspacePaths(input: StatWorkspacePathsInput): Promise<WorkspaceStatItem[]>
+  listWorkspaceDirectory(input: WorkspaceDirectoryInput): Promise<WorkspaceDirectoryListing>
+  listWorkspaceFiles(input: SessionReferenceInput): Promise<WorkspaceFileIndex>
+  /** Reads the whole file (up to 5 MiB) in chunks in main; the renderer sees one result. */
+  readWorkspaceFile(input: WorkspacePathInput): Promise<WorkspaceFile>
+}
+
 // ── IPC envelope ───────────────────────────────────────────────────────────────
 
 /**
@@ -599,14 +734,16 @@ export const IpcChannel = {
   cancelProviderSignIn: 'slo:auth:cancel',
   openAuthorizationPage: 'slo:auth:open-page',
   copyAuthorizationLink: 'slo:auth:copy-link',
-  providerSignInUpdate: 'slo:auth:update' // main → renderer
+  providerSignInUpdate: 'slo:auth:update', // main → renderer
+  // 114.a.4
+  ...WorkspaceIpcChannel
 } as const
 export type IpcChannelName = (typeof IpcChannel)[keyof typeof IpcChannel]
 
 // ── The bridge the renderer uses ───────────────────────────────────────────────
 
 /** The renderer-side bridge. Built by `createDesktopBridge` over `SloDesktopPreloadBridge`. */
-export interface SloDesktopBridge {
+export interface SloDesktopBridge extends WorkspaceBridge {
   // 113.a.2.1
   listSessions(): Promise<SidebarSession[]>
   readSessionHistory(input: ReadSessionHistoryInput): Promise<HistoryPage>

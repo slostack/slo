@@ -61,7 +61,8 @@ function mountSidebar(): SidebarHarness {
     onRemoveNode: (input: { readonly nodeId: string }): void => {
       reported.push({ action: 'remove-node', input })
     },
-    onResizeEnd: (): void => undefined
+    onResizeEnd: (): void => undefined,
+    onOpenAgents: (): void => undefined
   }
   const sidebar: SessionSidebar = new SessionSidebar(options)
   return { sidebar, element: sidebar.element, reported }

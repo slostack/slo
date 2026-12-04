@@ -258,6 +258,25 @@ describe('Composer submit keys (113.a.2.2 §5.6, A9)', () => {
     expect(sendButton.disabled).toBe(false)
   })
 
+  it('shows the action button while disabled with an action, and reports its click (114 §5.6)', () => {
+    const onAction = vi.fn<() => void>()
+    const root: HTMLDivElement = document.createElement('div')
+    document.body.append(root)
+    const composer: Composer = new Composer({ root, onSubmit: vi.fn(async (): Promise<void> => undefined), onAction })
+
+    composer.update({ enabled: false, reason: 'Sub-agents are driven by their orchestrator.', actionLabel: 'Back to Main' })
+    const actionButton: HTMLButtonElement = queryRequired<HTMLButtonElement>({ root, selector: '.composer-foot__action' })
+    actionButton.click()
+
+    expect(actionButton.hidden).toBe(false)
+    expect(actionButton.textContent).toBe('Back to Main')
+    expect(onAction).toHaveBeenCalledTimes(1)
+
+    composer.update(AVAILABLE)
+    expect(actionButton.hidden).toBe(true)
+    root.remove()
+  })
+
   it('restores a failed draft into an empty composer', () => {
     const { composer, textarea } = mountComposer({ onSubmit: vi.fn(async (): Promise<void> => undefined) })
 

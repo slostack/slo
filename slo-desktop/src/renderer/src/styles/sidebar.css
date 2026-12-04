@@ -1,5 +1,5 @@
 /* ===========================================================================
- * Sidebar: Local ▸ project ▸ session tree (113.a.2.1 §7.2), with the
+ * Sidebar: Local ▸ project ▸ root sessions (113.a.2.1 §7.2, 114 §5.5), with the
  * 113.a.2.3 and 113.a.2.4 controls: row actions, the hidden list, the footer
  * and the resizer. Design classes come from desktop-app-design.html section 3a.
  * ========================================================================= */
@@ -82,18 +82,6 @@ summary::-webkit-details-marker { display: none; }
 }
 .mini-btn:hover { background: var(--app-hover-strong); color: var(--slo-fg); }
 
-/* Session tree (113.a.2.12 §4): a parent's child sessions nest under it. Each depth is one class, because the
-   CSP forbids inline styles. Depths past 5 keep the depth 5 indent. The toggle sits in the indent gutter.
-   The step follows the sidebar width: 12px from 300px up, down to 6px at the 240px minimum, so a deep row
-   keeps a text column in a narrow sidebar. */
-.sessions { --tree-step: clamp(6px, calc((var(--sidebar-w) - 180px) / 10), 12px); }
-.session-row { --tree-indent: 0px; }
-.session-row--depth-1 { --tree-indent: var(--tree-step); }
-.session-row--depth-2 { --tree-indent: calc(2 * var(--tree-step)); }
-.session-row--depth-3 { --tree-indent: calc(3 * var(--tree-step)); }
-.session-row--depth-4 { --tree-indent: calc(4 * var(--tree-step)); }
-.session-row--depth-5 { --tree-indent: calc(5 * var(--tree-step)); }
-.session-row .session { padding-left: calc(33px + var(--tree-indent)); }
 /* The meta line clips at the row's text column, so a long parent hint never runs under the state chip. The short
    id keeps its width; the tags shrink and end in an ellipsis. */
 .session__meta { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; }
@@ -102,22 +90,17 @@ summary::-webkit-details-marker { display: none; }
   flex: 0 1 auto; min-width: 0; padding: 0 4px; border: 1px solid var(--app-rule); border-radius: 4px;
   font: 10px var(--slo-font-mono); color: var(--app-text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-/* The count of finished sub-agents hidden under a parent. Never shrinks, so it stays readable beside the tags. */
-.tree-hidden-hint {
-  flex: none; font: 10px var(--slo-font-mono); color: var(--app-text-dim); white-space: nowrap;
+/* The "N agents" badge of a root (114 §5.5). Its own button beside the row button, so a click on it never selects
+   the row. A small violet dot shows while any agent runs. */
+.session-row:has(> .session-row__badge) { display: flex; align-items: center; }
+.session-row:has(> .session-row__badge) > .session { flex: 1; min-width: 0; width: auto; }
+.session-row__badge {
+  flex: none; display: inline-flex; align-items: center; gap: 4px; margin: 0 6px 0 2px; padding: 0 7px; height: 20px;
+  border: 1px solid var(--app-rule); border-radius: 10px; background: var(--slo-panel);
+  font: 11px var(--slo-font-mono); color: var(--app-text-muted); white-space: nowrap;
 }
-.tree-toggle {
-  position: absolute; top: 50%; left: calc(4px + var(--tree-indent)); z-index: 1; transform: translateY(-50%);
-  height: 20px; padding: 0 2px; border: 0; border-radius: 5px; background: none;
-  font: 10px var(--slo-font-mono); color: var(--app-text-dim); white-space: nowrap;
-}
-.tree-toggle:hover { background: var(--app-hover-strong); color: var(--slo-fg); }
-/* A collapsed parent that hides the selected session: the selection marker, hollow, and a toggle in the same colour. */
-.session-row--holds-selection > .session::before {
-  content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 2.5px; border-radius: 2px;
-  border: 1px solid var(--app-sel-marker); box-sizing: border-box;
-}
-.session-row--holds-selection > .tree-toggle { color: var(--app-sel-marker); }
+.session-row__badge:hover { border-color: var(--slo-accent); color: var(--slo-fg); }
+.session-row__badge-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--slo-violet); }
 
 /* Hidden sessions (113.a.2.3 §6.4): dimmed rows, each with Restore */
 .side-label {

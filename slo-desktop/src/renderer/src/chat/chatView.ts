@@ -103,11 +103,21 @@ export interface ChatViewOptions {
   readonly highlighter?: CodeHighlighter
   /** The tool-row body sections (114 §3.5). Defaults to the chat's sections. */
   readonly toolRowSections?: ToolRowSections
+  /** A spawn chip asked for a sub-agent tab of the open root (114 §5.7). Without it the chips do nothing. */
+  readonly onOpenSessionTab?: (input: { readonly sessionId: string }) => void
+}
+
+/** Where the transcript of one session was scrolled when the user left it (114 §5.9). */
+interface ScrollMemory {
+  readonly scrollTop: number
+  readonly wasAtTail: boolean
 }
 
 export class ChatView {
   readonly element: HTMLElement
   private readonly headerElement: HTMLElement
+  /** Mount point for the sub-agent tab strip (114 §5.1), between the header and the transcript. */
+  private readonly tabsRootElement: HTMLElement
   private readonly transcriptElement: HTMLElement
   private readonly columnElement: HTMLElement
   /** Mount point for the prompt composer. Rebuilds of the transcript never touch it. */
@@ -133,17 +143,27 @@ export class ChatView {
   /** Every click in the chat that names a `data-action` (114 §3.5). */
   private readonly actionRegistry: ChatActionRegistry = new ChatActionRegistry()
   private readonly toolRowSections: ToolRowSections
+  private readonly onOpenSessionTab: NonNullable<ChatViewOptions['onOpenSessionTab']>
+  /** Scroll position per session key, saved when a render switches away from that session. Memory only. */
+  private readonly scrollMemoryBySessionKey: Map<string, ScrollMemory> = new Map()
   /** What the session id button shows after a click, until {@link COPY_FEEDBACK_MS} passes. */
   private copyFeedback: CopyFeedback | null = null
   private copyFeedbackTimerId: ReturnType<typeof setTimeout> | null = null
   private elapsedTimerId: ReturnType<typeof setInterval> | null = null
 
-  constructor({ copyText = rejectCopy, highlighter = markdownCodeHighlighter, toolRowSections = createChatToolRowSections() }: ChatViewOptions = {}) {
+  constructor({
+    copyText = rejectCopy,
+    highlighter = markdownCodeHighlighter,
+    toolRowSections = createChatToolRowSections(),
+    onOpenSessionTab = (): void => undefined
+  }: ChatViewOptions = {}) {
     this.copyText = copyText
+    this.onOpenSessionTab = onOpenSessionTab
     this.highlighter = highlighter
     this.toolRowSections = toolRowSections
     this.diagramRenderer = new DiagramRenderer({ applyLateChange: (change: () => void): void => this.keepTail({ change }) })
     this.headerElement = buildElement({ tagName: 'header', className: 'chat-head drag' })
+    this.tabsRootElement = buildElement({ tagName: 'div', className: 'tabs-root' })
     this.columnElement = buildElement({ tagName: 'div', className: 'col' })
     this.transcriptElement = buildElement({ tagName: 'div', className: 'transcript', children: [this.columnElement] })
     this.composerRootElement = buildElement({ tagName: 'div', className: 'composer-root' })
@@ -157,7 +177,7 @@ export class ChatView {
       tagName: 'main',
       className: 'chat',
       attributes: { 'aria-label': 'Session' },
-      children: [this.headerElement, this.transcriptElement, composerWrapElement]
+      children: [this.headerElement, this.tabsRootElement, this.transcriptElement, composerWrapElement]
     })
     this.highlightRepaint = new HighlightRepaint({
       highlighter,
@@ -175,7 +195,8 @@ export class ChatView {
     const sessionKey: string | null = state.session === null ? null : sessionKeyOf(state.session)
     const isNewSession: boolean = sessionKey !== this.renderedSessionKey
     // Measure before the rebuild: replacing children changes scrollHeight.
-    const shouldStickToTail: boolean = isNewSession || isNearBottom({ element: this.transcriptElement })
+    const shouldStickToTail: boolean = isNearBottom({ element: this.transcriptElement })
+    if (isNewSession) this.rememberScroll({ sessionKey: this.renderedSessionKey })
     this.renderedSessionKey = sessionKey
 
     this.renderedSession = state.session
@@ -189,7 +210,27 @@ export class ChatView {
     this.snippetViewStates.restore({ root: this.columnElement })
     this.diagramRenderer.hydrate({ root: this.columnElement })
     this.syncElapsedTicker()
-    if (shouldStickToTail) this.scrollToTail()
+    if (isNewSession) this.restoreScroll({ sessionKey })
+    else if (shouldStickToTail) this.scrollToTail()
+  }
+
+  /** Saves where the leaving session was scrolled, so a tab switch back lands there (114 §5.9). */
+  private rememberScroll({ sessionKey }: { readonly sessionKey: string | null }): void {
+    if (sessionKey === null) return
+    this.scrollMemoryBySessionKey.set(sessionKey, {
+      scrollTop: this.transcriptElement.scrollTop,
+      wasAtTail: isNearBottom({ element: this.transcriptElement })
+    })
+  }
+
+  /** A session seen before returns to its place, or to the tail when it was there; a new one opens at the tail. */
+  private restoreScroll({ sessionKey }: { readonly sessionKey: string | null }): void {
+    const memory: ScrollMemory | undefined = sessionKey === null ? undefined : this.scrollMemoryBySessionKey.get(sessionKey)
+    if (memory === undefined || memory.wasAtTail) {
+      this.scrollToTail()
+      return
+    }
+    this.transcriptElement.scrollTop = memory.scrollTop
   }
 
   /** Applies a change made between renders, such as a diagram that finished drawing, and stays at the tail if the transcript was there. */
@@ -215,6 +256,11 @@ export class ChatView {
   /** The element the prompt composer renders into. It is the same element for the life of the view. */
   composerRoot(): HTMLElement {
     return this.composerRootElement
+  }
+
+  /** The element the sub-agent tab strip renders into. It is the same element for the life of the view. */
+  tabsRoot(): HTMLElement {
+    return this.tabsRootElement
   }
 
   /** The element the settings chips render into. It is the same element for the life of the view. */
@@ -468,7 +514,11 @@ export class ChatView {
     const registry: ChatActionRegistry = this.actionRegistry
     registerSnippetActions({ registry, copyText: this.copyText, viewStates: this.snippetViewStates })
     registerDiffActions({ registry, copyText: this.copyText })
-    registerSessionActions({ registry, copySessionId: (): Promise<void> => this.copySessionId() })
+    registerSessionActions({
+      registry,
+      copySessionId: (): Promise<void> => this.copySessionId(),
+      openSessionTab: (input: { readonly sessionId: string }): void => this.onOpenSessionTab(input)
+    })
     registerDiagramActions({ registry, diagramViewer: this.diagramViewer })
   }
 }

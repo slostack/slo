@@ -671,3 +671,39 @@ describe('helper contract for the workspace read operations (114.a.4)', () => {
     ).toThrow()
   })
 })
+
+/** 114.a.5 §6.3.4: the write operation converts at the same boundary. */
+describe('helper contract for workspace_write (114.a.5)', () => {
+  const VERSION = { mtimeNs: '1764840000123456789', sizeBytes: 3, sha256: 'c'.repeat(64) }
+
+  it('encodes the replaced version in snake_case and leaves it out for must_not_exist', () => {
+    const replacing = encodeHelperRequest({
+      requestId: REQUEST_ID,
+      operation: 'workspace_write',
+      payload: { sessionId: SESSION_ID, path: 'a.ts', contentBase64: 'eAo=', precondition: 'version_matches', expectedVersion: VERSION }
+    })
+    const creating = encodeHelperRequest({
+      requestId: REQUEST_ID,
+      operation: 'workspace_write',
+      payload: { sessionId: SESSION_ID, path: 'b.ts', contentBase64: 'eAo=', precondition: 'must_not_exist' }
+    })
+
+    expect(replacing.payload).toEqual({
+      session_id: SESSION_ID,
+      path: 'a.ts',
+      content_base64: 'eAo=',
+      precondition: 'version_matches',
+      expected_version: { mtime_ns: '1764840000123456789', size_bytes: 3, sha256: 'c'.repeat(64) }
+    })
+    expect(creating.payload).toEqual({ session_id: SESSION_ID, path: 'b.ts', content_base64: 'eAo=', precondition: 'must_not_exist' })
+  })
+
+  it('decodes the written path and its new version', () => {
+    const written = decodeHelperResult({
+      operation: 'workspace_write',
+      payload: { path: 'src/a.ts', version: { mtime_ns: '1764840000123456789', size_bytes: 3, sha256: 'c'.repeat(64) } }
+    })
+
+    expect(written).toEqual({ path: 'src/a.ts', version: VERSION })
+  })
+})

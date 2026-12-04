@@ -7,7 +7,9 @@ import {
   WORKSPACE_PATH_MAX_CHARS,
   WorkspaceDirectoryInputSchema,
   WorkspaceFileSchema,
-  WorkspacePathInputSchema
+  WorkspacePathInputSchema,
+  WORKSPACE_EDIT_MAX_BYTES,
+  WriteWorkspaceFileInputSchema
 } from '../src/shared/contract'
 
 /** 114.a.4 §6.2: main checks the shape of every workspace input; the helper confines the path itself. */
@@ -75,5 +77,34 @@ describe('workspace results (114.a.4)', () => {
     expect(IpcChannel.listWorkspaceDirectory).toBe('slo:workspace:list')
     expect(IpcChannel.listWorkspaceFiles).toBe('slo:workspace:list-files')
     expect(IpcChannel.statWorkspacePaths).toBe('slo:workspace:stat')
+  })
+})
+
+describe('workspace write input (114.a.5)', () => {
+  const VERSION = { mtimeNs: '1764840000123456789', sizeBytes: 3, sha256: SHA256 }
+
+  it('accepts a version_matches write naming its version and a must_not_exist write without one', () => {
+    expect(
+      WriteWorkspaceFileInputSchema.safeParse({ sessionId: SESSION_ID, path: 'a.ts', text: 'x', precondition: 'version_matches', expectedVersion: VERSION }).success
+    ).toBe(true)
+    expect(WriteWorkspaceFileInputSchema.safeParse({ sessionId: SESSION_ID, path: 'a.ts', text: 'x', precondition: 'must_not_exist' }).success).toBe(true)
+  })
+
+  it('refuses version_matches without expectedVersion, and any blind overwrite (D13)', () => {
+    expect(WriteWorkspaceFileInputSchema.safeParse({ sessionId: SESSION_ID, path: 'a.ts', text: 'x', precondition: 'version_matches' }).success).toBe(false)
+    expect(WriteWorkspaceFileInputSchema.safeParse({ sessionId: SESSION_ID, path: 'a.ts', text: 'x', precondition: 'overwrite' }).success).toBe(false)
+  })
+
+  it('counts the edit limit in UTF-8 bytes, not characters', () => {
+    const atLimit: string = 'é'.repeat(WORKSPACE_EDIT_MAX_BYTES / 2)
+    const overLimit: string = `${atLimit}a`
+
+    expect(WriteWorkspaceFileInputSchema.safeParse({ sessionId: SESSION_ID, path: 'a.ts', text: atLimit, precondition: 'must_not_exist' }).success).toBe(true)
+    expect(WriteWorkspaceFileInputSchema.safeParse({ sessionId: SESSION_ID, path: 'a.ts', text: overLimit, precondition: 'must_not_exist' }).success).toBe(false)
+  })
+
+  it('names the write error codes and channel', () => {
+    for (const code of ['file_changed', 'file_too_large', 'file_read_only']) expect(DesktopErrorCodeSchema.safeParse(code).success).toBe(true)
+    expect(IpcChannel.writeWorkspaceFile).toBe('slo:workspace:write-file')
   })
 })

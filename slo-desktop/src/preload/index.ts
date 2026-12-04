@@ -30,6 +30,7 @@ import {
   WorkspaceDirectoryListingSchema,
   WorkspaceFileIndexSchema,
   WorkspaceFileSchema,
+  FileVersionSchema,
   WorkspaceStatItemSchema,
   type BridgeResult,
   type HelperStatus,
@@ -199,7 +200,9 @@ const bridge: SloDesktopPreloadBridge = {
   listWorkspaceDirectory: (input) =>
     invoke({ channel: IpcChannel.listWorkspaceDirectory, payload: input, resultSchema: WorkspaceDirectoryListingSchema }),
   listWorkspaceFiles: (input) => invoke({ channel: IpcChannel.listWorkspaceFiles, payload: input, resultSchema: WorkspaceFileIndexSchema }),
-  readWorkspaceFile: (input) => invoke({ channel: IpcChannel.readWorkspaceFile, payload: input, resultSchema: WorkspaceFileSchema })
+  readWorkspaceFile: (input) => invoke({ channel: IpcChannel.readWorkspaceFile, payload: input, resultSchema: WorkspaceFileSchema }),
+  // 114.a.5
+  writeWorkspaceFile: (input) => invoke({ channel: IpcChannel.writeWorkspaceFile, payload: input, resultSchema: FileVersionSchema })
 }
 
 contextBridge.exposeInMainWorld('sloDesktop', bridge)

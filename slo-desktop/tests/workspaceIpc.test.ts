@@ -70,6 +70,8 @@ class RecordingHelper implements WorkspaceHelper {
         return { paths: [this.options.label], truncated: false }
       case 'workspace_stat':
         return [{ path: 'a', outcome: 'ok', entry: null, stamp: { mtimeNs: '1', sizeBytes: 1 }, error: null }]
+      case 'workspace_write':
+        return { path: 'src/app.ts', version: { mtimeNs: '10', sizeBytes: 2, sha256: 'd'.repeat(64) } }
       default:
         throw new Error(`unexpected ${operation}`)
     }
@@ -203,5 +205,48 @@ describe('registerWorkspaceIpc (114.a.4 §6.4)', () => {
     const result = await invokeAs({ window, channel: IpcChannel.readWorkspaceFile, payload: { sessionId: SESSION_ID, path: '../x' } })
 
     expect(result).toEqual({ ok: false, error: { code: 'path_outside_worktree', message: "This path is outside the session's worktree." } })
+  })
+
+  // 114.a.5
+  it('writes through the helper of the named node, as base64 with the replaced version', async () => {
+    const local = new RecordingHelper({ label: 'local' })
+    const remote = new RecordingHelper({ label: 'remote' })
+    const window: BrowserWindow = registerWith({ helpers: () => ({ [LOCAL_NODE_ID]: local, [REMOTE_NODE_ID]: remote }) })
+    const expectedVersion = { mtimeNs: '9', sizeBytes: 12, sha256: 'e'.repeat(64) }
+
+    const result = await invokeAs({
+      window,
+      channel: IpcChannel.writeWorkspaceFile,
+      payload: { sessionId: SESSION_ID, nodeId: REMOTE_NODE_ID, path: 'src/app.ts', text: 'é\n', precondition: 'version_matches', expectedVersion }
+    })
+
+    expect(result).toEqual({ ok: true, value: { mtimeNs: '10', sizeBytes: 2, sha256: 'd'.repeat(64) } })
+    expect(remote.requests).toEqual([
+      {
+        operation: 'workspace_write',
+        payload: { sessionId: SESSION_ID, path: 'src/app.ts', contentBase64: Buffer.from('é\n').toString('base64'), precondition: 'version_matches', expectedVersion }
+      }
+    ])
+    expect(local.requests).toEqual([])
+  })
+
+  it('refuses text over 1 MiB and a write without its version before any helper is asked', async () => {
+    const local = new RecordingHelper({ label: 'local' })
+    const window: BrowserWindow = registerWith({ helpers: () => ({ [LOCAL_NODE_ID]: local }) })
+
+    const tooLarge = await invokeAs({
+      window,
+      channel: IpcChannel.writeWorkspaceFile,
+      payload: { sessionId: SESSION_ID, path: 'a.ts', text: 'a'.repeat(1_048_577), precondition: 'must_not_exist' }
+    })
+    const blind = await invokeAs({
+      window,
+      channel: IpcChannel.writeWorkspaceFile,
+      payload: { sessionId: SESSION_ID, path: 'a.ts', text: 'a', precondition: 'version_matches' }
+    })
+
+    expect(tooLarge).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    expect(blind).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    expect(local.requests).toEqual([])
   })
 })

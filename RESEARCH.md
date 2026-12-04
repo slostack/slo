@@ -359,3 +359,47 @@ A session is in progress when `availability !== 'stopped' && activity !== 'idle'
 ### Known failure modes
 
 - Test fixtures default to `activity: 'idle'`. An idle child is finished, so its parent starts collapsed. A test that needs a child row visible must pass `activity: 'working'` on that child, or press the parent's toggle first.
+
+## Slo Desktop components (spec family 114)
+
+Source: `Specifications/projects/slo/specifications/114-desktop-components/feature-specification.md`.
+
+### Snippet card and highlighter (114.a.1)
+
+- **Spike S1a: Shiki failed the speed gate, so the slice ships the highlight.js fallback (D12). G1 (colour
+  parity with Monaco) is not met.** Measured with Shiki 4.6.0 and its JavaScript regex engine under Electron
+  45's V8 (`ELECTRON_RUN_AS_NODE=1 electron script.mjs`): warm 500 lines of real TypeScript ≈ 210 ms (gate 60 ms),
+  cold first use ≈ 480 ms (gate 250 ms); 30 lines ≈ 20 ms. `codeToTokensWithThemes` tokenises once **per theme**,
+  so two themes double the cost. The Oniguruma engine is ≈ 65 ms but needs WASM (gate G-a5). highlight.js
+  `lib/common` is ≈ 5 ms. Slice 4 therefore uses Monaco's built-in `vs` / `vs-dark` themes, not Shiki colours.
+- Shiki 4.6.0 API names in the spec are correct (`createHighlighterCore` from `shiki/core`,
+  `createJavaScriptRegexEngine` from `shiki/engine/javascript`, `codeToTokensWithThemes` → `variants.light/dark`
+  `{ color, fontStyle }`, `@shikijs/langs/<id>`, `@shikijs/themes/light-plus|dark-plus`). Default-foreground
+  tokens come back with the theme's foreground colour, not null. Shiki is **not** installed.
+- CSP unchanged (`index.html` untouched). `scripts/cspSmoke.mjs` (run `npx electron scripts/cspSmoke.mjs` after
+  `npm run build`) loads the built page from `file://`, imports the lazy grammar chunks
+  (`highlight.js/lib/languages/{dockerfile,elixir}` split by literal `import()`), draws a folded card with the
+  built CSS, and fails on CSP reports, `style=` on a card, or blank rows. Passed. A negative control (an injected
+  `<style>`) makes it fail, so its CSP detection works. Electron 45: read `event.message` in `console-message`;
+  the positional arguments are deprecated.
+- The app itself writes styles through CSSOM (allowed by the CSP), and those show up as `style` attributes in
+  the DOM. A "no `style=`" check must be scoped to the elements under test.
+- Engine seam: `HighlightEngine` tokens carry a class name (`hljs-keyword`); `tokens.css` colours them through
+  theme variables, so output is theme-neutral (D1) and the cache key is language + content. The spec's
+  `TokenStyleRegistry`/`styleRuleSink` exist only to turn Shiki paints into classes, so they were not built.
+  `highlight.js` stays a dependency and the `.hljs-*` rules stay: snippets use them, and `codeDiff.ts` still
+  highlights per line with highlight.js until slice 2 moves diffs onto `CodeHighlighter`.
+- The `highlight.js/lib/common` instance is global. Lazy grammars are tracked per adapter, not with
+  `hljs.getLanguage`, or a second adapter (tests) would skip its own loader.
+- One highlighter per window: `markdownCodeHighlighter` (renderMarkdown.ts). Rendering stays synchronous: a
+  closed fence reads `highlightNow`; a miss renders plain with `data-highlight="pending"` and joins the key's
+  single run. Measured: a 300-line answer streamed in 40 pieces tokenises each closed block once.
+- A card is rebuilt from its own DOM: the code's `textContent` equals the source (each `.code-line` holds its
+  own `\n`), and `data-fence-info` keeps the info string. `HighlightRepaint` swaps pending cards on `onFilled`,
+  and after every chat rebuild (`ChatView.answerHtml` caches the plain HTML). A swap keeps the toggles but
+  resets that card's Copy label, like any rebuild.
+- markdown-it's fence content ends in `\n`. A final `\n` ends the last line instead of adding an empty one
+  (`splitSourceLines`), and Copy still returns the content with it.
+- Chat seams for later slices: clicks go through `ChatActionRegistry` (`chat/actions/*`, one module per area;
+  a second registration of one action throws); tool-row bodies through `ToolRowSections`
+  (`chat/sections/*`; output 100, error 200; a throwing section is left out and reported).

@@ -59,6 +59,8 @@ export function createUnavailableBridge(): SloDesktopBridge {
     // 114.a.5
     writeWorkspaceFile: rejectUnavailable,
     // 114.a.6
-    readWorkspaceHeadText: rejectUnavailable
+    readWorkspaceHeadText: rejectUnavailable,
+    // 114.b.E
+    readWorkspaceGitStatus: rejectUnavailable
   }
 }

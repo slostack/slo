@@ -730,3 +730,28 @@ describe('helper contract for workspace_head_text (114.a.6)', () => {
     expect(noRepository).toEqual({ path: 'a.ts', existsInHead: false, contentBase64: null, isBinary: false, reason: 'not_a_repository' })
   })
 })
+
+/** 114.b.E: the working-tree status converts at the same boundary. */
+describe('helper contract for workspace_git_status (114.b.E)', () => {
+  it('encodes the session in snake_case', () => {
+    const request = encodeHelperRequest({ requestId: REQUEST_ID, operation: 'workspace_git_status', payload: { sessionId: SESSION_ID } })
+
+    expect(request.payload).toEqual({ session_id: SESSION_ID })
+  })
+
+  it('decodes the branch and the changed files, and refuses an unknown change kind', () => {
+    const status = decodeHelperResult({
+      operation: 'workspace_git_status',
+      payload: { is_repository: true, branch: 'feat/x', changes: [{ path: 'src/a.ts', change: 'modified' }], truncated: false }
+    })
+
+    expect(status).toEqual({ isRepository: true, branch: 'feat/x', changes: [{ path: 'src/a.ts', change: 'modified' }], truncated: false })
+    expect(() =>
+      decodeHelperResult({
+        operation: 'workspace_git_status',
+        payload: { is_repository: true, branch: null, changes: [{ path: 'a', change: 'renamed' }], truncated: false }
+      })
+    ).toThrow()
+  })
+})
+

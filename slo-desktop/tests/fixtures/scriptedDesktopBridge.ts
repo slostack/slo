@@ -47,7 +47,9 @@ import {
   type WorkspaceStatItem,
   type FileVersion,
   type WriteWorkspaceFileInput,
-  type WorkspaceHeadText
+  type WorkspaceHeadText,
+  type WorkspaceChangedFile,
+  type WorkspaceGitStatus
 } from '../../src/shared/contract'
 import { DesktopApp } from '../../src/renderer/src/app/desktopApp'
 
@@ -110,6 +112,12 @@ export interface BridgeScript {
   /** 114.a.6: the committed text by relative posix path. A path without an entry is not in HEAD. */
   headFiles: Record<string, string>
   readWorkspaceHeadText: (input: WorkspacePathInput) => Promise<WorkspaceHeadText>
+  /**
+   * 114.b.E: the checked-out branch. Null (the default) is a worktree without git. A string makes the worktree a
+   * repository whose changes the default `readWorkspaceGitStatus` derives from `workspaceFiles` against `headFiles`.
+   */
+  gitBranch: string | null
+  readWorkspaceGitStatus: (input: SessionReferenceInput) => Promise<WorkspaceGitStatus>
   // 114.a.3
   /** Runs before a follow is accepted. Reject to refuse it (for example `too_many_subscriptions`); delay to hold the answer. */
   followSessionHistory: (input: FollowSessionHistoryInput) => Promise<void>
@@ -325,6 +333,11 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
       const text: string | undefined = script.headFiles[relative]
       return { path: relative, existsInHead: text !== undefined, text: text ?? null, isBinary: false, reason: null }
     },
+    gitBranch: null,
+    readWorkspaceGitStatus: async (): Promise<WorkspaceGitStatus> =>
+      script.gitBranch === null
+        ? { isRepository: false, branch: null, changes: [], truncated: false }
+        : { isRepository: true, branch: script.gitBranch, changes: scriptedChanges({ files: script.workspaceFiles, headFiles: script.headFiles }), truncated: false },
     followSessionHistory: async (): Promise<void> => undefined,
     historyEvents: {}
   }
@@ -410,6 +423,7 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     readWorkspaceFile: (input) => record('readWorkspaceFile', input, () => script.readWorkspaceFile(input)),
     writeWorkspaceFile: (input) => record('writeWorkspaceFile', input, () => script.writeWorkspaceFile(input)),
     readWorkspaceHeadText: (input) => record('readWorkspaceHeadText', input, () => script.readWorkspaceHeadText(input)),
+    readWorkspaceGitStatus: (input) => record('readWorkspaceGitStatus', input, () => script.readWorkspaceGitStatus(input)),
     onProviderSignInUpdate: (listener: (update: ProviderSignInUpdate) => void) => {
       providerSignInListeners.push(listener)
       return (): void => {
@@ -586,4 +600,14 @@ export function chatHeadingText(root: HTMLElement): string | null {
 /** The reason line under a disabled composer, or an empty string. */
 export function composerReasonText(root: HTMLElement): string {
   return root.querySelector('.composer-foot__reason')?.textContent ?? ''
+}
+
+/** 114.b.E: how the scripted worktree differs from HEAD, as `git status` would say it (sorted by path). */
+function scriptedChanges({ files, headFiles }: { readonly files: Record<string, string>; readonly headFiles: Record<string, string> }): WorkspaceChangedFile[] {
+  const paths: string[] = [...new Set([...Object.keys(files), ...Object.keys(headFiles)])].sort()
+  return paths.flatMap((path: string): WorkspaceChangedFile[] => {
+    if (!(path in headFiles)) return [{ path, change: 'untracked' }]
+    if (!(path in files)) return [{ path, change: 'deleted' }]
+    return files[path] === headFiles[path] ? [] : [{ path, change: 'modified' }]
+  })
 }

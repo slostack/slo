@@ -70,7 +70,10 @@ import {
   // 114.a.6
   HeadTextReasonSchema,
   type HeadTextReason,
-  type WorkspacePathInput
+  type WorkspacePathInput,
+  // 114.b.E
+  WorkingTreeChangeSchema,
+  type WorkspaceGitStatus
 } from '../../shared/contract'
 
 /** Version written into every request and checked on every response and event. */
@@ -107,6 +110,8 @@ export interface HelperOperationShapes {
   readonly workspace_write: { readonly payload: WorkspaceWriteInput; readonly result: WorkspaceWriteResult }
   // 114.a.6
   readonly workspace_head_text: { readonly payload: WorkspacePathInput; readonly result: WorkspaceHeadTextResult }
+  // 114.b.E
+  readonly workspace_git_status: { readonly payload: SessionReferenceInput; readonly result: WorkspaceGitStatus }
 }
 
 /** Wire operation names. */
@@ -469,6 +474,14 @@ const WireWorkspaceHeadTextSchema = z.object({
   reason: HeadTextReasonSchema.nullable()
 })
 
+// 114.b.E
+const WireWorkspaceGitStatusSchema = z.object({
+  is_repository: z.boolean(),
+  branch: z.string().nullable(),
+  changes: z.array(z.object({ path: z.string(), change: WorkingTreeChangeSchema })),
+  truncated: z.boolean()
+})
+
 function toFileStamp(wire: z.infer<typeof WireFileStampSchema>): FileStamp {
   return { mtimeNs: wire.mtime_ns, sizeBytes: wire.size_bytes }
 }
@@ -649,6 +662,14 @@ const helperCodecs: { readonly [TOperation in HelperOperation]: HelperCodec<TOpe
     decodeResult: (payload) => {
       const wire = WireWorkspaceHeadTextSchema.parse(payload)
       return { path: wire.path, existsInHead: wire.exists_in_head, contentBase64: wire.content_base64, isBinary: wire.is_binary, reason: wire.reason }
+    }
+  },
+  // 114.b.E
+  workspace_git_status: {
+    encodePayload: ({ sessionId }) => ({ session_id: sessionId }),
+    decodeResult: (payload) => {
+      const wire = WireWorkspaceGitStatusSchema.parse(payload)
+      return { isRepository: wire.is_repository, branch: wire.branch, changes: wire.changes, truncated: wire.truncated }
     }
   }
 }

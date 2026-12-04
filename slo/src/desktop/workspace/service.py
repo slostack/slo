@@ -66,7 +66,7 @@ from src.desktop.workspace.limits import (
     WALK_CLOCK_CHECK_EVERY,
     WALK_DEADLINE_SECONDS,
 )
-from src.desktop.workspace.session_workdir import SessionWorkdirResolver
+from src.desktop.workspace.session_workdir import WorkdirSource
 from src.utils.worktree_path import ConfinedPathDAO, WorktreeConfinement
 
 __all__ = ["WorkspaceFileService"]
@@ -90,18 +90,18 @@ class WorkspaceFileService:
     def __init__(
         self,
         *,
-        workdirs: SessionWorkdirResolver,
+        workdirs: WorkdirSource,
         clock: Callable[[], float] = time.monotonic,
         git: GitRunner = SubprocessGitRunner(),
     ) -> None:
         """Compose the service.
 
         Args:
-            workdirs (SessionWorkdirResolver): Gives each session's workdir.
+            workdirs (WorkdirSource): Gives each session's workdir (or, 114.b.S, the user skills folder).
             clock (Callable[[], float], optional): Monotonic seconds for walk deadlines. Tests pass a scripted one.
             git (GitRunner, optional): Runs ``git show`` for HEAD text (114.a.6) and ``git status`` (114.b.E).
         """
-        self._workdirs: SessionWorkdirResolver = workdirs
+        self._workdirs: WorkdirSource = workdirs
         self._clock: Callable[[], float] = clock
         self._git: GitRunner = git
         self._versions: _FileVersionCache = _FileVersionCache()

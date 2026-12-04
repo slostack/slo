@@ -292,7 +292,9 @@ export const DesktopErrorCodeSchema = z.enum([
   'workspace_unsupported',
   // 114.a.5: workspace writes
   'file_too_large',
-  'file_read_only'
+  'file_read_only',
+  // 114.b.S: settings tab
+  'user_skill_exists'
 ])
 export type DesktopErrorCode = z.infer<typeof DesktopErrorCodeSchema>
 
@@ -819,6 +821,153 @@ export interface WorkspaceBridge {
   readWorkspaceGitStatus(input: SessionReferenceInput): Promise<WorkspaceGitStatus>
 }
 
+// ── Settings tab (114.b.S) ────────────────────────────────────────────────────
+// Saved Slo settings and user skills of one node (114.b.S §4.5). The helper owns every rule (catalog, values,
+// confinement); these schemas check shape. A secret's value is never in a view; only a reveal carries it.
+
+/** How a setting's value is read: an absolute path, text, a secret, a whole number, a number > 0, 0/1, or a listed word. */
+export const SloSettingKindSchema = z.enum(['path', 'text', 'secret', 'integer', 'number', 'flag', 'choice'])
+export type SloSettingKind = z.infer<typeof SloSettingKindSchema>
+
+/** Longest value a setting may hold (the helper's `SETTING_VALUE_MAX_CHARS`). */
+export const SLO_SETTING_VALUE_MAX_CHARS = 4_096
+/** Most changes one save may carry. */
+export const SLO_SETTINGS_CHANGES_MAX = 100
+
+const SloSettingRevisionSchema = z.string().regex(/^[0-9a-f]{64}$/)
+const SloSettingNameSchema = z.string().regex(/^[A-Z][A-Z0-9_]{0,127}$/)
+
+/** One setting as the page shows it. `savedValue` and `environmentValue` are null for a secret. */
+export const SloSettingSchema = z.object({
+  name: z.string(),
+  label: z.string(),
+  group: z.string(),
+  description: z.string(),
+  kind: SloSettingKindSchema,
+  choices: z.array(z.string()),
+  defaultHint: z.string(),
+  isSecret: z.boolean(),
+  savedValue: z.string().nullable(),
+  hasSavedValue: z.boolean(),
+  /** What the helper's own environment sets; it wins over the saved value where both exist. */
+  environmentValue: z.string().nullable(),
+  isSetByEnvironment: z.boolean()
+})
+export type SloSetting = z.infer<typeof SloSettingSchema>
+
+export const SloSettingsViewSchema = z.object({
+  /** The node's settings file, shown to the user. */
+  settingsFile: z.string(),
+  /** sha256 of the file; null when there is none. A save names it, so a hand edit in between is a conflict. */
+  revision: SloSettingRevisionSchema.nullable(),
+  settings: z.array(SloSettingSchema)
+})
+export type SloSettingsView = z.infer<typeof SloSettingsViewSchema>
+
+/** One change of a save: a new value, or null to remove the saved value (back to Slo's default). */
+export const SloSettingChangeSchema = z.object({
+  name: SloSettingNameSchema,
+  value: z.string().max(SLO_SETTING_VALUE_MAX_CHARS).nullable()
+})
+export type SloSettingChange = z.infer<typeof SloSettingChangeSchema>
+
+/** Settings and skills of one node; an absent node is the local one. */
+export const SettingsNodeInputSchema = z.object({ nodeId: NodeIdSchema.optional() })
+export type SettingsNodeInput = z.infer<typeof SettingsNodeInputSchema>
+
+export const SaveSloSettingsInputSchema = z.object({
+  nodeId: NodeIdSchema.optional(),
+  revision: SloSettingRevisionSchema.nullable(),
+  changes: z.array(SloSettingChangeSchema).min(1).max(SLO_SETTINGS_CHANGES_MAX)
+})
+export type SaveSloSettingsInput = z.infer<typeof SaveSloSettingsInputSchema>
+
+export const RevealSloSettingInputSchema = z.object({ nodeId: NodeIdSchema.optional(), name: SloSettingNameSchema })
+export type RevealSloSettingInput = z.infer<typeof RevealSloSettingInputSchema>
+
+/** One user skill: its folder (`slug`), its SKILL.md, and the name and description of its front matter. */
+export const UserSkillSummarySchema = z.object({
+  slug: z.string(),
+  path: z.string(),
+  name: z.string(),
+  description: z.string()
+})
+export type UserSkillSummary = z.infer<typeof UserSkillSummarySchema>
+
+export const UserSkillListSchema = z.object({
+  /** The user skills folder on the node, shown to the user. */
+  folder: z.string(),
+  skills: z.array(UserSkillSummarySchema),
+  /** True when the 500-skill limit or the helper's walk deadline stopped the scan. */
+  truncated: z.boolean()
+})
+export type UserSkillList = z.infer<typeof UserSkillListSchema>
+
+/** Kebab-case, as the create-user-skill skill prescribes: one folder name, no slash or dot. */
+export const UserSkillSlugSchema = z.string().max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
+
+export const CreateUserSkillInputSchema = z.object({
+  nodeId: NodeIdSchema.optional(),
+  slug: UserSkillSlugSchema,
+  description: z
+    .string()
+    .min(1)
+    .max(300)
+    .refine((description: string): boolean => !/[\u0000-\u001f\u007f]/.test(description), { message: 'The description must be one line.' })
+})
+export type CreateUserSkillInput = z.infer<typeof CreateUserSkillInputSchema>
+
+export const UserSkillCreatedSchema = z.object({ path: z.string(), version: FileVersionSchema })
+export type UserSkillCreated = z.infer<typeof UserSkillCreatedSchema>
+
+/** The skill editor's file inputs: the workspace inputs with the user skills folder in place of a session. */
+export const UserSkillPathInputSchema = WorkspacePathInputSchema.omit({ sessionId: true })
+export type UserSkillPathInput = z.infer<typeof UserSkillPathInputSchema>
+
+export const UserSkillDirectoryInputSchema = WorkspaceDirectoryInputSchema.omit({ sessionId: true })
+export type UserSkillDirectoryInput = z.infer<typeof UserSkillDirectoryInputSchema>
+
+export const StatUserSkillPathsInputSchema = StatWorkspacePathsInputSchema.omit({ sessionId: true })
+export type StatUserSkillPathsInput = z.infer<typeof StatUserSkillPathsInputSchema>
+
+export const WriteUserSkillFileInputSchema = WriteWorkspaceFileInputSchema.innerType()
+  .omit({ sessionId: true })
+  .refine((input): boolean => input.precondition !== 'version_matches' || input.expectedVersion !== undefined, {
+    message: 'version_matches needs expectedVersion.'
+  })
+export type WriteUserSkillFileInput = z.infer<typeof WriteUserSkillFileInputSchema>
+
+/** IPC channels of the settings tab (114.b.S §5.3). Spread into {@link IpcChannel}. */
+export const SettingsIpcChannel = {
+  readSloSettings: 'slo:slo-settings:read',
+  saveSloSettings: 'slo:slo-settings:save',
+  revealSloSetting: 'slo:slo-settings:reveal',
+  listUserSkills: 'slo:user-skills:list',
+  createUserSkill: 'slo:user-skills:create',
+  statUserSkillPaths: 'slo:user-skills:stat',
+  listUserSkillDirectory: 'slo:user-skills:list-directory',
+  listUserSkillFiles: 'slo:user-skills:list-files',
+  readUserSkillFile: 'slo:user-skills:read-file',
+  writeUserSkillFile: 'slo:user-skills:write-file'
+} as const
+
+/** The settings tab's methods of the renderer bridge (114.b.S §5.3). Each request goes to the named node's helper. */
+export interface SettingsBridge {
+  readSloSettings(input: SettingsNodeInput): Promise<SloSettingsView>
+  /** Saves when the file is still `revision`; `file_changed` otherwise. Resolves with the view after the save. */
+  saveSloSettings(input: SaveSloSettingsInput): Promise<SloSettingsView>
+  /** The saved value of one setting (a secret's Show). Null when nothing is saved. */
+  revealSloSetting(input: RevealSloSettingInput): Promise<string | null>
+  listUserSkills(input: SettingsNodeInput): Promise<UserSkillList>
+  /** Creates `<slug>/SKILL.md` from the template; `user_skill_exists` when the slug has one. */
+  createUserSkill(input: CreateUserSkillInput): Promise<UserSkillCreated>
+  statUserSkillPaths(input: StatUserSkillPathsInput): Promise<WorkspaceStatItem[]>
+  listUserSkillDirectory(input: UserSkillDirectoryInput): Promise<WorkspaceDirectoryListing>
+  listUserSkillFiles(input: SettingsNodeInput): Promise<WorkspaceFileIndex>
+  readUserSkillFile(input: UserSkillPathInput): Promise<WorkspaceFile>
+  writeUserSkillFile(input: WriteUserSkillFileInput): Promise<FileVersion>
+}
+
 // ── IPC envelope ───────────────────────────────────────────────────────────────
 
 /**
@@ -872,14 +1021,16 @@ export const IpcChannel = {
   // 114.b.P
   listSlashCommands: 'slo:commands:list',
   // 114.a.4
-  ...WorkspaceIpcChannel
+  ...WorkspaceIpcChannel,
+  // 114.b.S
+  ...SettingsIpcChannel
 } as const
 export type IpcChannelName = (typeof IpcChannel)[keyof typeof IpcChannel]
 
 // ── The bridge the renderer uses ───────────────────────────────────────────────
 
 /** The renderer-side bridge. Built by `createDesktopBridge` over `SloDesktopPreloadBridge`. */
-export interface SloDesktopBridge extends WorkspaceBridge {
+export interface SloDesktopBridge extends WorkspaceBridge, SettingsBridge {
   // 113.a.2.1
   listSessions(): Promise<SidebarSession[]>
   readSessionHistory(input: ReadSessionHistoryInput): Promise<HistoryPage>

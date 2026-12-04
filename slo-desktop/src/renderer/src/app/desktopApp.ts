@@ -57,6 +57,7 @@ import { spawnChipsByRowKey, type SpawnChip } from '../session/spawnLinks'
 import { MAX_CONCURRENT_FOLLOWS, planTabFollows, type TabFollowPlan } from '../session/tabFollowPlanner'
 import { TabOrderBook } from '../session/tabOrderBook'
 import { UnreadTracker, type TabActivityMarker } from '../session/unreadTracker'
+import { SettingsView } from '../settings/settingsView'
 import { SessionSidebar } from '../sidebar/sessionSidebar'
 import { describeError } from './bridgeErrors'
 import { EditorWiring } from './editorWiring'
@@ -130,6 +131,8 @@ export class DesktopApp {
   private readonly addNodePanel: AddNodePanel
   /** The editor panel right of the chat (114.a.4); `/code` opens files through it. */
   private readonly editor: EditorWiring
+  /** The Settings page (114.b.S): the node's saved settings and user skills. */
+  private readonly settingsView: SettingsView
   /** Numbers each node list read, like the session list. A status event or a removal overtakes the reads in flight. */
   private latestNodeListRequest: number = 0
   private appliedNodeListRequest: number = 0
@@ -209,6 +212,8 @@ export class DesktopApp {
       onResizeEnd: ({ widthPx }: { readonly widthPx: number }): void => void this.saveSidebarWidth({ widthPx }),
       onOpenProviders: (): void => void this.providerSignIn.open(),
       onAddNode: (): void => this.addNodePanel.open(),
+      onOpenSettings: (): void => void this.settingsView.open({ section: 'environment' }),
+      onOpenUserSkills: (): void => void this.settingsView.open({ section: 'user_skills' }),
       onConnectNode: (input: RemoteNodeReferenceInput): void => void this.connectNode(input),
       onDisconnectNode: (input: RemoteNodeReferenceInput): void => void this.disconnectNode(input),
       onRemoveNode: (input: RemoteNodeReferenceInput): void => void this.removeNode(input)
@@ -262,6 +267,7 @@ export class DesktopApp {
       isNodeConnected: (input: NodeReferenceInput): boolean => this.canFollowOn(input),
       showNotice: ({ message }: { readonly message: string }): void => this.toast.show({ message })
     })
+    this.settingsView = new SettingsView({ bridge })
   }
 
   start(): void {
@@ -270,7 +276,8 @@ export class DesktopApp {
       buildElement({ tagName: 'div', className: 'app', children: [this.sessionSidebar.element, this.chatView.element, this.editor.element] }),
       this.toast.element,
       this.providerDialog.element,
-      this.addNodePanel.element
+      this.addNodePanel.element,
+      this.settingsView.element
     )
     this.chatView.element.append(this.chatActions.element)
     this.chatView.tabsRoot().append(this.tabStrip.element)
@@ -296,6 +303,7 @@ export class DesktopApp {
     void this.providerSignIn.close()
     this.chatView.dispose()
     this.editor.dispose()
+    this.settingsView.dispose()
     for (const unsubscribe of this.unsubscribeBridgeListeners.splice(0)) unsubscribe()
   }
 

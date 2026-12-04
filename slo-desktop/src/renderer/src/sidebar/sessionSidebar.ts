@@ -40,6 +40,10 @@ export interface SessionSidebarOptions {
   readonly onOpenProviders: () => void
   /** Opens the add-remote-node panel (113.a.2.9 §7.2). */
   readonly onAddNode: () => void
+  /** Opens the Settings page on its Environment section (114.b.S). */
+  readonly onOpenSettings: () => void
+  /** Opens the Settings page on its User skills section (114.b.S). */
+  readonly onOpenUserSkills: () => void
   readonly onConnectNode: (input: RemoteNodeReferenceInput) => void
   readonly onDisconnectNode: (input: RemoteNodeReferenceInput) => void
   readonly onRemoveNode: (input: RemoteNodeReferenceInput) => void
@@ -122,6 +126,8 @@ export class SessionSidebar {
   private readonly newSessionButton: HTMLButtonElement
   private readonly providersButton: HTMLButtonElement
   private readonly addNodeButton: HTMLButtonElement
+  private readonly settingsButton: HTMLButtonElement
+  private readonly userSkillsButton: HTMLButtonElement
   private readonly showHiddenButton: HTMLButtonElement
   private readonly resizerElement: HTMLElement
   /** Collapse state survives re-renders. Keys follow `nodeCollapseKeyOf` and `projectCollapseKeyOf`. */
@@ -154,6 +160,19 @@ export class SessionSidebar {
       className: 'btn btn--ghost',
       attributes: { type: 'button', 'data-control': 'add-node' },
       text: 'Add remote node'
+    })
+    // 114.b.S
+    this.settingsButton = buildElement({
+      tagName: 'button',
+      className: 'btn btn--ghost',
+      attributes: { type: 'button', 'data-control': 'settings' },
+      text: 'Settings'
+    })
+    this.userSkillsButton = buildElement({
+      tagName: 'button',
+      className: 'btn btn--ghost',
+      attributes: { type: 'button', 'data-control': 'user-skills' },
+      text: 'User skills'
     })
     this.showHiddenButton = buildElement({
       tagName: 'button',
@@ -195,7 +214,7 @@ export class SessionSidebar {
         buildElement({
           tagName: 'div',
           className: 'side-foot',
-          children: [this.providersButton, this.addNodeButton, this.showHiddenButton]
+          children: [this.providersButton, this.addNodeButton, this.showHiddenButton, this.settingsButton, this.userSkillsButton]
         }),
         this.resizerElement
       ]
@@ -290,6 +309,12 @@ export class SessionSidebar {
         return
       case 'add-node':
         this.options.onAddNode()
+        return
+      case 'settings':
+        this.options.onOpenSettings()
+        return
+      case 'user-skills':
+        this.options.onOpenUserSkills()
         return
       default:
         return

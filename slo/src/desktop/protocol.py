@@ -97,6 +97,17 @@ DesktopOperation = Literal[
     "list_slash_commands",
     # Workspace, working-tree status for the Changes list and explorer markers (114.b.E)
     "workspace_git_status",
+    # Settings tab: saved Slo settings and user skills (114.b.S)
+    "slo_settings_read",
+    "slo_settings_write",
+    "slo_settings_reveal",
+    "user_skills_list",
+    "user_skill_create",
+    "user_skills_stat",
+    "user_skills_list_directory",
+    "user_skills_list_files",
+    "user_skills_read",
+    "user_skills_write",
 ]
 
 DesktopErrorCode = Literal[
@@ -130,6 +141,8 @@ DesktopErrorCode = Literal[
     "file_too_large",
     "file_read_only",
     "file_changed",
+    # Settings tab (114.b.S)
+    "user_skill_exists",
 ]
 
 

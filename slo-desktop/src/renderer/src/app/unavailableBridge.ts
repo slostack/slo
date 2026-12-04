@@ -63,6 +63,17 @@ export function createUnavailableBridge(): SloDesktopBridge {
     // 114.b.P
     listSlashCommands: rejectUnavailable,
     // 114.b.E
-    readWorkspaceGitStatus: rejectUnavailable
+    readWorkspaceGitStatus: rejectUnavailable,
+    // 114.b.S
+    readSloSettings: rejectUnavailable,
+    saveSloSettings: rejectUnavailable,
+    revealSloSetting: rejectUnavailable,
+    listUserSkills: rejectUnavailable,
+    createUserSkill: rejectUnavailable,
+    statUserSkillPaths: rejectUnavailable,
+    listUserSkillDirectory: rejectUnavailable,
+    listUserSkillFiles: rejectUnavailable,
+    readUserSkillFile: rejectUnavailable,
+    writeUserSkillFile: rejectUnavailable
   }
 }

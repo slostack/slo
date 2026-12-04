@@ -3,9 +3,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from config.saved_settings import SavedSettingsApplication, apply_saved_settings
 from config.timeout_resolver import positive_float_env
 
-__all__ = ["cfg", "__cfg__", "is_dev", "is_test", "is_staging", "USER_SKILLS_DIR", "USER_WORKFLOWS_DIR"]
+__all__ = [
+    "cfg",
+    "__cfg__",
+    "is_dev",
+    "is_test",
+    "is_staging",
+    "resolve_user_skills_dir",
+    "SAVED_SETTINGS",
+    "USER_SKILLS_DIR",
+    "USER_WORKFLOWS_DIR",
+]
+
+# 114.b.S: the node's saved settings (``~/.slo/settings.json``) fill the names this process's environment
+# leaves unset. It runs first, so every value below, and every later ``os.environ`` read, sees them.
+SAVED_SETTINGS: SavedSettingsApplication = apply_saved_settings(environ=os.environ)
 
 env = os.environ.get("SLO_ENV", "development")
 
@@ -305,13 +320,22 @@ def _resolve_kb_location() -> ResolvedDirectory:
 SKILLS_LOCATION: ResolvedDirectory = _resolve_skills_location()
 SKILLS_DIR: str = SKILLS_LOCATION.path
 
+def resolve_user_skills_dir() -> Path:
+    """Return the user skills folder: ``$SLO_USER_SKILLS_DIR``, else ``$SLO_HOME/user_skills``.
+
+    Read at call time, like ``_current_slo_home``, so the desktop helper and tests follow the environment
+    they run in. The folder may not exist.
+
+    Returns:
+        Path: The user skills folder.
+    """
+    return Path(os.environ.get("SLO_USER_SKILLS_DIR") or str(_current_slo_home() / "user_skills"))
+
+
 # User-defined skills and workflows (spec 29).
 # These directories are created on first write by the creation skills;
 # their absence at session start is not an error.
-USER_SKILLS_DIR: str = os.environ.get(
-    "SLO_USER_SKILLS_DIR",
-    str(SLO_HOME / "user_skills"),
-)
+USER_SKILLS_DIR: str = str(resolve_user_skills_dir())
 USER_WORKFLOWS_DIR: str = os.environ.get(
     "SLO_USER_WORKFLOWS_DIR",
     str(SLO_HOME / "user_workflows"),

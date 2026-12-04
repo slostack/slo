@@ -50,7 +50,21 @@ import {
   type WorkspaceHeadText,
   type SlashCommand,
   type WorkspaceChangedFile,
-  type WorkspaceGitStatus
+  type WorkspaceGitStatus,
+  // 114.b.S
+  type CreateUserSkillInput,
+  type RevealSloSettingInput,
+  type SaveSloSettingsInput,
+  type SettingsNodeInput,
+  type SloSetting,
+  type SloSettingsView,
+  type StatUserSkillPathsInput,
+  type UserSkillCreated,
+  type UserSkillDirectoryInput,
+  type UserSkillList,
+  type UserSkillPathInput,
+  type UserSkillSummary,
+  type WriteUserSkillFileInput
 } from '../../src/shared/contract'
 import { DesktopApp } from '../../src/renderer/src/app/desktopApp'
 
@@ -127,6 +141,24 @@ export interface BridgeScript {
   // 114.b.P
   /** What `listSlashCommands` does. Defaults to {@link SCRIPTED_SLASH_COMMANDS}, the same list for every node. */
   listSlashCommands: (input: { readonly nodeId: NodeId }) => Promise<SlashCommand[]>
+  // 114.b.S
+  /** The node's settings as the helper shows them. A secret row never holds its value; `secretValues` does. */
+  sloSettings: SloSettingsView
+  /** Saved secret values by name: what a reveal returns. */
+  secretValues: Record<string, string>
+  readSloSettings: (input: SettingsNodeInput) => Promise<SloSettingsView>
+  /** Honours the revision like the helper (`file_changed`), then applies the changes to `sloSettings`. */
+  saveSloSettings: (input: SaveSloSettingsInput) => Promise<SloSettingsView>
+  revealSloSetting: (input: RevealSloSettingInput) => Promise<string | null>
+  /** The user skills folder: file text by relative posix path (`<slug>/SKILL.md`). */
+  userSkillFiles: Record<string, string>
+  listUserSkills: (input: SettingsNodeInput) => Promise<UserSkillList>
+  createUserSkill: (input: CreateUserSkillInput) => Promise<UserSkillCreated>
+  statUserSkillPaths: (input: StatUserSkillPathsInput) => Promise<WorkspaceStatItem[]>
+  listUserSkillDirectory: (input: UserSkillDirectoryInput) => Promise<WorkspaceDirectoryListing>
+  listUserSkillFiles: (input: SettingsNodeInput) => Promise<WorkspaceFileIndex>
+  readUserSkillFile: (input: UserSkillPathInput) => Promise<WorkspaceFile>
+  writeUserSkillFile: (input: WriteUserSkillFileInput) => Promise<FileVersion>
 }
 
 export interface ScriptedDesktopBridge {
@@ -180,6 +212,35 @@ export interface CreateScriptedBridgeOptions {
 }
 
 const DEFAULT_PREFERENCES: DesktopPreferences = { selectedSessionId: null, sidebarWidthPx: 300 }
+
+// 114.b.S
+/** One settings row as the helper would send it; tests override what they need. */
+export function buildSloSetting(input: Partial<SloSetting> & { readonly name: string }): SloSetting {
+  return {
+    label: input.name,
+    group: 'Folders',
+    description: `What ${input.name} does.`,
+    kind: 'text',
+    choices: [],
+    defaultHint: '',
+    isSecret: false,
+    savedValue: null,
+    hasSavedValue: false,
+    environmentValue: null,
+    isSetByEnvironment: false,
+    ...input
+  }
+}
+
+/** A small catalog: a folder, a choice and a secret, in two groups. */
+const DEFAULT_SLO_SETTINGS: readonly SloSetting[] = [
+  buildSloSetting({ name: 'SLO_KB_DIR', label: 'Knowledge base folder', kind: 'path', defaultHint: '$SLO_HOME/KnowledgeBase/KB' }),
+  buildSloSetting({ name: 'SLO_LOG_LEVEL', label: 'Log level', group: 'Diagnostics', kind: 'choice', choices: ['DEBUG', 'INFO'], defaultHint: 'INFO' }),
+  buildSloSetting({ name: 'SLO_OPENROUTER_API_KEY', label: 'OpenRouter API key', group: 'Models and providers', kind: 'secret', isSecret: true })
+]
+
+/** The scripted skill writes reuse the workspace write; the session id is a placeholder the helper never sees. */
+const SCRIPTED_SKILLS_SESSION_ID: string = '00000000-0000-4000-8000-000000000000'
 
 const SCRIPTED_REMOTE_NODE_ID: string = '0b7e6c52-9f1a-4d4e-8c2b-3a5f6e7d8c90'
 
@@ -362,7 +423,26 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
         : { isRepository: true, branch: script.gitBranch, changes: scriptedChanges({ files: script.workspaceFiles, headFiles: script.headFiles }), truncated: false },
     followSessionHistory: async (): Promise<void> => undefined,
     historyEvents: {},
-    listSlashCommands: async (): Promise<SlashCommand[]> => SCRIPTED_SLASH_COMMANDS.map((command) => ({ ...command }))
+    listSlashCommands: async (): Promise<SlashCommand[]> => SCRIPTED_SLASH_COMMANDS.map((command) => ({ ...command })),
+    sloSettings: { settingsFile: '/home/me/.slo/settings.json', revision: null, settings: [...DEFAULT_SLO_SETTINGS] },
+    secretValues: {},
+    readSloSettings: async (): Promise<SloSettingsView> => script.sloSettings,
+    saveSloSettings: async (input: SaveSloSettingsInput): Promise<SloSettingsView> => saveScriptedSettings({ script, input }),
+    revealSloSetting: async ({ name }: RevealSloSettingInput): Promise<string | null> => script.secretValues[name] ?? null,
+    userSkillFiles: {},
+    listUserSkills: async (): Promise<UserSkillList> => ({ folder: '/home/me/.slo/user_skills', skills: listScriptedSkills({ files: script.userSkillFiles }), truncated: false }),
+    createUserSkill: async (input: CreateUserSkillInput): Promise<UserSkillCreated> => createScriptedSkill({ files: script.userSkillFiles, input }),
+    statUserSkillPaths: async ({ paths }: StatUserSkillPathsInput): Promise<WorkspaceStatItem[]> =>
+      paths.map((path: string): WorkspaceStatItem => statScriptedFile({ files: script.userSkillFiles, path })),
+    listUserSkillDirectory: async ({ directory }: UserSkillDirectoryInput): Promise<WorkspaceDirectoryListing> => ({
+      directory,
+      entries: listScriptedDirectory({ files: script.userSkillFiles, directory }),
+      truncated: false
+    }),
+    listUserSkillFiles: async (): Promise<WorkspaceFileIndex> => ({ paths: Object.keys(script.userSkillFiles).sort(), truncated: false }),
+    readUserSkillFile: async ({ path }: UserSkillPathInput): Promise<WorkspaceFile> => readScriptedFile({ files: script.userSkillFiles, path }),
+    writeUserSkillFile: async (input: WriteUserSkillFileInput): Promise<FileVersion> =>
+      writeScriptedFile({ files: script.userSkillFiles, input: { ...input, sessionId: SCRIPTED_SKILLS_SESSION_ID } })
   }
   const followLog: string[] = []
   const openFollows: { readonly sessionId: string; readonly onUpdate: (update: HistoryFollowUpdate) => void }[] = []
@@ -448,6 +528,17 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     readWorkspaceHeadText: (input) => record('readWorkspaceHeadText', input, () => script.readWorkspaceHeadText(input)),
     listSlashCommands: (input) => record('listSlashCommands', input, () => script.listSlashCommands({ nodeId: input?.nodeId ?? LOCAL_NODE_ID })),
     readWorkspaceGitStatus: (input) => record('readWorkspaceGitStatus', input, () => script.readWorkspaceGitStatus(input)),
+    // 114.b.S
+    readSloSettings: (input) => record('readSloSettings', input, () => script.readSloSettings(input)),
+    saveSloSettings: (input) => record('saveSloSettings', input, () => script.saveSloSettings(input)),
+    revealSloSetting: (input) => record('revealSloSetting', input, () => script.revealSloSetting(input)),
+    listUserSkills: (input) => record('listUserSkills', input, () => script.listUserSkills(input)),
+    createUserSkill: (input) => record('createUserSkill', input, () => script.createUserSkill(input)),
+    statUserSkillPaths: (input) => record('statUserSkillPaths', input, () => script.statUserSkillPaths(input)),
+    listUserSkillDirectory: (input) => record('listUserSkillDirectory', input, () => script.listUserSkillDirectory(input)),
+    listUserSkillFiles: (input) => record('listUserSkillFiles', input, () => script.listUserSkillFiles(input)),
+    readUserSkillFile: (input) => record('readUserSkillFile', input, () => script.readUserSkillFile(input)),
+    writeUserSkillFile: (input) => record('writeUserSkillFile', input, () => script.writeUserSkillFile(input)),
     onProviderSignInUpdate: (listener: (update: ProviderSignInUpdate) => void) => {
       providerSignInListeners.push(listener)
       return (): void => {
@@ -634,4 +725,43 @@ function scriptedChanges({ files, headFiles }: { readonly files: Record<string, 
     if (!(path in files)) return [{ path, change: 'deleted' }]
     return files[path] === headFiles[path] ? [] : [{ path, change: 'modified' }]
   })
+}
+
+// 114.b.S
+/** Saves like `slo_settings_write`: the revision must match, a secret's value goes to `secretValues` only. */
+function saveScriptedSettings({ script, input }: { readonly script: BridgeScript; readonly input: SaveSloSettingsInput }): SloSettingsView {
+  if (input.revision !== script.sloSettings.revision) {
+    throw new DesktopBridgeError({ code: 'file_changed', message: 'Settings changed on this node since they were read. They were reloaded.' })
+  }
+  const settings: SloSetting[] = script.sloSettings.settings.map((setting: SloSetting): SloSetting => {
+    const change = input.changes.find((candidate) => candidate.name === setting.name)
+    if (change === undefined) return setting
+    if (!setting.isSecret) return { ...setting, savedValue: change.value, hasSavedValue: change.value !== null }
+    if (change.value === null) delete script.secretValues[setting.name]
+    else script.secretValues[setting.name] = change.value
+    return { ...setting, hasSavedValue: change.value !== null }
+  })
+  const revision: string = createHash('sha256').update(JSON.stringify([settings, script.secretValues])).digest('hex')
+  script.sloSettings = { ...script.sloSettings, revision, settings }
+  return script.sloSettings
+}
+
+/** Lists `<slug>/SKILL.md` files, named by their `name:` and `description:` front matter lines. */
+function listScriptedSkills({ files }: { readonly files: Record<string, string> }): UserSkillSummary[] {
+  return Object.keys(files)
+    .filter((path: string) => path.endsWith('/SKILL.md'))
+    .sort()
+    .map((path: string): UserSkillSummary => {
+      const slug: string = path.slice(0, -'/SKILL.md'.length)
+      const text: string = files[path]
+      return { slug, path, name: /^name: (.+)$/m.exec(text)?.[1] ?? slug, description: /^description: (.+)$/m.exec(text)?.[1] ?? '' }
+    })
+}
+
+/** Creates a skill like `user_skill_create`: refused when the slug has a SKILL.md. */
+function createScriptedSkill({ files, input }: { readonly files: Record<string, string>; readonly input: CreateUserSkillInput }): UserSkillCreated {
+  const path: string = `${input.slug}/SKILL.md`
+  if (files[path] !== undefined) throw new DesktopBridgeError({ code: 'user_skill_exists', message: `A skill named ${input.slug} already exists.` })
+  files[path] = `---\nname: ${input.slug}\ndescription: ${input.description}\n---\n\n# ${input.slug}\n\n## Guidance\n\nFollow the steps.\n`
+  return { path, version: scriptedVersionOf({ text: files[path] }) }
 }

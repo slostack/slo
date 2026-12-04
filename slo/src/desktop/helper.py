@@ -64,6 +64,18 @@ from src.desktop.commands.catalog import DesktopSlashCommandCatalog
 from src.desktop.settings.catalog import DesktopModelCatalog
 from src.desktop.settings.dao import SessionSettingsViewDAO, SettingsReceiptDAO
 from src.desktop.settings.sender import DesktopSettingsSender
+from src.desktop.slo_settings.dao import SloSettingRevealPayloadDAO, SloSettingsWritePayloadDAO
+from src.desktop.slo_settings.service import SloSettingsService
+from src.desktop.user_skills.catalog import UserSkillCatalog
+from src.desktop.user_skills.dao import (
+    UserSkillCreatePayloadDAO,
+    UserSkillsListDirectoryPayloadDAO,
+    UserSkillsListFilesPayloadDAO,
+    UserSkillsReadPayloadDAO,
+    UserSkillsStatPayloadDAO,
+    UserSkillsWritePayloadDAO,
+)
+from src.desktop.user_skills.folder import UserSkillsFolder
 from src.desktop.workspace.dao import WorkspaceWritePayloadDAO
 from src.desktop.workspace.service import WorkspaceFileService
 from src.utils.json_line_stdio import FrameLineReader, FrameWriter, JsonLineTooLargeError
@@ -145,6 +157,9 @@ class DesktopHelper:
         authentication: DesktopAuthenticationService,
         workspace: WorkspaceFileService,
         slash_commands: Optional[DesktopSlashCommandCatalog] = None,
+        slo_settings: Optional[SloSettingsService] = None,
+        user_skills: Optional[UserSkillCatalog] = None,
+        user_skill_files: Optional[WorkspaceFileService] = None,
     ) -> None:
         """Compose the helper from its collaborators.
 
@@ -163,6 +178,12 @@ class DesktopHelper:
                 114.a.6 HEAD text).
             slash_commands (Optional[DesktopSlashCommandCatalog]): Serves list_slash_commands (114.b.P).
                 Defaults to the shipped registry.
+            slo_settings (Optional[SloSettingsService]): Serves the saved Slo settings operations (114.b.S).
+                Defaults to this process's settings file and environment.
+            user_skills (Optional[UserSkillCatalog]): Serves ``user_skills_list`` and ``user_skill_create``.
+                Defaults to the configured user skills folder.
+            user_skill_files (Optional[WorkspaceFileService]): Serves the skill editor's file operations, confined
+                to the user skills folder. Defaults to a workspace service over that folder.
         """
         self._finder: LiveSessionFinder = finder
         self._reader: SessionHistoryReader = reader
@@ -174,6 +195,11 @@ class DesktopHelper:
         self._workspace: WorkspaceFileService = workspace
         self._slash_commands: DesktopSlashCommandCatalog = (
             slash_commands if slash_commands is not None else DesktopSlashCommandCatalog()
+        )
+        self._slo_settings: SloSettingsService = slo_settings or SloSettingsService.for_this_process()
+        self._user_skills: UserSkillCatalog = user_skills or UserSkillCatalog(folder=UserSkillsFolder())
+        self._user_skill_files: WorkspaceFileService = user_skill_files or WorkspaceFileService(
+            workdirs=UserSkillsFolder()
         )
         self._subscriptions: _FollowSubscriptions = _FollowSubscriptions()
         # Tasks that cancel an attempt whose event could not be written. Held so they are not collected early.
@@ -376,6 +402,59 @@ class DesktopHelper:
                 return (
                     await self._workspace.git_status(
                         payload=_payload_of(model=WorkspaceGitStatusPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            # 114.b.S
+            case "slo_settings_read":
+                return (await self._slo_settings.read()).model_dump(mode="json")
+            case "slo_settings_write":
+                return (
+                    await self._slo_settings.write(
+                        payload=_payload_of(model=SloSettingsWritePayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "slo_settings_reveal":
+                return (
+                    await self._slo_settings.reveal(
+                        payload=_payload_of(model=SloSettingRevealPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "user_skills_list":
+                return (await self._user_skills.list_skills()).model_dump(mode="json")
+            case "user_skill_create":
+                return (
+                    await self._user_skills.create_skill(
+                        payload=_payload_of(model=UserSkillCreatePayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "user_skills_stat":
+                return (
+                    await self._user_skill_files.stat(
+                        payload=_payload_of(model=UserSkillsStatPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "user_skills_list_directory":
+                return (
+                    await self._user_skill_files.list_directory(
+                        payload=_payload_of(model=UserSkillsListDirectoryPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "user_skills_list_files":
+                return (
+                    await self._user_skill_files.list_files(
+                        payload=_payload_of(model=UserSkillsListFilesPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "user_skills_read":
+                return (
+                    await self._user_skill_files.read_chunk(
+                        payload=_payload_of(model=UserSkillsReadPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "user_skills_write":
+                return (
+                    await self._user_skill_files.write_file(
+                        payload=_payload_of(model=UserSkillsWritePayloadDAO, request=request)
                     )
                 ).model_dump(mode="json")
             case _:

@@ -34,6 +34,10 @@ import {
   WorkspaceGitStatusSchema,
   WorkspaceHeadTextSchema,
   WorkspaceStatItemSchema,
+  // 114.b.S
+  SloSettingsViewSchema,
+  UserSkillCreatedSchema,
+  UserSkillListSchema,
   type BridgeResult,
   type HelperStatus,
   type HostStoppedNotice,
@@ -214,7 +218,20 @@ const bridge: SloDesktopPreloadBridge = {
   listSlashCommands: (input) => invoke({ channel: IpcChannel.listSlashCommands, payload: input, resultSchema: z.array(SlashCommandSchema) }),
   // 114.b.E
   readWorkspaceGitStatus: (input) =>
-    invoke({ channel: IpcChannel.readWorkspaceGitStatus, payload: input, resultSchema: WorkspaceGitStatusSchema })
+    invoke({ channel: IpcChannel.readWorkspaceGitStatus, payload: input, resultSchema: WorkspaceGitStatusSchema }),
+  // 114.b.S
+  readSloSettings: (input) => invoke({ channel: IpcChannel.readSloSettings, payload: input, resultSchema: SloSettingsViewSchema }),
+  saveSloSettings: (input) => invoke({ channel: IpcChannel.saveSloSettings, payload: input, resultSchema: SloSettingsViewSchema }),
+  revealSloSetting: (input) => invoke({ channel: IpcChannel.revealSloSetting, payload: input, resultSchema: z.string().nullable() }),
+  listUserSkills: (input) => invoke({ channel: IpcChannel.listUserSkills, payload: input, resultSchema: UserSkillListSchema }),
+  createUserSkill: (input) => invoke({ channel: IpcChannel.createUserSkill, payload: input, resultSchema: UserSkillCreatedSchema }),
+  statUserSkillPaths: (input) =>
+    invoke({ channel: IpcChannel.statUserSkillPaths, payload: input, resultSchema: z.array(WorkspaceStatItemSchema) }),
+  listUserSkillDirectory: (input) =>
+    invoke({ channel: IpcChannel.listUserSkillDirectory, payload: input, resultSchema: WorkspaceDirectoryListingSchema }),
+  listUserSkillFiles: (input) => invoke({ channel: IpcChannel.listUserSkillFiles, payload: input, resultSchema: WorkspaceFileIndexSchema }),
+  readUserSkillFile: (input) => invoke({ channel: IpcChannel.readUserSkillFile, payload: input, resultSchema: WorkspaceFileSchema }),
+  writeUserSkillFile: (input) => invoke({ channel: IpcChannel.writeUserSkillFile, payload: input, resultSchema: FileVersionSchema })
 }
 
 contextBridge.exposeInMainWorld('sloDesktop', bridge)

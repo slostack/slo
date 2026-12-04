@@ -167,7 +167,7 @@ class SkillsLoader:
         """
         try:
             raw: str = skill_file.read_text(encoding="utf-8")
-            frontmatter: dict = cls._extract_frontmatter(raw=raw)
+            frontmatter: dict = cls.extract_frontmatter(raw=raw)
             description: Optional[str] = frontmatter.get("description")
             if not description or not description.strip():
                 log_info(
@@ -194,7 +194,7 @@ class SkillsLoader:
             return None
 
     @classmethod
-    def _extract_frontmatter(cls, *, raw: str) -> dict:
+    def extract_frontmatter(cls, *, raw: str) -> dict:
         """Extract and parse YAML frontmatter from a markdown file.
 
         Args:

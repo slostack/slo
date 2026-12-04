@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DesktopBridgeError, type NodeView, type WorkspaceFile } from '../src/shared/contract'
+import { DesktopBridgeError, type HistoryEventView, type NodeView, type ToolFileChange, type WorkspaceFile } from '../src/shared/contract'
 import { FakeCodeEditorEngine } from './fixtures/fakeCodeEditorEngine'
 import {
   buildLocalNodeView,
@@ -202,6 +202,170 @@ describe('editing in the app (114.a.5)', () => {
     await vi.waitFor(() =>
       expect(editorPanel().querySelector('.editor-panel__banner')?.textContent).toContain('app.ts changed on disk (the agent may have edited it after you opened it).')
     )
+    expect(engine.readText({ documentId: APP_ID })).toBe('mine')
+  })
+})
+
+/**
+ * 114.a.6 journey: the chat's entry points open the editor of the viewed session's worktree, "Open diff in editor"
+ * shows HEAD beside the working tree, and an agent's edit result checks the open files at once (no poll, no focus).
+ */
+describe('open in editor from the chat (114.a.6)', () => {
+  const APP_ID: string = 'local:/work/slo:src/app.ts'
+  let sequence: number = 0
+
+  function event(input: Pick<HistoryEventView, 'kind'> & Partial<HistoryEventView>): HistoryEventView {
+    sequence += 1
+    return {
+      eventId: `event-${sequence}`,
+      sequence,
+      turnId: 'turn-1',
+      iteration: 0,
+      recordedAt: '2026-11-28T10:00:00Z',
+      text: null,
+      deltaKind: null,
+      blockId: null,
+      toolName: null,
+      toolCallId: null,
+      toolInputPreview: null,
+      toolOutput: null,
+      errorMessage: null,
+      channelMessageId: null,
+      resultText: null,
+      commandStatus: null,
+      restoreDraft: null,
+      previousModelName: null,
+      previousReasoningLevel: null,
+      modelName: null,
+      reasoningLevel: null,
+      toolFileChange: null,
+      ...input
+    }
+  }
+
+  function toolEvents({ toolCallId, change }: { readonly toolCallId: string; readonly change: ToolFileChange }): HistoryEventView[] {
+    return [
+      event({ kind: 'tool_call', toolCallId, toolName: change.operation, toolInputPreview: JSON.stringify({ path: change.path }), toolFileChange: change }),
+      event({ kind: 'tool_result', toolCallId, toolName: change.operation, toolOutput: `Applied 1 edit(s) to ${change.path}` })
+    ]
+  }
+
+  async function mountWithHistory({ events }: { readonly events: HistoryEventView[] }): Promise<ScriptedDesktopBridge> {
+    sequence = 0
+    const scripted: ScriptedDesktopBridge = createScriptedBridge({
+      sessions: [buildSidebarSession({ sessionId: SESSION_ID, label: 'Refactor parser', availability: 'live' })],
+      preferences: { selectedSessionId: SESSION_ID, sidebarWidthPx: 300 }
+    })
+    scripted.script.workspaceFiles = { 'src/app.ts': APP_TEXT }
+    scripted.script.headFiles = { 'src/app.ts': 'const line1 = 0\n' }
+    scripted.script.historyEvents = { [SESSION_ID]: events }
+    mounted = mountDesktopApp({ bridge: scripted.bridge })
+    await vi.waitFor(() => expect(composerTextarea(mounted!.root).disabled).toBe(false))
+    return scripted
+  }
+
+  function chat(): HTMLElement {
+    const element: HTMLElement | null = mounted!.root.querySelector('.transcript')
+    if (element === null) throw new Error('The chat is not mounted')
+    return element
+  }
+
+  function shownDocument(): HTMLElement | null {
+    return editorPanel().querySelector<HTMLElement>('pre[data-document-id]:not([hidden])')
+  }
+
+  it('opens the file of a snippet card at its fence line', async () => {
+    const scripted: ScriptedDesktopBridge = await mountWithHistory({ events: [event({ kind: 'assistant_message', text: '```ts src/app.ts:40\nconst line40 = 40\n```' })] })
+    await vi.waitFor(() => expect(chat().querySelector('.codecard [data-action="open-in-editor"]')).not.toBeNull())
+
+    chat().querySelector<HTMLButtonElement>('.codecard [data-action="open-in-editor"]')?.click()
+
+    await vi.waitFor(() => expect(shownDocument()?.dataset.revealedLine).toBe('40'))
+    expect(editorPanel().hidden).toBe(false)
+    expect(scripted.callsTo('readWorkspaceFile')[0].input).toEqual({ sessionId: SESSION_ID, nodeId: 'local', path: 'src/app.ts' })
+  })
+
+  it('shows HEAD beside the working tree from a write row diff header', async () => {
+    const scripted: ScriptedDesktopBridge = await mountWithHistory({
+      events: toolEvents({ toolCallId: 'call-write', change: { operation: 'write', path: 'src/app.ts', content: APP_TEXT } })
+    })
+    await vi.waitFor(() => expect(chat().querySelector('.diff-file__head [data-mode="diff"]')).not.toBeNull())
+
+    chat().querySelector<HTMLButtonElement>('.diff-file__head [data-mode="diff"]')?.click()
+
+    await vi.waitFor(() => expect(editorPanel().querySelector('.fake-diff:not([hidden])')).not.toBeNull())
+    expect(editorPanel().querySelector('.fake-diff [data-side="original"]')?.textContent).toBe('const line1 = 0\n')
+    expect(editorPanel().querySelector('.fake-diff [data-side="modified"]')?.textContent).toBe(APP_TEXT)
+    expect(editorPanel().querySelector('.editor-panel__diffbar-title')?.textContent).toBe('src/app.ts: HEAD ↔ Working tree')
+    expect(scripted.callsTo('readWorkspaceHeadText')[0].input).toEqual({ sessionId: SESSION_ID, nodeId: 'local', path: 'src/app.ts' })
+  })
+
+  it('opens the file of an edit row from its header', async () => {
+    await mountWithHistory({
+      events: toolEvents({ toolCallId: 'call-edit', change: { operation: 'edit', path: 'src/app.ts', edits: [{ oldText: 'x', newText: 'const line2 = 2' }] } })
+    })
+    await vi.waitFor(() => expect(chat().querySelector('summary [data-action="open-in-editor"]')).not.toBeNull())
+
+    chat().querySelector<HTMLButtonElement>('summary [data-action="open-in-editor"]')?.click()
+
+    await vi.waitFor(() => expect(shownDocument()?.dataset.documentId).toBe(APP_ID))
+  })
+
+  it('reloads an open clean file as soon as the agent edit result arrives, without a poll or focus', async () => {
+    const scripted: ScriptedDesktopBridge = await mountWithHistory({ events: [] })
+    pressEnterWithDraft({ root: mounted!.root, text: '/code src/app.ts' })
+    await vi.waitFor(() => expect(shownDocument()?.dataset.documentId).toBe(APP_ID))
+    const engine: FakeCodeEditorEngine = FakeCodeEditorEngine.latest!
+    await vi.waitFor(() => expect(scripted.openFollowSessionIds()).toContain(SESSION_ID))
+    const statsBefore: number = scripted.callsTo('statWorkspacePaths').length
+
+    scripted.script.workspaceFiles['src/app.ts'] = `// agent\n${APP_TEXT}`
+    sequence = 100
+    scripted.emitFollowUpdateTo({
+      sessionId: SESSION_ID,
+      update: {
+        kind: 'history_events',
+        page: {
+          sessionId: SESSION_ID,
+          events: toolEvents({ toolCallId: 'call-live', change: { operation: 'edit', path: 'src/app.ts', edits: [{ oldText: 'a', newText: '// agent' }] } }),
+          lastSequence: 102,
+          revision: 'rev-2',
+          earlierOmitted: false
+        },
+        error: null
+      }
+    })
+
+    await vi.waitFor(() => expect(engine.readText({ documentId: APP_ID })).toBe(`// agent\n${APP_TEXT}`))
+    expect(scripted.callsTo('statWorkspacePaths').length).toBe(statsBefore + 1)
+  })
+
+  it('raises the conflict banner at once when the agent edits an open dirty file', async () => {
+    const scripted: ScriptedDesktopBridge = await mountWithHistory({ events: [] })
+    pressEnterWithDraft({ root: mounted!.root, text: '/code src/app.ts' })
+    await vi.waitFor(() => expect(shownDocument()?.dataset.documentId).toBe(APP_ID))
+    const engine: FakeCodeEditorEngine = FakeCodeEditorEngine.latest!
+    await vi.waitFor(() => expect(scripted.openFollowSessionIds()).toContain(SESSION_ID))
+    engine.typeText({ documentId: APP_ID, text: 'mine' })
+
+    scripted.script.workspaceFiles['src/app.ts'] = 'agent'
+    sequence = 100
+    scripted.emitFollowUpdateTo({
+      sessionId: SESSION_ID,
+      update: {
+        kind: 'history_events',
+        page: {
+          sessionId: SESSION_ID,
+          events: toolEvents({ toolCallId: 'call-live', change: { operation: 'write', path: 'src/app.ts', content: 'agent' } }),
+          lastSequence: 102,
+          revision: 'rev-2',
+          earlierOmitted: false
+        },
+        error: null
+      }
+    })
+
+    await vi.waitFor(() => expect(editorPanel().querySelector('.editor-panel__banner')?.getAttribute('data-banner-kind')).toBe('conflict'))
     expect(engine.readText({ documentId: APP_ID })).toBe('mine')
   })
 })

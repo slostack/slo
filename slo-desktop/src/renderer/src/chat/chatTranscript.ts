@@ -166,6 +166,10 @@ export class ChatTranscript {
   private readonly draftRestorations: string[] = []
   /** Settings lines added since the last {@link takeSettingsLines}. */
   private readonly newSettingsLines: SettingsLineChatEntry[] = []
+  /** 114.a.6: the file each `edit`/`write` call changes, by tool call id, until its result arrives. */
+  private readonly changedFilePathByToolCallId: Map<string, string> = new Map()
+  /** 114.a.6: files that applied edits and writes changed since the last {@link takeChangedFilePaths}. */
+  private readonly newChangedFilePaths: string[] = []
 
   /** Highest sequence applied (or reported by a page). The follow cursor starts here. */
   get lastAppliedSequence(): number {
@@ -192,6 +196,16 @@ export class ChatTranscript {
     return this.draftRestorations.splice(0)
   }
 
+  // 114.a.6
+  /**
+   * Files that live `edit` and `write` results changed since the last call (the path as the agent wrote it), handed
+   * out once so the editor can check its open files at once instead of at the next poll. A refused change, and the
+   * events of a page loaded by {@link applyPage}, name nothing.
+   */
+  takeChangedFilePaths(): string[] {
+    return this.newChangedFilePaths.splice(0)
+  }
+
   /**
    * Settings lines that live events brought since the last call, handed out once so the chips can end their
    * pending state. Lines loaded by {@link applyPage} are never handed out.
@@ -212,6 +226,8 @@ export class ChatTranscript {
     this.restoreDraftByMessageId.clear()
     this.draftRestorations.length = 0
     this.newSettingsLines.length = 0
+    this.changedFilePathByToolCallId.clear()
+    this.newChangedFilePaths.length = 0
   }
 
   /**
@@ -229,6 +245,7 @@ export class ChatTranscript {
     // A page replays history. Its settings lines are not changes that just applied, and an old line
     // that happens to match a pending request must not end that request's pending state.
     this.newSettingsLines.length = 0
+    this.newChangedFilePaths.length = 0
     this.lastAppliedSequenceValue = Math.max(this.lastAppliedSequenceValue, page.lastSequence)
     for (const pendingEntry of pendingEntries) this.restorePendingEntry({ pendingEntry })
     return this.takeReplacedOpenPromptIds()
@@ -282,6 +299,17 @@ export class ChatTranscript {
     })
   }
 
+  /** A `tool_call` names the file it will change; its applied `tool_result` reports that the file changed. */
+  private noteChangedFile({ event }: { readonly event: HistoryEventView }): void {
+    const toolCallId: string | null = event.toolCallId
+    if (toolCallId === null) return
+    if (event.kind === 'tool_call' && event.toolFileChange != null) this.changedFilePathByToolCallId.set(toolCallId, event.toolFileChange.path)
+    if (event.kind !== 'tool_result') return
+    const path: string | undefined = this.changedFilePathByToolCallId.get(toolCallId)
+    this.changedFilePathByToolCallId.delete(toolCallId)
+    if (path !== undefined && !isFailedResult({ event, toolName: event.toolName ?? '' })) this.newChangedFilePaths.push(path)
+  }
+
   private takeReplacedOpenPromptIds(): string[] {
     return this.replacedOpenPromptIds.splice(0)
   }
@@ -314,6 +342,7 @@ export class ChatTranscript {
       case 'tool_output_update':
       case 'tool_result':
         this.updateTurn({ event, update: (turn: AssistantChatTurn): AssistantChatTurn => foldToolEvent({ turn, event }) })
+        this.noteChangedFile({ event })
         return
       case 'run_completed':
         this.updateTurn({

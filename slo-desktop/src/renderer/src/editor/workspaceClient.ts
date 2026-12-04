@@ -5,10 +5,11 @@ import type {
   WorkspaceDirectoryListing,
   WorkspaceFile,
   WorkspaceFileIndex,
+  WorkspaceHeadText,
   WorkspaceStatItem,
   WritePrecondition
 } from '../../../shared/contract'
-import type { FileListing, FileSource } from './fileSource'
+import type { FileListing, FileSource, HeadTextSource } from './fileSource'
 
 /**
  * The worktree as a file source: every request names the session that confines it and the node it runs on.
@@ -16,7 +17,7 @@ import type { FileListing, FileSource } from './fileSource'
  * The session is fixed at creation (`accessSessionId`, 114 §6.5.1), so switching chat tabs never changes which
  * session confines an already open file.
  */
-export class WorkspaceClient implements FileSource, FileListing {
+export class WorkspaceClient implements FileSource, FileListing, HeadTextSource {
   private readonly bridge: WorkspaceBridge
   private readonly sessionId: string
   private readonly nodeId: NodeId
@@ -56,5 +57,10 @@ export class WorkspaceClient implements FileSource, FileListing {
 
   listFiles(): Promise<WorkspaceFileIndex> {
     return this.bridge.listWorkspaceFiles({ sessionId: this.sessionId, nodeId: this.nodeId })
+  }
+
+  // 114.a.6
+  readHeadText({ path }: { readonly path: string }): Promise<WorkspaceHeadText> {
+    return this.bridge.readWorkspaceHeadText({ sessionId: this.sessionId, nodeId: this.nodeId, path })
   }
 }

@@ -56,6 +56,16 @@
 .editor-panel__banner-action:hover:not(:disabled) { background: var(--app-hover-strong); }
 .editor-panel__banner-action:disabled { opacity: .5; cursor: default; }
 
+/* The diff bar (114.a.6): what the shown diff compares, its layout toggle and Close. */
+.editor-panel__diffbar {
+  flex: none; padding: 4px 12px; font-size: 12px; color: var(--slo-fg-muted);
+  border-bottom: 1px solid var(--app-rule-soft); background: var(--slo-panel);
+}
+.editor-panel__diffbar:not([hidden]) { display: flex; align-items: center; gap: 8px; }
+.editor-panel__diffbar[hidden] { display: none; }
+.editor-panel__diffbar-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--slo-font-mono); }
+.editor-panel__action[aria-pressed='true'] { background: var(--app-hover-strong); color: var(--slo-fg-bright); }
+
 /* Explorer */
 .editor-panel__explorer { min-height: 0; border-right: 1px solid var(--app-rule); overflow: auto; background: var(--app-sidebar-bg); }
 .file-explorer__head {

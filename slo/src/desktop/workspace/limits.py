@@ -32,3 +32,7 @@ PATH_MAX_CHARS: int = 4_096
 """Longest path the editor accepts."""
 VERSION_CACHE_ENTRIES: int = 8
 """Files whose hash the helper remembers between chunk requests."""
+GIT_SHOW_TIMEOUT_SECONDS: float = 3.0
+"""``git show`` for a HEAD version is stopped here, inside the 3 s operation budget (D14, 114.a.6)."""
+HEAD_TEXT_MAX_BYTES: int = EDIT_MAX_BYTES
+"""Largest HEAD version sent whole: like a write, it must fit one helper frame (114.a.6)."""

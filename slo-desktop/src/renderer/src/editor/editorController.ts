@@ -23,9 +23,10 @@ const NO_SESSION_MESSAGE: string = 'Select a session to open files from its work
  * The one implementation of `OpenInEditor` (114 §2.5, §6.5.1).
  *
  * WHAT: Keeps one {@link EditorWorkspace} per worktree (`nodeId:projectPath`), starts the engine on first use,
- * opens the request in the viewed session's workspace, and shows the panel only when something opened. Routes the
- * engine's edit and ⌘S events to the workspace that holds the document (114.a.5).
- * WHO: `EditorWiring` holds one for the window; `/code` and the panel's explorer and quick open call it.
+ * opens the request in the viewed session's workspace (a file, or with 114.a.6 its HEAD diff), and shows the panel only
+ * when something opened. Routes the engine's edit and ⌘S events to the workspace that holds the document (114.a.5).
+ * WHO: `EditorWiring` holds one for the window; `/code`, the chat's Open buttons and file links (114.a.6), and the
+ * panel's explorer and quick open call it.
  * WHEN: For the window's lifetime.
  */
 export class EditorController {
@@ -61,6 +62,23 @@ export class EditorController {
     return this.openInWorkspace({ workspace: this.shownWorkspace, request: { path, mode: 'file' } })
   }
 
+  // 114.a.6
+  /** Whether the panel shows the worktree a session runs in (an agent change there is worth a disk check at once). */
+  showsWorktreeOf({ session }: { readonly session: SidebarSession }): boolean {
+    return this.shownWorkspace !== null && this.shownWorkspace.key === worktreeKeyOf({ session })
+  }
+
+  /**
+   * The disk text of a file of the viewed session's worktree, for an edit row's context.
+   *
+   * @throws {Error} Without a viewed session, or when the read fails (the caller treats both as "not available").
+   */
+  async readFileText({ path }: { readonly path: string }): Promise<string> {
+    const session: SidebarSession | null = this.options.viewedSession()
+    if (session === null) throw new Error(NO_SESSION_MESSAGE)
+    return this.workspaceOf({ session }).readDiskText({ path })
+  }
+
   // 114.a.5
   /** One disk check of the worktree the panel shows (the change watcher's poll). Never rejects. */
   async checkShownWorkspace(): Promise<void> {
@@ -88,12 +106,13 @@ export class EditorController {
     readonly request: OpenInEditorRequest
   }): Promise<OpenInEditorOutcome> {
     await this.startEngineOnce()
-    const outcome: OpenInEditorOutcome = await workspace.open({ path: request.path, line: request.line })
+    const outcome: OpenInEditorOutcome =
+      request.mode === 'diff' ? await workspace.showDiffAgainstHead({ path: request.path }) : await workspace.open({ path: request.path, line: request.line })
     const isFolder: boolean = outcome.kind === 'refused' && outcome.code === 'not_a_file'
     if (outcome.kind !== 'opened' && !isFolder) return outcome
     this.show({ workspace })
     if (isFolder) await this.options.panel.revealDirectory({ path: request.path })
-    return { kind: 'opened' }
+    return isFolder ? { kind: 'opened' } : outcome
   }
 
   private show({ workspace }: { readonly workspace: EditorWorkspace }): void {
@@ -113,7 +132,7 @@ export class EditorController {
    * later requests from it keep the same confinement even after the user switches tabs (114 §6.5.1).
    */
   private workspaceOf({ session }: { readonly session: SidebarSession }): EditorWorkspace {
-    const key: string = `${session.nodeId}:${session.projectPath}`
+    const key: string = worktreeKeyOf({ session })
     const known: EditorWorkspace | undefined = this.workspaces.get(key)
     if (known !== undefined) return known
     const client: WorkspaceClient = new WorkspaceClient({ bridge: this.options.bridge, sessionId: session.sessionId, nodeId: session.nodeId })
@@ -122,6 +141,7 @@ export class EditorController {
       key,
       files: client,
       listing: client,
+      history: client,
       engine: this.options.engine,
       nodeLabel: this.options.nodeLabelOf({ nodeId }),
       isConnected: (): boolean => this.options.isNodeConnected?.({ nodeId }) ?? true,
@@ -131,4 +151,9 @@ export class EditorController {
     this.workspaces.set(key, workspace)
     return workspace
   }
+}
+
+/** A worktree's key: the node and the session's project path (D9). */
+function worktreeKeyOf({ session }: { readonly session: SidebarSession }): string {
+  return `${session.nodeId}:${session.projectPath}`
 }

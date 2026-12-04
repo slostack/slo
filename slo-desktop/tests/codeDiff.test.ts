@@ -11,10 +11,10 @@ import { markdownCodeHighlighter, renderMarkdown } from '../src/renderer/src/mar
  * Renders a diff body as one fenced block through renderMarkdown, so the assertions read the
  * DOMPurify-sanitized DOM an answer produces (113.a.2.10 §4, §5).
  */
-function renderDiffFence({ info = 'diff', body }: { readonly info?: string; readonly body: string }): HTMLElement {
+function renderDiffFence({ info = 'diff', body, worktreePath = null }: { readonly info?: string; readonly body: string; readonly worktreePath?: string | null }): HTMLElement {
   const container: HTMLDivElement = document.createElement('div')
   container.className = 'md-test-root'
-  container.innerHTML = renderMarkdown({ source: '```' + info + '\n' + body + '\n```\n' })
+  container.innerHTML = renderMarkdown({ source: '```' + info + '\n' + body + '\n```\n', worktreePath })
   return container
 }
 
@@ -576,4 +576,78 @@ describe('diff card views (114 §4.4)', () => {
     // Budget 5 ms (114 §7.2), with the ×3 margin of the other timing tests: the hash of the input and two lookups.
     expect(rebuildMs).toBeLessThan(15)
   }, 20_000)
+})
+
+describe('editor buttons on diff file headers (114.a.6)', () => {
+  function renderToolCard({ input, document: buildDocument, worktreePath }: {
+    readonly input: string
+    readonly document: () => ReturnType<typeof diffFromTexts>
+    readonly worktreePath: string | null
+  }): { readonly container: HTMLElement; readonly documents: DiffDocumentRegistry; readonly viewStates: DiffViewStateStore } {
+    const container: HTMLElement = document.createElement('div')
+    const documents: DiffDocumentRegistry = new DiffDocumentRegistry()
+    const viewStates: DiffViewStateStore = new DiffViewStateStore({ storage: null })
+    container.innerHTML = renderDiffCardHtml({ input, buildDocument, highlighter: markdownCodeHighlighter, documents, viewStates, worktreePath })
+    return { container, documents, viewStates }
+  }
+
+  function editorButtonsOf({ container }: { readonly container: HTMLElement }): Record<string, string>[] {
+    return [...container.querySelectorAll<HTMLElement>('.diff-file__head [data-action="open-in-editor"]')].map((button: HTMLElement) => ({
+      label: button.textContent ?? '',
+      path: button.dataset.path ?? '',
+      mode: button.dataset.mode ?? '',
+      line: button.dataset.line ?? 'none'
+    }))
+  }
+
+  it('offers Open file and Open diff in editor for a file inside the worktree, with no line and no inline handler', () => {
+    const { container } = renderToolCard({
+      input: 'inside',
+      document: () => diffFromTexts({ path: '/work/slo/src/a.ts', oldText: 'a\n', newText: 'b\n' }),
+      worktreePath: '/work/slo'
+    })
+
+    expect(editorButtonsOf({ container })).toEqual([
+      { label: 'Open file', path: '/work/slo/src/a.ts', mode: 'file', line: 'none' },
+      { label: 'Open diff in editor', path: '/work/slo/src/a.ts', mode: 'diff', line: 'none' }
+    ])
+    expect(container.innerHTML).not.toMatch(/\son\w+=/)
+  })
+
+  it('offers nothing for a path outside the worktree, or without a viewed session', () => {
+    const outside = renderToolCard({ input: 'outside', document: () => diffFromTexts({ path: '/etc/a.ts', oldText: 'a\n', newText: 'b\n' }), worktreePath: '/work/slo' })
+    const noSession = renderToolCard({ input: 'none', document: () => diffFromTexts({ path: 'src/a.ts', oldText: 'a\n', newText: 'b\n' }), worktreePath: null })
+
+    expect(editorButtonsOf(outside)).toEqual([])
+    expect(editorButtonsOf(noSession)).toEqual([])
+  })
+
+  it('offers only the diff for a file the change deleted', () => {
+    const container: HTMLElement = renderDiffFence({
+      body: ['--- a/src/gone.ts', '+++ /dev/null', '@@ -1 +0,0 @@', '-a'].join('\n'),
+      worktreePath: '/work/slo'
+    })
+
+    expect(editorButtonsOf({ container }).map((button) => button.mode)).toEqual(['diff'])
+  })
+
+  it('keeps the buttons when the card is redrawn for a layout switch', () => {
+    const { container, documents, viewStates } = renderToolCard({
+      input: 'redrawn',
+      document: () => diffFromTexts({ path: 'src/a.ts', oldText: 'a\n', newText: 'b\n' }),
+      worktreePath: '/work/slo'
+    })
+    const cards: DiffCardController = new DiffCardController({
+      root: container,
+      highlighter: markdownCodeHighlighter,
+      documents,
+      viewStates,
+      worktreePathOf: (): string => '/work/slo'
+    })
+
+    cards.toggleLayout({ button: container.querySelector<HTMLElement>('[data-action="diff-layout"]')! })
+    cards.dispose()
+
+    expect(editorButtonsOf({ container }).map((button) => button.mode)).toEqual(['file', 'diff'])
+  })
 })

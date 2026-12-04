@@ -14,7 +14,9 @@ __all__ = [
     "LineEnding",
     "ReadOnlyReason",
     "WorkspaceEntryDAO",
+    "HeadTextReason",
     "WorkspaceFileIndexDAO",
+    "WorkspaceHeadTextResultDAO",
     "WorkspaceListResultDAO",
     "WorkspaceReadResultDAO",
     "WorkspaceStatItemDAO",
@@ -188,4 +190,28 @@ class WorkspaceWriteResultDAO(BaseModel):
     path: str = Field(description="Normalised posix path relative to the root.")
     version: FileVersionDAO = Field(
         description="Stamp of the written file and the hash of the bytes written."
+    )
+
+
+# ── HEAD text (114.a.6) ───────────────────────────────────────────────────────
+
+HeadTextReason = Literal["not_a_repository", "over_limit"]
+"""Why a HEAD version carries no text although the diff editor asked for it."""
+
+
+class WorkspaceHeadTextResultDAO(BaseModel):
+    """Response payload of ``workspace_head_text``: the committed version of one file, or why there is none."""
+
+    model_config = ConfigDict(frozen=True)
+
+    path: str = Field(description="Normalised posix path relative to the workdir.")
+    exists_in_head: bool = Field(
+        description="False for an untracked or new file, an unborn HEAD, or a workdir git does not know."
+    )
+    content_base64: Optional[str] = Field(
+        default=None, description="The HEAD bytes, base64; None when absent, binary or over the limit."
+    )
+    is_binary: bool = Field(default=False, description="True when a NUL appears in the first 8 KiB.")
+    reason: Optional[HeadTextReason] = Field(
+        default=None, description="not_a_repository (or git missing), or over_limit (more than 1 MiB)."
     )

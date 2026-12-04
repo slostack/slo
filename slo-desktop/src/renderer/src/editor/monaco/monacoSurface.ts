@@ -1,4 +1,5 @@
 import * as monaco from 'monaco-editor'
+import type { DiffSide, DiffViewLayout } from '../codeEditorEngine'
 import { colorSchemeOf, monacoThemeOf, readCodePalette, type ColorScheme } from './monacoTheme'
 import { installMonacoWorkers } from './monacoWorkers'
 
@@ -16,6 +17,13 @@ interface SurfaceDocument {
 
 type DocumentEventListener = (event: { readonly documentId: string }) => void
 
+/** The diff view (114.a.6): a second editor in the same host, made on first use, and the two models it compares. */
+interface SurfaceDiff {
+  readonly host: HTMLElement
+  readonly editor: monaco.editor.IStandaloneDiffEditor
+  models: { readonly original: monaco.editor.ITextModel; readonly modified: monaco.editor.ITextModel } | null
+}
+
 /** The Monaco theme names of the app's colour schemes. */
 const THEME_NAME_BY_SCHEME: Readonly<Record<ColorScheme, string>> = { light: 'slo-light', dark: 'slo-dark' }
 
@@ -26,11 +34,18 @@ const THEME_NAME_BY_SCHEME: Readonly<Record<ColorScheme, string>> = { light: 'sl
  * WHAT: One editor view in `host`; one model per open document; the view swaps models and keeps each one's scroll
  * and cursor. It re-measures when `host` resizes and re-themes when the app's `data-theme` changes. It reports every
  * content change and ⌘S (an editor action, so it also appears in the command palette) to its owner (114.a.5).
+ * 114.a.6: a read-only diff editor beside it in the same host, shown in its place by {@link showDiff} until the next
+ * {@link showDocument}; its two models are replaced on every diff, never kept.
  * WHO: Only `MonacoEngine`, and `scripts/cspSmoke.mjs`, which imports this chunk to open a file in the built page.
  * WHEN: From the first open of the editor until the window closes.
  */
 export class MonacoSurface {
+  private readonly host: HTMLElement
+  /** The code editor's own element; hidden while the diff shows. */
+  private readonly codeHost: HTMLElement
   private readonly editor: monaco.editor.IStandaloneCodeEditor
+  private diff: SurfaceDiff | null = null
+  private wordWrap: 'on' | 'off' = 'off'
   private readonly documents: Map<string, SurfaceDocument> = new Map()
   private shownId: string | null = null
   private readonly observers: ReadonlyArray<{ disconnect(): void }>
@@ -53,11 +68,13 @@ export class MonacoSurface {
     readonly onSaveRequested?: DocumentEventListener
   }) {
     this.onContentChanged = onContentChanged
+    this.host = host
+    this.codeHost = appendPane({ host, className: 'monaco-host__pane' })
     installMonacoWorkers()
     // Imports cannot resolve inside a single file, so semantic diagnostics would mark every import as missing.
     for (const defaults of [monaco.typescript.typescriptDefaults, monaco.typescript.javascriptDefaults]) defaults.setDiagnosticsOptions({ noSemanticValidation: true })
     const root: HTMLElement = document.documentElement
-    this.editor = monaco.editor.create(host, {
+    this.editor = monaco.editor.create(this.codeHost, {
       model: null,
       theme: applyTheme({ root }),
       readOnly: true,
@@ -100,6 +117,7 @@ export class MonacoSurface {
 
   /** Shows one document where the user left it; null empties the view. An unknown id empties it too. */
   showDocument({ documentId }: { readonly documentId: string | null }): void {
+    this.showPane({ isDiff: false })
     this.rememberShownViewState()
     const next: SurfaceDocument | undefined = documentId === null ? undefined : this.documents.get(documentId)
     this.shownId = next === undefined ? null : documentId
@@ -174,21 +192,69 @@ export class MonacoSurface {
     }
   }
 
+  // 114.a.6
+  /** Shows a read-only diff of two texts in place of the document view. A repeat call replaces both texts. */
+  showDiff({ original, modified, layout }: { readonly original: DiffSide; readonly modified: DiffSide; readonly layout: DiffViewLayout }): void {
+    const diff: SurfaceDiff = this.diff ?? this.createDiff()
+    const previous: SurfaceDiff['models'] = diff.models
+    diff.models = { original: createDiffModel({ side: original }), modified: createDiffModel({ side: modified }) }
+    diff.editor.updateOptions({ renderSideBySide: layout === 'side_by_side', wordWrap: this.wordWrap })
+    diff.editor.setModel(diff.models)
+    previous?.original.dispose()
+    previous?.modified.dispose()
+    this.showPane({ isDiff: true })
+  }
+
+  setWordWrap({ isOn }: { readonly isOn: boolean }): void {
+    this.wordWrap = isOn ? 'on' : 'off'
+    this.editor.updateOptions({ wordWrap: this.wordWrap })
+    this.diff?.editor.updateOptions({ wordWrap: this.wordWrap })
+  }
+
   /** Re-measures the host. Runs by itself on every host resize; Monaco's own polling is off. */
   layout(): void {
     this.editor.layout()
+    this.diff?.editor.layout()
   }
 
   dispose(): void {
     for (const observer of this.observers) observer.disconnect()
     this.saveAction.dispose()
     this.editor.dispose()
+    this.diff?.editor.dispose()
+    this.diff?.models?.original.dispose()
+    this.diff?.models?.modified.dispose()
+    this.diff = null
     for (const { model, contentSubscription } of this.documents.values()) {
       contentSubscription.dispose()
       model.dispose()
     }
     this.documents.clear()
     this.shownId = null
+  }
+
+  private createDiff(): SurfaceDiff {
+    const host: HTMLElement = appendPane({ host: this.host, className: 'monaco-host__pane' })
+    const editor: monaco.editor.IStandaloneDiffEditor = monaco.editor.createDiffEditor(host, {
+      readOnly: true,
+      originalEditable: false,
+      automaticLayout: false,
+      // The Inline toggle decides the layout; Monaco must not switch to inline by itself in a narrow panel.
+      useInlineViewWhenSpaceIsLimited: false,
+      renderOverviewRuler: true,
+      scrollBeyondLastLine: false,
+      fontFamily: getComputedStyle(document.documentElement).getPropertyValue('--slo-font-mono').trim() || undefined,
+      fontSize: 12.5
+    })
+    this.diff = { host, editor, models: null }
+    return this.diff
+  }
+
+  /** Shows the code editor or the diff editor, never both, and measures the one shown. */
+  private showPane({ isDiff }: { readonly isDiff: boolean }): void {
+    this.codeHost.hidden = isDiff
+    if (this.diff !== null) this.diff.host.hidden = !isDiff
+    this.layout()
   }
 
   private requireDocument({ documentId }: { readonly documentId: string }): SurfaceDocument {
@@ -215,4 +281,30 @@ function applyTheme({ root }: { readonly root: HTMLElement }): string {
   monaco.editor.defineTheme(themeName, monacoThemeOf({ scheme, palette: readCodePalette({ root }) }))
   monaco.editor.setTheme(themeName)
   return themeName
+}
+
+/**
+ * One child of the host that an editor fills, as large as the host. Sized through CSSOM, not app CSS, so the surface
+ * works in any host (the CSP smoke mounts it in a bare element). `hidden` hides it with the browser's own rule.
+ */
+function appendPane({ host, className }: { readonly host: HTMLElement; readonly className: string }): HTMLElement {
+  const pane: HTMLElement = document.createElement('div')
+  pane.className = className
+  pane.style.setProperty('width', '100%')
+  pane.style.setProperty('height', '100%')
+  host.append(pane)
+  return pane
+}
+
+/** Diff models made so far; it makes each diff model's URI unique. */
+let diffModelCount: number = 0
+
+/**
+ * A model for one side of a diff. Its URI holds a counter and the side's label, so it never collides with an open
+ * document's model (`slo-document:`) or a previous diff's model still being disposed.
+ */
+function createDiffModel({ side }: { readonly side: DiffSide }): monaco.editor.ITextModel {
+  diffModelCount += 1
+  const uri: monaco.Uri = monaco.Uri.from({ scheme: 'slo-diff', path: `/${diffModelCount}/${side.label}` })
+  return monaco.editor.createModel(side.text, side.languageName ?? 'plaintext', uri)
 }

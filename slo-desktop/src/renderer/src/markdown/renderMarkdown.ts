@@ -2,7 +2,9 @@ import createDOMPurify, { type DOMPurify, type UponSanitizeAttributeHookEvent } 
 import MarkdownIt from 'markdown-it'
 import type Token from 'markdown-it/lib/token.mjs'
 import { renderCodeDiff } from './codeDiff'
+import { isPathLikelyInside } from '../editor/isPathLikelyInside'
 import { parseFenceInfo, type FenceInfo } from './fenceInfo'
+import { fileLinkOf, renderFileLinkHtml, type FileLink } from './fileLinks'
 import { createCodeHighlighter } from './highlighter/codeHighlighter'
 import { createHighlightJsEngine } from './highlighter/highlightJsAdapter'
 import type { CodeHighlighter } from './highlighter/types'
@@ -12,7 +14,8 @@ import { SourceRegistry } from './sourceRegistry'
 /**
  * Markdown for assistant text (113.a.2.1 §7.3). Raw HTML in the source is escaped
  * (`html: false`); links may use only http, https and mailto; fenced code becomes a snippet card
- * (114 §3.4); the final HTML passes through DOMPurify. The caller inserts the
+ * (114 §3.4); an inline code span that is a file path of the viewed worktree becomes an "open in editor" button
+ * (114.a.6); the final HTML passes through DOMPurify. The caller inserts the
  * result with `innerHTML`, so every rule here must keep the output sanitized.
  *
  * A fence is one of three kinds (113.a.2.10 §2): code, mermaid (a diagram slot) or diff. A fence that
@@ -35,11 +38,17 @@ export interface RenderMarkdownOptions {
   readonly source: string
   /** Colours code fences. Defaults to {@link markdownCodeHighlighter}; tests pass their own to read its counters. */
   readonly highlighter?: CodeHighlighter
+  /**
+   * 114.a.6: the viewed session's worktree (`projectPath`). File links, a snippet's Open button and a diff's file
+   * buttons show only for paths likely inside it; null (the default) shows none. Callers that cache the HTML must key
+   * the cache by it too.
+   */
+  readonly worktreePath?: string | null
 }
 
 /** Returns sanitized HTML for one block of assistant text. Never throws for untrusted input. */
-export function renderMarkdown({ source, highlighter = markdownCodeHighlighter }: RenderMarkdownOptions): string {
-  const environment: MarkdownEnvironment = { sourceLines: source.split(LINE_BREAK), highlighter }
+export function renderMarkdown({ source, highlighter = markdownCodeHighlighter, worktreePath = null }: RenderMarkdownOptions): string {
+  const environment: MarkdownEnvironment = { sourceLines: source.split(LINE_BREAK), highlighter, worktreePath }
   return sanitizeHtml({ html: markdown.render(source, environment) })
 }
 
@@ -48,6 +57,8 @@ export interface RenderSnippetCardOptions {
   /** The fence info string, as a card keeps it in `data-fence-info`. */
   readonly info: string
   readonly highlighter: CodeHighlighter
+  /** 114.a.6: the worktree the card was first drawn for, so a recoloured card keeps its Open button. */
+  readonly worktreePath?: string | null
 }
 
 /**
@@ -56,14 +67,18 @@ export interface RenderSnippetCardOptions {
  *
  * @returns {string} Sanitized card HTML.
  */
-export function renderSnippetCardHtml({ code, info, highlighter }: RenderSnippetCardOptions): string {
-  return sanitizeHtml({ html: renderCodeSnippetHtml({ code, fenceInfo: parseFenceInfo({ text: info }), isClosed: true, highlighter }) })
+export function renderSnippetCardHtml({ code, info, highlighter, worktreePath = null }: RenderSnippetCardOptions): string {
+  return sanitizeHtml({ html: renderCodeSnippetHtml({ code, fenceInfo: parseFenceInfo({ text: info }), isClosed: true, highlighter, worktreePath }) })
 }
 
-/** What the fence rule needs from one render: the source lines, to tell a closed fence from an open one, and the highlighter. */
+/**
+ * What the rules need from one render: the source lines, to tell a closed fence from an open one, the highlighter, and
+ * (114.a.6) the viewed worktree for the editor buttons.
+ */
 interface MarkdownEnvironment {
   readonly sourceLines: readonly string[]
   readonly highlighter: CodeHighlighter
+  readonly worktreePath: string | null
 }
 
 function sanitizeHtml({ html }: { readonly html: string }): string {
@@ -101,7 +116,15 @@ function createMarkdownRenderer(): MarkdownIt {
   renderer.renderer.rules.fence = (tokens, index, _options, environment: MarkdownEnvironment) => {
     const token: Token = tokens[index]
     const isClosed: boolean = isFenceClosed({ token, sourceLines: environment.sourceLines })
-    return renderFence({ info: token.info, content: token.content, isClosed, highlighter: environment.highlighter })
+    return renderFence({ info: token.info, content: token.content, isClosed, highlighter: environment.highlighter, worktreePath: environment.worktreePath })
+  }
+  // 114.a.6: a whole inline code span that names a file of the viewed worktree opens it in the editor.
+  const renderCodeInline = renderer.renderer.rules.code_inline
+  renderer.renderer.rules.code_inline = (tokens, index, options, environment: MarkdownEnvironment, self) => {
+    const text: string = tokens[index].content
+    const link: FileLink | null = fileLinkOf({ text })
+    if (link !== null && isPathLikelyInside({ path: link.path, workdir: environment.worktreePath })) return renderFileLinkHtml({ text, link })
+    return renderCodeInline?.(tokens, index, options, environment, self) ?? ''
   }
   renderer.renderer.rules.link_open = (tokens, index, options, _env, self) => {
     tokens[index].attrSet('target', '_blank')
@@ -184,14 +207,15 @@ function secondWordOf({ info }: { readonly info: string }): string | null {
 
 interface FenceParts extends FenceKindOptions {
   readonly highlighter: CodeHighlighter
+  readonly worktreePath: string | null
 }
 
 const FENCE_RENDERERS: Record<FenceKind, (parts: FenceParts) => string> = {
-  code: ({ info, content, isClosed, highlighter }: FenceParts): string =>
-    renderCodeCard({ code: content, fenceInfo: parseFenceInfo({ text: info }), isClosed, highlighter }),
+  code: ({ info, content, isClosed, highlighter, worktreePath }: FenceParts): string =>
+    renderCodeCard({ code: content, fenceInfo: parseFenceInfo({ text: info }), isClosed, highlighter, worktreePath }),
   mermaid: ({ content, highlighter }: FenceParts): string => renderDiagramSlot({ source: content, highlighter }),
-  diff: ({ info, content, highlighter }: FenceParts): string =>
-    renderCodeDiff({ source: content, defaultLanguage: secondWordOf({ info }), highlighter })
+  diff: ({ info, content, highlighter, worktreePath }: FenceParts): string =>
+    renderCodeDiff({ source: content, defaultLanguage: secondWordOf({ info }), highlighter, worktreePath })
 }
 
 function renderFence(parts: FenceParts): string {
@@ -208,7 +232,7 @@ function renderDiagramSlot({ source, highlighter }: { readonly source: string; r
     `<figure class="diagram" ${DIAGRAM_KEY_ATTRIBUTE}="${key}">`,
     '<div class="diagram__canvas"></div>',
     '<div class="diagram__source">',
-    renderCodeCard({ code: source, fenceInfo: parseFenceInfo({ text: 'mermaid' }), isClosed: true, highlighter }),
+    renderCodeCard({ code: source, fenceInfo: parseFenceInfo({ text: 'mermaid' }), isClosed: true, highlighter, worktreePath: null }),
     '</div>',
     '</figure>',
     ''
@@ -223,14 +247,16 @@ function renderCodeCard({
   code,
   fenceInfo,
   isClosed,
-  highlighter
+  highlighter,
+  worktreePath
 }: {
   readonly code: string
   readonly fenceInfo: FenceInfo
   readonly isClosed: boolean
   readonly highlighter: CodeHighlighter
+  readonly worktreePath: string | null
 }): string {
-  const html: string = renderCodeSnippetHtml({ code, fenceInfo, isClosed, highlighter })
+  const html: string = renderCodeSnippetHtml({ code, fenceInfo, isClosed, highlighter, worktreePath })
   if (isClosed) void highlighter.highlight({ code, languageName: fenceInfo.languageName })
   return html
 }

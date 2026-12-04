@@ -9,7 +9,7 @@ import { DesktopBridgeError, type DesktopErrorCode, type ReadOnlyReason } from '
  * This module also owns the user-visible text of every workspace refusal and read-only reason (114.a.4 §8.8).
  */
 
-/** Which editor view to open. `diff` arrives with 114.a.6. */
+/** Which editor view to open: the file, or (114.a.6) its HEAD ↔ working tree diff. */
 export type EditorOpenMode = 'file' | 'diff'
 
 /** What a component asks for. */
@@ -22,7 +22,8 @@ export interface OpenInEditorRequest {
 }
 
 export type OpenInEditorOutcome =
-  | { readonly kind: 'opened' }
+  /** `note` tells the user what was shown instead of what was asked (114.a.6: a diff with no HEAD text opens the file). */
+  | { readonly kind: 'opened'; readonly note?: string }
   | { readonly kind: 'refused'; readonly code: DesktopErrorCode; readonly message: string }
   | { readonly kind: 'unsupported'; readonly message: string }
 

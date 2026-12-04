@@ -181,7 +181,13 @@ export class DesktopApp {
     this.chatView = new ChatView({
       copyText: (input: { readonly text: string }): Promise<void> => bridge.copyText(input),
       toolRowSections: this.buildToolRowSections(),
-      onOpenSessionTab: ({ sessionId }: { readonly sessionId: string }): void => void this.activateTab({ sessionId })
+      onOpenSessionTab: ({ sessionId }: { readonly sessionId: string }): void => void this.activateTab({ sessionId }),
+      // 114.a.6: read at click time; the editor wiring is built below.
+      editor: {
+        openInEditor: (request) => this.editor.chatEditor.openInEditor(request),
+        showNotice: (input) => this.editor.chatEditor.showNotice(input),
+        readFileText: (input) => this.editor.chatEditor.readFileText(input)
+      }
     })
     this.tabStrip = new SessionTabStrip({ onActivate: ({ sessionId }: { readonly sessionId: string }): void => void this.activateTab({ sessionId }) })
     this.helperBanner = new HelperBanner({ onReconnect: (): void => void this.reconnectHelper() })
@@ -236,7 +242,8 @@ export class DesktopApp {
     this.providerDialog = new ProviderAuthenticationDialog({ flow: this.providerSignIn })
     this.editor = new EditorWiring({
       bridge,
-      viewedSession: (): SidebarSession | null => this.selectedSession,
+      // The viewed tab, not the selected root: a sub-agent may run in another worktree (D9).
+      viewedSession: (): SidebarSession | null => this.viewedSession(),
       nodeLabelOf: ({ nodeId }: { readonly nodeId: NodeId }): string => this.nodes.labelOf({ nodeId }) ?? 'this node',
       isNodeConnected: (input: NodeReferenceInput): boolean => this.canFollowOn(input),
       showNotice: ({ message }: { readonly message: string }): void => this.toast.show({ message })
@@ -594,6 +601,7 @@ export class DesktopApp {
         if (update.page !== null) {
           const replacedPromptIds: string[] = transcript.appendEvents(update.page.events)
           void this.promptDispatcher.settleReplacedPrompts({ session, clientMessageIds: replacedPromptIds })
+          this.reportAgentFileChanges({ session, paths: transcript.takeChangedFilePaths() })
         }
         break
       case 'history_reset':
@@ -611,6 +619,12 @@ export class DesktopApp {
         return
     }
     this.renderSessionChange({ session })
+  }
+
+  /** 114.a.6: the agent changed files in a session's worktree; the editor checks its open files at once. */
+  private reportAgentFileChanges({ session, paths }: { readonly session: SessionRef; readonly paths: readonly string[] }): void {
+    const listed: SidebarSession | undefined = this.sessions.find((candidate: SidebarSession): boolean => isSameSessionRef({ left: candidate, right: session }))
+    if (paths.length > 0 && listed !== undefined) this.editor.agentChangedFiles({ session: listed })
   }
 
   private showFollowNotice({ session, notice }: { readonly session: SessionRef; readonly notice: string }): void {
@@ -1124,7 +1138,7 @@ export class DesktopApp {
 
   /** The chat's tool-row sections plus the spawn chips, which read the app's session list (114 §5.7). */
   private buildToolRowSections(): ToolRowSections {
-    const sections: ToolRowSections = createChatToolRowSections()
+    const sections: ToolRowSections = createChatToolRowSections({ worktreePathOf: (): string | null => this.viewedSession()?.projectPath ?? null })
     sections.register({
       section: createSpawnChipsSection({
         source: { chipsFor: ({ row }: { readonly row: ToolChatRow }): readonly SpawnChip[] => this.spawnChipsByRow.get(row.key) ?? [] }

@@ -66,7 +66,11 @@ import {
   type WorkspaceDirectoryListing,
   type WorkspaceEntry,
   type WorkspaceFileIndex,
-  type WorkspaceStatItem
+  type WorkspaceStatItem,
+  // 114.a.6
+  HeadTextReasonSchema,
+  type HeadTextReason,
+  type WorkspacePathInput
 } from '../../shared/contract'
 
 /** Version written into every request and checked on every response and event. */
@@ -101,6 +105,8 @@ export interface HelperOperationShapes {
   readonly workspace_read: { readonly payload: WorkspaceReadChunkInput; readonly result: WorkspaceReadChunk }
   // 114.a.5
   readonly workspace_write: { readonly payload: WorkspaceWriteInput; readonly result: WorkspaceWriteResult }
+  // 114.a.6
+  readonly workspace_head_text: { readonly payload: WorkspacePathInput; readonly result: WorkspaceHeadTextResult }
 }
 
 /** Wire operation names. */
@@ -445,6 +451,24 @@ export interface WorkspaceWriteResult {
 
 const WireWorkspaceWriteSchema = z.object({ path: z.string(), version: WireFileVersionSchema })
 
+// 114.a.6
+/** The HEAD version as the helper sends it; main decodes the bytes before the renderer sees them. */
+export interface WorkspaceHeadTextResult {
+  readonly path: string
+  readonly existsInHead: boolean
+  readonly contentBase64: string | null
+  readonly isBinary: boolean
+  readonly reason: HeadTextReason | null
+}
+
+const WireWorkspaceHeadTextSchema = z.object({
+  path: z.string(),
+  exists_in_head: z.boolean(),
+  content_base64: z.string().nullable(),
+  is_binary: z.boolean(),
+  reason: HeadTextReasonSchema.nullable()
+})
+
 function toFileStamp(wire: z.infer<typeof WireFileStampSchema>): FileStamp {
   return { mtimeNs: wire.mtime_ns, sizeBytes: wire.size_bytes }
 }
@@ -617,6 +641,14 @@ const helperCodecs: { readonly [TOperation in HelperOperation]: HelperCodec<TOpe
     decodeResult: (payload) => {
       const wire = WireWorkspaceWriteSchema.parse(payload)
       return { path: wire.path, version: toFileVersion(wire.version) }
+    }
+  },
+  // 114.a.6
+  workspace_head_text: {
+    encodePayload: ({ sessionId, path }) => ({ session_id: sessionId, path }),
+    decodeResult: (payload) => {
+      const wire = WireWorkspaceHeadTextSchema.parse(payload)
+      return { path: wire.path, existsInHead: wire.exists_in_head, contentBase64: wire.content_base64, isBinary: wire.is_binary, reason: wire.reason }
     }
   }
 }

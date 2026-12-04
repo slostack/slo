@@ -1,4 +1,4 @@
-import type { CodeEditorEngine } from '../../src/renderer/src/editor/codeEditorEngine'
+import type { CodeEditorEngine, DiffSide, DiffViewLayout } from '../../src/renderer/src/editor/codeEditorEngine'
 
 /** One document's text history: each entry is a content version and its text; the last one is shown. */
 interface FakeDocument {
@@ -16,6 +16,10 @@ type DocumentListener = (event: { readonly documentId: string }) => void
  *
  * 114.a.5: {@link typeText}, {@link undo} and {@link requestSave} stand in for the user's keys. Content versions
  * behave like Monaco's alternative version id: an undo returns to the earlier number.
+ *
+ * 114.a.6: the diff view is one `.fake-diff` element with `data-layout`, `data-original-label`, `data-modified-label`
+ * and `data-language-name`, holding a `pre[data-side="original"]` and a `pre[data-side="modified"]`. The host carries
+ * `data-word-wrap`.
  */
 export class FakeCodeEditorEngine implements CodeEditorEngine {
   /** The engine started last; app tests reach the one the app built through it. */
@@ -25,6 +29,7 @@ export class FakeCodeEditorEngine implements CodeEditorEngine {
   private readonly changeListeners: Set<DocumentListener> = new Set()
   private readonly saveListeners: Set<DocumentListener> = new Set()
   private lastContentVersion: number = 0
+  private diffView: HTMLElement | null = null
 
   async start({ host }: { readonly host: HTMLElement }): Promise<void> {
     this.host = host
@@ -42,6 +47,28 @@ export class FakeCodeEditorEngine implements CodeEditorEngine {
 
   showDocument({ documentId }: { readonly documentId: string | null }): void {
     for (const [id, { view }] of this.documents) view.hidden = id !== documentId
+    if (this.diffView !== null) this.diffView.hidden = true
+  }
+
+  showDiff({ original, modified, layout }: { readonly original: DiffSide; readonly modified: DiffSide; readonly layout: DiffViewLayout }): void {
+    for (const { view } of this.documents.values()) view.hidden = true
+    const sides: HTMLPreElement[] = [original, modified].map((side: DiffSide, index: number): HTMLPreElement => {
+      const pre: HTMLPreElement = document.createElement('pre')
+      pre.dataset.side = index === 0 ? 'original' : 'modified'
+      pre.textContent = side.text
+      return pre
+    })
+    const view: HTMLElement = this.diffView ?? document.createElement('div')
+    view.className = 'fake-diff'
+    view.hidden = false
+    Object.assign(view.dataset, { layout, originalLabel: original.label, modifiedLabel: modified.label, languageName: modified.languageName ?? '' })
+    view.replaceChildren(...sides)
+    if (this.diffView === null) this.host?.append(view)
+    this.diffView = view
+  }
+
+  setWordWrap({ isOn }: { readonly isOn: boolean }): void {
+    if (this.host !== null) this.host.dataset.wordWrap = String(isOn)
   }
 
   closeDocument({ documentId }: { readonly documentId: string }): void {
@@ -57,6 +84,8 @@ export class FakeCodeEditorEngine implements CodeEditorEngine {
   layout(): void {}
 
   dispose(): void {
+    this.diffView?.remove()
+    this.diffView = null
     for (const { view } of this.documents.values()) view.remove()
     this.documents.clear()
     this.changeListeners.clear()

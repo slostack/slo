@@ -346,3 +346,25 @@ describe('snippet cards in Markdown (114 §2.4, §3.4)', () => {
     expect(card?.getAttribute('data-fence-info')).toBe('ts')
   })
 })
+
+describe('file links in replies (114.a.6)', () => {
+  function renderIn({ source, worktreePath }: { readonly source: string; readonly worktreePath: string | null }): HTMLElement {
+    const element: HTMLElement = document.createElement('div')
+    element.innerHTML = renderMarkdown({ source, worktreePath })
+    return element
+  }
+
+  it('turns an inline code path into an open-in-editor button that survives sanitizing', () => {
+    const link: HTMLElement | null = renderIn({ source: 'See `src/auth/session.ts:44` for the fix.', worktreePath: '/work/slo' }).querySelector('button.file-link')
+
+    expect(link?.dataset).toMatchObject({ action: 'open-in-editor', path: 'src/auth/session.ts', line: '44', mode: 'file' })
+    expect(link?.textContent).toBe('src/auth/session.ts:44')
+  })
+
+  it('keeps ordinary inline code, code inside a fence, and every span when no session is viewed', () => {
+    expect(renderIn({ source: 'Use `e.g.` and `foo.bar()` here.', worktreePath: '/work/slo' }).querySelector('button.file-link')).toBeNull()
+    expect(renderIn({ source: '```\nsrc/a.ts\n```\n', worktreePath: '/work/slo' }).querySelector('button.file-link')).toBeNull()
+    expect(renderIn({ source: 'See `src/a.ts`.', worktreePath: null }).querySelector('code')?.textContent).toBe('src/a.ts')
+    expect(renderIn({ source: 'See `src/a.ts`.', worktreePath: null }).querySelector('button.file-link')).toBeNull()
+  })
+})

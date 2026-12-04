@@ -717,6 +717,23 @@ export const WriteWorkspaceFileInputSchema = z
   })
 export type WriteWorkspaceFileInput = z.infer<typeof WriteWorkspaceFileInputSchema>
 
+// 114.a.6
+export const HeadTextReasonSchema = z.enum(['not_a_repository', 'over_limit'])
+export type HeadTextReason = z.infer<typeof HeadTextReasonSchema>
+
+/** The committed (HEAD) version of one file, for the diff editor. `text` is null when absent, binary or over 1 MiB. */
+export const WorkspaceHeadTextSchema = z.object({
+  /** Normalised, relative, posix. */
+  path: z.string(),
+  /** False for an untracked or new file, an unborn HEAD, or a worktree outside any repository (`reason`). */
+  existsInHead: z.boolean(),
+  /** The HEAD bytes decoded as UTF-8 (invalid bytes become U+FFFD). */
+  text: z.string().nullable(),
+  isBinary: z.boolean(),
+  reason: HeadTextReasonSchema.nullable()
+})
+export type WorkspaceHeadText = z.infer<typeof WorkspaceHeadTextSchema>
+
 /** IPC channels of the workspace (114.a.4 §6.4). Spread into {@link IpcChannel}. */
 export const WorkspaceIpcChannel = {
   statWorkspacePaths: 'slo:workspace:stat',
@@ -724,7 +741,9 @@ export const WorkspaceIpcChannel = {
   listWorkspaceFiles: 'slo:workspace:list-files',
   readWorkspaceFile: 'slo:workspace:read-file',
   // 114.a.5
-  writeWorkspaceFile: 'slo:workspace:write-file'
+  writeWorkspaceFile: 'slo:workspace:write-file',
+  // 114.a.6
+  readWorkspaceHeadText: 'slo:workspace:head-text'
 } as const
 
 /** The workspace methods of the renderer bridge (114.a.4 §6.4). Every request names the session whose worktree confines it. */
@@ -740,6 +759,9 @@ export interface WorkspaceBridge {
    * new version. Fails with `file_changed` otherwise; a save that timed out is verified in main, never resent.
    */
   writeWorkspaceFile(input: WriteWorkspaceFileInput): Promise<FileVersion>
+  // 114.a.6
+  /** The file as HEAD has it (the left side of "Open diff in editor"). The path may be deleted on disk. */
+  readWorkspaceHeadText(input: WorkspacePathInput): Promise<WorkspaceHeadText>
 }
 
 // ── IPC envelope ───────────────────────────────────────────────────────────────

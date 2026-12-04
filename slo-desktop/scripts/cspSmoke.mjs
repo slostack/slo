@@ -69,7 +69,15 @@ const openInMonaco = `async function openInMonaco() {
     isBackAtSavedVersion: surface.contentVersion({ documentId: editId }) === savedVersion,
     changeEvents: changedIds.filter((id) => id === editId).length
   }
-  return { lines, dark, light, workerMarked, edit }
+  // 114.a.6: the diff editor opens once in the same host and marks the changed line, under the same CSP.
+  surface.showDiff({
+    original: { text: 'a\\nb\\nc', languageName: 'typescript', label: 'HEAD' },
+    modified: { text: 'a\\nB\\nc', languageName: 'typescript', label: 'Working tree' },
+    layout: 'side_by_side'
+  })
+  const diffMarked = await until(() => host.querySelector('.monaco-diff-editor .line-insert, .monaco-diff-editor .char-insert') !== null)
+  surface.showDocument({ documentId: editId })
+  return { lines, dark, light, workerMarked, edit, diffMarked }
 }`
 
 // Runs in the page: 35 lines folded to 30, each line holding its own line break; then the Monaco check.
@@ -106,7 +114,8 @@ app.whenReady().then(async () => {
     ...(result.monaco.workerMarked ? [] : ['the TypeScript worker did not mark the syntax error']),
     ...(result.monaco.edit.replacedText === 'new\na\nb\nc' && result.monaco.edit.undoneText === 'a\nb\nc' ? [] : [`Monaco replaceText/undo gave ${JSON.stringify(result.monaco.edit)}`]),
     ...(result.monaco.edit.isBackAtSavedVersion ? [] : ['an undo did not return to the saved content version']),
-    ...(result.monaco.edit.changeEvents >= 2 ? [] : ['Monaco did not report the replace and the undo as content changes'])
+    ...(result.monaco.edit.changeEvents >= 2 ? [] : ['Monaco did not report the replace and the undo as content changes']),
+    ...(result.monaco.diffMarked ? [] : ['the Monaco diff editor did not mark the changed line'])
   ]
   console.log(JSON.stringify({ ...result, cspReports: cspReports.length, failures }, null, 2))
   app.exit(failures.length === 0 ? 0 : 1)

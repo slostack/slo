@@ -1,4 +1,4 @@
-import type { CodeEditorEngine } from '../codeEditorEngine'
+import type { CodeEditorEngine, DiffSide, DiffViewLayout } from '../codeEditorEngine'
 import type { MonacoSurface } from './monacoSurface'
 
 type DocumentListener = (event: { readonly documentId: string }) => void
@@ -16,6 +16,8 @@ export class MonacoEngine implements CodeEditorEngine {
   private host: HTMLElement | null = null
   private readonly changeListeners: Set<DocumentListener> = new Set()
   private readonly saveListeners: Set<DocumentListener> = new Set()
+  /** Wrap chosen before Monaco loaded is applied when it does (114.a.6). */
+  private isWordWrapOn: boolean = false
 
   async start({ host }: { readonly host: HTMLElement }): Promise<void> {
     if (this.surface !== null) return
@@ -30,6 +32,7 @@ export class MonacoEngine implements CodeEditorEngine {
       onContentChanged: (event: { readonly documentId: string }): void => emit({ listeners: this.changeListeners, event }),
       onSaveRequested: (event: { readonly documentId: string }): void => emit({ listeners: this.saveListeners, event })
     })
+    if (this.isWordWrapOn) this.surface.setWordWrap({ isOn: true })
   }
 
   openDocument(options: Parameters<CodeEditorEngine['openDocument']>[0]): void {
@@ -67,6 +70,16 @@ export class MonacoEngine implements CodeEditorEngine {
 
   replaceText(options: Parameters<CodeEditorEngine['replaceText']>[0]): void {
     this.requireSurface().replaceText(options)
+  }
+
+  // 114.a.6
+  showDiff(options: { readonly original: DiffSide; readonly modified: DiffSide; readonly layout: DiffViewLayout }): void {
+    this.requireSurface().showDiff(options)
+  }
+
+  setWordWrap(options: { readonly isOn: boolean }): void {
+    this.isWordWrapOn = options.isOn
+    this.surface?.setWordWrap(options)
   }
 
   onDidChangeContent(listener: DocumentListener): () => void {

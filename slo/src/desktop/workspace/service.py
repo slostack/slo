@@ -27,6 +27,7 @@ from config.logger import log_info, log_warning
 from src.agents.tools._gitignore import GitignoreFilter
 from src.desktop.protocol import (
     DesktopRequestError,
+    WorkspaceHeadTextPayloadDAO,
     WorkspaceListFilesPayloadDAO,
     WorkspaceListPayloadDAO,
     WorkspaceReadPayloadDAO,
@@ -40,6 +41,7 @@ from src.desktop.workspace.dao import (
     ReadOnlyReason,
     WorkspaceEntryDAO,
     WorkspaceFileIndexDAO,
+    WorkspaceHeadTextResultDAO,
     WorkspaceListResultDAO,
     WorkspaceReadResultDAO,
     WorkspaceStatItemDAO,
@@ -48,6 +50,7 @@ from src.desktop.workspace.dao import (
     WorkspaceWriteResultDAO,
     WritePrecondition,
 )
+from src.desktop.workspace.head_text import GitRunner, SubprocessGitRunner, read_head_text
 from src.desktop.workspace.limits import (
     BINARY_SNIFF_BYTES,
     EDIT_MAX_BYTES,
@@ -74,24 +77,30 @@ _JSON_ARRAY_BRACKETS_BYTES: int = 2
 class WorkspaceFileService:
     """Reads, lists and writes the files of one session's worktree.
 
-    WHAT: Serves ``workspace_stat``, ``workspace_list``, ``workspace_list_files``, ``workspace_read`` and
-        ``workspace_write``.
+    WHAT: Serves ``workspace_stat``, ``workspace_list``, ``workspace_list_files``, ``workspace_read``,
+        ``workspace_write`` and (114.a.6) ``workspace_head_text``.
     WHO: ``DesktopHelper._dispatch`` calls one method per request.
     WHEN: For as long as the helper runs. It keeps the hashes of the last few files read, so the chunks
         of one file do not hash it again.
     """
 
     def __init__(
-        self, *, workdirs: SessionWorkdirResolver, clock: Callable[[], float] = time.monotonic
+        self,
+        *,
+        workdirs: SessionWorkdirResolver,
+        clock: Callable[[], float] = time.monotonic,
+        git: GitRunner = SubprocessGitRunner(),
     ) -> None:
         """Compose the service.
 
         Args:
             workdirs (SessionWorkdirResolver): Gives each session's workdir.
             clock (Callable[[], float], optional): Monotonic seconds for walk deadlines. Tests pass a scripted one.
+            git (GitRunner, optional): Runs ``git show`` for HEAD text (114.a.6).
         """
         self._workdirs: SessionWorkdirResolver = workdirs
         self._clock: Callable[[], float] = clock
+        self._git: GitRunner = git
         self._versions: _FileVersionCache = _FileVersionCache()
 
     async def stat(self, *, payload: WorkspaceStatPayloadDAO) -> WorkspaceStatResultDAO:
@@ -216,6 +225,45 @@ class WorkspaceFileService:
             precondition=payload.precondition,
         )
         return written
+
+    async def head_text(self, *, payload: WorkspaceHeadTextPayloadDAO) -> WorkspaceHeadTextResultDAO:
+        """Return the committed (HEAD) version of one file, for the diff editor (114.a.6).
+
+        The path is confined like every other operation but need not exist on disk: a file deleted in the working
+        tree still has a HEAD version. Git runs in the workdir with a 3 s timeout.
+
+        Args:
+            payload (WorkspaceHeadTextPayloadDAO): Session and path.
+
+        Returns:
+            WorkspaceHeadTextResultDAO: The HEAD text, or why there is none.
+
+        Raises:
+            DesktopRequestError: A confinement code, ``not_a_file`` for a folder, or ``internal_error`` when git
+                timed out or failed.
+        """
+        confinement: WorktreeConfinement = await self._confinement_for(session_id=payload.session_id)
+        confined: ConfinedPathDAO = await asyncio.to_thread(
+            _confine,
+            confinement=confinement,
+            raw_path=payload.path,
+            must_exist=False,
+            session_id=payload.session_id,
+        )
+        if confined.absolute.is_dir():
+            raise DesktopRequestError(code="not_a_file", message="That path is a folder, not a file.")
+        result: WorkspaceHeadTextResultDAO = await asyncio.to_thread(
+            read_head_text,
+            root=confinement.root_entry().absolute,
+            relative_path=confined.relative,
+            runner=self._git,
+        )
+        log_info(
+            msg="desktop_workspace_head_text",
+            session_id=payload.session_id,
+            exists_in_head=result.exists_in_head,
+        )
+        return result
 
     async def _confinement_for(self, *, session_id: str) -> WorktreeConfinement:
         """Build the confinement of one session's worktree.

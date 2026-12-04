@@ -905,3 +905,40 @@ describe('ChatTranscript tool file changes (114.a.2)', () => {
     expect(row.fileChange).toBeNull()
   })
 })
+
+/** 114.a.6 S6-0: a live edit or write result names the file it changed, once, so the editor can check it at once. */
+describe('ChatTranscript changed files (114.a.6)', () => {
+  const EDIT_CHANGE: ToolFileChange = { operation: 'edit', path: 'src/a.ts', edits: [{ oldText: 'a', newText: 'b' }] }
+
+  it('hands out the path of an edit when its result arrives, once', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+
+    transcript.appendEvents([historyEvent({ sequence: 1, kind: 'tool_call', toolCallId: 'call-1', toolName: 'edit', toolFileChange: EDIT_CHANGE })])
+    expect(transcript.takeChangedFilePaths()).toEqual([])
+    transcript.appendEvents([historyEvent({ sequence: 2, kind: 'tool_result', toolCallId: 'call-1', toolName: 'edit', toolOutput: 'Applied 1 edit(s) to src/a.ts' })])
+
+    expect(transcript.takeChangedFilePaths()).toEqual(['src/a.ts'])
+    expect(transcript.takeChangedFilePaths()).toEqual([])
+  })
+
+  it('names nothing for a refused edit, another tool, or a page of replayed history', () => {
+    const transcript: ChatTranscript = new ChatTranscript()
+    transcript.appendEvents([
+      historyEvent({ sequence: 1, kind: 'tool_call', toolCallId: 'call-1', toolName: 'edit', toolFileChange: EDIT_CHANGE }),
+      historyEvent({ sequence: 2, kind: 'tool_result', toolCallId: 'call-1', toolName: 'edit', toolOutput: 'Error in edits[0]: oldText not found' }),
+      historyEvent({ sequence: 3, kind: 'tool_result', toolCallId: 'call-2', toolName: 'bash', toolOutput: 'ok' })
+    ])
+    expect(transcript.takeChangedFilePaths()).toEqual([])
+
+    transcript.applyPage(
+      historyPage({
+        events: [
+          historyEvent({ sequence: 1, kind: 'tool_call', toolCallId: 'call-3', toolName: 'write', toolFileChange: { operation: 'write', path: 'b.ts', content: 'x' } }),
+          historyEvent({ sequence: 2, kind: 'tool_result', toolCallId: 'call-3', toolName: 'write', toolOutput: 'Wrote b.ts' })
+        ],
+        lastSequence: 2
+      })
+    )
+    expect(transcript.takeChangedFilePaths()).toEqual([])
+  })
+})

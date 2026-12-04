@@ -678,3 +678,57 @@ carry no paths; the renderer adds the path to "File not found: {path}" itself (`
 - **Test fixtures.** The scripted bridge derives a file's version from its text (`scriptedVersionOf`), so assigning
   `script.workspaceFiles[path]` is an agent edit visible to stat; its `writeWorkspaceFile` honours the precondition.
   `FakeCodeEditorEngine` has `typeText`, `undo`, `requestSave`, `data-caret-line` and `FakeCodeEditorEngine.latest`.
+
+## Open in editor everywhere and the diff editor (114.a.6)
+
+- **HEAD text (helper).** `workspace_head_text` (`src/desktop/workspace/head_text.py`): the path is confined with
+  `must_exist=False` (a file deleted on disk still has a HEAD version; a folder is `not_a_file`), then
+  `git show --no-ext-diff --no-textconv HEAD:./<relative>` runs with `cwd` = the confinement's resolved root, argv list,
+  `stdin=DEVNULL`, `LC_ALL=C` (git's messages are matched as text), 3 s timeout. Assumption 9 holds: `./` resolves
+  against `cwd`, so a workdir below the repository root reads its own file (tested). Absent from HEAD / unborn HEAD →
+  `exists_in_head=false`; git missing (`OSError`) or "not a git repository" → `reason=not_a_repository`; > 1 MiB →
+  `over_limit`; NUL in the first 8 KiB → `is_binary`. A timeout or any other git failure is `internal_error` with a
+  fixed message (git's stderr can name paths). Logs `desktop_workspace_head_text` with `session_id` and
+  `exists_in_head` only. Main decodes the base64 to text (U+FFFD for invalid UTF-8) before the renderer sees it.
+- Known limit: `subprocess.run` captures the whole blob before the 1 MiB check, so a huge HEAD file is read into the
+  helper's memory once (bounded by the 3 s timeout).
+- **Diff view.** Engine port `showDiff({ original, modified, layout })` and `setWordWrap`. `MonacoSurface` keeps the code
+  editor and a lazily made read-only diff editor as two panes of the same host (one shown at a time; models replaced
+  per diff with `slo-diff:/<n>/<label>` URIs; `useInlineViewWhenSpaceIsLimited: false` so only the Inline toggle
+  changes the layout). The panes size themselves through CSSOM (`width/height: 100%`), not app CSS: the CSP smoke mounts
+  the surface in a bare element and caught a one-line editor when they were sized by `editor.css`.
+- `EditorWorkspace` owns the shown diff (`showDiffAgainstHead`, `shownDiff`, `switchDiffLayout`, `closeDiff`); activating
+  or closing the active tab closes it, `showActive` redraws it after a worktree switch. The right side is the open tab's
+  buffer when the file is open, else the disk text; a deleted file still in HEAD is an empty "Deleted" side. No repository,
+  over-limit or binary HEAD → the file opens with a note (`OpenInEditorOutcome` `opened` gained an optional `note`).
+- **Compare** is `resolveConflict({ choice: 'compare' })`: disk text of the conflict (left, "On disk") beside a snapshot
+  of the buffer (right, "Your changes"); the banner stays; Reload/Overwrite/Keep buffer close it.
+- **Entry points.** One chat action `open-in-editor` (`chat/actions/editorActions.ts`) reads `data-path`, `data-line`,
+  `data-mode`; it calls `preventDefault` (the tool row's Open sits in `<summary>`). The chat shows only refusals and
+  fallback notes; `/code` keeps its success notice. Snippet "Open in editor ↗" (fence start line), diff header "Open file"
+  / "Open diff in editor" (diff only for a deleted file), tool row "Open" for `edit`/`write`/`read` (path from
+  `toolFileChange.path`, else the `"path"` of the input preview, also when it is cut), and file links (`fileLinks.ts`:
+  markdown-it `code_inline`, whole span only, relative paths only, known extensions = `CODE_FILE_EXTENSIONS` of
+  `diffDocument.ts` plus json/md/txt/lock/toml/yml/yaml/cfg/ini/env).
+- **Eligibility and caches.** `isPathLikelyInside` (lexical) decides only whether a button shows. Because the answer
+  depends on the viewed worktree, the worktree is part of every rendered-HTML cache key: `ChatView`'s answer cache keys
+  `worktree\0source`, `viewKeyOf` includes it (so `DiffCardController.restore` redraws cards drawn for another worktree),
+  and `HighlightRepaint` redraws snippet cards with it. `renderMarkdown`, `renderCodeDiff`, `renderDiffCardHtml` and
+  `renderCodeSnippetHtml` take `worktreePath` (default null = no buttons).
+- **Tool-row seam.** `ToolRowSection.placement` (`'header' | 'body'`, default body); `ToolRowSections.buildHeader` adds
+  nodes to the summary line. `openFile` is the first header section (order 10).
+- **Edit-row context.** "Show context" (applied `edit` rows with an eligible path) reads the disk text once through
+  `EditorController.readFileText` (viewed session's worktree). `locateEditsInFile` needs every `newText` exactly once and
+  non-overlapping, never locates an empty `newText`, reverses from the end, and checks each `oldText` at its shifted offset;
+  CRLF in the file is read as LF (the edit tool reads with universal newlines). The result lives in the window's
+  `EditContextBook` (`chatEditContexts`, 200 rows, keyed by tool call id), so it survives rebuilds; the row then draws a
+  `diffFromTexts` card (origin `tool_edit`, so the 40-line fold stays) or the "not available" note.
+- **Event-driven reload (S6-0).** `ChatTranscript.takeChangedFilePaths()` hands out, once, the paths of live applied
+  `edit`/`write` results (tool_call path matched by `toolCallId`; refused results and `applyPage` replays name nothing).
+  `DesktopApp.applyFollowUpdate` passes them to `EditorWiring.agentChangedFiles({ session })`, which asks the watcher's
+  `checkAfterChange` when the panel shows that session's worktree. It ignores window focus and queues one more check
+  behind a running one (whose stat may predate the change).
+- **Fixed on the way:** `EditorWiring` was bound to `selectedSession` (the root), not `viewedSession()`; a sub-agent tab
+  with its own cwd would have opened the root's file (D9).
+- Test fixtures: scripted bridge `script.headFiles` (+ `readWorkspaceHeadText`); `FakeCodeEditorEngine` draws the diff as
+  `.fake-diff` with `data-layout`, `data-original-label`, `data-modified-label`, `pre[data-side]`.

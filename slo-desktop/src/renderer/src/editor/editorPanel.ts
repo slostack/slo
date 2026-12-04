@@ -1,6 +1,6 @@
 import { buildElement } from '../dom/buildElement'
 import { ConflictBanner, type BannerAction, type BannerPrompt } from './conflictBanner'
-import type { EditorWorkspace, OpenDocument } from './editorWorkspace'
+import type { EditorWorkspace, OpenDocument, ShownDiff } from './editorWorkspace'
 import { FileExplorer } from './fileExplorer'
 import { FileTabs } from './fileTabs'
 import { QuickOpen } from './quickOpen'
@@ -13,7 +13,10 @@ export const EDITOR_WIDTH_MAX_RATIO: number = 0.7
 const EDITOR_WIDTH_DEFAULT_PX: number = 560
 const MAXIMISED_CLASS: string = 'editor-panel--maximised'
 
-type PanelAction = 'maximise' | 'close'
+type PanelAction = 'maximise' | 'close' | 'wrap'
+/** A button of the diff bar (114.a.6). */
+type DiffBarAction = 'layout' | 'close'
+const DIFF_LAYOUT_BUTTON_LABEL: Readonly<Record<ShownDiff['layout'], string>> = { side_by_side: 'Inline', inline: 'Side by side' }
 
 export interface EditorPanelOptions {
   /** A file chosen in the explorer or quick open. The owner opens it and reports failures. */
@@ -22,11 +25,14 @@ export interface EditorPanelOptions {
   readonly viewportWidthPx?: () => number
   /** Compare on the conflict banner (the slice 6 hook): shows the disk text beside the buffer. Absent hides the button. */
   readonly onCompare?: (input: { readonly workspace: EditorWorkspace; readonly documentId: string }) => void
+  /** The Wrap button (114.a.6): long lines wrap in the file and diff views, or stop wrapping. */
+  readonly onWordWrapChanged?: (input: { readonly isOn: boolean }) => void
 }
 
 /**
  * The editor panel right of the chat (114 §6.5.1): explorer, file tabs, the banner (conflicts, read-only reasons and
- * questions), the engine's surface and quick open. It is layout only: it tells the shown {@link EditorWorkspace}
+ * questions), the diff bar (114.a.6: what a shown diff compares, Inline / Side by side, Close), the engine's surface and
+ * quick open. It is layout only: it tells the shown {@link EditorWorkspace}
  * what the user chose (activate, save, close, a conflict choice) and redraws from it. The one state it keeps is the
  * question it is asking (discard before Reload, Save/Discard/Cancel before closing unsaved text).
  *
@@ -39,6 +45,8 @@ export class EditorPanel {
   private readonly titleElement: HTMLElement = buildElement({ tagName: 'span', className: 'editor-panel__title', text: 'Editor' })
   private readonly surfaceElement: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__surface' })
   private readonly explorerSlot: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__explorer' })
+  private readonly diffBar: HTMLElement = buildDiffBar()
+  private readonly wrapButton: HTMLButtonElement = buildPanelButton({ action: 'wrap', label: 'Wrap' })
   private readonly tabs: FileTabs
   private readonly quickOpen: QuickOpen
   private readonly banner: ConflictBanner
@@ -61,6 +69,10 @@ export class EditorPanel {
     this.quickOpen = new QuickOpen({
       listFiles: () => this.requireWorkspace().listFiles(),
       onOpenFile: (input: { readonly path: string }): void => this.options.onOpenFile(input)
+    })
+    this.diffBar.addEventListener('click', (event: MouseEvent): void => {
+      const button: HTMLElement | null = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-diff-action]') : null
+      if (button !== null) this.runDiffBarAction({ action: button.dataset.diffAction as DiffBarAction })
     })
     this.element = this.buildLayout()
     this.element.hidden = true
@@ -121,6 +133,21 @@ export class EditorPanel {
       isConnected: workspace?.isConnected() ?? true,
       nodeLabel: workspace?.nodeLabel ?? ''
     })
+    this.renderDiffBar({ diff: workspace?.shownDiff() ?? null })
+  }
+
+  // 114.a.6
+  private renderDiffBar({ diff }: { readonly diff: ShownDiff | null }): void {
+    this.diffBar.hidden = diff === null
+    if (diff === null) return
+    const title: Element | null = this.diffBar.querySelector('.editor-panel__diffbar-title')
+    const layoutButton: Element | null = this.diffBar.querySelector('[data-diff-action="layout"]')
+    if (title !== null) title.textContent = diff.title
+    if (layoutButton !== null) layoutButton.textContent = DIFF_LAYOUT_BUTTON_LABEL[diff.layout]
+  }
+
+  private runDiffBarAction({ action }: { readonly action: DiffBarAction }): void {
+    this.updateWorkspace({ change: (workspace: EditorWorkspace) => (action === 'layout' ? workspace.switchDiffLayout() : workspace.closeDiff()) })
   }
 
   // 114.a.5
@@ -221,7 +248,14 @@ export class EditorPanel {
 
   private runAction({ action }: { readonly action: PanelAction }): void {
     if (action === 'close') this.close()
+    else if (action === 'wrap') this.toggleWordWrap()
     else this.element.classList.toggle(MAXIMISED_CLASS)
+  }
+
+  private toggleWordWrap(): void {
+    const isOn: boolean = this.wrapButton.getAttribute('aria-pressed') !== 'true'
+    this.wrapButton.setAttribute('aria-pressed', String(isOn))
+    this.options.onWordWrapChanged?.({ isOn })
   }
 
   private buildLayout(): HTMLElement {
@@ -230,13 +264,13 @@ export class EditorPanel {
     const head: HTMLElement = buildElement({
       tagName: 'header',
       className: 'editor-panel__head',
-      children: [this.titleElement, buildPanelButton({ action: 'maximise', label: 'Maximise' }), buildPanelButton({ action: 'close', label: 'Close' })]
+      children: [this.titleElement, this.wrapButton, buildPanelButton({ action: 'maximise', label: 'Maximise' }), buildPanelButton({ action: 'close', label: 'Close' })]
     })
     head.addEventListener('click', (event: MouseEvent): void => {
       const button: HTMLElement | null = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-panel-action]') : null
       if (button !== null) this.runAction({ action: button.dataset.panelAction as PanelAction })
     })
-    const main: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__main', children: [this.tabs.element, this.banner.element, this.surfaceElement] })
+    const main: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__main', children: [this.tabs.element, this.banner.element, this.diffBar, this.surfaceElement] })
     return buildElement({
       tagName: 'aside',
       className: 'editor-panel',
@@ -279,6 +313,21 @@ export class EditorPanel {
 
 function buildPanelButton({ action, label }: { readonly action: PanelAction; readonly label: string }): HTMLButtonElement {
   return buildElement({ tagName: 'button', className: 'editor-panel__action', text: label, attributes: { type: 'button', 'data-panel-action': action } })
+}
+
+/** The diff bar, hidden until a diff shows; {@link EditorPanel.render} fills its title and layout label. */
+function buildDiffBar(): HTMLElement {
+  const bar: HTMLElement = buildElement({
+    tagName: 'div',
+    className: 'editor-panel__diffbar',
+    children: [
+      buildElement({ tagName: 'span', className: 'editor-panel__diffbar-title' }),
+      buildElement({ tagName: 'button', className: 'editor-panel__action', text: 'Inline', attributes: { type: 'button', 'data-diff-action': 'layout' } }),
+      buildElement({ tagName: 'button', className: 'editor-panel__action', text: 'Close diff', attributes: { type: 'button', 'data-diff-action': 'close' } })
+    ]
+  })
+  bar.hidden = true
+  return bar
 }
 
 /** The last folder of the worktree path in a workspace key (`nodeId:projectPath`). */

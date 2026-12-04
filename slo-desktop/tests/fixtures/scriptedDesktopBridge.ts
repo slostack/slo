@@ -46,7 +46,8 @@ import {
   type WorkspacePathInput,
   type WorkspaceStatItem,
   type FileVersion,
-  type WriteWorkspaceFileInput
+  type WriteWorkspaceFileInput,
+  type WorkspaceHeadText
 } from '../../src/shared/contract'
 import { DesktopApp } from '../../src/renderer/src/app/desktopApp'
 
@@ -106,6 +107,9 @@ export interface BridgeScript {
   statWorkspacePaths: (input: StatWorkspacePathsInput) => Promise<WorkspaceStatItem[]>
   /** 114.a.5: honours the precondition like the helper, then stores the text in `workspaceFiles`. */
   writeWorkspaceFile: (input: WriteWorkspaceFileInput) => Promise<FileVersion>
+  /** 114.a.6: the committed text by relative posix path. A path without an entry is not in HEAD. */
+  headFiles: Record<string, string>
+  readWorkspaceHeadText: (input: WorkspacePathInput) => Promise<WorkspaceHeadText>
   // 114.a.3
   /** Runs before a follow is accepted. Reject to refuse it (for example `too_many_subscriptions`); delay to hold the answer. */
   followSessionHistory: (input: FollowSessionHistoryInput) => Promise<void>
@@ -315,6 +319,12 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     statWorkspacePaths: async ({ paths }: StatWorkspacePathsInput): Promise<WorkspaceStatItem[]> =>
       paths.map((path: string): WorkspaceStatItem => statScriptedFile({ files: script.workspaceFiles, path })),
     writeWorkspaceFile: async (input: WriteWorkspaceFileInput): Promise<FileVersion> => writeScriptedFile({ files: script.workspaceFiles, input }),
+    headFiles: {},
+    readWorkspaceHeadText: async ({ path }: WorkspacePathInput): Promise<WorkspaceHeadText> => {
+      const relative: string = normaliseScriptedPath({ path })
+      const text: string | undefined = script.headFiles[relative]
+      return { path: relative, existsInHead: text !== undefined, text: text ?? null, isBinary: false, reason: null }
+    },
     followSessionHistory: async (): Promise<void> => undefined,
     historyEvents: {}
   }
@@ -399,6 +409,7 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     listWorkspaceFiles: (input) => record('listWorkspaceFiles', input, () => script.listWorkspaceFiles(input)),
     readWorkspaceFile: (input) => record('readWorkspaceFile', input, () => script.readWorkspaceFile(input)),
     writeWorkspaceFile: (input) => record('writeWorkspaceFile', input, () => script.writeWorkspaceFile(input)),
+    readWorkspaceHeadText: (input) => record('readWorkspaceHeadText', input, () => script.readWorkspaceHeadText(input)),
     onProviderSignInUpdate: (listener: (update: ProviderSignInUpdate) => void) => {
       providerSignInListeners.push(listener)
       return (): void => {

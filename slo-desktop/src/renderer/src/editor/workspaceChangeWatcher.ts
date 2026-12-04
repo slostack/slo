@@ -10,8 +10,8 @@ export interface WorkspaceChangeWatcherOptions {
 }
 
 /**
- * Notices disk changes to open files by polling (114.a.5 §6.6). 114.a.6 adds the event trigger (a `tool_result`
- * for `edit` or `write` of an open path asks for one check at once).
+ * Notices disk changes to open files by polling (114.a.5 §6.6), and (114.a.6) at once when the agent's `edit` or
+ * `write` result for the shown worktree arrives ({@link checkAfterChange}).
  *
  * WHAT: Every {@link WORKSPACE_POLL_INTERVAL_MS}, while the panel is visible and the window has focus, runs one
  * check; also runs one when the window regains focus. Never two checks at once: a tick during a check is skipped.
@@ -22,6 +22,8 @@ export class WorkspaceChangeWatcher {
   private readonly options: WorkspaceChangeWatcherOptions
   private isWindowFocused: boolean = document.hasFocus()
   private runningCheck: Promise<void> | null = null
+  /** The one check queued behind a running one by {@link checkAfterChange}. */
+  private followingCheck: Promise<void> | null = null
   private intervalId: number | null = null
   private readonly handleFocus = (): void => {
     this.isWindowFocused = true
@@ -50,10 +52,33 @@ export class WorkspaceChangeWatcher {
   checkNow(): Promise<void> {
     if (this.runningCheck !== null) return this.runningCheck
     if (!this.isWindowFocused || !this.options.isPanelVisible()) return Promise.resolve()
+    return this.runCheck()
+  }
+
+  private runCheck(): Promise<void> {
     this.runningCheck = this.options.checkDisk().finally((): void => {
       this.runningCheck = null
     })
     return this.runningCheck
+  }
+
+  // 114.a.6
+  /**
+   * The agent just changed a file of the shown worktree: check now, without waiting for the poll or for the window's
+   * focus (the change came from the chat the user is reading). A check already running may have sent its stat before
+   * the change, so one more check runs right after it.
+   *
+   * @returns {Promise<void>} Settles when the check that sees the change is done.
+   */
+  checkAfterChange(): Promise<void> {
+    if (!this.options.isPanelVisible()) return Promise.resolve()
+    const running: Promise<void> | null = this.runningCheck
+    if (running === null) return this.runCheck()
+    this.followingCheck ??= running.then((): Promise<void> => {
+      this.followingCheck = null
+      return this.runningCheck ?? this.runCheck()
+    })
+    return this.followingCheck
   }
 
   dispose(): void {

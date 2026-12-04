@@ -175,3 +175,40 @@ describe('WorkspaceChangeWatcher (114.a.5 §6.6)', () => {
     expect(statCount()).toBe(0)
   })
 })
+
+/** 114.a.6 S6-0: an agent's edit or write result asks for a check at once, without waiting for the poll. */
+describe('WorkspaceChangeWatcher after an agent change (114.a.6)', () => {
+  it('checks at once even while the window is not focused, but not while the panel is hidden', async () => {
+    scripted.script.workspaceFiles['src/app.ts'] = 'agent\n'
+
+    isPanelVisible = false
+    await watcher.checkAfterChange()
+    expect(statCount()).toBe(0)
+
+    isPanelVisible = true
+    await watcher.checkAfterChange()
+
+    expect(statCount()).toBe(1)
+    expect(engine.readText({ documentId: APP_ID })).toBe('agent\n')
+  })
+
+  it('checks once more after a check that was already running, whose stat may predate the change', async () => {
+    const statGate = gate()
+    const answer = scripted.script.statWorkspacePaths
+    scripted.script.statWorkspacePaths = async (input: StatWorkspacePathsInput): Promise<WorkspaceStatItem[]> => {
+      const items: WorkspaceStatItem[] = await answer(input)
+      await statGate.opened
+      return items
+    }
+    focusWindow()
+    await vi.waitFor(() => expect(statCount()).toBe(1))
+
+    scripted.script.workspaceFiles['src/app.ts'] = 'agent\n'
+    const afterChange: Promise<void> = watcher.checkAfterChange()
+    statGate.open()
+    await afterChange
+
+    expect(statCount()).toBe(2)
+    expect(engine.readText({ documentId: APP_ID })).toBe('agent\n')
+  })
+})

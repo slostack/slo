@@ -62,6 +62,23 @@ export class EditorController {
     return this.openInWorkspace({ workspace: this.shownWorkspace, request: { path, mode: 'file' } })
   }
 
+  // 114.a.6
+  /** Whether the panel shows the worktree a session runs in (an agent change there is worth a disk check at once). */
+  showsWorktreeOf({ session }: { readonly session: SidebarSession }): boolean {
+    return this.shownWorkspace !== null && this.shownWorkspace.key === worktreeKeyOf({ session })
+  }
+
+  /**
+   * The disk text of a file of the viewed session's worktree, for an edit row's context.
+   *
+   * @throws {Error} Without a viewed session, or when the read fails (the caller treats both as "not available").
+   */
+  async readFileText({ path }: { readonly path: string }): Promise<string> {
+    const session: SidebarSession | null = this.options.viewedSession()
+    if (session === null) throw new Error(NO_SESSION_MESSAGE)
+    return this.workspaceOf({ session }).readDiskText({ path })
+  }
+
   // 114.a.5
   /** One disk check of the worktree the panel shows (the change watcher's poll). Never rejects. */
   async checkShownWorkspace(): Promise<void> {
@@ -115,7 +132,7 @@ export class EditorController {
    * later requests from it keep the same confinement even after the user switches tabs (114 §6.5.1).
    */
   private workspaceOf({ session }: { readonly session: SidebarSession }): EditorWorkspace {
-    const key: string = `${session.nodeId}:${session.projectPath}`
+    const key: string = worktreeKeyOf({ session })
     const known: EditorWorkspace | undefined = this.workspaces.get(key)
     if (known !== undefined) return known
     const client: WorkspaceClient = new WorkspaceClient({ bridge: this.options.bridge, sessionId: session.sessionId, nodeId: session.nodeId })
@@ -134,4 +151,9 @@ export class EditorController {
     this.workspaces.set(key, workspace)
     return workspace
   }
+}
+
+/** A worktree's key: the node and the session's project path (D9). */
+function worktreeKeyOf({ session }: { readonly session: SidebarSession }): string {
+  return `${session.nodeId}:${session.projectPath}`
 }

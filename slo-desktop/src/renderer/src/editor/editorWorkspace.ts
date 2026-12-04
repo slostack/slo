@@ -214,6 +214,11 @@ export class EditorWorkspace {
     return { kind: 'opened' }
   }
 
+  /** The text of a file as it is on disk now (an edit row's context). Rejects like a read. */
+  async readDiskText({ path }: { readonly path: string }): Promise<string> {
+    return (await this.files.read({ path })).text
+  }
+
   /** The diff shown in place of the active file, for the panel's bar; null while the file shows. */
   shownDiff(): ShownDiff | null {
     return this.diff === null ? null : { title: this.diff.title, layout: this.diffLayout }

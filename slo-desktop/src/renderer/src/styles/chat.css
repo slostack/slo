@@ -95,6 +95,10 @@
   color: var(--app-inline-code); background: var(--slo-bg-2); border: 1px solid var(--app-rule-soft);
   border-radius: 4px; padding: .06em .36em; font-size: .86em;
 }
+/* 114.a.6: an inline code path that opens the file in the editor; it reads as code, with a link's cue. */
+.md .file-link { border: 0; padding: 0; background: none; font: inherit; cursor: pointer; }
+.md .file-link code { text-decoration: underline dotted; text-underline-offset: 2px; }
+.md .file-link:hover code { color: var(--slo-fg-bright); }
 .md ul, .md ol { margin: 0 0 12px; padding-left: 1.4em; }
 .md li { margin: .25em 0; }
 .md li::marker { color: var(--app-text-dim); }
@@ -140,6 +144,9 @@
   min-width: 0; font: 12.5px var(--slo-font-mono); color: var(--app-text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .tool__meta { margin-left: auto; flex: none; font: 11.5px var(--slo-font-mono); color: var(--app-text-dim); }
+/* 114.a.6: Open in a file tool's summary line, and Show context under an edit row's diff. */
+.tool__open { flex: none; height: 22px; padding: 0 8px; font-size: 11.5px; }
+.tool__context { margin: 6px 14px 0 34px; height: 24px; padding: 0 8px; font-size: 11.5px; }
 .tool__out {
   margin: 0; padding: 10px 14px 10px 34px; border-top: 1px solid var(--app-rule-soft); background: var(--app-tool-out);
   font-size: 12px; line-height: 1.6; max-height: 220px; overflow: auto; color: var(--app-text-muted); white-space: pre;

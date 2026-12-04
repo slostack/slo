@@ -1,3 +1,4 @@
+import { isPathLikelyInside } from '../../editor/isPathLikelyInside'
 import type { CodeHighlighter, HighlightedToken, HighlightRequest } from '../highlighter/types'
 import { colourDiffDocument, type ColouredLine, type DiffColouring, type MarkRange } from './diffColouring'
 import { lineCountOf, type DiffDocument, type DiffFile, type DiffHunk, type DiffLine, type DiffTruncation, type FoldedRegion } from './diffDocument'
@@ -21,6 +22,11 @@ export interface RenderDiffHtmlOptions {
   readonly viewState: DiffViewState
   /** Keys the card and its registry entry: a hash of the whole input. Hex, so it needs no escaping. */
   readonly diffKey: string
+  /**
+   * 114.a.6: the viewed session's worktree. A file whose path likely lies inside it gets "Open file" and "Open diff
+   * in editor" in its header (a deleted file only the diff); null (the default) shows neither.
+   */
+  readonly worktreePath?: string | null
 }
 
 /** One drawn card. */
@@ -42,12 +48,21 @@ const MINUS_SIGN: string = '−'
 const LAYOUT_BUTTON_LABEL: Record<DiffLayout, string> = { unified: 'Split', split: 'Unified' }
 
 /**
- * A text key of everything that changes a card's HTML apart from its colours, so a card drawn for another view
- * can be told apart from the current one by one attribute.
+ * A text key of everything that changes a card's HTML apart from its colours (including the worktree the editor
+ * buttons were judged against, 114.a.6), so a card drawn for another view can be told apart by one attribute.
  */
-export function viewKeyOf({ layout, viewState }: { readonly layout: DiffLayout; readonly viewState: DiffViewState }): string {
+export function viewKeyOf({
+  layout,
+  viewState,
+  worktreePath = null
+}: {
+  readonly layout: DiffLayout
+  readonly viewState: DiffViewState
+  readonly worktreePath?: string | null
+}): string {
   return [
     layout,
+    worktreePath ?? '',
     [...viewState.layoutByFileKey].map(([fileKey, fileLayout]) => `${fileKey}=${fileLayout}`).join(','),
     [...viewState.expandedRegionKeys].join(','),
     [...viewState.collapsedFileKeys].join(','),
@@ -60,7 +75,7 @@ export function viewKeyOf({ layout, viewState }: { readonly layout: DiffLayout; 
  *
  * @returns {RenderedDiffCard} The card HTML and the colour blocks it still waits for.
  */
-export function renderDiffHtml({ document, layout, highlighter, viewState, diffKey }: RenderDiffHtmlOptions): RenderedDiffCard {
+export function renderDiffHtml({ document, layout, highlighter, viewState, diffKey, worktreePath = null }: RenderDiffHtmlOptions): RenderedDiffCard {
   const colourings: DiffColouring[] = colourDiffDocument({ document, highlighter })
   const pendingRequests: HighlightRequest[] = colourings.flatMap((colouring: DiffColouring) => [...colouring.pendingRequests])
   const totalLines: number = document.files.reduce((count: number, file: DiffFile): number => count + lineCountOf({ file }), 0)
@@ -68,7 +83,7 @@ export function renderDiffHtml({ document, layout, highlighter, viewState, diffK
   const cardAttributes: string = [
     `class="codecard codecard--diff"`,
     `${DIFF_KEY_ATTRIBUTE}="${diffKey}"`,
-    `${DIFF_VIEW_ATTRIBUTE}="${escapeHtml(viewKeyOf({ layout, viewState }))}"`,
+    `${DIFF_VIEW_ATTRIBUTE}="${escapeHtml(viewKeyOf({ layout, viewState, worktreePath }))}"`,
     pendingRequests.length > 0 ? 'data-highlight="pending"' : '',
     isFolded ? 'data-collapsed="on"' : ''
   ].filter((attribute: string): boolean => attribute !== '').join(' ')
@@ -78,7 +93,7 @@ export function renderDiffHtml({ document, layout, highlighter, viewState, diffK
     '<button class="btn btn--ghost" type="button" data-action="copy-diff">Copy</button></figcaption>',
     document.files.length >= FILE_LIST_MIN_FILES ? fileListHtml({ files: document.files }) : '',
     ...document.files.map((file: DiffFile, fileIndex: number): string =>
-      fileSectionHtml({ document, file, fileIndex, colouring: colourings[fileIndex], layout, viewState })
+      fileSectionHtml({ document, file, fileIndex, colouring: colourings[fileIndex], layout, viewState, worktreePath })
     ),
     document.files.length === 0 && document.truncation !== null ? `<p class="diff-notice">${escapeHtml(truncationText({ document }))}</p>` : '',
     isFolded ? `<button class="codecard__more" type="button" data-action="expand-diff">Show all ${totalLines} lines</button>` : '',
@@ -111,6 +126,7 @@ interface FileSectionInput {
   readonly colouring: DiffColouring
   readonly layout: DiffLayout
   readonly viewState: DiffViewState
+  readonly worktreePath: string | null
 }
 
 function fileSectionHtml(input: FileSectionInput): string {
@@ -124,11 +140,24 @@ function fileSectionHtml(input: FileSectionInput): string {
     `<button class="btn btn--ghost diff-file__fold" type="button" data-action="toggle-file" aria-expanded="${!isCollapsed}" aria-label="Show or hide this file">${isCollapsed ? '▸' : '▾'}</button>`,
     `<span class="diff-file__path">${escapeHtml(file.path ?? UNNAMED_FILE_LABEL)}</span>`,
     statsHtml({ file }),
+    editorButtonsHtml({ file, worktreePath: input.worktreePath }),
     `<button class="btn btn--ghost diff-file__toggle" type="button" data-action="diff-layout" aria-pressed="${fileLayout === 'split'}">${LAYOUT_BUTTON_LABEL[fileLayout]}</button>`,
     '</header>',
     isCollapsed ? '' : `<div class="diff-scroll"><table class="diff-table"><tbody class="diff-rows diff-rows--${fileLayout}">${fileRowsHtml({ ...input, fileLayout })}</tbody></table></div>`,
     '</section>',
     ''
+  ].join('')
+}
+
+// 114.a.6
+/** The file header's editor buttons: the file (unless the change deleted it) and its HEAD ↔ working tree diff. */
+function editorButtonsHtml({ file, worktreePath }: { readonly file: DiffFile; readonly worktreePath: string | null }): string {
+  const path: string | null = file.path
+  if (path === null || !isPathLikelyInside({ path, workdir: worktreePath })) return ''
+  const attributes: string = `type="button" data-action="open-in-editor" data-path="${escapeHtml(path)}"`
+  return [
+    file.status === 'deleted' ? '' : `<button class="btn btn--ghost diff-file__open" ${attributes} data-mode="file">Open file</button>`,
+    `<button class="btn btn--ghost diff-file__open" ${attributes} data-mode="diff">Open diff in editor</button>`
   ].join('')
 }
 

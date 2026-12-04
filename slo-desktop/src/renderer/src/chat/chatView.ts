@@ -11,9 +11,11 @@ import { sessionKeyOf } from '../nodes/sessionRef'
 import { COPIED_LABEL, COPY_FAILED_LABEL, type CopyFeedback, type CopyText } from './actions/cardCopy'
 import { registerDiagramActions } from './actions/diagramActions'
 import { registerDiffActions } from './actions/diffActions'
+import { registerEditorActions, type ChatEditor } from './actions/editorActions'
 import { registerSessionActions } from './actions/sessionActions'
 import { registerSnippetActions } from './actions/snippetActions'
 import { ChatActionRegistry } from './chatActionRegistry'
+import { chatEditContexts, type EditContextBook } from './editContextBook'
 import type {
   AnswerChatBlock,
   AssistantChatTurn,
@@ -105,6 +107,13 @@ export interface ChatViewOptions {
   readonly toolRowSections?: ToolRowSections
   /** A spawn chip asked for a sub-agent tab of the open root (114 §5.7). Without it the chips do nothing. */
   readonly onOpenSessionTab?: (input: { readonly sessionId: string }) => void
+  /**
+   * 114.a.6: the editor behind every "open in editor" button and file link, bound by the app to the viewed session.
+   * Without it those buttons do nothing.
+   */
+  readonly editor?: ChatEditor
+  /** 114.a.6: edit-row contexts; defaults to the window's book (the tool-row section reads the same one). */
+  readonly editContexts?: EditContextBook
 }
 
 /** Where the transcript of one session was scrolled when the user left it (114 §5.9). */
@@ -126,6 +135,7 @@ export class ChatView {
   private readonly settingsRootElement: HTMLElement
   /** Open state by `data-key`. Set from user toggles, so it survives rebuilds. */
   private readonly openStateByKey: Map<string, boolean> = new Map()
+  /** Sanitized answer HTML by worktree and source (114.a.6: the worktree decides the editor buttons). */
   private readonly answerHtmlBySource: Map<string, string> = new Map()
   /** Draws the mermaid slots after each transcript rebuild (113.a.2.10 §3). One instance keeps the drawn-diagram cache. */
   private readonly diagramRenderer: DiagramRenderer
@@ -146,6 +156,10 @@ export class ChatView {
   private readonly actionRegistry: ChatActionRegistry = new ChatActionRegistry()
   private readonly toolRowSections: ToolRowSections
   private readonly onOpenSessionTab: NonNullable<ChatViewOptions['onOpenSessionTab']>
+  private readonly editor: ChatEditor | null
+  private readonly editContexts: EditContextBook
+  /** The last state drawn, so a late change (an edit row's context) can redraw without the app. */
+  private lastState: ChatViewState | null = null
   /** Scroll position per session key, saved when a render switches away from that session. Memory only. */
   private readonly scrollMemoryBySessionKey: Map<string, ScrollMemory> = new Map()
   /** What the session id button shows after a click, until {@link COPY_FEEDBACK_MS} passes. */
@@ -156,13 +170,17 @@ export class ChatView {
   constructor({
     copyText = rejectCopy,
     highlighter = markdownCodeHighlighter,
-    toolRowSections = createChatToolRowSections({ highlighter }),
-    onOpenSessionTab = (): void => undefined
+    toolRowSections,
+    onOpenSessionTab = (): void => undefined,
+    editor,
+    editContexts = chatEditContexts
   }: ChatViewOptions = {}) {
     this.copyText = copyText
     this.onOpenSessionTab = onOpenSessionTab
     this.highlighter = highlighter
-    this.toolRowSections = toolRowSections
+    this.editor = editor ?? null
+    this.editContexts = editContexts
+    this.toolRowSections = toolRowSections ?? createChatToolRowSections({ highlighter, editContexts, worktreePathOf: (): string | null => this.worktreePath() })
     this.diagramRenderer = new DiagramRenderer({ applyLateChange: (change: () => void): void => this.keepTail({ change }) })
     this.headerElement = buildElement({ tagName: 'header', className: 'chat-head drag' })
     this.tabsRootElement = buildElement({ tagName: 'div', className: 'tabs-root' })
@@ -185,12 +203,13 @@ export class ChatView {
       highlighter,
       root: this.columnElement,
       renderSnippetCard: ({ code, info }: { readonly code: string; readonly info: string }): string =>
-        renderSnippetCardHtml({ code, info, highlighter }),
+        renderSnippetCardHtml({ code, info, highlighter, worktreePath: this.worktreePath() }),
       applyLateChange: (change: () => void): void => this.keepTail({ change })
     })
     this.diffCards = new DiffCardController({
       root: this.columnElement,
       highlighter,
+      worktreePathOf: (): string | null => this.worktreePath(),
       applyLateChange: (change: () => void): void => this.keepTail({ change })
     })
     this.registerActions()
@@ -199,6 +218,7 @@ export class ChatView {
   }
 
   render(state: ChatViewState): void {
+    this.lastState = state
     const sessionKey: string | null = state.session === null ? null : sessionKeyOf(state.session)
     const isNewSession: boolean = sessionKey !== this.renderedSessionKey
     // Measure before the rebuild: replacing children changes scrollHeight.
@@ -219,6 +239,19 @@ export class ChatView {
     this.syncElapsedTicker()
     if (isNewSession) this.restoreScroll({ sessionKey })
     else if (shouldStickToTail) this.scrollToTail()
+  }
+
+  /**
+   * The viewed session's worktree (114.a.6): editor buttons and file links show only for paths likely inside it. It
+   * is part of every cache key of rendered HTML, because the same answer shows other buttons in another worktree.
+   */
+  private worktreePath(): string | null {
+    return this.renderedSession?.projectPath ?? null
+  }
+
+  /** Draws the last state again, for a change that arrived between renders. */
+  private redraw(): void {
+    if (this.lastState !== null) this.render(this.lastState)
   }
 
   /** Saves where the leaving session was scrolled, so a tab switch back lands there (114 §5.9). */
@@ -428,7 +461,8 @@ export class ChatView {
             buildElement({ tagName: 'span', className: `st ${TOOL_GLYPH_CLASS[row.state]}`, attributes: { 'aria-hidden': 'true' } }),
             buildElement({ tagName: 'span', className: 'tool__verb', text: row.toolName }),
             buildElement({ tagName: 'span', className: 'tool__arg', text: row.inputPreview ?? '' }),
-            buildElement({ tagName: 'span', className: 'tool__meta', text: TOOL_STATE_LABEL[row.state] })
+            buildElement({ tagName: 'span', className: 'tool__meta', text: TOOL_STATE_LABEL[row.state] }),
+            ...this.toolRowSections.buildHeader({ row })
           ]
         }),
         ...this.toolRowSections.buildBody({ row })
@@ -437,11 +471,13 @@ export class ChatView {
   }
 
   private answerHtml({ source }: { readonly source: string }): string {
-    const cachedHtml: string | undefined = this.answerHtmlBySource.get(source)
+    const worktreePath: string | null = this.worktreePath()
+    const cacheKey: string = `${worktreePath ?? ''}\u0000${source}`
+    const cachedHtml: string | undefined = this.answerHtmlBySource.get(cacheKey)
     if (cachedHtml !== undefined) return cachedHtml
-    const html: string = renderMarkdown({ source, highlighter: this.highlighter })
+    const html: string = renderMarkdown({ source, highlighter: this.highlighter, worktreePath })
     if (this.answerHtmlBySource.size >= ANSWER_HTML_CACHE_LIMIT) this.answerHtmlBySource.clear()
-    this.answerHtmlBySource.set(source, html)
+    this.answerHtmlBySource.set(cacheKey, html)
     return html
   }
 
@@ -527,6 +563,9 @@ export class ChatView {
       openSessionTab: (input: { readonly sessionId: string }): void => this.onOpenSessionTab(input)
     })
     registerDiagramActions({ registry, diagramViewer: this.diagramViewer })
+    if (this.editor !== null) {
+      registerEditorActions({ registry, editor: this.editor, editContexts: this.editContexts, onEditContextChanged: (): void => this.redraw() })
+    }
   }
 }
 

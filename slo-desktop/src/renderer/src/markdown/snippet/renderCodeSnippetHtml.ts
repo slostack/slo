@@ -1,3 +1,4 @@
+import { isPathLikelyInside } from '../../editor/isPathLikelyInside'
 import type { FenceInfo, LineRange } from '../fenceInfo'
 import { splitSourceLines } from '../highlighter/codeHighlighter'
 import type { CodeHighlighter, HighlightedToken, HighlightOutcome, PlainReason } from '../highlighter/types'
@@ -22,6 +23,11 @@ export interface RenderCodeSnippetOptions {
   readonly highlighter: CodeHighlighter
   /** Toggles for the first paint. Defaults from `defaultSnippetViewState`. */
   readonly viewState?: SnippetViewState
+  /**
+   * 114.a.6: the viewed session's worktree (`projectPath`). A card whose file name likely lies inside it gets an
+   * "Open in editor" button; null (no session viewed, the default) shows none.
+   */
+  readonly worktreePath?: string | null
 }
 
 const LIMIT_NOTE: string = 'Highlighting stops after 2,000 lines.'
@@ -32,7 +38,7 @@ const PENDING_ATTRIBUTE: string = 'data-highlight="pending"'
  *
  * @returns {string} Card HTML: a streaming card while the fence is open, else the full card with its header.
  */
-export function renderCodeSnippetHtml({ code, fenceInfo, isClosed, highlighter, viewState }: RenderCodeSnippetOptions): string {
+export function renderCodeSnippetHtml({ code, fenceInfo, isClosed, highlighter, viewState, worktreePath = null }: RenderCodeSnippetOptions): string {
   if (!isClosed) return `<figure class="codecard codecard--streaming"><pre><code>${escapeHtml(code)}</code></pre></figure>`
   const lines: string[] = splitSourceLines({ code })
   const request = { code, languageName: fenceInfo.languageName } as const
@@ -45,7 +51,7 @@ export function renderCodeSnippetHtml({ code, fenceInfo, isClosed, highlighter, 
   }
   return [
     `<figure class="codecard codecard--snippet"${attributeHtml({ attributes })}${outcome === null ? ` ${PENDING_ATTRIBUTE}` : ''}>`,
-    buildHeaderHtml({ fenceInfo }),
+    buildHeaderHtml({ fenceInfo, worktreePath }),
     `<pre><code class="code-lines">${buildLinesHtml({ lines, fenceInfo, outcome, endsWithLineBreak: code.endsWith('\n') })}</code></pre>`,
     buildNoteHtml({ outcome, languageName: fenceInfo.languageName }),
     lines.length > FOLD_AFTER_LINES
@@ -56,7 +62,7 @@ export function renderCodeSnippetHtml({ code, fenceInfo, isClosed, highlighter, 
   ].join('')
 }
 
-function buildHeaderHtml({ fenceInfo }: { readonly fenceInfo: FenceInfo }): string {
+function buildHeaderHtml({ fenceInfo, worktreePath }: { readonly fenceInfo: FenceInfo; readonly worktreePath: string | null }): string {
   return [
     '<figcaption class="codecard__bar">',
     `<span class="lang">${escapeHtml(fenceInfo.languageName ?? '')}</span>`,
@@ -65,9 +71,18 @@ function buildHeaderHtml({ fenceInfo }: { readonly fenceInfo: FenceInfo }): stri
     '<button class="btn btn--ghost" type="button" data-action="toggle-lines">Lines</button>',
     '<button class="btn btn--ghost" type="button" data-action="toggle-wrap">Wrap</button>',
     '<button class="btn btn--ghost" type="button" data-action="copy">Copy</button>',
+    openInEditorButtonHtml({ fenceInfo, worktreePath }),
     '</span>',
     '</figcaption>'
   ].join('')
+}
+
+// 114.a.6
+/** "Open in editor" at the fence's start line, for a file name likely inside the viewed worktree; empty otherwise. */
+function openInEditorButtonHtml({ fenceInfo, worktreePath }: { readonly fenceInfo: FenceInfo; readonly worktreePath: string | null }): string {
+  const path: string | null = fenceInfo.fileName
+  if (path === null || !isPathLikelyInside({ path, workdir: worktreePath })) return ''
+  return `<button class="btn btn--ghost" type="button" data-action="open-in-editor" data-path="${escapeHtml(path)}" data-line="${fenceInfo.startLine}" data-mode="file">Open in editor ↗</button>`
 }
 
 function buildLinesHtml({

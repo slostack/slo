@@ -132,6 +132,10 @@ const LANGUAGE_BY_EXTENSION: ReadonlyMap<string, string> = new Map<string, strin
   ['patch', 'diff']
 ])
 
+// 114.a.6
+/** Extensions the diff and snippet highlighter knows (lower case, no dot); file links in replies start from these. */
+export const CODE_FILE_EXTENSIONS: ReadonlySet<string> = new Set<string>(LANGUAGE_BY_EXTENSION.keys())
+
 /**
  * The language of a file: its extension when known, else the fallback word (the fence's second word).
  *

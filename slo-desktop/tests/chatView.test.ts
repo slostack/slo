@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ChatView, type ChatViewState } from '../src/renderer/src/chat/chatView'
+import { EditContextBook } from '../src/renderer/src/chat/editContextBook'
 import type { AssistantChatTurn, ChatEntry, CommandResultChatEntry, PendingPromptState, SettingsLineChatEntry, ToolChatRow } from '../src/renderer/src/chat/chatTranscript'
 import { createCodeHighlighter } from '../src/renderer/src/markdown/highlighter/codeHighlighter'
 import { createHighlightJsEngine } from '../src/renderer/src/markdown/highlighter/highlightJsAdapter'
@@ -803,5 +804,137 @@ describe('ChatView tool-row diffs (114.a.2)', () => {
     renderEntries({ view, entries: [toolTurn({ row: { toolName: 'bash', inputPreview: 'x'.repeat(2_000), output: 'ok' } })] })
 
     expect(Array.from(rowOf(view).children).slice(1).map((element: Element): string => element.className)).toEqual(['tool__out'])
+  })
+})
+
+/** 114.a.6 §6.7: every entry point in the chat opens the editor of the viewed worktree (`/work/slo` here). */
+describe('ChatView editor entry points (114.a.6)', () => {
+  const SESSION: SidebarSession = buildSidebarSession({ sessionId: '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f61', label: 'main', availability: 'live' })
+
+  function toolTurn({ row }: { readonly row: Partial<ToolChatRow> & Pick<ToolChatRow, 'toolName'> }): AssistantChatTurn {
+    const toolRow: ToolChatRow = {
+      kind: 'tool',
+      key: `tool:${row.toolCallId ?? 'call-1'}`,
+      toolCallId: 'call-1',
+      inputPreview: null,
+      output: null,
+      errorMessage: null,
+      state: 'done',
+      fileChange: null,
+      ...row
+    }
+    return { kind: 'assistant', key: `turn:${toolRow.toolCallId}`, turnId: toolRow.toolCallId, state: 'completed', failureMessage: null, blocks: [toolRow] }
+  }
+
+  function answerTurn({ text }: { readonly text: string }): AssistantChatTurn {
+    return { kind: 'assistant', key: 'turn:answer', turnId: 'answer', state: 'completed', failureMessage: null, blocks: [{ kind: 'answer', key: 'answer:1', iteration: 0, text }] }
+  }
+
+  interface EditorRecord {
+    readonly requests: unknown[]
+    readonly reads: string[]
+  }
+
+  function viewWithEditor({ fileText = '' }: { readonly fileText?: string } = {}): { readonly view: ChatView; readonly record: EditorRecord } {
+    const record: EditorRecord = { requests: [], reads: [] }
+    const view: ChatView = new ChatView({
+      editor: {
+        openInEditor: async (request) => {
+          record.requests.push(request)
+          return { kind: 'opened' }
+        },
+        showNotice: (): void => undefined,
+        readFileText: async ({ path }) => {
+          record.reads.push(path)
+          return fileText
+        }
+      },
+      editContexts: new EditContextBook()
+    })
+    document.body.append(view.element)
+    return { view, record }
+  }
+
+  function renderIn({ view, entries }: { readonly view: ChatView; readonly entries: readonly ChatEntry[] }): void {
+    view.render({ session: SESSION, entries, notice: null })
+  }
+
+  afterEach(() => {
+    document.body.replaceChildren()
+  })
+
+  it.each([
+    { toolName: 'edit', fileChange: { operation: 'edit' as const, path: 'src/a.ts', edits: [{ oldText: 'a', newText: 'b' }] }, inputPreview: null },
+    { toolName: 'write', fileChange: { operation: 'write' as const, path: '/work/slo/src/new.ts', content: 'x\n' }, inputPreview: null },
+    { toolName: 'read', fileChange: null, inputPreview: '{"path": "src/r.ts", "offset": 1}' }
+  ])('puts Open in the header of a $toolName row, and a click opens the file without folding the row', async ({ toolName, fileChange, inputPreview }) => {
+    const { view, record } = viewWithEditor()
+    renderIn({ view, entries: [toolTurn({ row: { toolName, fileChange, inputPreview } })] })
+    const row: HTMLDetailsElement = view.element.querySelector<HTMLDetailsElement>('details.tool')!
+    const open: HTMLButtonElement | null = row.querySelector<HTMLButtonElement>('summary [data-action="open-in-editor"]')
+    const wasOpen: boolean = row.open
+
+    open?.click()
+
+    await vi.waitFor(() => expect(record.requests).toEqual([{ path: fileChange?.path ?? 'src/r.ts', mode: 'file' }]))
+    expect(row.open).toBe(wasOpen)
+    expect(open?.getAttributeNames().filter((name: string) => name.startsWith('on'))).toEqual([])
+  })
+
+  it('shows no Open for a path outside the worktree, or for other tools', () => {
+    const { view } = viewWithEditor()
+    renderIn({
+      view,
+      entries: [
+        toolTurn({ row: { toolCallId: 'outside', toolName: 'read', inputPreview: '{"path": "/etc/hosts"}' } }),
+        toolTurn({ row: { toolCallId: 'bash', toolName: 'bash', inputPreview: '{"path": "src/a.ts"}' } })
+      ]
+    })
+
+    expect(view.element.querySelectorAll('summary [data-action="open-in-editor"]')).toHaveLength(0)
+  })
+
+  it('offers Open file and Open diff in editor on the header of a write row diff', async () => {
+    const { view, record } = viewWithEditor()
+    renderIn({ view, entries: [toolTurn({ row: { toolName: 'write', fileChange: { operation: 'write', path: 'src/new.ts', content: 'x\n' } } })] })
+
+    view.element.querySelector<HTMLButtonElement>('.diff-file__head [data-mode="diff"]')?.click()
+
+    await vi.waitFor(() => expect(record.requests).toEqual([{ path: 'src/new.ts', mode: 'diff' }]))
+  })
+
+  it('opens a file link of a reply at its line', async () => {
+    const { view, record } = viewWithEditor()
+    renderIn({ view, entries: [answerTurn({ text: 'The fix is in `src/auth/session.ts:44`.' })] })
+
+    view.element.querySelector<HTMLButtonElement>('button.file-link')?.click()
+
+    await vi.waitFor(() => expect(record.requests).toEqual([{ path: 'src/auth/session.ts', line: 44, mode: 'file' }]))
+  })
+
+  it('shows an edit row with real line numbers and unchanged lines once its context is read', async () => {
+    const before: string = Array.from({ length: 20 }, (_: unknown, index: number): string => `line ${index + 1}`).join('\n') + '\n'
+    const after: string = before.replace('line 10\n', 'line ten\n')
+    const { view, record } = viewWithEditor({ fileText: after })
+    renderIn({ view, entries: [toolTurn({ row: { toolName: 'edit', fileChange: { operation: 'edit', path: 'src/a.ts', edits: [{ oldText: 'line 10', newText: 'line ten' }] } } })] })
+    expect([...view.element.querySelectorAll('.diff-line--add .diff-num')].map((cell) => cell.textContent)).toEqual(['', ''])
+
+    view.element.querySelector<HTMLButtonElement>('[data-action="show-edit-context"]')?.click()
+
+    await vi.waitFor(() => expect(view.element.querySelector('[data-action="show-edit-context"]')).toBeNull())
+    expect(record.reads).toEqual(['src/a.ts'])
+    expect([...view.element.querySelectorAll('.diff-line--add .diff-num')].map((cell) => cell.textContent)).toEqual(['', '10'])
+    expect(view.element.querySelector('[data-action="expand-region"]')?.textContent).toMatch(/Expand \d+ unchanged lines/)
+  })
+
+  it('says context is not available when the file changed since the edit', async () => {
+    const { view } = viewWithEditor({ fileText: 'something else\n' })
+    renderIn({ view, entries: [toolTurn({ row: { toolName: 'edit', fileChange: { operation: 'edit', path: 'src/a.ts', edits: [{ oldText: 'a', newText: 'b' }] } } })] })
+
+    view.element.querySelector<HTMLButtonElement>('[data-action="show-edit-context"]')?.click()
+
+    await vi.waitFor(() =>
+      expect(view.element.querySelector('details.tool')?.textContent).toContain('The file has changed since this edit; context is not available.')
+    )
   })
 })

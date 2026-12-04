@@ -147,3 +147,26 @@ describe('renderCodeSnippetHtml (114 §3.4)', () => {
     expect(card.querySelector('code')?.textContent).toBe(code)
   })
 })
+
+describe('Open in editor on a snippet (114.a.6)', () => {
+  function renderIn({ info, worktreePath }: { readonly info: string; readonly worktreePath: string | null }): HTMLElement {
+    const container: HTMLDivElement = document.createElement('div')
+    container.innerHTML = renderCodeSnippetHtml({ code: 'a\n', fenceInfo: parseFenceInfo({ text: info }), isClosed: true, highlighter: freshHighlighter(), worktreePath })
+    return container.firstElementChild as HTMLElement
+  }
+
+  it('offers Open in editor at the fence start line for a file inside the worktree', () => {
+    const button: HTMLElement | null = renderIn({ info: 'ts src/a.ts:40', worktreePath: '/work/slo' }).querySelector('[data-action="open-in-editor"]')
+
+    expect(button?.dataset).toMatchObject({ path: 'src/a.ts', line: '40', mode: 'file' })
+    expect(button?.textContent).toBe('Open in editor ↗')
+    expect(button?.getAttributeNames().filter((name: string) => name.startsWith('on'))).toEqual([])
+  })
+
+  it('shows no button for a path outside the worktree, a card without a file name, or no viewed session', () => {
+    expect(renderIn({ info: 'ts /etc/hosts.ts', worktreePath: '/work/slo' }).querySelector('[data-action="open-in-editor"]')).toBeNull()
+    expect(renderIn({ info: 'ts ../x.ts', worktreePath: '/work/slo' }).querySelector('[data-action="open-in-editor"]')).toBeNull()
+    expect(renderIn({ info: 'ts', worktreePath: '/work/slo' }).querySelector('[data-action="open-in-editor"]')).toBeNull()
+    expect(renderIn({ info: 'ts src/a.ts', worktreePath: null }).querySelector('[data-action="open-in-editor"]')).toBeNull()
+  })
+})

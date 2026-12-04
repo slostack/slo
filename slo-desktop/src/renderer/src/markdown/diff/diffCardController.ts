@@ -27,6 +27,8 @@ export interface RenderDiffCardOptions {
   /** Defaults to the window's registry and store; tests pass their own. */
   readonly documents?: DiffDocumentRegistry
   readonly viewStates?: DiffViewStateStore
+  /** 114.a.6: the viewed session's worktree, for the editor buttons (`renderDiffHtml`). Null shows none. */
+  readonly worktreePath?: string | null
 }
 
 /**
@@ -40,10 +42,11 @@ export function renderDiffCardHtml({
   buildDocument,
   highlighter,
   documents = chatDiffDocuments,
-  viewStates = chatDiffViewStates
+  viewStates = chatDiffViewStates,
+  worktreePath = null
 }: RenderDiffCardOptions): string {
   const entry: DiffDocumentEntry = documents.getOrCreate({ input, buildDocument })
-  return drawEntry({ entry, highlighter, documents, viewStates })
+  return drawEntry({ entry, highlighter, documents, viewStates, worktreePath })
 }
 
 export interface DiffCardControllerOptions {
@@ -54,6 +57,8 @@ export interface DiffCardControllerOptions {
   readonly applyLateChange?: (change: () => void) => void
   readonly documents?: DiffDocumentRegistry
   readonly viewStates?: DiffViewStateStore
+  /** 114.a.6: the worktree the chat shows now, read at every redraw so the editor buttons match it. Defaults to none. */
+  readonly worktreePathOf?: () => string | null
 }
 
 const DIFF_CARD_SELECTOR: string = '.codecard--diff'
@@ -65,6 +70,7 @@ export class DiffCardController {
   private readonly applyLateChange: (change: () => void) => void
   private readonly documents: DiffDocumentRegistry
   private readonly viewStates: DiffViewStateStore
+  private readonly worktreePathOf: () => string | null
   private readonly stopListening: () => void
   /** Content keys filled since the last repaint; repaints are batched per microtask. */
   private readonly filledKeys: Set<string> = new Set<string>()
@@ -74,13 +80,15 @@ export class DiffCardController {
     highlighter,
     applyLateChange = (change: () => void): void => change(),
     documents = chatDiffDocuments,
-    viewStates = chatDiffViewStates
+    viewStates = chatDiffViewStates,
+    worktreePathOf = (): null => null
   }: DiffCardControllerOptions) {
     this.root = root
     this.highlighter = highlighter
     this.applyLateChange = applyLateChange
     this.documents = documents
     this.viewStates = viewStates
+    this.worktreePathOf = worktreePathOf
     this.stopListening = highlighter.onFilled((event: HighlightFilledEvent): void => this.queueRepaint({ contentKey: event.contentKey }))
   }
 
@@ -181,7 +189,8 @@ export class DiffCardController {
 
   private isStale({ card, entry }: { readonly card: HTMLElement; readonly entry: DiffDocumentEntry }): boolean {
     const viewState: DiffViewState = this.viewStates.stateFor({ diffKey: entry.diffKey, document: entry.document })
-    if (card.getAttribute(DIFF_VIEW_ATTRIBUTE) !== viewKeyOf({ layout: this.viewStates.defaultLayout, viewState })) return true
+    const viewKey: string = viewKeyOf({ layout: this.viewStates.defaultLayout, viewState, worktreePath: this.worktreePathOf() })
+    if (card.getAttribute(DIFF_VIEW_ATTRIBUTE) !== viewKey) return true
     if (card.dataset.highlight !== 'pending') return false
     return entry.pendingRequests.some((request: HighlightRequest): boolean => this.highlighter.highlightNow(request) !== null)
   }
@@ -189,7 +198,13 @@ export class DiffCardController {
   private redraw({ card, entry }: { readonly card: HTMLElement; readonly entry: DiffDocumentEntry }): void {
     const template: HTMLTemplateElement = document.createElement('template')
     // Safe: drawEntry returns sanitized HTML whose text is escaped.
-    template.innerHTML = drawEntry({ entry, highlighter: this.highlighter, documents: this.documents, viewStates: this.viewStates })
+    template.innerHTML = drawEntry({
+      entry,
+      highlighter: this.highlighter,
+      documents: this.documents,
+      viewStates: this.viewStates,
+      worktreePath: this.worktreePathOf()
+    })
     const nextCard: Element | null = template.content.firstElementChild
     if (nextCard !== null) card.replaceWith(nextCard)
   }
@@ -212,19 +227,21 @@ function drawEntry({
   entry,
   highlighter,
   documents,
-  viewStates
+  viewStates,
+  worktreePath
 }: {
   readonly entry: DiffDocumentEntry
   readonly highlighter: CodeHighlighter
   readonly documents: DiffDocumentRegistry
   readonly viewStates: DiffViewStateStore
+  readonly worktreePath: string | null
 }): string {
   const viewState: DiffViewState = viewStates.stateFor({ diffKey: entry.diffKey, document: entry.document })
   const layout: DiffLayout = viewStates.defaultLayout
-  const viewKey: string = viewKeyOf({ layout, viewState })
+  const viewKey: string = viewKeyOf({ layout, viewState, worktreePath })
   const cachedHtml: string | null = documents.findHtml({ diffKey: entry.diffKey, viewKey })
   if (cachedHtml !== null) return cachedHtml
-  const rendered: RenderedDiffCard = renderDiffHtml({ document: entry.document, layout, highlighter, viewState, diffKey: entry.diffKey })
+  const rendered: RenderedDiffCard = renderDiffHtml({ document: entry.document, layout, highlighter, viewState, diffKey: entry.diffKey, worktreePath })
   const html: string = diffPurifier.sanitize(rendered.html)
   entry.pendingRequests = rendered.pendingRequests
   for (const request of rendered.pendingRequests) void highlighter.highlight(request)

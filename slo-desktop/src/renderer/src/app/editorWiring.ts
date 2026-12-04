@@ -5,11 +5,14 @@ import { EditorController } from '../editor/editorController'
 import type { OpenInEditorOutcome, OpenInEditorRequest } from '../editor/editorIntent'
 import { EditorPanel } from '../editor/editorPanel'
 import { MonacoEngine } from '../editor/monaco/monacoEngine'
+import { WorkspaceChangeWatcher } from '../editor/workspaceChangeWatcher'
 
 export interface EditorWiringOptions {
   readonly bridge: WorkspaceBridge
   readonly viewedSession: () => SidebarSession | null
   readonly nodeLabelOf: (input: { readonly nodeId: NodeId }) => string
+  /** Whether a node answers now (114.a.5): saves on a disconnected node wait for it. */
+  readonly isNodeConnected: (input: { readonly nodeId: NodeId }) => boolean
   /** Shows a short message to the user (the app's toast). */
   readonly showNotice: (input: { readonly message: string }) => void
 }
@@ -19,20 +22,27 @@ export interface EditorWiringOptions {
  * chat, and calls {@link open} for `/code`. Everything else about the editor stays behind it, so the app file
  * (owned by 114.a.3) changes by a few lines only.
  *
- * Files are drawn by Monaco, which loads the first time the editor opens.
+ * Files are drawn by Monaco, which loads the first time the editor opens. Open files are checked against the disk
+ * every 5 s while the panel is visible and the window focused (114.a.5).
  */
 export class EditorWiring {
   private readonly panel: EditorPanel
   private readonly engine: CodeEditorEngine = new MonacoEngine()
   private readonly controller: EditorController
+  private readonly watcher: WorkspaceChangeWatcher
   private readonly showNotice: (input: { readonly message: string }) => void
 
-  constructor({ bridge, viewedSession, nodeLabelOf, showNotice }: EditorWiringOptions) {
+  constructor({ bridge, viewedSession, nodeLabelOf, isNodeConnected, showNotice }: EditorWiringOptions) {
     this.showNotice = showNotice
     this.panel = new EditorPanel({
       onOpenFile: ({ path }: { readonly path: string }): void => void this.openFromPanel({ path })
     })
-    this.controller = new EditorController({ bridge, panel: this.panel, engine: this.engine, viewedSession, nodeLabelOf })
+    this.controller = new EditorController({ bridge, panel: this.panel, engine: this.engine, viewedSession, nodeLabelOf, isNodeConnected })
+    this.watcher = new WorkspaceChangeWatcher({
+      isPanelVisible: (): boolean => this.panel.isOpen(),
+      checkDisk: (): Promise<void> => this.controller.checkShownWorkspace()
+    })
+    this.watcher.start()
   }
 
   /** The panel, hidden until a file opens. */
@@ -50,7 +60,14 @@ export class EditorWiring {
     this.showNotice({ message: noticeFor({ outcome, request }) })
   }
 
+  /** A node or the local helper connected or disconnected (114.a.5): redraws the disconnected note and Save. */
+  nodeConnectivityChanged(): void {
+    this.controller.nodeConnectivityChanged()
+  }
+
   dispose(): void {
+    this.watcher.dispose()
+    this.controller.dispose()
     this.engine.dispose()
   }
 

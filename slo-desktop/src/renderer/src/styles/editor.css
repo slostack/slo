@@ -46,6 +46,15 @@
   flex: none; padding: 5px 12px; font-size: 12px;
   background: var(--slo-warning-wash); color: var(--slo-warning); border-bottom: 1px solid var(--app-rule-soft);
 }
+/* 114.a.5: the conflict, deleted, close and discard questions carry buttons. */
+.editor-panel__banner:not([hidden]) { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.editor-panel__banner-text { flex: 1 1 auto; min-width: 0; }
+.editor-panel__banner-action {
+  border: 1px solid currentColor; background: transparent; color: inherit; font: inherit; cursor: pointer;
+  border-radius: 4px; padding: 1px 8px;
+}
+.editor-panel__banner-action:hover:not(:disabled) { background: var(--app-hover-strong); }
+.editor-panel__banner-action:disabled { opacity: .5; cursor: default; }
 
 /* Explorer */
 .editor-panel__explorer { min-height: 0; border-right: 1px solid var(--app-rule); overflow: auto; background: var(--app-sidebar-bg); }
@@ -72,6 +81,8 @@
 .file-tab--active { background: var(--slo-surface); color: var(--slo-fg-bright); box-shadow: inset 0 -2px 0 var(--app-sel-marker); }
 .file-tab__close { border: 0; background: transparent; color: inherit; cursor: pointer; border-radius: 4px; padding: 0 4px; }
 .file-tab__close:hover { background: var(--app-hover-strong); }
+/* Unsaved text (114.a.5). */
+.file-tab__dirty { color: var(--app-sel-marker); font-size: 10px; line-height: 1; }
 
 /* Monaco fills the surface; MonacoSurface re-measures it on every resize (automaticLayout is off). */
 .monaco-host { flex: 1; min-width: 0; min-height: 0; overflow: hidden; }

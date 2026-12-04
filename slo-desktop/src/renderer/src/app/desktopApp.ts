@@ -238,6 +238,7 @@ export class DesktopApp {
       bridge,
       viewedSession: (): SidebarSession | null => this.selectedSession,
       nodeLabelOf: ({ nodeId }: { readonly nodeId: NodeId }): string => this.nodes.labelOf({ nodeId }) ?? 'this node',
+      isNodeConnected: (input: NodeReferenceInput): boolean => this.canFollowOn(input),
       showNotice: ({ message }: { readonly message: string }): void => this.toast.show({ message })
     })
   }
@@ -625,6 +626,7 @@ export class DesktopApp {
 
   private receiveHelperStatus({ status }: { readonly status: HelperStatus }): void {
     this.helperStatus = status
+    this.editor.nodeConnectivityChanged()
     if (status === 'offline') {
       // The local helper's subscriptions die with it. A remote follow runs on its own node, so it stays.
       this.followManager.releaseNode({ nodeId: LOCAL_NODE_ID })
@@ -667,6 +669,7 @@ export class DesktopApp {
   private receiveNodeStatus({ node }: { readonly node: NodeView }): void {
     this.discardPendingNodeReads()
     this.updateNodeView({ node })
+    this.editor.nodeConnectivityChanged()
     void this.refreshSessions()
     this.renderSidebar()
     this.renderControls()

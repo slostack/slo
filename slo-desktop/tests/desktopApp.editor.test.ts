@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DesktopBridgeError, type NodeView, type WorkspaceFile } from '../src/shared/contract'
+import { FakeCodeEditorEngine } from './fixtures/fakeCodeEditorEngine'
 import {
   buildLocalNodeView,
   buildSidebarSession,
@@ -145,5 +146,62 @@ describe('/code opens the read-only editor (114.a.4)', () => {
 
     await vi.waitFor(() => expect(editorPanel().querySelectorAll('.file-tab')).toHaveLength(2))
     expect(scripted.callsTo('readWorkspaceFile').at(-1)?.input).toEqual({ sessionId: SESSION_ID, nodeId: 'local', path: 'src/auth/session.ts' })
+  })
+})
+
+/**
+ * 114.a.5 journey: edit and ⌘S writes the file through the viewed session; an agent edit to an open file reloads it
+ * when it is clean and raises the banner when it is dirty. The window's focus starts a poll at once, like the 5 s timer.
+ */
+describe('editing in the app (114.a.5)', () => {
+  const APP_ID: string = `local:/work/slo:src/app.ts`
+
+  async function openAppFile(): Promise<{ readonly scripted: ScriptedDesktopBridge; readonly engine: FakeCodeEditorEngine }> {
+    const scripted: ScriptedDesktopBridge = await mountViewedSession()
+    pressEnterWithDraft({ root: mounted!.root, text: '/code src/app.ts:40' })
+    await vi.waitFor(() => expect(editorPanel().querySelector('.file-tab--active')).not.toBeNull())
+    const engine: FakeCodeEditorEngine | null = FakeCodeEditorEngine.latest
+    if (engine === null) throw new Error('The editor engine did not start')
+    return { scripted, engine }
+  }
+
+  function pressSave(): void {
+    editorPanel().querySelector('.file-tabs')?.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true, bubbles: true, cancelable: true }))
+  }
+
+  it('saves an edit with ⌘S through the viewed session and clears the dot', async () => {
+    const { scripted, engine } = await openAppFile()
+
+    engine.typeText({ documentId: APP_ID, text: `${APP_TEXT}\nconst added = 1` })
+    await vi.waitFor(() => expect(editorPanel().querySelector('.file-tab__dirty')).not.toBeNull())
+    pressSave()
+
+    await vi.waitFor(() => expect(scripted.script.workspaceFiles['src/app.ts']).toBe(`${APP_TEXT}\nconst added = 1`))
+    expect(scripted.callsTo('writeWorkspaceFile')[0].input).toMatchObject({ sessionId: SESSION_ID, nodeId: 'local', path: 'src/app.ts', precondition: 'version_matches' })
+    await vi.waitFor(() => expect(editorPanel().querySelector('.file-tab__dirty')).toBeNull())
+  })
+
+  it('reloads an open clean file the agent changed, keeping the caret near the same content', async () => {
+    const { scripted, engine } = await openAppFile()
+    scripted.script.workspaceFiles['src/app.ts'] = `// agent header\n${APP_TEXT}`
+
+    window.dispatchEvent(new Event('focus'))
+
+    await vi.waitFor(() => expect(engine.readText({ documentId: APP_ID })).toBe(`// agent header\n${APP_TEXT}`))
+    expect(editorPanel().querySelector<HTMLElement>('pre:not([hidden])')?.dataset.caretLine).toBe('41')
+    expect(editorPanel().querySelector('.file-tab--active')?.getAttribute('data-status')).toBe('clean')
+  })
+
+  it('raises the conflict banner for an open dirty file the agent changed', async () => {
+    const { scripted, engine } = await openAppFile()
+    engine.typeText({ documentId: APP_ID, text: 'mine' })
+    scripted.script.workspaceFiles['src/app.ts'] = 'agent'
+
+    window.dispatchEvent(new Event('focus'))
+
+    await vi.waitFor(() =>
+      expect(editorPanel().querySelector('.editor-panel__banner')?.textContent).toContain('app.ts changed on disk (the agent may have edited it after you opened it).')
+    )
+    expect(engine.readText({ documentId: APP_ID })).toBe('mine')
   })
 })

@@ -182,6 +182,49 @@ describe('helper contract for command progress, settings lines and topics (113.a
     expect(event).toMatchObject({ kind: 'slash_command_started', text: '/compact', channelMessageId: 'msg-1' })
   })
 
+  it('decodes a tool file change into camelCase pairs (114 §4.5)', () => {
+    const [event] = decodeEvent({
+      kind: 'tool_call',
+      tool_name: 'edit',
+      tool_file_change: { operation: 'edit', path: 'src/a.ts', edits: [{ old_text: 'one', new_text: 'two', extra: 1 }], content: null }
+    }).events
+
+    expect(event.toolFileChange).toEqual({ operation: 'edit', path: 'src/a.ts', edits: [{ oldText: 'one', newText: 'two' }] })
+  })
+
+  it('decodes a write change with its content', () => {
+    const [event] = decodeEvent({ tool_file_change: { operation: 'write', path: 'new.txt', edits: [], content: 'hello\n' } }).events
+
+    expect(event.toolFileChange).toEqual({ operation: 'write', path: 'new.txt', content: 'hello\n' })
+  })
+
+  it('decodes an absent tool file change to null, as an older helper sends it', () => {
+    const [event] = decodeEvent({}).events
+
+    expect(event.toolFileChange).toBeNull()
+  })
+
+  it('WHEN a newer helper sends a change shape this desktop does not know THEN that change is null and the page is intact', () => {
+    const page = decodeHelperResult({
+      operation: 'read_session_history',
+      payload: {
+        session_id: SESSION_ID,
+        events: [
+          { ...wireEvent, tool_file_change: { operation: 'rename', path: 'a', to: 'b' } },
+          { ...wireEvent, sequence: 2, event_id: 'event-2', tool_file_change: { operation: 'write', path: 'b', edits: [], content: 'x' } }
+        ],
+        last_sequence: 9,
+        revision: 'rev-1',
+        earlier_omitted: false
+      }
+    }) as { events: Array<Record<string, unknown>> }
+
+    expect(page.events.map((event: Record<string, unknown>): unknown => event.toolFileChange)).toEqual([
+      null,
+      { operation: 'write', path: 'b', content: 'x' }
+    ])
+  })
+
   it('decodes absent settings fields to null, as an older helper sends them', () => {
     const [event] = decodeEvent({}).events
 

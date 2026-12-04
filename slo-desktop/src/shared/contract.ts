@@ -181,6 +181,23 @@ export type DesktopEventKind = z.infer<typeof DesktopEventKindSchema>
 export const CommandStatusSchema = z.enum(['completed', 'refused', 'failed'])
 export type CommandStatus = z.infer<typeof CommandStatusSchema>
 
+// ── Tool file changes (114.a.2) ────────────────────────────────────────────────
+
+/**
+ * The whole edit or write of a tool call (114 §4.5), for the diff in its tool row. The helper alone decides which
+ * calls carry one; it sends none for a change over 128 KiB or beyond its page budget.
+ */
+export const ToolFileChangeSchema = z.discriminatedUnion('operation', [
+  z.object({
+    operation: z.literal('edit'),
+    /** As the agent wrote it: relative to the session's workdir, or absolute. */
+    path: z.string().min(1),
+    edits: z.array(z.object({ oldText: z.string(), newText: z.string() })).min(1)
+  }),
+  z.object({ operation: z.literal('write'), path: z.string().min(1), content: z.string() })
+])
+export type ToolFileChange = z.infer<typeof ToolFileChangeSchema>
+
 export const HistoryEventViewSchema = z.object({
   eventId: z.string(),
   sequence: z.number().int().min(1),
@@ -207,7 +224,13 @@ export const HistoryEventViewSchema = z.object({
   previousModelName: z.string().nullable(),
   previousReasoningLevel: z.string().nullable(),
   modelName: z.string().nullable(),
-  reasoningLevel: z.string().nullable()
+  reasoningLevel: z.string().nullable(),
+  /**
+   * `tool_call` of `edit`/`write` only (114.a.2): the whole change, or null when the helper sent none. Optional so
+   * views built before 114.a.2 stay valid; main always sets it. Declared here because the preload parses pages with
+   * this schema and zod drops keys it does not declare.
+   */
+  toolFileChange: ToolFileChangeSchema.nullable().optional()
 })
 export type HistoryEventView = z.infer<typeof HistoryEventViewSchema>
 

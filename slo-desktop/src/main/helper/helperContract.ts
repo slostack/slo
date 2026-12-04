@@ -33,6 +33,7 @@ import {
   type FollowUpdateNotice,
   type GetPromptReceiptInput,
   type HistoryEventView,
+  type ToolFileChange,
   type HistoryFollowUpdate,
   type HistoryPage,
   type LocalSessionSummary,
@@ -159,6 +160,27 @@ const WireLocalSessionSummarySchema = z.object({
   session_role: SessionRoleSchema.optional().catch(fallBackAndReportOnce<SessionRole>({ field: 'session_role', fallback: 'primary' }))
 })
 
+// ── Tool file changes (114.a.2) ──
+
+/** The wire shape of `ToolFileChange`. Unknown fields are dropped; `edits`/`content` are present for both operations. */
+const WireToolFileChangeSchema = z.discriminatedUnion('operation', [
+  z.object({
+    operation: z.literal('edit'),
+    path: z.string().min(1),
+    edits: z.array(z.object({ old_text: z.string(), new_text: z.string() })).min(1)
+  }),
+  z.object({ operation: z.literal('write'), path: z.string().min(1), content: z.string() })
+])
+
+function toToolFileChange(wire: z.infer<typeof WireToolFileChangeSchema>): ToolFileChange {
+  if (wire.operation === 'write') return { operation: 'write', path: wire.path, content: wire.content }
+  return {
+    operation: 'edit',
+    path: wire.path,
+    edits: wire.edits.map((pair: { readonly old_text: string; readonly new_text: string }) => ({ oldText: pair.old_text, newText: pair.new_text }))
+  }
+}
+
 const WireHistoryEventSchema = z.object({
   event_id: z.string(),
   sequence: z.number().int().min(1),
@@ -183,7 +205,10 @@ const WireHistoryEventSchema = z.object({
   previous_model_name: z.string().nullable().optional(),
   previous_reasoning_level: z.string().nullable().optional(),
   model_name: z.string().nullable().optional(),
-  reasoning_level: z.string().nullable().optional()
+  reasoning_level: z.string().nullable().optional(),
+  // 114.a.2: absent from older helpers. A shape this desktop does not know (a newer helper) becomes null, so one
+  // change never fails the whole page (D16).
+  tool_file_change: WireToolFileChangeSchema.nullable().optional().catch(null)
 })
 
 const WireHistoryPageSchema = z.object({
@@ -559,7 +584,8 @@ function toHistoryEventView(wire: WireHistoryEvent): HistoryEventView {
     previousModelName: wire.previous_model_name ?? null,
     previousReasoningLevel: wire.previous_reasoning_level ?? null,
     modelName: wire.model_name ?? null,
-    reasoningLevel: wire.reasoning_level ?? null
+    reasoningLevel: wire.reasoning_level ?? null,
+    toolFileChange: wire.tool_file_change == null ? null : toToolFileChange(wire.tool_file_change)
   }
 }
 

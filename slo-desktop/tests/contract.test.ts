@@ -11,7 +11,8 @@ import {
   SIDEBAR_WIDTH_MAX_PX,
   SIDEBAR_WIDTH_MIN_PX,
   StartProviderSignInInputSchema,
-  SubmitAuthorizationResponseInputSchema
+  SubmitAuthorizationResponseInputSchema,
+  ToolFileChangeSchema
 } from '../src/shared/contract'
 
 /** 113.a.2.3 §5.4: one clamp for the sidebar width, shared by the resizer and the saved preference. */
@@ -206,5 +207,24 @@ describe('IpcChannel sign-in channels (113.a.2.8)', () => {
       copyAuthorizationLink: 'slo:auth:copy-link',
       providerSignInUpdate: 'slo:auth:update'
     })
+  })
+})
+
+/** 114 §4.2: the whole edit or write of a tool call, as the renderer receives it. */
+describe('ToolFileChangeSchema', () => {
+  it('accepts an edit with its pairs and a write with its content', () => {
+    const edit: unknown = { operation: 'edit', path: 'src/a.ts', edits: [{ oldText: 'a', newText: 'b' }] }
+    const write: unknown = { operation: 'write', path: 'notes.md', content: '' }
+
+    expect(ToolFileChangeSchema.parse(edit)).toEqual(edit)
+    expect(ToolFileChangeSchema.parse(write)).toEqual(write)
+  })
+
+  it('rejects an edit with no pairs', () => {
+    expect(ToolFileChangeSchema.safeParse({ operation: 'edit', path: 'src/a.ts', edits: [] }).success).toBe(false)
+  })
+
+  it('rejects an empty path', () => {
+    expect(ToolFileChangeSchema.safeParse({ operation: 'write', path: '', content: 'x' }).success).toBe(false)
   })
 })

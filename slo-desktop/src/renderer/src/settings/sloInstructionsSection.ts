@@ -144,6 +144,7 @@ export class SloInstructionsSection implements SettingsSection {
     return this.loadList()
   }
 
+  /** Draws the reader: the editor's buffer when the file is open there, else the node's file, else the missing note. */
   private async drawReader({ node, sloInstructionDocument }: { readonly node: SettingsNode; readonly sloInstructionDocument: SloInstructionDocument }): Promise<void> {
     const draw: number = ++this.latestReaderDraw
     let text: string | null = this.editor.bufferText({ nodeId: node.nodeId, path: sloInstructionDocument.path })

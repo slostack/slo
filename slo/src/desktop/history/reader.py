@@ -23,6 +23,7 @@ from src.desktop.history.dao import (
     HistoryFollowUpdateDAO,
     HistoryPageDAO,
     SessionActivity,
+    ToolFileChangeBudget,
 )
 from src.desktop.protocol import DesktopErrorDAO, DesktopRequestError
 from src.desktop.sessions.dao import is_canonical_session_id
@@ -245,16 +246,20 @@ class SessionHistoryReader:
             after_sequence (int): Exclusive lower bound on sequence.
 
         Returns:
-            HistoryPageDAO: Shown views, the highest sequence seen, and the omission flag.
+            HistoryPageDAO: Shown views (tool file changes within the page budget), the highest
+            sequence seen, and the omission flag.
         """
         newer: list[SessionHistoryEventDAO] = [
             event for event in window.events if event.sequence > after_sequence
         ]
-        views: list[HistoryEventViewDAO] = [
+        shown_views: list[HistoryEventViewDAO] = [
             view
             for view in (HistoryEventViewDAO.from_event(event=event) for event in newer)
             if view is not None
         ]
+        views: list[HistoryEventViewDAO] = ToolFileChangeBudget.omit_changes_over_budget(
+            views=shown_views, session_id=session_id
+        )
         highest_seen: int = max((event.sequence for event in window.events), default=after_sequence)
         earlier_omitted: bool = window.truncated and bool(newer) and newer[0].sequence > after_sequence + 1
         return HistoryPageDAO(

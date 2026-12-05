@@ -92,7 +92,9 @@ describe('SloHelperProcess', () => {
           previousModelName: null,
           previousReasoningLevel: null,
           modelName: null,
-          reasoningLevel: null
+          reasoningLevel: null,
+          // The fake helper predates 114.a.2, so it sends no tool file change.
+          toolFileChange: null
         }
       ]
     })

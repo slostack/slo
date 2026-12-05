@@ -12,6 +12,10 @@ from src.connectors.adapters.google_drive_docs.client import GoogleDriveDocsAPIC
 from src.connectors.adapters.google_drive_docs.dao import GoogleDriveReadFileRequestDAO
 from src.connectors.errors import ConnectorConfigError
 
+# Bound for waiting on the refusal and on the server seeing the closed connection. Both happen at once on a
+# quiet machine; 1 s expired on a loaded CI runner. Neither bound is what these tests prove.
+_FAIR_WAIT_SECONDS: float = 10.0
+
 
 @pytest.mark.parametrize("kind", ["media", "export", "document"])
 async def test_oversized_chunk_closes_stream_before_provider_sends_remainder(*, kind: str) -> None:
@@ -53,7 +57,7 @@ async def test_oversized_chunk_closes_stream_before_provider_sends_remainder(*, 
             drive_base_url=str(server.make_url("/")), docs_base_url=str(server.make_url("/"))
         )
         try:
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(_FAIR_WAIT_SECONDS):
                 with pytest.raises(
                     ConnectorConfigError,
                     match="document_json_too_large" if kind == "document" else "file_too_large",
@@ -75,7 +79,7 @@ async def test_oversized_chunk_closes_stream_before_provider_sends_remainder(*, 
                             granted_scopes=(),
                         )
             release.set()
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(_FAIR_WAIT_SECONDS):
                 await closed.wait()
             assert len(calls) == (1 if kind == "document" else 2)
         finally:

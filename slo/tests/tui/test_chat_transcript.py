@@ -108,10 +108,19 @@ async def test_production_app_mounts_single_component_and_routes_parent_output(t
     async with app.run_test() as pilot:
         transcript = app.query_one(ChatTranscriptComponent)
         await app._submit_or_queue_prompt(text="cutover-question")
-        await pilot.pause()
-        if app._in_flight_task is not None:
-            await app._in_flight_task
-        await pilot.pause()
+
+        def read_answer_texts() -> list[str]:
+            """Read every mounted assistant answer, in transcript order."""
+            return [block.get_copyable_text() for block in transcript.query(AssistantStreamBlock)]
+
+        # The channel poller runs the prompt in the background (108.1); the app's own
+        # in-flight task stays None, so wait for the mounted answer itself.
+        await wait_for_condition(
+            pilot=pilot,
+            predicate=lambda: read_answer_texts() == ["cutover-answer"],
+            description="the channel run's answer is mounted in the transcript",
+            read_last_value=read_answer_texts,
+        )
         assert len(app.query(ChatTranscriptComponent)) == 1
         assert transcript.query_one(UserMessageBlock).get_copyable_text() == "cutover-question"
         assert transcript.query_one(AssistantStreamBlock).get_copyable_text() == "cutover-answer"

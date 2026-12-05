@@ -7,6 +7,8 @@ import {
   NODE_NOT_CONNECTED_REASON,
   NO_SESSION_REASON,
   REMOTE_STOPPED_REASON,
+  BACK_TO_MAIN_LABEL,
+  SUB_AGENT_READ_ONLY_REASON,
   composerAvailabilityFor,
   type ComposerAvailabilityInput
 } from '../src/renderer/src/app/composerAvailability'
@@ -145,5 +147,27 @@ describe('composer rules 4 to 7: state of the selected session', () => {
     })
 
     expect(availability).toEqual({ enabled: false, reason: REMOTE_STOPPED_REASON })
+  })
+})
+
+describe('composer in a sub-agent tab (114 §5.6)', () => {
+  it('WHEN a sub-agent tab is viewed THEN the composer is read-only with the orchestrator note and Back to Main', () => {
+    const availability: ComposerAvailability = composerFor({ session: localSession({ availability: 'live' }), isSubAgentTab: true })
+
+    expect(availability).toEqual({ enabled: false, reason: SUB_AGENT_READ_ONLY_REASON, actionLabel: BACK_TO_MAIN_LABEL })
+  })
+
+  it('WHEN a sub-agent tab is viewed while the helper is offline THEN the sub-agent note still wins', () => {
+    const availability: ComposerAvailability = composerFor({
+      session: localSession({ availability: 'live' }),
+      helperStatus: 'offline',
+      isSubAgentTab: true
+    })
+
+    expect(availability.reason).toBe(SUB_AGENT_READ_ONLY_REASON)
+  })
+
+  it('WHEN Main is viewed THEN the usual rules apply', () => {
+    expect(composerFor({ session: localSession({ availability: 'live' }), isSubAgentTab: false })).toEqual({ enabled: true, reason: null })
   })
 })

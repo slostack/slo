@@ -45,7 +45,36 @@ export function createDesktopBridge({ preload }: { preload: SloDesktopPreloadBri
     cancelProviderSignIn: (input) => unwrapBridgeResult({ result: preload.cancelProviderSignIn(input) }),
     openAuthorizationPage: (input) => unwrapBridgeResult({ result: preload.openAuthorizationPage(input) }),
     copyAuthorizationLink: (input) => unwrapBridgeResult({ result: preload.copyAuthorizationLink(input) }),
-    onProviderSignInUpdate: (listener) => preload.onProviderSignInUpdate(listener)
+    onProviderSignInUpdate: (listener) => preload.onProviderSignInUpdate(listener),
+    // 114.a.4
+    statWorkspacePaths: (input) => unwrapBridgeResult({ result: preload.statWorkspacePaths(input) }),
+    listWorkspaceDirectory: (input) => unwrapBridgeResult({ result: preload.listWorkspaceDirectory(input) }),
+    listWorkspaceFiles: (input) => unwrapBridgeResult({ result: preload.listWorkspaceFiles(input) }),
+    readWorkspaceFile: (input) => unwrapBridgeResult({ result: preload.readWorkspaceFile(input) }),
+    // 114.a.5
+    writeWorkspaceFile: (input) => unwrapBridgeResult({ result: preload.writeWorkspaceFile(input) }),
+    // 114.a.6
+    readWorkspaceHeadText: (input) => unwrapBridgeResult({ result: preload.readWorkspaceHeadText(input) }),
+    // 114.b.P
+    listSlashCommands: (input) => unwrapBridgeResult({ result: preload.listSlashCommands(input) }),
+    // 114.b.E
+    readWorkspaceGitStatus: (input) => unwrapBridgeResult({ result: preload.readWorkspaceGitStatus(input) }),
+    // 114.b.S
+    readSloSettings: (input) => unwrapBridgeResult({ result: preload.readSloSettings(input) }),
+    saveSloSettings: (input) => unwrapBridgeResult({ result: preload.saveSloSettings(input) }),
+    revealSloSetting: (input) => unwrapBridgeResult({ result: preload.revealSloSetting(input) }),
+    listUserSkills: (input) => unwrapBridgeResult({ result: preload.listUserSkills(input) }),
+    createUserSkill: (input) => unwrapBridgeResult({ result: preload.createUserSkill(input) }),
+    statUserSkillPaths: (input) => unwrapBridgeResult({ result: preload.statUserSkillPaths(input) }),
+    listUserSkillDirectory: (input) => unwrapBridgeResult({ result: preload.listUserSkillDirectory(input) }),
+    listUserSkillFiles: (input) => unwrapBridgeResult({ result: preload.listUserSkillFiles(input) }),
+    readUserSkillFile: (input) => unwrapBridgeResult({ result: preload.readUserSkillFile(input) }),
+    writeUserSkillFile: (input) => unwrapBridgeResult({ result: preload.writeUserSkillFile(input) }),
+    // 114.b.S2
+    listSloInstructions: (input) => unwrapBridgeResult({ result: preload.listSloInstructions(input) }),
+    statSloInstructionPaths: (input) => unwrapBridgeResult({ result: preload.statSloInstructionPaths(input) }),
+    readSloInstructionFile: (input) => unwrapBridgeResult({ result: preload.readSloInstructionFile(input) }),
+    writeSloInstructionFile: (input) => unwrapBridgeResult({ result: preload.writeSloInstructionFile(input) })
   }
 }
 

@@ -662,6 +662,7 @@ def _assert_shipped_entry_evidence(*, root: Path, writer_pids: list[int]) -> Non
         assert proof["sha256"] == hashlib.sha256(_CAPTURE_WRITER_SCRIPT.read_bytes()).hexdigest()
         assert proof["file"] == str(_CAPTURE_WRITER_SCRIPT) and proof["entry"] == "__main__"
         assert proof["native_io"] is True
+        assert proof["test_runner_loaded"] is False
         assert proof["limit"] == list(resource.getrlimit(resource.RLIMIT_FSIZE))
     assert [proof.get("kernel_errno") for proof in proofs].count(errno.EBADF) == 1
     reports = list(root.glob("reporter-proof-*.json"))

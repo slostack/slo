@@ -27,13 +27,28 @@ import {
   SessionSettingsSchema,
   SettingsReceiptSchema,
   SidebarSessionSchema,
+  WorkspaceDirectoryListingSchema,
+  WorkspaceFileIndexSchema,
+  WorkspaceFileSchema,
+  FileVersionSchema,
+  WorkspaceGitStatusSchema,
+  WorkspaceHeadTextSchema,
+  WorkspaceStatItemSchema,
+  // 114.b.S
+  SloSettingsViewSchema,
+  UserSkillCreatedSchema,
+  UserSkillListSchema,
+  // 114.b.S2
+  SloInstructionListSchema,
   type BridgeResult,
   type HelperStatus,
   type HostStoppedNotice,
   type IpcChannelName,
   type NodeView,
   type ProviderSignInUpdate,
-  type SloDesktopPreloadBridge
+  type SloDesktopPreloadBridge,
+  // 114.b.P
+  SlashCommandSchema
 } from '../shared/contract'
 
 const MALFORMED_RESPONSE: BridgeResult<never> = {
@@ -187,7 +202,44 @@ const bridge: SloDesktopPreloadBridge = {
   copyAuthorizationLink: (input) => invokeForNothing({ channel: IpcChannel.copyAuthorizationLink, payload: input }),
 
   onProviderSignInUpdate: (listener: (update: ProviderSignInUpdate) => void) =>
-    subscribe({ channel: IpcChannel.providerSignInUpdate, schema: ProviderSignInUpdateSchema, listener })
+    subscribe({ channel: IpcChannel.providerSignInUpdate, schema: ProviderSignInUpdateSchema, listener }),
+
+  // 114.a.4
+  statWorkspacePaths: (input) =>
+    invoke({ channel: IpcChannel.statWorkspacePaths, payload: input, resultSchema: z.array(WorkspaceStatItemSchema) }),
+  listWorkspaceDirectory: (input) =>
+    invoke({ channel: IpcChannel.listWorkspaceDirectory, payload: input, resultSchema: WorkspaceDirectoryListingSchema }),
+  listWorkspaceFiles: (input) => invoke({ channel: IpcChannel.listWorkspaceFiles, payload: input, resultSchema: WorkspaceFileIndexSchema }),
+  readWorkspaceFile: (input) => invoke({ channel: IpcChannel.readWorkspaceFile, payload: input, resultSchema: WorkspaceFileSchema }),
+  // 114.a.5
+  writeWorkspaceFile: (input) => invoke({ channel: IpcChannel.writeWorkspaceFile, payload: input, resultSchema: FileVersionSchema }),
+  // 114.a.6
+  readWorkspaceHeadText: (input) =>
+    invoke({ channel: IpcChannel.readWorkspaceHeadText, payload: input, resultSchema: WorkspaceHeadTextSchema }),
+  // 114.b.P
+  listSlashCommands: (input) => invoke({ channel: IpcChannel.listSlashCommands, payload: input, resultSchema: z.array(SlashCommandSchema) }),
+  // 114.b.E
+  readWorkspaceGitStatus: (input) =>
+    invoke({ channel: IpcChannel.readWorkspaceGitStatus, payload: input, resultSchema: WorkspaceGitStatusSchema }),
+  // 114.b.S
+  readSloSettings: (input) => invoke({ channel: IpcChannel.readSloSettings, payload: input, resultSchema: SloSettingsViewSchema }),
+  saveSloSettings: (input) => invoke({ channel: IpcChannel.saveSloSettings, payload: input, resultSchema: SloSettingsViewSchema }),
+  revealSloSetting: (input) => invoke({ channel: IpcChannel.revealSloSetting, payload: input, resultSchema: z.string().nullable() }),
+  listUserSkills: (input) => invoke({ channel: IpcChannel.listUserSkills, payload: input, resultSchema: UserSkillListSchema }),
+  createUserSkill: (input) => invoke({ channel: IpcChannel.createUserSkill, payload: input, resultSchema: UserSkillCreatedSchema }),
+  statUserSkillPaths: (input) =>
+    invoke({ channel: IpcChannel.statUserSkillPaths, payload: input, resultSchema: z.array(WorkspaceStatItemSchema) }),
+  listUserSkillDirectory: (input) =>
+    invoke({ channel: IpcChannel.listUserSkillDirectory, payload: input, resultSchema: WorkspaceDirectoryListingSchema }),
+  listUserSkillFiles: (input) => invoke({ channel: IpcChannel.listUserSkillFiles, payload: input, resultSchema: WorkspaceFileIndexSchema }),
+  readUserSkillFile: (input) => invoke({ channel: IpcChannel.readUserSkillFile, payload: input, resultSchema: WorkspaceFileSchema }),
+  writeUserSkillFile: (input) => invoke({ channel: IpcChannel.writeUserSkillFile, payload: input, resultSchema: FileVersionSchema }),
+  // 114.b.S2
+  listSloInstructions: (input) => invoke({ channel: IpcChannel.listSloInstructions, payload: input, resultSchema: SloInstructionListSchema }),
+  statSloInstructionPaths: (input) =>
+    invoke({ channel: IpcChannel.statSloInstructionPaths, payload: input, resultSchema: z.array(WorkspaceStatItemSchema) }),
+  readSloInstructionFile: (input) => invoke({ channel: IpcChannel.readSloInstructionFile, payload: input, resultSchema: WorkspaceFileSchema }),
+  writeSloInstructionFile: (input) => invoke({ channel: IpcChannel.writeSloInstructionFile, payload: input, resultSchema: FileVersionSchema })
 }
 
 contextBridge.exposeInMainWorld('sloDesktop', bridge)

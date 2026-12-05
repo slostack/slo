@@ -182,6 +182,49 @@ describe('helper contract for command progress, settings lines and topics (113.a
     expect(event).toMatchObject({ kind: 'slash_command_started', text: '/compact', channelMessageId: 'msg-1' })
   })
 
+  it('decodes a tool file change into camelCase pairs (114 §4.5)', () => {
+    const [event] = decodeEvent({
+      kind: 'tool_call',
+      tool_name: 'edit',
+      tool_file_change: { operation: 'edit', path: 'src/a.ts', edits: [{ old_text: 'one', new_text: 'two', extra: 1 }], content: null }
+    }).events
+
+    expect(event.toolFileChange).toEqual({ operation: 'edit', path: 'src/a.ts', edits: [{ oldText: 'one', newText: 'two' }] })
+  })
+
+  it('decodes a write change with its content', () => {
+    const [event] = decodeEvent({ tool_file_change: { operation: 'write', path: 'new.txt', edits: [], content: 'hello\n' } }).events
+
+    expect(event.toolFileChange).toEqual({ operation: 'write', path: 'new.txt', content: 'hello\n' })
+  })
+
+  it('decodes an absent tool file change to null, as an older helper sends it', () => {
+    const [event] = decodeEvent({}).events
+
+    expect(event.toolFileChange).toBeNull()
+  })
+
+  it('WHEN a newer helper sends a change shape this desktop does not know THEN that change is null and the page is intact', () => {
+    const page = decodeHelperResult({
+      operation: 'read_session_history',
+      payload: {
+        session_id: SESSION_ID,
+        events: [
+          { ...wireEvent, tool_file_change: { operation: 'rename', path: 'a', to: 'b' } },
+          { ...wireEvent, sequence: 2, event_id: 'event-2', tool_file_change: { operation: 'write', path: 'b', edits: [], content: 'x' } }
+        ],
+        last_sequence: 9,
+        revision: 'rev-1',
+        earlier_omitted: false
+      }
+    }) as { events: Array<Record<string, unknown>> }
+
+    expect(page.events.map((event: Record<string, unknown>): unknown => event.toolFileChange)).toEqual([
+      null,
+      { operation: 'write', path: 'b', content: 'x' }
+    ])
+  })
+
   it('decodes absent settings fields to null, as an older helper sends them', () => {
     const [event] = decodeEvent({}).events
 
@@ -516,3 +559,248 @@ describe('parseHelperFrame for sign-in events (113.a.2.8)', () => {
     expect(frame).toBeNull()
   })
 })
+
+/** 114.a.4 §6.3.4: the four read-side workspace operations convert at this one boundary. */
+describe('helper contract for the workspace read operations (114.a.4)', () => {
+  const VERSION_WIRE = { mtime_ns: '1764840000123456789', size_bytes: 19, sha256: 'b'.repeat(64) }
+
+  it('encodes each payload with exactly the helper keys', () => {
+    const encode = (frame: { readonly payload: Record<string, unknown> }): Record<string, unknown> => frame.payload
+
+    expect(encode(encodeHelperRequest({ requestId: REQUEST_ID, operation: 'workspace_stat', payload: { sessionId: SESSION_ID, paths: ['a.ts'] } }))).toEqual({
+      session_id: SESSION_ID,
+      paths: ['a.ts']
+    })
+    expect(encode(encodeHelperRequest({ requestId: REQUEST_ID, operation: 'workspace_list', payload: { sessionId: SESSION_ID, directory: 'src' } }))).toEqual({
+      session_id: SESSION_ID,
+      directory: 'src'
+    })
+    expect(encode(encodeHelperRequest({ requestId: REQUEST_ID, operation: 'workspace_list_files', payload: { sessionId: SESSION_ID } }))).toEqual({
+      session_id: SESSION_ID
+    })
+    expect(
+      encode(
+        encodeHelperRequest({
+          requestId: REQUEST_ID,
+          operation: 'workspace_read',
+          payload: { sessionId: SESSION_ID, path: 'a.ts', offsetBytes: 786_432, maxBytes: 786_432 }
+        })
+      )
+    ).toEqual({ session_id: SESSION_ID, path: 'a.ts', offset_bytes: 786_432, max_bytes: 786_432 })
+  })
+
+  it('decodes a read chunk into camelCase with the nanosecond time kept as text', () => {
+    const chunk = decodeHelperResult({
+      operation: 'workspace_read',
+      payload: {
+        path: 'src/app.ts',
+        version: VERSION_WIRE,
+        total_bytes: 19,
+        offset_bytes: 0,
+        chunk_base64: 'ZXhwb3J0IGNvbnN0IGEgPSAxCg==',
+        is_last: true,
+        is_binary: false,
+        read_only_reason: null,
+        line_ending: 'lf'
+      }
+    })
+
+    expect(chunk).toEqual({
+      path: 'src/app.ts',
+      version: { mtimeNs: '1764840000123456789', sizeBytes: 19, sha256: 'b'.repeat(64) },
+      totalBytes: 19,
+      offsetBytes: 0,
+      chunkBase64: 'ZXhwb3J0IGNvbnN0IGEgPSAxCg==',
+      isLast: true,
+      isBinary: false,
+      readOnlyReason: null,
+      lineEnding: 'lf'
+    })
+  })
+
+  it('decodes a listing, an index and a stat batch whose items may fail', () => {
+    const listing = decodeHelperResult({
+      operation: 'workspace_list',
+      payload: {
+        directory: '',
+        entries: [{ name: 'src', path: 'src', kind: 'directory', size_bytes: null, is_symlink: false }],
+        truncated: false
+      }
+    })
+    const index = decodeHelperResult({ operation: 'workspace_list_files', payload: { paths: ['a.ts'], truncated: true } })
+    const stat = decodeHelperResult({
+      operation: 'workspace_stat',
+      payload: {
+        items: [
+          {
+            path: 'a.ts',
+            outcome: 'ok',
+            entry: { name: 'a.ts', path: 'a.ts', kind: 'file', size_bytes: 3, is_symlink: false },
+            stamp: { mtime_ns: '17', size_bytes: 3 },
+            error: null
+          },
+          { path: '../x', outcome: 'error', error: { code: 'path_outside_worktree', message: 'Outside.' } }
+        ]
+      }
+    })
+
+    expect(listing).toEqual({
+      directory: '',
+      entries: [{ name: 'src', path: 'src', kind: 'directory', sizeBytes: null, isSymlink: false }],
+      truncated: false
+    })
+    expect(index).toEqual({ paths: ['a.ts'], truncated: true })
+    expect(stat).toEqual([
+      {
+        path: 'a.ts',
+        outcome: 'ok',
+        entry: { name: 'a.ts', path: 'a.ts', kind: 'file', sizeBytes: 3, isSymlink: false },
+        stamp: { mtimeNs: '17', sizeBytes: 3 },
+        error: null
+      },
+      { path: '../x', outcome: 'error', entry: null, stamp: null, error: { code: 'path_outside_worktree', message: 'Outside.' } }
+    ])
+  })
+
+  it('rejects an entry of unknown kind', () => {
+    expect(() =>
+      decodeHelperResult({
+        operation: 'workspace_list',
+        payload: { directory: '', entries: [{ name: 'x', path: 'x', kind: 'socket', size_bytes: null, is_symlink: false }], truncated: false }
+      })
+    ).toThrow()
+  })
+})
+
+/** 114.a.5 §6.3.4: the write operation converts at the same boundary. */
+describe('helper contract for workspace_write (114.a.5)', () => {
+  const VERSION = { mtimeNs: '1764840000123456789', sizeBytes: 3, sha256: 'c'.repeat(64) }
+
+  it('encodes the replaced version in snake_case and leaves it out for must_not_exist', () => {
+    const replacing = encodeHelperRequest({
+      requestId: REQUEST_ID,
+      operation: 'workspace_write',
+      payload: { sessionId: SESSION_ID, path: 'a.ts', contentBase64: 'eAo=', precondition: 'version_matches', expectedVersion: VERSION }
+    })
+    const creating = encodeHelperRequest({
+      requestId: REQUEST_ID,
+      operation: 'workspace_write',
+      payload: { sessionId: SESSION_ID, path: 'b.ts', contentBase64: 'eAo=', precondition: 'must_not_exist' }
+    })
+
+    expect(replacing.payload).toEqual({
+      session_id: SESSION_ID,
+      path: 'a.ts',
+      content_base64: 'eAo=',
+      precondition: 'version_matches',
+      expected_version: { mtime_ns: '1764840000123456789', size_bytes: 3, sha256: 'c'.repeat(64) }
+    })
+    expect(creating.payload).toEqual({ session_id: SESSION_ID, path: 'b.ts', content_base64: 'eAo=', precondition: 'must_not_exist' })
+  })
+
+  it('decodes the written path and its new version', () => {
+    const written = decodeHelperResult({
+      operation: 'workspace_write',
+      payload: { path: 'src/a.ts', version: { mtime_ns: '1764840000123456789', size_bytes: 3, sha256: 'c'.repeat(64) } }
+    })
+
+    expect(written).toEqual({ path: 'src/a.ts', version: VERSION })
+  })
+})
+
+/** 114.a.6 §6.3.4: the HEAD text operation converts at the same boundary. */
+describe('helper contract for workspace_head_text (114.a.6)', () => {
+  it('encodes the session and path in snake_case', () => {
+    const request = encodeHelperRequest({ requestId: REQUEST_ID, operation: 'workspace_head_text', payload: { sessionId: SESSION_ID, path: 'src/a.ts' } })
+
+    expect(request.payload).toEqual({ session_id: SESSION_ID, path: 'src/a.ts' })
+  })
+
+  it('decodes the HEAD content and the reasons there is none', () => {
+    const found = decodeHelperResult({
+      operation: 'workspace_head_text',
+      payload: { path: 'src/a.ts', exists_in_head: true, content_base64: 'eAo=', is_binary: false, reason: null }
+    })
+    const noRepository = decodeHelperResult({
+      operation: 'workspace_head_text',
+      payload: { path: 'a.ts', exists_in_head: false, content_base64: null, is_binary: false, reason: 'not_a_repository' }
+    })
+
+    expect(found).toEqual({ path: 'src/a.ts', existsInHead: true, contentBase64: 'eAo=', isBinary: false, reason: null })
+    expect(noRepository).toEqual({ path: 'a.ts', existsInHead: false, contentBase64: null, isBinary: false, reason: 'not_a_repository' })
+  })
+})
+
+/** 114.b.P §4.2: the slash-command list converts at the same boundary. */
+describe('helper contract for list_slash_commands (114.b.P)', () => {
+  const wireTree = {
+    name: 'tree',
+    description: 'show session history as a tree',
+    aliases: [],
+    argument_mode: 'enumerated',
+    usage: '/tree [textual|markdown|html]',
+    argument_hint: 'format',
+    argument_choices: ['textual', 'markdown', 'html']
+  }
+
+  it('sends an empty payload', () => {
+    expect(encodeHelperRequest({ requestId: REQUEST_ID, operation: 'list_slash_commands', payload: {} }).payload).toEqual({})
+  })
+
+  it('decodes each command into camelCase in the helper order', () => {
+    const commands = decodeHelperResult({
+      operation: 'list_slash_commands',
+      payload: { commands: [wireTree, { ...wireTree, name: 'exit', aliases: ['quit', 'q'], argument_mode: 'none', usage: null, argument_hint: null, argument_choices: [] }] }
+    })
+
+    expect(commands).toEqual([
+      {
+        name: 'tree',
+        description: 'show session history as a tree',
+        aliases: [],
+        argumentMode: 'enumerated',
+        usage: '/tree [textual|markdown|html]',
+        argumentHint: 'format',
+        argumentChoices: ['textual', 'markdown', 'html']
+      },
+      {
+        name: 'exit',
+        description: 'show session history as a tree',
+        aliases: ['quit', 'q'],
+        argumentMode: 'none',
+        usage: null,
+        argumentHint: null,
+        argumentChoices: []
+      }
+    ])
+  })
+
+  it('rejects a command whose argument mode breaks the contract', () => {
+    expect(() => decodeHelperResult({ operation: 'list_slash_commands', payload: { commands: [{ ...wireTree, argument_mode: 'menu' }] } })).toThrow()
+  })
+})
+
+/** 114.b.E: the working-tree status converts at the same boundary. */
+describe('helper contract for workspace_git_status (114.b.E)', () => {
+  it('encodes the session in snake_case', () => {
+    const request = encodeHelperRequest({ requestId: REQUEST_ID, operation: 'workspace_git_status', payload: { sessionId: SESSION_ID } })
+
+    expect(request.payload).toEqual({ session_id: SESSION_ID })
+  })
+
+  it('decodes the branch and the changed files, and refuses an unknown change kind', () => {
+    const status = decodeHelperResult({
+      operation: 'workspace_git_status',
+      payload: { is_repository: true, branch: 'feat/x', changes: [{ path: 'src/a.ts', change: 'modified' }], truncated: false }
+    })
+
+    expect(status).toEqual({ isRepository: true, branch: 'feat/x', changes: [{ path: 'src/a.ts', change: 'modified' }], truncated: false })
+    expect(() =>
+      decodeHelperResult({
+        operation: 'workspace_git_status',
+        payload: { is_repository: true, branch: null, changes: [{ path: 'a', change: 'renamed' }], truncated: false }
+      })
+    ).toThrow()
+  })
+})
+

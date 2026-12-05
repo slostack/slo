@@ -66,6 +66,34 @@ describe('FollowRegistry', () => {
     ])
   })
 
+  it('holds six subscriptions of one window across two nodes and stops each in its own helper (114.a.3)', async () => {
+    const stop = recordingStop()
+    const registry: FollowRegistry<FakeHelper> = new FollowRegistry<FakeHelper>({ stopSubscription: stop.stopSubscription })
+    const subscriptionIds: string[] = Array.from({ length: 6 }, (_: unknown, index: number): string => `9b8a7f6e-5d4c-4b3a-8291-0f1e2d3c4c0${index}`)
+    for (const [index, subscriptionId] of subscriptionIds.entries()) {
+      const isLocal: boolean = index < 4
+      await registry.track({
+        nodeId: isLocal ? LOCAL_NODE_ID : REMOTE_NODE_ID,
+        helper: isLocal ? LOCAL_HELPER : REMOTE_HELPER,
+        start: async (): Promise<StartedFollow> => ({ subscriptionId })
+      })
+    }
+
+    expect(subscriptionIds.map((subscriptionId: string) => registry.followOf({ subscriptionId })?.helper)).toEqual([
+      LOCAL_HELPER,
+      LOCAL_HELPER,
+      LOCAL_HELPER,
+      LOCAL_HELPER,
+      REMOTE_HELPER,
+      REMOTE_HELPER
+    ])
+
+    await registry.releaseAll()
+
+    expect(stoppedSubscriptionIds({ stopped: stop.stopped })).toEqual([...subscriptionIds].sort())
+    expect(stop.stopped.filter((follow: StoppedFollow): boolean => follow.nodeId === REMOTE_NODE_ID)).toHaveLength(2)
+  })
+
   it('reports the node and the helper that started a subscription until the subscription is forgotten', async () => {
     const stop = recordingStop()
     const registry: FollowRegistry<FakeHelper> = new FollowRegistry<FakeHelper>({ stopSubscription: stop.stopSubscription })

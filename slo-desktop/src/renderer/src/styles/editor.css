@@ -1,0 +1,163 @@
+/* ===========================================================================
+ * The editor panel right of the chat (114.a.4 §6.5.1). Imported by app/editorWiring.ts.
+ * Widths come from custom properties set through CSSOM (`--editor-w`, `--depth`), never from style attributes:
+ * the CSP's `'unsafe-inline'` exists for Monaco alone (D17, RESEARCH.md), not for the app's own markup.
+ * ========================================================================= */
+
+.app:has(> .editor-panel:not([hidden])) {
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr) auto;
+}
+
+.editor-panel {
+  position: relative; width: var(--editor-w, 560px); min-width: 0; min-height: 0;
+  display: flex; flex-direction: column;
+  border-left: 1px solid var(--app-rule); background: var(--slo-surface);
+}
+.editor-panel[hidden] { display: none; }
+.editor-panel--maximised { width: calc(100vw - var(--sidebar-w)); }
+
+.editor-panel__resizer {
+  position: absolute; top: 0; bottom: 0; left: -3px; width: 6px; z-index: 3; cursor: col-resize;
+}
+.editor-panel__resizer:hover { background: var(--app-hover-strong); }
+
+.editor-panel__head {
+  height: 56px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 12px 0 16px;
+  border-bottom: 1px solid var(--app-rule);
+  -webkit-app-region: no-drag; app-region: no-drag;
+}
+.editor-panel__title {
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--slo-font-display); font-weight: 600; color: var(--slo-fg-bright);
+}
+/* 114.b.E: the worktree path and branch, faint, taking the rest of the row. */
+.editor-panel__location {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; color: var(--app-text-dim);
+}
+.editor-panel__action,
+.file-explorer__refresh {
+  border: 1px solid var(--app-rule); border-radius: 6px; padding: 3px 9px;
+  background: transparent; color: var(--slo-fg-muted); font-size: 12px; cursor: pointer;
+}
+.editor-panel__action:hover,
+.file-explorer__refresh:hover { background: var(--app-hover); color: var(--slo-fg-bright); }
+
+.editor-panel__body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(150px, 30%) minmax(0, 1fr); }
+.editor-panel__main { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.editor-panel__surface { flex: 1; min-height: 0; display: flex; }
+
+.editor-panel__banner {
+  flex: none; padding: 5px 12px; font-size: 12px;
+  background: var(--slo-warning-wash); color: var(--slo-warning); border-bottom: 1px solid var(--app-rule-soft);
+}
+/* 114.a.5: the conflict, deleted, close and discard questions carry buttons. */
+.editor-panel__banner:not([hidden]) { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.editor-panel__banner-text { flex: 1 1 auto; min-width: 0; }
+.editor-panel__banner-action {
+  border: 1px solid currentColor; background: transparent; color: inherit; font: inherit; cursor: pointer;
+  border-radius: 4px; padding: 1px 8px;
+}
+.editor-panel__banner-action:hover:not(:disabled) { background: var(--app-hover-strong); }
+.editor-panel__banner-action:disabled { opacity: .5; cursor: default; }
+
+/* The diff bar (114.a.6): what the shown diff compares, its layout toggle and Close. */
+.editor-panel__diffbar {
+  flex: none; padding: 4px 12px; font-size: 12px; color: var(--slo-fg-muted);
+  border-bottom: 1px solid var(--app-rule-soft); background: var(--slo-panel);
+}
+.editor-panel__diffbar:not([hidden]) { display: flex; align-items: center; gap: 8px; }
+.editor-panel__diffbar[hidden] { display: none; }
+.editor-panel__diffbar-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--slo-font-mono); }
+.editor-panel__action[aria-pressed='true'] { background: var(--app-hover-strong); color: var(--slo-fg-bright); }
+
+/* Explorer */
+.editor-panel__explorer { min-height: 0; border-right: 1px solid var(--app-rule); overflow: auto; background: var(--app-sidebar-bg); }
+.file-explorer__head {
+  display: flex; align-items: center; justify-content: space-between; padding: 8px 10px;
+  font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--app-text-dim);
+}
+.file-explorer__row {
+  display: block; width: 100%; border: 0; background: transparent; text-align: left; cursor: pointer;
+  padding: 2px 8px 2px calc(10px + var(--depth, 0) * 12px);
+  font-family: var(--slo-font-mono); font-size: 12px; line-height: 20px; color: var(--slo-fg);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.file-explorer__row:hover { background: var(--app-hover); }
+.file-explorer__row--revealed { background: var(--app-sel-bg); color: var(--app-sel-text); }
+.file-explorer__note { padding: 4px 10px; font-size: 11px; color: var(--app-text-dim); }
+
+/* 114.b.E: change markers (design §4: modified rows in the warning colour with a small letter). */
+.file-explorer__row--changed[data-change='modified'] { color: var(--slo-warning); }
+.file-explorer__row--changed[data-change='added'],
+.file-explorer__row--changed[data-change='untracked'] { color: var(--slo-success); }
+.file-explorer__marker,
+.changes-list__marker { margin-left: 6px; font-family: var(--slo-font-mono); font-size: 10px; }
+
+/* 114.b.E: the Files / Changes switch and the Changes list. */
+.editor-panel__sidebar-tabs { display: flex; gap: 2px; padding: 6px 8px 0; border-bottom: 1px solid var(--app-rule-soft); }
+.editor-panel__sidebar-tabs[hidden] { display: none; }
+.editor-panel__sidebar-tab {
+  border: 0; border-bottom: 2px solid transparent; background: transparent; padding: 3px 8px; cursor: pointer;
+  font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--app-text-dim);
+}
+.editor-panel__sidebar-tab[aria-selected='true'] { color: var(--slo-fg-bright); border-bottom-color: var(--app-sel-marker); }
+.changes-list { padding: 4px 0; }
+.changes-list[hidden] { display: none; }
+.changes-list__row {
+  display: flex; align-items: baseline; gap: 6px; width: 100%; border: 0; background: transparent; cursor: pointer;
+  padding: 2px 10px; text-align: left; font-family: var(--slo-font-mono); font-size: 12px; line-height: 20px; color: var(--slo-fg);
+}
+.changes-list__row:hover { background: var(--app-hover); }
+.changes-list__name { white-space: nowrap; }
+.changes-list__directory { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--app-text-dim); }
+.changes-list__row[data-change='modified'] .changes-list__marker { color: var(--slo-warning); }
+.changes-list__row[data-change='added'] .changes-list__marker,
+.changes-list__row[data-change='untracked'] .changes-list__marker { color: var(--slo-success); }
+.changes-list__row[data-change='deleted'] .changes-list__marker { color: var(--slo-error); }
+.changes-list__note { padding: 4px 10px; font-size: 11px; color: var(--app-text-dim); }
+
+/* Tabs */
+.file-tabs { flex: none; display: flex; overflow-x: auto; border-bottom: 1px solid var(--app-rule); background: var(--slo-panel); }
+.file-tab {
+  display: flex; align-items: center; gap: 6px; padding: 0 6px 0 12px; height: 32px; flex: none; cursor: pointer;
+  border-right: 1px solid var(--app-rule-soft); font-size: 12px; color: var(--slo-fg-muted);
+}
+.file-tab--active { background: var(--slo-surface); color: var(--slo-fg-bright); box-shadow: inset 0 -2px 0 var(--app-sel-marker); }
+.file-tab__close { border: 0; background: transparent; color: inherit; cursor: pointer; border-radius: 4px; padding: 0 4px; }
+.file-tab__close:hover { background: var(--app-hover-strong); }
+/* Unsaved text (114.a.5). */
+.file-tab__dirty { color: var(--app-sel-marker); font-size: 10px; line-height: 1; }
+
+/* Monaco fills the surface; MonacoSurface re-measures it on every resize (automaticLayout is off). */
+.monaco-host { flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+/* The line `/code path:line` revealed. */
+.monaco-revealed-line { background: var(--app-sel-bg); opacity: .55; }
+
+/* Quick open */
+.quick-open {
+  position: absolute; top: 64px; left: 50%; transform: translateX(-50%); z-index: 10;
+  width: min(560px, calc(100% - 32px)); display: flex; flex-direction: column;
+  border: 1px solid var(--app-rule-strong); border-radius: 10px; background: var(--slo-panel); box-shadow: var(--app-shadow-lg);
+}
+.quick-open[hidden] { display: none; }
+.quick-open__input {
+  margin: 8px; padding: 7px 10px; border: 1px solid var(--app-prompt-border); border-radius: 6px;
+  background: var(--slo-surface); color: var(--slo-fg-bright); font-size: 13px;
+}
+.quick-open__input:focus { outline: 2px solid var(--app-prompt-focus); outline-offset: -1px; }
+.quick-open__list { max-height: 360px; overflow: auto; padding-bottom: 6px; }
+.quick-open__row { display: flex; align-items: baseline; gap: 8px; padding: 4px 14px; cursor: pointer; font-size: 13px; }
+.quick-open__row--selected { background: var(--app-sel-bg); color: var(--app-sel-text); }
+.quick-open__name { color: var(--slo-fg-bright); white-space: nowrap; }
+.quick-open__directory { color: var(--app-text-dim); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quick-open__note { padding: 4px 14px 8px; font-size: 11px; color: var(--app-text-dim); }
+.quick-open__note[hidden] { display: none; }
+
+/* 114.b.E: the status bar under the editor (design §4). */
+.editor-status-bar {
+  flex: none; display: flex; gap: 14px; padding: 3px 10px; overflow: hidden; white-space: nowrap;
+  font-size: 11.5px; color: var(--slo-fg-muted); background: var(--slo-panel); border-top: 1px solid var(--app-rule);
+}
+.editor-status-bar[hidden] { display: none; }
+.editor-status-bar__item--trailing { margin-left: auto; }

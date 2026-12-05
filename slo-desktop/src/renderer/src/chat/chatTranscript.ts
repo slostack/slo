@@ -1,4 +1,4 @@
-import type { CommandStatus, HistoryEventView, HistoryPage, PromptReceiptState } from '../../../shared/contract'
+import type { CommandStatus, HistoryEventView, HistoryPage, PromptReceiptState, ToolFileChange } from '../../../shared/contract'
 
 /**
  * The chat fold (113.a.2.1 §5.6). It turns ordered history events into user entries and
@@ -142,6 +142,8 @@ export interface ToolChatRow {
   readonly output: string | null
   readonly errorMessage: string | null
   readonly state: ToolRowState
+  /** The whole edit or write of an `edit`/`write` call (114.a.2); null for other tools or when the helper sent none. */
+  readonly fileChange: ToolFileChange | null
 }
 
 const UNSCOPED_TURN_ID: string = '(no turn)'
@@ -164,6 +166,10 @@ export class ChatTranscript {
   private readonly draftRestorations: string[] = []
   /** Settings lines added since the last {@link takeSettingsLines}. */
   private readonly newSettingsLines: SettingsLineChatEntry[] = []
+  /** 114.a.6: the file each `edit`/`write` call changes, by tool call id, until its result arrives. */
+  private readonly changedFilePathByToolCallId: Map<string, string> = new Map()
+  /** 114.a.6: files that applied edits and writes changed since the last {@link takeChangedFilePaths}. */
+  private readonly newChangedFilePaths: string[] = []
 
   /** Highest sequence applied (or reported by a page). The follow cursor starts here. */
   get lastAppliedSequence(): number {
@@ -190,6 +196,16 @@ export class ChatTranscript {
     return this.draftRestorations.splice(0)
   }
 
+  // 114.a.6
+  /**
+   * Files that live `edit` and `write` results changed since the last call (the path as the agent wrote it), handed
+   * out once so the editor can check its open files at once instead of at the next poll. A refused change, and the
+   * events of a page loaded by {@link applyPage}, name nothing.
+   */
+  takeChangedFilePaths(): string[] {
+    return this.newChangedFilePaths.splice(0)
+  }
+
   /**
    * Settings lines that live events brought since the last call, handed out once so the chips can end their
    * pending state. Lines loaded by {@link applyPage} are never handed out.
@@ -210,6 +226,8 @@ export class ChatTranscript {
     this.restoreDraftByMessageId.clear()
     this.draftRestorations.length = 0
     this.newSettingsLines.length = 0
+    this.changedFilePathByToolCallId.clear()
+    this.newChangedFilePaths.length = 0
   }
 
   /**
@@ -227,6 +245,7 @@ export class ChatTranscript {
     // A page replays history. Its settings lines are not changes that just applied, and an old line
     // that happens to match a pending request must not end that request's pending state.
     this.newSettingsLines.length = 0
+    this.newChangedFilePaths.length = 0
     this.lastAppliedSequenceValue = Math.max(this.lastAppliedSequenceValue, page.lastSequence)
     for (const pendingEntry of pendingEntries) this.restorePendingEntry({ pendingEntry })
     return this.takeReplacedOpenPromptIds()
@@ -280,6 +299,17 @@ export class ChatTranscript {
     })
   }
 
+  /** A `tool_call` names the file it will change; its applied `tool_result` reports that the file changed. */
+  private noteChangedFile({ event }: { readonly event: HistoryEventView }): void {
+    const toolCallId: string | null = event.toolCallId
+    if (toolCallId === null) return
+    if (event.kind === 'tool_call' && event.toolFileChange != null) this.changedFilePathByToolCallId.set(toolCallId, event.toolFileChange.path)
+    if (event.kind !== 'tool_result') return
+    const path: string | undefined = this.changedFilePathByToolCallId.get(toolCallId)
+    this.changedFilePathByToolCallId.delete(toolCallId)
+    if (path !== undefined && !isFailedResult({ event, toolName: event.toolName ?? '' })) this.newChangedFilePaths.push(path)
+  }
+
   private takeReplacedOpenPromptIds(): string[] {
     return this.replacedOpenPromptIds.splice(0)
   }
@@ -312,6 +342,7 @@ export class ChatTranscript {
       case 'tool_output_update':
       case 'tool_result':
         this.updateTurn({ event, update: (turn: AssistantChatTurn): AssistantChatTurn => foldToolEvent({ turn, event }) })
+        this.noteChangedFile({ event })
         return
       case 'run_completed':
         this.updateTurn({
@@ -715,8 +746,8 @@ function foldAssistantMessage({ turn, event }: TurnEventInput): AssistantChatTur
 }
 
 /**
- * Tool rows are keyed by `tool_call_id`. `tool_output_update` replaces the output with its
- * snapshot. `tool_result` sets the final output, and it is `failed` when it has an error message.
+ * Tool rows are keyed by `tool_call_id`. `tool_call` sets the input preview and the file change. `tool_output_update`
+ * replaces the output with its snapshot. `tool_result` sets the final output and whether it failed.
  */
 function foldToolEvent({ turn, event }: TurnEventInput): AssistantChatTurn {
   const toolCallId: string = event.toolCallId ?? UNKNOWN_TOOL_CALL_ID
@@ -745,8 +776,21 @@ function createToolRow({
     inputPreview: null,
     output: null,
     errorMessage: null,
-    state: 'running'
+    state: 'running',
+    fileChange: null
   }
+}
+
+/** Tools whose refusal is returned as text starting with `Error`, not raised (`edit.py`, `write.py`). */
+const FILE_CHANGE_TOOL_NAMES: ReadonlySet<string> = new Set<string>(['edit', 'write'])
+
+/**
+ * A result failed when it carries an error message, or, for `edit`/`write`, when its output starts with `Error`:
+ * those tools report a refused change as their output and leave the error message empty (114 §4.6).
+ */
+function isFailedResult({ event, toolName }: { readonly event: HistoryEventView; readonly toolName: string }): boolean {
+  if (event.errorMessage !== null) return true
+  return FILE_CHANGE_TOOL_NAMES.has(toolName) && (event.toolOutput ?? '').startsWith('Error')
 }
 
 function applyToolEvent({ row, event }: { readonly row: ToolChatRow; readonly event: HistoryEventView }): ToolChatRow {
@@ -755,7 +799,8 @@ function applyToolEvent({ row, event }: { readonly row: ToolChatRow; readonly ev
       return {
         ...row,
         toolName: event.toolName ?? row.toolName,
-        inputPreview: event.toolInputPreview ?? row.inputPreview
+        inputPreview: event.toolInputPreview ?? row.inputPreview,
+        fileChange: event.toolFileChange ?? row.fileChange
       }
     case 'tool_output_update':
       return { ...row, output: event.text ?? row.output }
@@ -765,7 +810,7 @@ function applyToolEvent({ row, event }: { readonly row: ToolChatRow; readonly ev
         toolName: event.toolName ?? row.toolName,
         output: event.toolOutput ?? row.output,
         errorMessage: event.errorMessage,
-        state: event.errorMessage === null ? 'done' : 'failed'
+        state: isFailedResult({ event, toolName: event.toolName ?? row.toolName }) ? 'failed' : 'done'
       }
     default:
       return row

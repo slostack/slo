@@ -1,6 +1,7 @@
 """Owned-task and real-subprocess contracts for the shared Herdr transport."""
 
 import asyncio
+import os
 from pathlib import Path
 
 from tests.state_isolation import FakeHerdrFixture
@@ -25,6 +26,7 @@ async def test_unexpected_finalizer_defect_seals_and_accounts(
             binary_path=fake_herdr.executable,
             state_root=tmp_path,
             metadata_profile="compact",
+            command_timeout_seconds=fake_herdr.command_timeout_seconds,
         ),
         environment={},
     )
@@ -328,7 +330,11 @@ async def test_invoke_admission(fake_herdr: FakeHerdrFixture, tmp_path: Path, al
 
     transport = HerdrCliTransport(
         config=HerdrReporterConfigDAO(
-            pane_id="p", binary_path=fake_herdr.executable, state_root=tmp_path, metadata_profile="compact"
+            pane_id="p",
+            binary_path=fake_herdr.executable,
+            state_root=tmp_path,
+            metadata_profile="compact",
+            command_timeout_seconds=fake_herdr.command_timeout_seconds,
         ),
         environment={},
     )
@@ -339,3 +345,27 @@ async def test_invoke_admission(fake_herdr: FakeHerdrFixture, tmp_path: Path, al
     assert len(owner.results) == int(allowed)
     assert bool(fake_herdr.capture.read_text()) is allowed
     assert transport._active is None and transport._spawn_task is None
+
+
+async def test_configured_deadline_bounds_the_real_command(
+    fake_herdr: FakeHerdrFixture, tmp_path: Path
+) -> None:
+    """The deadline captured from the environment, not the 1.0 s default, bounds a real command.
+
+    The fake answers after 1.5 s: later than the default deadline, well within
+    the deadline the fixture configures through ``SLO_HERDR_COMMAND_TIMEOUT_SECONDS``.
+    """
+    from src.agents.slo_agent.herdr.service import HerdrCliTransport, HerdrEnvironmentGate
+    from src.agents.slo_agent.herdr.dao import HerdrReporterConfigDAO, HerdrCliCommandDAO
+
+    fake_herdr.guard.require_registered(path=fake_herdr.executable)
+    with fake_herdr.executable.open(mode="a", encoding="utf-8") as script:
+        script.write("\nimport time\ntime.sleep(1.5)\n")
+    config = HerdrEnvironmentGate.build(environment=dict(os.environ), state_root=tmp_path)
+    assert isinstance(config, HerdrReporterConfigDAO)
+    transport = HerdrCliTransport(config=config, environment={})
+    owner = RecordingAdmission()
+    result = await transport.invoke(command=HerdrCliCommandDAO(argv=("pane", "split")), admission=owner)
+    assert result.outcome.status == "ok"
+    assert [recorded.outcome.status for recorded in owner.results] == ["ok"]
+    await transport.close()

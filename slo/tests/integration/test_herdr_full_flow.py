@@ -55,6 +55,33 @@ from tests.integration.herdr_parity_124 import (
 from tests.tui.test_herdr_activation_composed import commands, eventually, native_factory
 
 
+def _read_reporting_state_text(*, state_root: Path) -> str:
+    """Return the text of every reporting state file, outside restore state, that exists when read.
+
+    Privacy tests call this while the reporter may still be writing. The sequence
+    store commits through a temporary sibling that ``os.replace`` moves onto the
+    final file, so a temporary file listed by ``rglob`` can vanish before it is
+    read. Its content lives on in the final file, which this scan or the test's
+    later scan reads. Only that vanished-file case is skipped; every other read
+    error still fails the test.
+
+    Args:
+        state_root (Path): The reporter's integration state root.
+
+    Returns:
+        str: The concatenated text of every file that still existed when read.
+    """
+    state_text: str = ""
+    for path in state_root.rglob("*"):
+        if not path.is_file() or "restore-v1" in path.parts:
+            continue
+        try:
+            state_text += path.read_text()
+        except FileNotFoundError:
+            continue
+    return state_text
+
+
 async def test_reporting_blockers_retain_swallowed_async_lookup() -> None:
     """The external oracle detects even a caught lookup from a separate task."""
     blockers = ReportingCredentialBlockers()
@@ -804,9 +831,7 @@ async def test_mounted_synthetic_labels_and_private_paths_do_not_reach_reporting
             public += "".join(
                 str(record.__dict__) for record in caplog.records if "/slo_agent/herdr/" in record.pathname
             )
-            for path in reporter._config.state_root.rglob("*"):
-                if path.is_file() and "restore-v1" not in path.parts:
-                    public += path.read_text()
+            public += _read_reporting_state_text(state_root=reporter._config.state_root)
             outcome = await session.close_external_reporting()
             public += outcome.model_dump_json()
             public += "".join(publications)
@@ -816,9 +841,7 @@ async def test_mounted_synthetic_labels_and_private_paths_do_not_reach_reporting
             )
             for private_config in (str(workspace), str(plugin), str(tmp_path)):
                 assert private_config not in "".join(event.model_dump_json() for event in events)
-            for path in reporter._config.state_root.rglob("*"):
-                if path.is_file() and "restore-v1" not in path.parts:
-                    public += path.read_text()
+            public += _read_reporting_state_text(state_root=reporter._config.state_root)
             assert transport_results
             assert all(result.json_bytes is None for result in transport_results)
             public += "".join(result.model_dump_json() for result in transport_results)
@@ -1476,9 +1499,7 @@ async def test_pilot_configuration_and_typed_viewer_journey(
             assert isinstance(reporter, HerdrReporter)
             if reporter._latest is not None:
                 public += reporter._latest.snapshot.model_dump_json()
-            for path in reporter._config.state_root.rglob("*"):
-                if path.is_file() and "restore-v1" not in path.parts:
-                    public += path.read_text()
+            public += _read_reporting_state_text(state_root=reporter._config.state_root)
         for forbidden in (secret, child_private, str(tmp_path), "PRIVATE-JOURNEY", "PRIVATE-DETACHED"):
             assert forbidden not in public
         if child_mode == "reject":

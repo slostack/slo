@@ -25,6 +25,14 @@ from tests.agents.slo_agent.herdr.test_viewer_authority_closure import (
 from tests.agents.slo_agent.herdr.test_visualizer_lifecycle import PARENT
 from tests.state_isolation import FakeHerdrFixture
 
+_FAIR_WAIT_SECONDS: float = 10.0
+"""Harness bound for the fake Herdr, a test barrier or a drain; never a timing oracle.
+
+A loaded CI runner can take seconds to start the fake Herdr process or to run a
+thread-pool hop. Each wait ends as soon as its condition holds, so a passing
+test is never slower; a regression still fails instead of hanging.
+"""
+
 
 def block_operation(*, fixture: FakeHerdrFixture, operation: HerdrViewerOperation) -> None:
     """Append a response barrier only to the registered temp-owned executable."""
@@ -74,14 +82,14 @@ async def test_admitted_effect_survives_but_new_request_is_refused(
 ) -> None:
     """Live revocation cannot undo committed input, but forbids each later operation."""
     block_operation(fixture=fake_herdr, operation=operation)
-    owner = active_reporter(root=tmp_path)
+    owner = active_reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     viewer = owner.build_visualizer()
     request = HerdrVisualizerRequestDAO(parent_session_id=PARENT, history_root=tmp_path)
     launch = asyncio.create_task(coro=viewer.invoke(request=request))
     expected = ["split", "rename", "run"][: ["split", "rename", "run"].index(operation) + 1]
     try:
-        async with asyncio.timeout(delay=0.5):
+        async with asyncio.timeout(delay=_FAIR_WAIT_SECONDS):
             while len(fake_herdr.capture.read_text().splitlines()) < len(expected):
                 await asyncio.sleep(delay=0)
         owned = viewer._pending_by_parent[PARENT]
@@ -113,7 +121,7 @@ async def test_real_sequence_failure_revokes_queued_viewer(
     failure: str,
 ) -> None:
     """Actual reservation refusal revokes queued pane work without sealing transport."""
-    owner = active_reporter(root=tmp_path)
+    owner = active_reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     owner._sequence_store.acquire()
     store = owner._sequence_store
@@ -160,7 +168,7 @@ async def test_real_sequence_failure_revokes_queued_viewer(
         real_fsync(fd)
 
     try:
-        async with asyncio.timeout(delay=0.5):
+        async with asyncio.timeout(delay=_FAIR_WAIT_SECONDS):
             while not lock._waiters:
                 await asyncio.sleep(delay=0)
         with monkeypatch.context() as patch:
@@ -196,7 +204,7 @@ async def test_repeated_close_cancellation_joins_all_parents(
 ) -> None:
     """Close retains real CLI cleanup and a queued parent despite repeated cancellation."""
     block_operation(fixture=fake_herdr, operation=operation)
-    owner = active_reporter(root=tmp_path)
+    owner = active_reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     transport = owner._transport
     transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     viewer = owner.build_visualizer()
@@ -219,7 +227,7 @@ async def test_repeated_close_cancellation_joins_all_parents(
     second = None
     closer = None
     try:
-        async with asyncio.timeout(delay=0.5):
+        async with asyncio.timeout(delay=_FAIR_WAIT_SECONDS):
             while len(fake_herdr.capture.read_text().splitlines()) < len(expected):
                 await asyncio.sleep(delay=0)
             second = asyncio.create_task(
@@ -230,7 +238,7 @@ async def test_repeated_close_cancellation_joins_all_parents(
             while not transport._command_lock._waiters:
                 await asyncio.sleep(delay=0)
         closer = asyncio.create_task(coro=viewer.close())
-        await asyncio.wait_for(draining.wait(), timeout=0.5)
+        await asyncio.wait_for(draining.wait(), timeout=_FAIR_WAIT_SECONDS)
         close_owner = viewer._close_task
         for _ in range(3):
             closer.cancel()
@@ -270,7 +278,7 @@ async def test_ordinary_exception_retains_manual_recovery(
     )
 
     block_operation(fixture=fake_herdr, operation=operation)
-    owner = active_reporter(root=tmp_path)
+    owner = active_reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     viewer = owner.build_visualizer()
     original = owner._transport.invoke

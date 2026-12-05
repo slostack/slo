@@ -2,9 +2,11 @@
  * Lets mermaid's own styles apply while it measures a diagram (113.a.2.10 §3).
  *
  * Mermaid lays a diagram out in the page: it adds a `<style>` element and `style` attributes, then asks the
- * browser how large each label is. The production CSP (`style-src 'self'`) blocks both, so labels were
- * measured in the page font and boxes came out the wrong size. The CSP does allow style changes that script
- * makes through CSSOM, so this module moves both kinds of style onto that path. The CSP itself is unchanged.
+ * browser how large each label is. This module was written when the CSP was `style-src 'self'`, which blocked both,
+ * so labels were measured in the page font and boxes came out the wrong size; it moves both kinds of style onto
+ * CSSOM, which every CSP allows. Since 114.a.4 the CSP has `style-src 'self' 'unsafe-inline'` (for Monaco, D17), so
+ * the inline styles would now apply anyway; this path keeps mermaid's CSS scoped to its diagram and independent of
+ * that choice.
  */
 
 export interface AdoptCssInput {
@@ -57,8 +59,9 @@ class CssomMeasuringStyles implements MeasuringStyles {
   }
 
   /**
-   * The CSP blocks `setAttribute('style', …)` and allows `element.style`. For the length of the render, a
-   * style attribute set inside the container is written through `element.style` instead. Renders run one
+   * A strict CSP blocks `setAttribute('style', …)` and allows `element.style` (today's CSP allows both, see the
+   * module comment). For the length of the render, a style attribute set inside the container is written through
+   * `element.style` instead. Renders run one
    * at a time, and the original method is put back even when the render fails or times out.
    */
   async whileStyleAttributesApply<TResult>({ container, render }: StyleAttributesInput<TResult>): Promise<TResult> {

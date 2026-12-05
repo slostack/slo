@@ -313,3 +313,36 @@ describe('createUnavailableBridge provider authentication methods', () => {
     expect(listener).not.toHaveBeenCalled()
   })
 })
+
+/** 114.a.4 §6.4: the workspace methods unwrap their envelopes like every other bridge method. */
+describe('createDesktopBridge workspace methods', () => {
+  it('WHEN main refuses a path THEN readWorkspaceFile throws DesktopBridgeError with the helper code', async () => {
+    const failure: BridgeResult<never> = structuredClone({
+      ok: false as const,
+      error: { code: 'path_outside_worktree' as const, message: "This path is outside the session's worktree." }
+    })
+    const preload = { readWorkspaceFile: () => Promise.resolve(failure) } as unknown as SloDesktopPreloadBridge
+
+    const error: unknown = await createDesktopBridge({ preload })
+      .readWorkspaceFile({ sessionId: '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f61', path: '../x' })
+      .catch((caught: unknown) => caught)
+
+    expect((error as DesktopBridgeError).code).toBe('path_outside_worktree')
+  })
+
+  it('WHEN the bridge is unavailable THEN every workspace method rejects with helper_unavailable', async () => {
+    const bridge: SloDesktopBridge = createUnavailableBridge()
+    const input = { sessionId: '7c2d9e41-5a3b-4f08-9b6e-1d2c3b4a5f61' }
+
+    for (const call of [
+      () => bridge.readWorkspaceFile({ ...input, path: 'a' }),
+      () => bridge.listWorkspaceDirectory({ ...input, directory: '' }),
+      () => bridge.listWorkspaceFiles(input),
+      () => bridge.statWorkspacePaths({ ...input, paths: ['a'] }),
+      () => bridge.readWorkspaceHeadText({ ...input, path: 'a' }),
+      () => bridge.readWorkspaceGitStatus(input)
+    ]) {
+      await expect(call()).rejects.toMatchObject({ code: 'helper_unavailable' })
+    }
+  })
+})

@@ -34,10 +34,13 @@ import {
   type PromptReceipt,
   type SessionSettings,
   type SettingsReceipt,
-  type SidebarSession
+  type SidebarSession,
+  // 114.b.P
+  type SlashCommand
 } from '../../shared/contract'
 import { answerBridgeRequest, parseBridgeInput } from './bridgeRequest'
 import { FollowRegistry, type HeldFollow } from './followRegistry'
+import { splitNodeId } from './splitNodeId'
 
 /** Every channel this file registers. Keep in step with the `ipcMain.handle` calls in {@link registerSessionIpc}. */
 const SESSION_CHANNELS: readonly IpcChannelName[] = [
@@ -52,7 +55,9 @@ const SESSION_CHANNELS: readonly IpcChannelName[] = [
   IpcChannel.getSessionSettings,
   IpcChannel.requestSessionSettings,
   IpcChannel.getSettingsReceipt,
-  IpcChannel.copyText
+  IpcChannel.copyText,
+  // 114.b.P
+  IpcChannel.listSlashCommands
 ]
 
 export interface RegisterSessionIpcOptions {
@@ -269,26 +274,27 @@ export function registerSessionIpc({
       })
   )
 
+  // 114.b.P: the node's own registry, so a remote node lists the commands its Slo runs.
+  ipcMain.handle(
+    IpcChannel.listSlashCommands,
+    (event: IpcMainInvokeEvent, payload: unknown): Promise<BridgeResult<SlashCommand[]>> =>
+      answerBridgeRequest({
+        event,
+        window,
+        action: (): Promise<SlashCommand[]> => {
+          const input = parseBridgeInput({ schema: NodeReferenceInputSchema.optional(), payload })
+          const nodeId: NodeId = input?.nodeId ?? LOCAL_NODE_ID
+          return helperFor({ nodeId }).request({ operation: 'list_slash_commands', payload: {} })
+        }
+      })
+  )
+
   return (): void => {
     SESSION_CHANNELS.forEach((channel: IpcChannelName) => {
       ipcMain.removeHandler(channel)
     })
     void follows.releaseAll()
   }
-}
-
-/**
- * Separates the node from a parsed bridge input. The helper never receives `nodeId` (113.a.2.9 §6), so the
- * payload it gets is the same as before nodes existed. An absent node id means the local node.
- *
- * @param {TInput} input - A bridge input that already passed its schema.
- * @returns {{ nodeId: NodeId; helperInput: Omit<TInput, 'nodeId'> }} The node, and the input without it.
- */
-function splitNodeId<TInput extends { readonly nodeId?: NodeId }>(
-  input: TInput
-): { readonly nodeId: NodeId; readonly helperInput: Omit<TInput, 'nodeId'> } {
-  const { nodeId = LOCAL_NODE_ID, ...helperInput } = input
-  return { nodeId, helperInput }
 }
 
 /**

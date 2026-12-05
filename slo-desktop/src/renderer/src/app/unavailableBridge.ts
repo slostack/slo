@@ -50,6 +50,35 @@ export function createUnavailableBridge(): SloDesktopBridge {
     cancelProviderSignIn: rejectUnavailable,
     openAuthorizationPage: rejectUnavailable,
     copyAuthorizationLink: rejectUnavailable,
-    onProviderSignInUpdate: (): (() => void) => (): void => undefined
+    onProviderSignInUpdate: (): (() => void) => (): void => undefined,
+    // 114.a.4
+    statWorkspacePaths: rejectUnavailable,
+    listWorkspaceDirectory: rejectUnavailable,
+    listWorkspaceFiles: rejectUnavailable,
+    readWorkspaceFile: rejectUnavailable,
+    // 114.a.5
+    writeWorkspaceFile: rejectUnavailable,
+    // 114.a.6
+    readWorkspaceHeadText: rejectUnavailable,
+    // 114.b.P
+    listSlashCommands: rejectUnavailable,
+    // 114.b.E
+    readWorkspaceGitStatus: rejectUnavailable,
+    // 114.b.S
+    readSloSettings: rejectUnavailable,
+    saveSloSettings: rejectUnavailable,
+    revealSloSetting: rejectUnavailable,
+    listUserSkills: rejectUnavailable,
+    createUserSkill: rejectUnavailable,
+    statUserSkillPaths: rejectUnavailable,
+    listUserSkillDirectory: rejectUnavailable,
+    listUserSkillFiles: rejectUnavailable,
+    readUserSkillFile: rejectUnavailable,
+    writeUserSkillFile: rejectUnavailable,
+    // 114.b.S2
+    listSloInstructions: rejectUnavailable,
+    statSloInstructionPaths: rejectUnavailable,
+    readSloInstructionFile: rejectUnavailable,
+    writeSloInstructionFile: rejectUnavailable
   }
 }

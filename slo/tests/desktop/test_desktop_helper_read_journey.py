@@ -505,6 +505,46 @@ class TestFollowsHistory:
         next_frame: JsonFrame = await desktop_helper.read_frame()
         assert next_frame["request_id"] == listing_request_id
 
+    async def test_six_concurrent_follows_on_one_helper_each_deliver_their_own_events(
+        self,
+        desktop_helper: DesktopHelperProcess,
+        session_history_store: FilesystemSessionHistoryStore,
+        tmp_path: Path,
+    ) -> None:
+        """114.a.3: one window follows up to six sessions on one helper (budget 6 under the cap of 8)."""
+        follow_budget: int = 6
+        subscription_by_session: dict[str, str] = {}
+        for _ in range(follow_budget):
+            session_id: str = str(uuid4())
+            await register_session_metadata(
+                history_store=session_history_store, session_id=session_id, workdir=tmp_path
+            )
+            subscribed: JsonFrame = await desktop_helper.request(
+                operation="follow_session_history",
+                payload={"session_id": session_id, "after_sequence": 0},
+            )
+            assert subscribed["outcome"] == "ok"
+            subscription_by_session[session_id] = subscribed["payload"]["subscription_id"]
+
+        for session_id in subscription_by_session:
+            await append_history_event(
+                history_store=session_history_store,
+                session_id=session_id,
+                kind="user_message",
+                payload=SessionHistoryEventPayloadDAO(role="user", content=f"hello {session_id}"),
+            )
+        text_by_subscription: dict[str, str] = {}
+        while len(text_by_subscription) < follow_budget:
+            frame: JsonFrame = await desktop_helper.read_frame()
+            assert frame["event"] == "history_events"
+            (event,) = frame["payload"]["page"]["events"]
+            text_by_subscription[frame["subscription_id"]] = event["text"]
+
+        assert text_by_subscription == {
+            subscription_id: f"hello {session_id}"
+            for session_id, subscription_id in subscription_by_session.items()
+        }
+
     async def test_ninth_follow_is_refused_while_eight_are_running(
         self,
         desktop_helper: DesktopHelperProcess,
@@ -531,6 +571,132 @@ class TestFollowsHistory:
         assert refused["outcome"] == "error"
         assert refused["error"]["code"] == "too_many_subscriptions"
         await _assert_still_serving(desktop_helper=desktop_helper)
+
+
+class TestToolFileChange:
+    """114.a.2: an edit or write call carries its whole change beside the unchanged preview."""
+
+    async def test_edit_call_carries_its_whole_change_and_the_unchanged_preview(
+        self,
+        desktop_helper: DesktopHelperProcess,
+        session_history_store: FilesystemSessionHistoryStore,
+        tmp_path: Path,
+    ) -> None:
+        """A 5,000-character edit comes back whole; the 2,000-character preview is as before."""
+        session_id: str = str(uuid4())
+        await register_session_metadata(
+            history_store=session_history_store, session_id=session_id, workdir=tmp_path
+        )
+        old_text: str = "/* old block\n" + "o" * 2_500 + "\n*/"
+        new_text: str = "/* new block\n" + "n" * 2_500 + "\n*/"
+        tool_input: dict[str, object] = {
+            "path": "src/auth/session.ts",
+            "edits": [{"oldText": old_text, "newText": new_text}],
+        }
+        await append_history_event(
+            history_store=session_history_store,
+            session_id=session_id,
+            kind="tool_call",
+            payload=SessionHistoryEventPayloadDAO(
+                tool_name="edit", tool_call_id="call-1", tool_input=tool_input
+            ),
+        )
+        await append_history_event(
+            history_store=session_history_store,
+            session_id=session_id,
+            kind="tool_call",
+            payload=SessionHistoryEventPayloadDAO(tool_name="write", tool_call_id="call-2"),
+        )
+
+        response: JsonFrame = await desktop_helper.request(
+            operation="read_session_history", payload={"session_id": session_id, "after_sequence": 0}
+        )
+
+        assert response["outcome"] == "ok"
+        edit_view, older_view = response["payload"]["events"]
+        assert edit_view["tool_file_change"] == {
+            "operation": "edit",
+            "path": "src/auth/session.ts",
+            "edits": [{"old_text": old_text, "new_text": new_text}],
+            "content": None,
+        }
+        assert edit_view["tool_input_preview"] == json.dumps(tool_input, ensure_ascii=False)[:2_000]
+        assert older_view["tool_file_change"] is None
+
+    async def test_window_full_of_large_edits_stays_under_the_frame_cap_and_spends_the_page_budget(
+        self,
+        desktop_helper: DesktopHelperProcess,
+        session_history_store: FilesystemSessionHistoryStore,
+        tmp_path: Path,
+    ) -> None:
+        """Eight 120 KiB edits: the first three keep their change, the rest arrive without it, in one frame."""
+        session_id: str = str(uuid4())
+        await register_session_metadata(
+            history_store=session_history_store, session_id=session_id, workdir=tmp_path
+        )
+        half_bytes: int = 60 * 1024
+        for index in range(8):
+            await append_history_event(
+                history_store=session_history_store,
+                session_id=session_id,
+                kind="tool_call",
+                payload=SessionHistoryEventPayloadDAO(
+                    tool_name="edit",
+                    tool_call_id=f"call-{index}",
+                    tool_input={
+                        "path": f"f{index}.py",
+                        "edits": [{"oldText": '"' * half_bytes, "newText": "\\" * half_bytes}],
+                    },
+                ),
+            )
+
+        response: JsonFrame = await desktop_helper.request(
+            operation="read_session_history", payload={"session_id": session_id, "after_sequence": 0}
+        )
+
+        assert response["outcome"] == "ok"
+        events: list[JsonFrame] = response["payload"]["events"]
+        assert len(events) >= 4
+        assert [event["tool_file_change"] is not None for event in events[:4]] == [True, True, True, False]
+        assert all(event["tool_input_preview"] for event in events)
+        assert len(json.dumps(response, ensure_ascii=False).encode("utf-8")) < MAX_FRAME_BYTES
+
+    async def test_follow_tick_carries_the_change_of_a_new_write(
+        self,
+        desktop_helper: DesktopHelperProcess,
+        session_history_store: FilesystemSessionHistoryStore,
+        tmp_path: Path,
+    ) -> None:
+        """A write appended after the subscription arrives with its content."""
+        session_id: str = str(uuid4())
+        await register_session_metadata(
+            history_store=session_history_store, session_id=session_id, workdir=tmp_path
+        )
+        subscribed: JsonFrame = await desktop_helper.request(
+            operation="follow_session_history", payload={"session_id": session_id, "after_sequence": 0}
+        )
+        assert subscribed["outcome"] == "ok"
+
+        await append_history_event(
+            history_store=session_history_store,
+            session_id=session_id,
+            kind="tool_call",
+            payload=SessionHistoryEventPayloadDAO(
+                tool_name="write",
+                tool_call_id="call-1",
+                tool_input={"path": "new.txt", "content": "one\ntwo\n"},
+            ),
+        )
+        frame: JsonFrame = await desktop_helper.read_frame()
+
+        assert frame["event"] == "history_events"
+        [write_view] = frame["payload"]["page"]["events"]
+        assert write_view["tool_file_change"] == {
+            "operation": "write",
+            "path": "new.txt",
+            "edits": [],
+            "content": "one\ntwo\n",
+        }
 
 
 class TestRejectsInvalidRequests:

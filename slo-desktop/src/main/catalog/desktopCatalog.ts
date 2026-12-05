@@ -94,7 +94,7 @@ export class DesktopCatalog {
   }
 
   /**
-   * List the hidden sessions that are still stopped, for the sidebar's Show hidden view.
+   * List the hidden sessions that are still stopped, for the Settings page's Sessions section.
    *
    * @returns {Promise<LocalSessionSummary[]>} Hidden stopped sessions, in sidebar order.
    * @throws {DesktopBridgeError} Any error from the session source.

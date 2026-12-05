@@ -650,10 +650,20 @@ async def test_summary_keyboard_selection_opens_original_prompt(
     ) as ui:
         ui.panel.focus_sessions()
         await ui.pilot.press("down", "enter")
+
+        def read_detail_task_description() -> Optional[str]:
+            """Read the open detail screen's task text; None while another screen is on top."""
+            if not isinstance(ui.app.screen, SessionProgressScreen):
+                return None
+            return str(ui.app.screen.query_one("#task-description", Static).render())
+
+        # The detail screen is pushed first and receives its task text from the first
+        # progress snapshot afterwards, so wait for the text, not only the screen.
         await wait_for_condition(
             pilot=ui.pilot,
-            predicate=lambda: isinstance(ui.app.screen, SessionProgressScreen),
-            description="selected child's detail screen opens",
+            predicate=lambda: read_detail_task_description() == prompt,
+            description="selected child's detail screen shows its original prompt",
+            read_last_value=read_detail_task_description,
         )
         assert isinstance(ui.app.screen, SessionProgressScreen)
         assert str(ui.app.screen.query_one("#task-description", Static).render()) == prompt

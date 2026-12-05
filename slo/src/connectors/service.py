@@ -10,7 +10,6 @@ import re
 import shutil
 import stat
 from collections.abc import Callable, Mapping
-from contextlib import AbstractAsyncContextManager
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2115,7 +2114,7 @@ class ConnectorService:
                 async with self._lock_manager.lifecycle_lock(
                     connection_id=baseline.target_connection_id, exclusive=True
                 ):
-                    async with self._session_lease_with_timeout(connection_id=baseline.target_connection_id):
+                    async with self._lock_manager.session_lease(connection_id=baseline.target_connection_id):
                         await self._reconcile_session_journal_locked(
                             connection_id=baseline.target_connection_id,
                             provider_key=descriptor.provider_key,
@@ -2388,32 +2387,11 @@ class ConnectorService:
             provider_key=provider_key,
         )
         async with self._lock_manager.lifecycle_lock(connection_id=connection_id, exclusive=True):
-            async with self._session_lease_with_timeout(connection_id=connection_id):
+            async with self._lock_manager.session_lease(connection_id=connection_id):
                 await self._open_repository()
                 await self._reconcile_session_journal_locked(
                     connection_id=connection_id, provider_key=provider_key
                 )
-
-    @asynccontextmanager
-    async def _session_lease_with_timeout(
-        self,
-        *,
-        connection_id: str,
-        borrowed_lease: Optional[SessionLeaseTokenDAO] = None,
-    ) -> AsyncIterator[SessionLeaseTokenDAO]:
-        """Acquire or borrow a native-session lease with a bounded cold-owner wait."""
-        lease_context: AbstractAsyncContextManager[SessionLeaseTokenDAO] = self._lock_manager.session_lease(
-            connection_id=connection_id, borrowed_lease=borrowed_lease
-        )
-        try:
-            async with asyncio.timeout(0.1):
-                session_lease: SessionLeaseTokenDAO = await lease_context.__aenter__()
-        except TimeoutError:
-            raise ConnectorBusyError("session_lease_busy") from None
-        try:
-            yield session_lease
-        finally:
-            await lease_context.__aexit__(None, None, None)
 
     async def _reconcile_session_journal_locked(self, *, connection_id: str, provider_key: str) -> None:
         """Validate and reconcile one journal after lifecycle EX and session EX are held."""
@@ -2527,7 +2505,7 @@ class ConnectorService:
         )
         for journal in validated_journals:
             async with self._lock_manager.lifecycle_lock(connection_id=journal.connection_id, exclusive=True):
-                async with self._session_lease_with_timeout(connection_id=journal.connection_id):
+                async with self._lock_manager.session_lease(connection_id=journal.connection_id):
                     connection, _credential = await self._repository.find_connection_and_credential_atomic(
                         connection_id=journal.connection_id
                     )
@@ -3188,7 +3166,7 @@ class ConnectorService:
             if borrowed_session_lease is not None:
                 yield borrowed_session_lease
                 return
-        async with self._session_lease_with_timeout(connection_id=connection_id) as session_lease:
+        async with self._lock_manager.session_lease(connection_id=connection_id) as session_lease:
             yield session_lease
 
     async def _revoke_remote_best_effort(

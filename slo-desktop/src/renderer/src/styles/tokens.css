@@ -55,6 +55,8 @@
   --diff-del-bg: #ffebe9;
   --diff-del-word: #ffcecb;
   --diff-hunk-bg: #ddf4ff;
+  /* A snippet line named in the fence's {3-5} ranges (114 §3.4). */
+  --app-code-line-hl: rgba(155, 126, 0, 0.12);
   --diff-gutter: #f6f8fa;
   --app-on-accent: #1c2230;
   --app-you: #53657a;
@@ -113,6 +115,7 @@
   --diff-del-bg: rgba(248, 81, 73, 0.15);
   --diff-del-word: rgba(248, 81, 73, 0.4);
   --diff-hunk-bg: rgba(56, 139, 253, 0.15);
+  --app-code-line-hl: rgba(255, 227, 110, 0.1);
   --diff-gutter: #161b22;
   --app-on-accent: #141821;
   --app-you: #a3c6d8;

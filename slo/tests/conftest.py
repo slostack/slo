@@ -355,8 +355,14 @@ def fake_herdr(
     import sys
 
     executable, capture, barrier = (tmp_path / name for name in ("fake-herdr", "capture.jsonl", "barrier"))
+    # A loaded CI runner can stall the fake's start for more than the product's
+    # 1.0 s default deadline. Tests whose subject is the deadline set their own.
+    command_timeout_seconds: float = 10.0
+    # ``-S`` skips ``site`` processing so the fake starts faster on a loaded
+    # runner; the fake and the code tests append to it import only the standard
+    # library.
     script = (
-        f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n"
+        f"#!{sys.executable} -S\nimport json, os, sys\nfrom pathlib import Path\n"
         f"root = Path({str(tmp_path)!r})\n"
         f"capture = Path({str(capture)!r})\n"
         "assert not capture.is_symlink() and capture.resolve().parent == root.resolve()\n"
@@ -375,6 +381,13 @@ def fake_herdr(
         "HERDR_PANE_ID": "synthetic-pane",
         "HERDR_BIN_PATH": str(executable),
         "SLO_HERDR_DISABLED": "0",
+        "SLO_HERDR_COMMAND_TIMEOUT_SECONDS": str(command_timeout_seconds),
     }.items():
         monkeypatch.setenv(name=name, value=value)
-    return FakeHerdrFixture(executable=executable, capture=capture, barrier=barrier, guard=fake_herdr_guard)
+    return FakeHerdrFixture(
+        executable=executable,
+        capture=capture,
+        barrier=barrier,
+        guard=fake_herdr_guard,
+        command_timeout_seconds=command_timeout_seconds,
+    )

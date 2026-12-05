@@ -33,6 +33,7 @@ import {
   type FollowUpdateNotice,
   type GetPromptReceiptInput,
   type HistoryEventView,
+  type ToolFileChange,
   type HistoryFollowUpdate,
   type HistoryPage,
   type LocalSessionSummary,
@@ -51,7 +52,45 @@ import {
   type StartProviderSignInInput,
   type SubmitAuthorizationResponseInput,
   type GetSettingsReceiptInput,
-  type StopFollowingInput
+  type StopFollowingInput,
+  // 114.a.4
+  LineEndingSchema,
+  ReadOnlyReasonSchema,
+  type FileStamp,
+  type FileVersion,
+  type LineEnding,
+  type ReadOnlyReason,
+  type WritePrecondition,
+  type StatWorkspacePathsInput,
+  type WorkspaceDirectoryInput,
+  type WorkspaceDirectoryListing,
+  type WorkspaceEntry,
+  type WorkspaceFileIndex,
+  type WorkspaceStatItem,
+  // 114.a.6
+  HeadTextReasonSchema,
+  type HeadTextReason,
+  type WorkspacePathInput,
+  // 114.b.P
+  SlashArgumentModeSchema,
+  type SlashCommand,
+  // 114.b.E
+  WorkingTreeChangeSchema,
+  type WorkspaceGitStatus,
+  // 114.b.S
+  SloSettingKindSchema,
+  type CreateUserSkillInput,
+  type RevealSloSettingInput,
+  type SaveSloSettingsInput,
+  type SloSettingsView,
+  type StatUserSkillPathsInput,
+  type UserSkillCreated,
+  type UserSkillDirectoryInput,
+  type UserSkillList,
+  // 114.b.S2
+  SloInstructionListSchema,
+  type SloInstructionList,
+  type StatSloInstructionPathsInput
 } from '../../shared/contract'
 
 /** Version written into every request and checked on every response and event. */
@@ -79,6 +118,35 @@ export interface HelperOperationShapes {
   readonly start_provider_sign_in: { readonly payload: StartProviderSignInInput; readonly result: null }
   readonly submit_authorization_response: { readonly payload: SubmitAuthorizationResponseInput; readonly result: null }
   readonly cancel_provider_sign_in: { readonly payload: ProviderSignInReferenceInput; readonly result: null }
+  // 114.a.4
+  readonly workspace_stat: { readonly payload: StatWorkspacePathsInput; readonly result: WorkspaceStatItem[] }
+  readonly workspace_list: { readonly payload: WorkspaceDirectoryInput; readonly result: WorkspaceDirectoryListing }
+  readonly workspace_list_files: { readonly payload: SessionReferenceInput; readonly result: WorkspaceFileIndex }
+  readonly workspace_read: { readonly payload: WorkspaceReadChunkInput; readonly result: WorkspaceReadChunk }
+  // 114.a.5
+  readonly workspace_write: { readonly payload: WorkspaceWriteInput; readonly result: WorkspaceWriteResult }
+  // 114.a.6
+  readonly workspace_head_text: { readonly payload: WorkspacePathInput; readonly result: WorkspaceHeadTextResult }
+  // 114.b.P
+  readonly list_slash_commands: { readonly payload: EmptyHelperPayload; readonly result: SlashCommand[] }
+  // 114.b.E
+  readonly workspace_git_status: { readonly payload: SessionReferenceInput; readonly result: WorkspaceGitStatus }
+  // 114.b.S
+  readonly slo_settings_read: { readonly payload: EmptyHelperPayload; readonly result: SloSettingsView }
+  readonly slo_settings_write: { readonly payload: Omit<SaveSloSettingsInput, 'nodeId'>; readonly result: SloSettingsView }
+  readonly slo_settings_reveal: { readonly payload: Omit<RevealSloSettingInput, 'nodeId'>; readonly result: string | null }
+  readonly user_skills_list: { readonly payload: EmptyHelperPayload; readonly result: UserSkillList }
+  readonly user_skill_create: { readonly payload: Omit<CreateUserSkillInput, 'nodeId'>; readonly result: UserSkillCreated }
+  readonly user_skills_stat: { readonly payload: Omit<StatUserSkillPathsInput, 'nodeId'>; readonly result: WorkspaceStatItem[] }
+  readonly user_skills_list_directory: { readonly payload: Omit<UserSkillDirectoryInput, 'nodeId'>; readonly result: WorkspaceDirectoryListing }
+  readonly user_skills_list_files: { readonly payload: EmptyHelperPayload; readonly result: WorkspaceFileIndex }
+  readonly user_skills_read: { readonly payload: Omit<WorkspaceReadChunkInput, 'sessionId'>; readonly result: WorkspaceReadChunk }
+  readonly user_skills_write: { readonly payload: Omit<WorkspaceWriteInput, 'sessionId'>; readonly result: WorkspaceWriteResult }
+  // 114.b.S2
+  readonly slo_instructions_list: { readonly payload: EmptyHelperPayload; readonly result: SloInstructionList }
+  readonly slo_instructions_stat: { readonly payload: Omit<StatSloInstructionPathsInput, 'nodeId'>; readonly result: WorkspaceStatItem[] }
+  readonly slo_instructions_read: { readonly payload: Omit<WorkspaceReadChunkInput, 'sessionId'>; readonly result: WorkspaceReadChunk }
+  readonly slo_instructions_write: { readonly payload: Omit<WorkspaceWriteInput, 'sessionId'>; readonly result: WorkspaceWriteResult }
 }
 
 /** Wire operation names. */
@@ -159,6 +227,27 @@ const WireLocalSessionSummarySchema = z.object({
   session_role: SessionRoleSchema.optional().catch(fallBackAndReportOnce<SessionRole>({ field: 'session_role', fallback: 'primary' }))
 })
 
+// ── Tool file changes (114.a.2) ──
+
+/** The wire shape of `ToolFileChange`. Unknown fields are dropped; `edits`/`content` are present for both operations. */
+const WireToolFileChangeSchema = z.discriminatedUnion('operation', [
+  z.object({
+    operation: z.literal('edit'),
+    path: z.string().min(1),
+    edits: z.array(z.object({ old_text: z.string(), new_text: z.string() })).min(1)
+  }),
+  z.object({ operation: z.literal('write'), path: z.string().min(1), content: z.string() })
+])
+
+function toToolFileChange(wire: z.infer<typeof WireToolFileChangeSchema>): ToolFileChange {
+  if (wire.operation === 'write') return { operation: 'write', path: wire.path, content: wire.content }
+  return {
+    operation: 'edit',
+    path: wire.path,
+    edits: wire.edits.map((pair: { readonly old_text: string; readonly new_text: string }) => ({ oldText: pair.old_text, newText: pair.new_text }))
+  }
+}
+
 const WireHistoryEventSchema = z.object({
   event_id: z.string(),
   sequence: z.number().int().min(1),
@@ -183,7 +272,10 @@ const WireHistoryEventSchema = z.object({
   previous_model_name: z.string().nullable().optional(),
   previous_reasoning_level: z.string().nullable().optional(),
   model_name: z.string().nullable().optional(),
-  reasoning_level: z.string().nullable().optional()
+  reasoning_level: z.string().nullable().optional(),
+  // 114.a.2: absent from older helpers. A shape this desktop does not know (a newer helper) becomes null, so one
+  // change never fails the whole page (D16).
+  tool_file_change: WireToolFileChangeSchema.nullable().optional().catch(null)
 })
 
 const WireHistoryPageSchema = z.object({
@@ -217,6 +309,19 @@ const WireModelOptionSchema = z.object({
 })
 
 const WireModelListSchema = z.object({ models: z.array(WireModelOptionSchema) })
+
+// 114.b.P: one command of slo/src/desktop/commands/dao.py SlashCommandViewDAO.
+const WireSlashCommandSchema = z.object({
+  name: z.string().min(1),
+  description: z.string(),
+  aliases: z.array(z.string()),
+  argument_mode: SlashArgumentModeSchema,
+  usage: z.string().nullable(),
+  argument_hint: z.string().nullable(),
+  argument_choices: z.array(z.string())
+})
+
+const WireSlashCommandListSchema = z.object({ commands: z.array(WireSlashCommandSchema) })
 
 const WireSessionSettingsSchema = z.object({
   model_name: z.string().nullable(),
@@ -319,6 +424,216 @@ type WireSettingsReceipt = z.infer<typeof WireSettingsReceiptSchema>
 type WireProviderAuthentication = z.infer<typeof WireProviderAuthenticationSchema>
 type WireSignInUpdate = z.infer<typeof WireSignInUpdateSchema>
 
+// ── Workspace (114) ───────────────────────────────────────────────────────────
+// Wire shapes of slo/src/desktop/workspace/dao.py (114.a.4 §6.3.4). 114.a.5 and 114.a.6 add theirs here.
+
+/** One chunk request. Main asks again from `offsetBytes + chunk length` until a chunk says `isLast`. */
+export interface WorkspaceReadChunkInput {
+  readonly sessionId: string
+  readonly path: string
+  readonly offsetBytes: number
+  readonly maxBytes: number
+}
+
+/** One chunk of a file, as main assembles it. It never reaches the renderer. */
+export interface WorkspaceReadChunk {
+  readonly path: string
+  readonly version: FileVersion
+  readonly totalBytes: number
+  readonly offsetBytes: number
+  readonly chunkBase64: string
+  readonly isLast: boolean
+  readonly isBinary: boolean
+  readonly readOnlyReason: ReadOnlyReason | null
+  readonly lineEnding: LineEnding
+}
+
+const WireFileStampSchema = z.object({ mtime_ns: z.string().regex(/^\d+$/), size_bytes: z.number().int().min(0) })
+const WireFileVersionSchema = WireFileStampSchema.extend({ sha256: z.string().regex(/^[0-9a-f]{64}$/) })
+const WireWorkspaceEntrySchema = z.object({
+  name: z.string().min(1),
+  path: z.string(),
+  kind: z.enum(['file', 'directory']),
+  size_bytes: z.number().int().min(0).nullable(),
+  is_symlink: z.boolean()
+})
+const WireWorkspaceStatSchema = z.object({
+  items: z.array(
+    z.object({
+      path: z.string(),
+      outcome: z.enum(['ok', 'error']),
+      entry: WireWorkspaceEntrySchema.nullish(),
+      stamp: WireFileStampSchema.nullish(),
+      error: DesktopErrorSchema.nullish()
+    })
+  )
+})
+const WireWorkspaceListingSchema = z.object({
+  directory: z.string(),
+  entries: z.array(WireWorkspaceEntrySchema),
+  truncated: z.boolean()
+})
+const WireWorkspaceIndexSchema = z.object({ paths: z.array(z.string()), truncated: z.boolean() })
+const WireWorkspaceReadSchema = z.object({
+  path: z.string(),
+  version: WireFileVersionSchema,
+  total_bytes: z.number().int().min(0),
+  offset_bytes: z.number().int().min(0),
+  chunk_base64: z.string(),
+  is_last: z.boolean(),
+  is_binary: z.boolean(),
+  read_only_reason: ReadOnlyReasonSchema.nullable(),
+  line_ending: LineEndingSchema
+})
+
+// 114.a.5
+/** One write request: the whole content, base64, and the precondition it must meet on the helper. */
+export interface WorkspaceWriteInput {
+  readonly sessionId: string
+  readonly path: string
+  readonly contentBase64: string
+  readonly precondition: WritePrecondition
+  readonly expectedVersion?: FileVersion
+}
+
+/** The file after a write: its normalised path and new version. */
+export interface WorkspaceWriteResult {
+  readonly path: string
+  readonly version: FileVersion
+}
+
+const WireWorkspaceWriteSchema = z.object({ path: z.string(), version: WireFileVersionSchema })
+
+// 114.a.6
+/** The HEAD version as the helper sends it; main decodes the bytes before the renderer sees them. */
+export interface WorkspaceHeadTextResult {
+  readonly path: string
+  readonly existsInHead: boolean
+  readonly contentBase64: string | null
+  readonly isBinary: boolean
+  readonly reason: HeadTextReason | null
+}
+
+const WireWorkspaceHeadTextSchema = z.object({
+  path: z.string(),
+  exists_in_head: z.boolean(),
+  content_base64: z.string().nullable(),
+  is_binary: z.boolean(),
+  reason: HeadTextReasonSchema.nullable()
+})
+
+// 114.b.E
+const WireWorkspaceGitStatusSchema = z.object({
+  is_repository: z.boolean(),
+  branch: z.string().nullable(),
+  changes: z.array(z.object({ path: z.string(), change: WorkingTreeChangeSchema })),
+  truncated: z.boolean()
+})
+
+// 114.b.S
+// Wire shapes of slo/src/desktop/slo_settings/dao.py and slo/src/desktop/user_skills/dao.py.
+const WireSloSettingSchema = z.object({
+  name: z.string(),
+  label: z.string(),
+  group: z.string(),
+  description: z.string(),
+  kind: SloSettingKindSchema,
+  choices: z.array(z.string()),
+  default_hint: z.string(),
+  is_secret: z.boolean(),
+  saved_value: z.string().nullable(),
+  has_saved_value: z.boolean(),
+  environment_value: z.string().nullable(),
+  is_set_by_environment: z.boolean()
+})
+const WireSloSettingsViewSchema = z.object({
+  settings_file: z.string(),
+  revision: z.string().nullable(),
+  settings: z.array(WireSloSettingSchema)
+})
+const WireSloSettingRevealedSchema = z.object({ name: z.string(), value: z.string().nullable() })
+const WireUserSkillListSchema = z.object({
+  folder: z.string(),
+  skills: z.array(z.object({ slug: z.string(), path: z.string(), name: z.string(), description: z.string() })),
+  truncated: z.boolean()
+})
+
+function toSloSettingsView(wire: z.infer<typeof WireSloSettingsViewSchema>): SloSettingsView {
+  return {
+    settingsFile: wire.settings_file,
+    revision: wire.revision,
+    settings: wire.settings.map((setting) => ({
+      name: setting.name,
+      label: setting.label,
+      group: setting.group,
+      description: setting.description,
+      kind: setting.kind,
+      choices: setting.choices,
+      defaultHint: setting.default_hint,
+      isSecret: setting.is_secret,
+      savedValue: setting.saved_value,
+      hasSavedValue: setting.has_saved_value,
+      environmentValue: setting.environment_value,
+      isSetByEnvironment: setting.is_set_by_environment
+    }))
+  }
+}
+
+/** The write payload of `workspace_write` and `user_skills_write`, without the session. */
+function encodeWritePayload({ path, contentBase64, precondition, expectedVersion }: Omit<WorkspaceWriteInput, 'sessionId'>): Record<string, unknown> {
+  return {
+    path,
+    content_base64: contentBase64,
+    precondition,
+    ...(expectedVersion === undefined
+      ? {}
+      : { expected_version: { mtime_ns: expectedVersion.mtimeNs, size_bytes: expectedVersion.sizeBytes, sha256: expectedVersion.sha256 } })
+  }
+}
+
+function decodeWriteResult(payload: unknown): WorkspaceWriteResult {
+  const wire = WireWorkspaceWriteSchema.parse(payload)
+  return { path: wire.path, version: toFileVersion(wire.version) }
+}
+
+function toFileStamp(wire: z.infer<typeof WireFileStampSchema>): FileStamp {
+  return { mtimeNs: wire.mtime_ns, sizeBytes: wire.size_bytes }
+}
+
+function toFileVersion(wire: z.infer<typeof WireFileVersionSchema>): FileVersion {
+  return { ...toFileStamp(wire), sha256: wire.sha256 }
+}
+
+function toWorkspaceEntry(wire: z.infer<typeof WireWorkspaceEntrySchema>): WorkspaceEntry {
+  return { name: wire.name, path: wire.path, kind: wire.kind, sizeBytes: wire.size_bytes, isSymlink: wire.is_symlink }
+}
+
+function toWorkspaceStatItems(wire: z.infer<typeof WireWorkspaceStatSchema>): WorkspaceStatItem[] {
+  return wire.items.map(
+    (item): WorkspaceStatItem => ({
+      path: item.path,
+      outcome: item.outcome,
+      entry: item.entry == null ? null : toWorkspaceEntry(item.entry),
+      stamp: item.stamp == null ? null : toFileStamp(item.stamp),
+      error: item.error ?? null
+    })
+  )
+}
+
+function toWorkspaceReadChunk(wire: z.infer<typeof WireWorkspaceReadSchema>): WorkspaceReadChunk {
+  return {
+    path: wire.path,
+    version: toFileVersion(wire.version),
+    totalBytes: wire.total_bytes,
+    offsetBytes: wire.offset_bytes,
+    chunkBase64: wire.chunk_base64,
+    isLast: wire.is_last,
+    isBinary: wire.is_binary,
+    readOnlyReason: wire.read_only_reason,
+    lineEnding: wire.line_ending
+  }
+}
+
 // ── Per-operation codecs ──────────────────────────────────────────────────────
 
 /** Decodes the empty success body of an operation whose result is `null` (start, submit, cancel, stop). */
@@ -413,6 +728,118 @@ const helperCodecs: { readonly [TOperation in HelperOperation]: HelperCodec<TOpe
   cancel_provider_sign_in: {
     encodePayload: ({ attemptId }) => ({ attempt_id: attemptId }),
     decodeResult: decodeEmptyResult
+  },
+  // 114.a.4
+  workspace_stat: {
+    encodePayload: ({ sessionId, paths }) => ({ session_id: sessionId, paths }),
+    decodeResult: (payload) => toWorkspaceStatItems(WireWorkspaceStatSchema.parse(payload))
+  },
+  workspace_list: {
+    encodePayload: ({ sessionId, directory }) => ({ session_id: sessionId, directory }),
+    decodeResult: (payload) => {
+      const wire = WireWorkspaceListingSchema.parse(payload)
+      return { directory: wire.directory, entries: wire.entries.map(toWorkspaceEntry), truncated: wire.truncated }
+    }
+  },
+  workspace_list_files: {
+    encodePayload: ({ sessionId }) => ({ session_id: sessionId }),
+    decodeResult: (payload) => WireWorkspaceIndexSchema.parse(payload)
+  },
+  workspace_read: {
+    encodePayload: ({ sessionId, path, offsetBytes, maxBytes }) => ({
+      session_id: sessionId,
+      path,
+      offset_bytes: offsetBytes,
+      max_bytes: maxBytes
+    }),
+    decodeResult: (payload) => toWorkspaceReadChunk(WireWorkspaceReadSchema.parse(payload))
+  },
+  // 114.a.5
+  workspace_write: {
+    encodePayload: ({ sessionId, ...write }) => ({ session_id: sessionId, ...encodeWritePayload(write) }),
+    decodeResult: decodeWriteResult
+  },
+  // 114.a.6
+  workspace_head_text: {
+    encodePayload: ({ sessionId, path }) => ({ session_id: sessionId, path }),
+    decodeResult: (payload) => {
+      const wire = WireWorkspaceHeadTextSchema.parse(payload)
+      return { path: wire.path, existsInHead: wire.exists_in_head, contentBase64: wire.content_base64, isBinary: wire.is_binary, reason: wire.reason }
+    }
+  },
+  // 114.b.P
+  list_slash_commands: {
+    encodePayload: () => ({}),
+    decodeResult: (payload) => WireSlashCommandListSchema.parse(payload).commands.map(toSlashCommand)
+  },
+  // 114.b.E
+  workspace_git_status: {
+    encodePayload: ({ sessionId }) => ({ session_id: sessionId }),
+    decodeResult: (payload) => {
+      const wire = WireWorkspaceGitStatusSchema.parse(payload)
+      return { isRepository: wire.is_repository, branch: wire.branch, changes: wire.changes, truncated: wire.truncated }
+    }
+  },
+  // 114.b.S
+  slo_settings_read: {
+    encodePayload: () => ({}),
+    decodeResult: (payload) => toSloSettingsView(WireSloSettingsViewSchema.parse(payload))
+  },
+  slo_settings_write: {
+    encodePayload: ({ revision, changes }) => ({ revision, changes: changes.map(({ name, value }) => ({ name, value })) }),
+    decodeResult: (payload) => toSloSettingsView(WireSloSettingsViewSchema.parse(payload))
+  },
+  slo_settings_reveal: {
+    encodePayload: ({ name }) => ({ name }),
+    decodeResult: (payload) => WireSloSettingRevealedSchema.parse(payload).value
+  },
+  user_skills_list: {
+    encodePayload: () => ({}),
+    decodeResult: (payload) => WireUserSkillListSchema.parse(payload)
+  },
+  user_skill_create: {
+    encodePayload: ({ slug, description }) => ({ slug, description }),
+    decodeResult: decodeWriteResult
+  },
+  user_skills_stat: {
+    encodePayload: ({ paths }) => ({ paths }),
+    decodeResult: (payload) => toWorkspaceStatItems(WireWorkspaceStatSchema.parse(payload))
+  },
+  user_skills_list_directory: {
+    encodePayload: ({ directory }) => ({ directory }),
+    decodeResult: (payload) => {
+      const wire = WireWorkspaceListingSchema.parse(payload)
+      return { directory: wire.directory, entries: wire.entries.map(toWorkspaceEntry), truncated: wire.truncated }
+    }
+  },
+  user_skills_list_files: {
+    encodePayload: () => ({}),
+    decodeResult: (payload) => WireWorkspaceIndexSchema.parse(payload)
+  },
+  user_skills_read: {
+    encodePayload: ({ path, offsetBytes, maxBytes }) => ({ path, offset_bytes: offsetBytes, max_bytes: maxBytes }),
+    decodeResult: (payload) => toWorkspaceReadChunk(WireWorkspaceReadSchema.parse(payload))
+  },
+  user_skills_write: {
+    encodePayload: encodeWritePayload,
+    decodeResult: decodeWriteResult
+  },
+  // 114.b.S2. The list's keys are single words, the same in snake_case and camelCase, so the contract schema reads the wire.
+  slo_instructions_list: {
+    encodePayload: () => ({}),
+    decodeResult: (payload) => SloInstructionListSchema.parse(payload)
+  },
+  slo_instructions_stat: {
+    encodePayload: ({ paths }) => ({ paths }),
+    decodeResult: (payload) => toWorkspaceStatItems(WireWorkspaceStatSchema.parse(payload))
+  },
+  slo_instructions_read: {
+    encodePayload: ({ path, offsetBytes, maxBytes }) => ({ path, offset_bytes: offsetBytes, max_bytes: maxBytes }),
+    decodeResult: (payload) => toWorkspaceReadChunk(WireWorkspaceReadSchema.parse(payload))
+  },
+  slo_instructions_write: {
+    encodePayload: encodeWritePayload,
+    decodeResult: decodeWriteResult
   }
 }
 
@@ -559,7 +986,8 @@ function toHistoryEventView(wire: WireHistoryEvent): HistoryEventView {
     previousModelName: wire.previous_model_name ?? null,
     previousReasoningLevel: wire.previous_reasoning_level ?? null,
     modelName: wire.model_name ?? null,
-    reasoningLevel: wire.reasoning_level ?? null
+    reasoningLevel: wire.reasoning_level ?? null,
+    toolFileChange: wire.tool_file_change == null ? null : toToolFileChange(wire.tool_file_change)
   }
 }
 
@@ -602,6 +1030,18 @@ function toModelOption(wire: WireModelOption): ModelOption {
     provider: wire.provider,
     reasoningLevels: wire.reasoning_levels,
     defaultReasoningLevel: wire.default_reasoning_level
+  }
+}
+
+function toSlashCommand(wire: z.infer<typeof WireSlashCommandSchema>): SlashCommand {
+  return {
+    name: wire.name,
+    description: wire.description,
+    aliases: wire.aliases,
+    argumentMode: wire.argument_mode,
+    usage: wire.usage,
+    argumentHint: wire.argument_hint,
+    argumentChoices: wire.argument_choices
   }
 }
 

@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import DOMPurify from 'dompurify'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { createCodeHighlighter } from '../src/renderer/src/markdown/highlighter/codeHighlighter'
+import { createHighlightJsEngine } from '../src/renderer/src/markdown/highlighter/highlightJsAdapter'
+import type { CodeHighlighter } from '../src/renderer/src/markdown/highlighter/types'
 import {
   DIAGRAM_KEY_ATTRIBUTE,
   diagramSourceFor,
@@ -286,5 +289,82 @@ describe('diff fence dispatch (113.a.2.10 A7, A8)', () => {
     expect(container.querySelector('.codecard')).not.toBeNull()
     expect(container.querySelector('.codecard--diff')).toBeNull()
     expect(container.querySelector('.codecard pre code')?.textContent?.trim()).toBe('Nothing changed here.')
+  })
+})
+
+describe('snippet cards in Markdown (114 §2.4, §3.4)', () => {
+  function freshHighlighter(): CodeHighlighter {
+    return createCodeHighlighter({ engine: createHighlightJsEngine() })
+  }
+
+  function renderWith({ source, highlighter }: { readonly source: string; readonly highlighter: CodeHighlighter }): HTMLElement {
+    const container: HTMLDivElement = document.createElement('div')
+    container.innerHTML = renderMarkdown({ source, highlighter })
+    return container
+  }
+
+  it('WHEN a closed fence is first rendered THEN it is a plain card with a key, and coloured once the highlighter settled', async () => {
+    const highlighter: CodeHighlighter = freshHighlighter()
+    const source: string = '```ts src/a.ts:40\nconst answer = 42\n```'
+
+    const first: Element | null = renderWith({ source, highlighter }).querySelector('.codecard--snippet')
+    expect(first?.getAttribute('data-highlight')).toBe('pending')
+    expect(first?.getAttribute('data-snippet-key')).toMatch(/^typescript:[0-9a-f]+:18$/)
+    expect(first?.querySelector('.hljs-keyword')).toBeNull()
+
+    await highlighter.settled()
+
+    const second: Element | null = renderWith({ source, highlighter }).querySelector('.codecard--snippet')
+    expect(second?.hasAttribute('data-highlight')).toBe(false)
+    expect(second?.querySelector('.hljs-keyword')?.textContent).toBe('const')
+  })
+
+  it('WHEN a fence is still open THEN no highlight is ever asked for', () => {
+    const highlighter: CodeHighlighter = freshHighlighter()
+    const highlight = vi.spyOn(highlighter, 'highlight')
+
+    renderWith({ source: 'Intro\n\n```ts\nconst a = 1', highlighter })
+
+    expect(highlight).not.toHaveBeenCalled()
+  })
+
+  it('WHEN the card passes DOMPurify THEN data-action, data-n and class names survive', async () => {
+    const highlighter: CodeHighlighter = freshHighlighter()
+    const source: string = '```ts\nconst a = 1\nlet b = 2\n```'
+    renderWith({ source, highlighter })
+    await highlighter.settled()
+
+    const card: Element | null = renderWith({ source, highlighter }).querySelector('.codecard--snippet')
+
+    expect([...(card?.querySelectorAll('[data-action]') ?? [])].map((button: Element): string | null => button.getAttribute('data-action'))).toEqual([
+      'toggle-lines',
+      'toggle-wrap',
+      'copy'
+    ])
+    expect(card?.querySelector('.code-line')?.getAttribute('data-n')).toBe('1')
+    expect(card?.querySelector('.hljs-keyword')).not.toBeNull()
+    expect(card?.getAttribute('data-fence-info')).toBe('ts')
+  })
+})
+
+describe('file links in replies (114.a.6)', () => {
+  function renderIn({ source, worktreePath }: { readonly source: string; readonly worktreePath: string | null }): HTMLElement {
+    const element: HTMLElement = document.createElement('div')
+    element.innerHTML = renderMarkdown({ source, worktreePath })
+    return element
+  }
+
+  it('turns an inline code path into an open-in-editor button that survives sanitizing', () => {
+    const link: HTMLElement | null = renderIn({ source: 'See `src/auth/session.ts:44` for the fix.', worktreePath: '/work/slo' }).querySelector('button.file-link')
+
+    expect(link?.dataset).toMatchObject({ action: 'open-in-editor', path: 'src/auth/session.ts', line: '44', mode: 'file' })
+    expect(link?.textContent).toBe('src/auth/session.ts:44')
+  })
+
+  it('keeps ordinary inline code, code inside a fence, and every span when no session is viewed', () => {
+    expect(renderIn({ source: 'Use `e.g.` and `foo.bar()` here.', worktreePath: '/work/slo' }).querySelector('button.file-link')).toBeNull()
+    expect(renderIn({ source: '```\nsrc/a.ts\n```\n', worktreePath: '/work/slo' }).querySelector('button.file-link')).toBeNull()
+    expect(renderIn({ source: 'See `src/a.ts`.', worktreePath: null }).querySelector('code')?.textContent).toBe('src/a.ts')
+    expect(renderIn({ source: 'See `src/a.ts`.', worktreePath: null }).querySelector('button.file-link')).toBeNull()
   })
 })

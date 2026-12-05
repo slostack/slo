@@ -37,6 +37,7 @@ from src.tui.channel.adapter import TuiChannelAdapter
 from src.tui.components.chat_transcript.component import ChatTranscriptComponent
 from src.tui.components.prompt_input.component import PromptInputComponent
 from tests.tui._scroll_settle import pump_until
+from tests.tui.authentication._painted_output import wait_for_condition
 from tests.conftest import GatedFauxChatModel
 
 _RECOVERY_PAUSE_NOTICE: str = (
@@ -354,10 +355,17 @@ class TestThreePromptsRunInOrder:
 
 class TestAbortPausesAndQueueResumeContinues:
     async def test_abort_pauses_and_queue_resume_runs_the_next_row(self, tmp_path: Path) -> None:
-        """A6 (minimal M1 slice): ``/abort`` pauses; ``/queue resume`` runs the held row."""
+        """A6 (minimal M1 slice): ``/abort`` pauses; ``/queue resume`` runs the held row.
+
+        The first run is aborted while it is held inside its provider call, so
+        the cooperative abort cannot land and the poller's hard cancel ends the
+        run after the abort grace. The provider gate opens only after that run
+        ended, so the aborted run never consumes a scripted answer: the only
+        answer belongs to the held row.
+        """
         release_first_run: asyncio.Event = asyncio.Event()
         model: GatedFauxChatModel = GatedFauxChatModel(
-            responses=[AIMessage(content="answer one"), AIMessage(content="answer two")],
+            responses=[AIMessage(content="held answer")],
             first_call_release=release_first_run,
         )
         session: SloAgentSession = _build_session(tmp_path=tmp_path, responses=[], model=model)
@@ -373,19 +381,34 @@ class TestAbortPausesAndQueueResumeContinues:
 
                 prompt_input.text = "first"
                 await pilot.press("enter")
-                await pump_until(
+                # The echo of "first" appears when its run starts, before its first
+                # provider call. An abort before that call ends the run without
+                # calling the provider, so wait until the call is held at the gate.
+                await wait_for_condition(
                     pilot=pilot,
-                    predicate=lambda: poller.busy and _user_echo_texts(app=app) == ["first"],
+                    predicate=lambda: poller.busy
+                    and _user_echo_texts(app=app) == ["first"]
+                    and len(model.provider_calls) == 1,
+                    description="the first run is held inside its first provider call",
+                    read_last_value=lambda: (
+                        poller.busy,
+                        _user_echo_texts(app=app),
+                        len(model.provider_calls),
+                    ),
                 )
                 prompt_input.text = "held"
                 await pilot.press("enter")
 
                 # Ctrl+C aborts: the poller pauses and the hold notice names /queue resume.
                 await pilot.press("ctrl+c")
-                await pump_until(pilot=pilot, predicate=lambda: poller.paused == "aborted")
+                await wait_for_condition(
+                    pilot=pilot,
+                    predicate=lambda: poller.paused == "aborted",
+                    description="Ctrl+C pauses the channel queue as aborted",
+                    read_last_value=lambda: poller.paused,
+                )
                 assert any(_ABORT_HOLD_NOTICE == content for content, _ in _transcript_lines(app=app))
 
-                release_first_run.set()
                 # The log also holds the owner's ``configured`` settings record
                 # (113.a.2.5), so the first prompt is selected by type and text.
                 first_row: ChannelMessageDAO = next(
@@ -415,16 +438,23 @@ class TestAbortPausesAndQueueResumeContinues:
                         and first_reply is not None
                     )
 
+                # The held provider call never answers, so the abort grace's hard
+                # cancel ends the first run; its reply is written without an answer.
                 await _wait_until_db(predicate=_first_run_finished_and_held_row_pending, timeout_seconds=30.0)
                 assert poller.paused == "aborted"
+                # Open the gate only now: had it opened before the hard cancel, the
+                # aborted run could have consumed the held row's scripted answer.
+                release_first_run.set()
 
                 # The operator types the documented command through the real input.
                 prompt_input.text = "/queue resume"
                 await pilot.press("enter")
-                await pump_until(
+                await wait_for_condition(
                     pilot=pilot,
                     predicate=lambda: poller.paused is None
                     and any("queue resumed" in content for content, _ in _transcript_lines(app=app)),
+                    description="/queue resume clears the pause and reports it",
+                    read_last_value=lambda: (poller.paused, _transcript_lines(app=app)[-3:]),
                 )
 
                 async def _held_row_ran_to_a_reply() -> bool:
@@ -435,11 +465,15 @@ class TestAbortPausesAndQueueResumeContinues:
                     if held is None or held.accepted_at is None or held.cancelled_at is not None:
                         return False
                     replies = [r for r in conversation if r.in_reply_to_id == held.id]
-                    return len(replies) == 1 and replies[0].message_contents == "answer two"
+                    return len(replies) == 1 and replies[0].message_contents == "held answer"
 
                 await _wait_until_db(predicate=_held_row_ran_to_a_reply, timeout_seconds=30.0)
                 assert poller.paused is None
+                assert len(model.provider_calls) == 2
+                assert "held" not in model.provider_calls[0] and model.provider_calls[1][-1] == "held"
         finally:
+            # Never unmount with the provider still held (unmount joins the run).
+            release_first_run.set()
             await gateway.close()
 
 
@@ -769,9 +803,21 @@ class TestQueueForceSlashCommandJourney:
 
                     prompt_input.text = "one"
                     await pilot.press("enter")
-                    await pump_until(
+                    # The echo of "one" appears when its run starts, before the run's
+                    # iteration-0 boundary. A row forced before that boundary joins the
+                    # first provider call instead of reviving the run, so wait until the
+                    # first provider call is entered and held at the gate.
+                    await wait_for_condition(
                         pilot=pilot,
-                        predicate=lambda: poller.busy and _user_echo_texts(app=app) == ["one"],
+                        predicate=lambda: poller.busy
+                        and _user_echo_texts(app=app) == ["one"]
+                        and len(model.provider_calls) == 1,
+                        description="row one's run is held inside its first provider call",
+                        read_last_value=lambda: (
+                            poller.busy,
+                            _user_echo_texts(app=app),
+                            len(model.provider_calls),
+                        ),
                     )
                     # The running row is held inside its first provider call, so it
                     # is not accepted yet; it is running, never a numbered queue row.
@@ -791,7 +837,14 @@ class TestQueueForceSlashCommandJourney:
 
                     prompt_input.text = "/queue force 2"
                     await pilot.press("enter")
-                    await pilot.pause()
+                    await wait_for_condition(
+                        pilot=pilot,
+                        predicate=lambda: any(
+                            "row 2 forced" in content for content, _ in _transcript_lines(app=app)
+                        ),
+                        description="/queue force 2 reports row 2 forced",
+                        read_last_value=lambda: _transcript_lines(app=app)[-3:],
+                    )
                     assert any("row 2 forced" in content for content, _ in _transcript_lines(app=app))
                     prompts: list[ChannelMessageDAO] = await _conversation_prompts()
                     assert [(row.message_contents, row.forced_at is not None) for row in prompts] == [
@@ -811,7 +864,12 @@ class TestQueueForceSlashCommandJourney:
                         )
 
                     await _wait_until_db(predicate=_all_settled)
-                    await pump_until(pilot=pilot, predicate=lambda: poller.busy is False)
+                    await wait_for_condition(
+                        pilot=pilot,
+                        predicate=lambda: poller.busy is False,
+                        description="the poller is idle after the queued rows ran",
+                        read_last_value=lambda: poller.busy,
+                    )
                     echoes: list[str] = _user_echo_texts(app=app)
                     replies: list[Optional[ChannelMessageDAO]] = [
                         await gateway.find_reply(message_id=row.id) for row in await _conversation_prompts()

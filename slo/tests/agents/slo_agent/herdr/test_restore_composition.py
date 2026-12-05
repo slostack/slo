@@ -16,7 +16,7 @@ async def test_real_store_failure_withdrawal(
 ) -> None:
     """An unsafe real store never advertises or acknowledges replacement policy."""
     assert tmp_path.resolve() == tmp_path
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._restore_store = HerdrRestoreStore(state_root=tmp_path)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     owner._sequence_store.acquire()

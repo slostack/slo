@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, session, shell, type BrowserWindowConstructorOptions } from 'electron'
+import { app, BrowserWindow, dialog, Menu, session, shell, type BrowserWindowConstructorOptions } from 'electron'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
@@ -8,6 +8,7 @@ import {
   type IpcChannelName,
   type NodeView
 } from '../shared/contract'
+import { appMenuTemplate } from './appMenu'
 import { isExternalLinkUrl } from './externalLinks'
 import { createDesktopRuntime, type DesktopRuntime } from './desktopRuntime'
 import type { SloHelperProcess } from './helper/sloHelperProcess'
@@ -16,6 +17,8 @@ import { registerCatalogIpc } from './ipc/registerCatalogIpc'
 import { registerNodeIpc } from './ipc/registerNodeIpc'
 import { registerSessionHostIpc } from './ipc/registerSessionHostIpc'
 import { registerSessionIpc } from './ipc/registerSessionIpc'
+import { registerSettingsIpc } from './ipc/registerSettingsIpc'
+import { registerWorkspaceIpc } from './ipc/registerWorkspaceIpc'
 import { guardSingleInstance } from './singleInstance'
 
 /** Services live for the whole app run. Windows come and go on macOS, so they are not tied to one. */
@@ -29,6 +32,7 @@ let quitState: 'running' | 'stopping' | 'stopped' = 'running'
 
 function startDesktop(): void {
   denyBrowserPermissions()
+  Menu.setApplicationMenu(Menu.buildFromTemplate(appMenuTemplate({ platform: process.platform })))
   const services: DesktopRuntime = createDesktopRuntime({
     catalogFilePath: join(app.getPath('userData'), 'desktop.db'),
     onHelperEvent: (frame) => {
@@ -90,7 +94,10 @@ function openMainWindow(services: DesktopRuntime): void {
     }),
     registerCatalogIpc({ window, catalog: services.catalog }),
     registerSessionHostIpc({ window, supervisor: services.hosts, catalog: services.catalog }),
-    registerNodeIpc({ window, nodes: services.nodes })
+    registerNodeIpc({ window, nodes: services.nodes }),
+    registerWorkspaceIpc({ window, helperFor: (input) => services.nodes.helperFor(input) }),
+    // 114.b.S
+    registerSettingsIpc({ window, helperFor: (input) => services.nodes.helperFor(input) })
   ]
   const authHandle: AuthIpcHandle = registerAuthIpc({ window, helper: () => services.helper })
   disposers.push(authHandle.dispose)

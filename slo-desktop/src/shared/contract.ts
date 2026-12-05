@@ -181,6 +181,23 @@ export type DesktopEventKind = z.infer<typeof DesktopEventKindSchema>
 export const CommandStatusSchema = z.enum(['completed', 'refused', 'failed'])
 export type CommandStatus = z.infer<typeof CommandStatusSchema>
 
+// ── Tool file changes (114.a.2) ────────────────────────────────────────────────
+
+/**
+ * The whole edit or write of a tool call (114 §4.5), for the diff in its tool row. The helper alone decides which
+ * calls carry one; it sends none for a change over 128 KiB or beyond its page budget.
+ */
+export const ToolFileChangeSchema = z.discriminatedUnion('operation', [
+  z.object({
+    operation: z.literal('edit'),
+    /** As the agent wrote it: relative to the session's workdir, or absolute. */
+    path: z.string().min(1),
+    edits: z.array(z.object({ oldText: z.string(), newText: z.string() })).min(1)
+  }),
+  z.object({ operation: z.literal('write'), path: z.string().min(1), content: z.string() })
+])
+export type ToolFileChange = z.infer<typeof ToolFileChangeSchema>
+
 export const HistoryEventViewSchema = z.object({
   eventId: z.string(),
   sequence: z.number().int().min(1),
@@ -207,7 +224,13 @@ export const HistoryEventViewSchema = z.object({
   previousModelName: z.string().nullable(),
   previousReasoningLevel: z.string().nullable(),
   modelName: z.string().nullable(),
-  reasoningLevel: z.string().nullable()
+  reasoningLevel: z.string().nullable(),
+  /**
+   * `tool_call` of `edit`/`write` only (114.a.2): the whole change, or null when the helper sent none. Optional so
+   * views built before 114.a.2 stay valid; main always sets it. Declared here because the preload parses pages with
+   * this schema and zod drops keys it does not declare.
+   */
+  toolFileChange: ToolFileChangeSchema.nullable().optional()
 })
 export type HistoryEventView = z.infer<typeof HistoryEventViewSchema>
 
@@ -258,7 +281,20 @@ export const DesktopErrorCodeSchema = z.enum([
   'node_not_connected',
   'node_already_added',
   'node_limit_reached',
-  'node_action_unsupported'
+  'node_action_unsupported',
+  // Workspace (114.a.4 §2.3): helper codes, then the main-only workspace_unsupported
+  'path_invalid',
+  'path_outside_worktree',
+  'file_not_found',
+  'not_a_file',
+  'workspace_unavailable',
+  'file_changed',
+  'workspace_unsupported',
+  // 114.a.5: workspace writes
+  'file_too_large',
+  'file_read_only',
+  // 114.b.S: settings tab
+  'user_skill_exists'
 ])
 export type DesktopErrorCode = z.infer<typeof DesktopErrorCodeSchema>
 
@@ -344,6 +380,31 @@ export const SettingsReceiptSchema = z.object({
   outcomeMessage: z.string().nullable()
 })
 export type SettingsReceipt = z.infer<typeof SettingsReceiptSchema>
+
+// ── Slash commands (114.b.P) ───────────────────────────────────────────────────
+
+/** How a command takes its argument, from the TUI registry (`SlashArgumentMode`). */
+export const SlashArgumentModeSchema = z.enum(['none', 'free_text', 'enumerated'])
+export type SlashArgumentMode = z.infer<typeof SlashArgumentModeSchema>
+
+/**
+ * One slash command of a node's Slo, as its helper lists it from the TUI registry. The composer's
+ * autocomplete and command menu offer it; running it stays the job of 113.a.2.6.
+ */
+export const SlashCommandSchema = z.object({
+  /** Canonical name without the leading slash. */
+  name: z.string().min(1),
+  description: z.string(),
+  /** Other names that run the same command, such as `q` for `exit`. */
+  aliases: z.array(z.string()),
+  argumentMode: SlashArgumentModeSchema,
+  /** Null when the command takes no argument. */
+  usage: z.string().nullable(),
+  argumentHint: z.string().nullable(),
+  /** Whole argument strings the command accepts, in menu order. Empty for free text or session-dependent arguments. */
+  argumentChoices: z.array(z.string())
+})
+export type SlashCommand = z.infer<typeof SlashCommandSchema>
 
 // ── Provider authentication (113.a.2.8) ────────────────────────────────────────
 
@@ -550,6 +611,419 @@ export const PreferencesUpdateSchema = z.object({
 })
 export type PreferencesUpdate = z.infer<typeof PreferencesUpdateSchema>
 
+// ── Workspace (114) ───────────────────────────────────────────────────────────
+// The editor's file access (114.a.4 §6.2). The helper confines every path to the session's worktree;
+// these schemas only check shape. 114.a.5 and 114.a.6 add their lines under this header, marked `// 114.a.N`.
+
+export const WORKSPACE_PATH_MAX_CHARS = 4_096
+/** Open limit: larger files open read-only, first 5 MiB (code-editor.md §3). */
+export const WORKSPACE_OPEN_MAX_BYTES = 5_242_880
+/** Edit and save limit: one helper frame carries a write (decision D5). */
+export const WORKSPACE_EDIT_MAX_BYTES = 1_048_576
+/** Raw bytes per read chunk. Base64 of this is under 1 MiB, well inside a 2 MiB frame. */
+export const WORKSPACE_READ_CHUNK_BYTES = 786_432
+/** Paths one stat may ask about. */
+export const WORKSPACE_STAT_MAX_PATHS = 32
+
+export const ReadOnlyReasonSchema = z.enum(['binary', 'not_utf8', 'over_edit_limit', 'truncated_at_open_limit'])
+export type ReadOnlyReason = z.infer<typeof ReadOnlyReasonSchema>
+
+export const LineEndingSchema = z.enum(['lf', 'crlf', 'mixed', 'none'])
+export type LineEnding = z.infer<typeof LineEndingSchema>
+
+/** What stat says about a file. `mtimeNs` is decimal text: nanoseconds since the epoch exceed 2^53. */
+export const FileStampSchema = z.object({
+  mtimeNs: z.string().regex(/^\d+$/),
+  sizeBytes: z.number().int().min(0)
+})
+export type FileStamp = z.infer<typeof FileStampSchema>
+
+/** Identifies the file as it was on disk. `sha256` is of the bytes read, up to the open limit. */
+export const FileVersionSchema = FileStampSchema.extend({
+  sha256: z.string().regex(/^[0-9a-f]{64}$/)
+})
+export type FileVersion = z.infer<typeof FileVersionSchema>
+
+/** A path as the user or the agent wrote it: relative to the worktree, or absolute inside it. */
+export const WorkspacePathSchema = z
+  .string()
+  .min(1)
+  .max(WORKSPACE_PATH_MAX_CHARS)
+  .refine((path: string): boolean => !/[\u0000-\u001f]/.test(path), { message: 'A path may not contain control characters.' })
+
+export const WorkspacePathInputSchema = z.object({
+  sessionId: SessionIdSchema,
+  nodeId: NodeIdSchema.optional(),
+  path: WorkspacePathSchema
+})
+export type WorkspacePathInput = z.infer<typeof WorkspacePathInputSchema>
+
+export const WorkspaceDirectoryInputSchema = z.object({
+  sessionId: SessionIdSchema,
+  nodeId: NodeIdSchema.optional(),
+  /** Relative to the worktree; '' is the worktree itself. */
+  directory: z.union([z.literal(''), WorkspacePathSchema])
+})
+export type WorkspaceDirectoryInput = z.infer<typeof WorkspaceDirectoryInputSchema>
+
+export const StatWorkspacePathsInputSchema = z.object({
+  sessionId: SessionIdSchema,
+  nodeId: NodeIdSchema.optional(),
+  paths: z.array(WorkspacePathSchema).min(1).max(WORKSPACE_STAT_MAX_PATHS)
+})
+export type StatWorkspacePathsInput = z.infer<typeof StatWorkspacePathsInputSchema>
+
+export const WorkspaceEntrySchema = z.object({
+  name: z.string().min(1),
+  /** Posix path relative to the worktree root. */
+  path: z.string(),
+  kind: z.enum(['file', 'directory']),
+  sizeBytes: z.number().int().min(0).nullable(),
+  isSymlink: z.boolean()
+})
+export type WorkspaceEntry = z.infer<typeof WorkspaceEntrySchema>
+
+/** One path of a stat batch. One failed path does not fail the batch. */
+export const WorkspaceStatItemSchema = z.object({
+  path: z.string(),
+  outcome: z.enum(['ok', 'error']),
+  entry: WorkspaceEntrySchema.nullable(),
+  stamp: FileStampSchema.nullable(),
+  error: DesktopErrorSchema.nullable()
+})
+export type WorkspaceStatItem = z.infer<typeof WorkspaceStatItemSchema>
+
+export const WorkspaceDirectoryListingSchema = z.object({
+  directory: z.string(),
+  entries: z.array(WorkspaceEntrySchema),
+  /** True when the entry limit (2,000) or the helper's walk deadline stopped the scan. */
+  truncated: z.boolean()
+})
+export type WorkspaceDirectoryListing = z.infer<typeof WorkspaceDirectoryListingSchema>
+
+/** The quick-open index: every file of the worktree, gitignore-aware and bounded. */
+export const WorkspaceFileIndexSchema = z.object({
+  paths: z.array(z.string()),
+  truncated: z.boolean()
+})
+export type WorkspaceFileIndex = z.infer<typeof WorkspaceFileIndexSchema>
+
+export const WorkspaceFileSchema = z.object({
+  /** Normalised, relative, posix. Two spellings of one file have the same `path`. */
+  path: z.string(),
+  /** '' for a binary file. */
+  text: z.string(),
+  version: FileVersionSchema,
+  totalBytes: z.number().int().min(0),
+  isEditable: z.boolean(),
+  readOnlyReason: ReadOnlyReasonSchema.nullable(),
+  lineEnding: LineEndingSchema
+})
+export type WorkspaceFile = z.infer<typeof WorkspaceFileSchema>
+
+// 114.a.5
+/** What a write requires of the file it replaces. There is no blind overwrite (D13). */
+export const WritePreconditionSchema = z.enum(['version_matches', 'must_not_exist'])
+export type WritePrecondition = z.infer<typeof WritePreconditionSchema>
+
+/** One save: the whole text and the exact version it replaces, or `must_not_exist` for a new (or deleted) file. */
+export const WriteWorkspaceFileInputSchema = z
+  .object({
+    sessionId: SessionIdSchema,
+    nodeId: NodeIdSchema.optional(),
+    path: WorkspacePathSchema,
+    /** Whole file text. Its UTF-8 length must be at most WORKSPACE_EDIT_MAX_BYTES, so one helper frame carries it. */
+    text: z
+      .string()
+      .refine((text: string): boolean => new TextEncoder().encode(text).length <= WORKSPACE_EDIT_MAX_BYTES, { message: 'The text is larger than 1 MiB.' }),
+    precondition: WritePreconditionSchema,
+    expectedVersion: FileVersionSchema.optional()
+  })
+  .refine((input): boolean => input.precondition !== 'version_matches' || input.expectedVersion !== undefined, {
+    message: 'version_matches needs expectedVersion.'
+  })
+export type WriteWorkspaceFileInput = z.infer<typeof WriteWorkspaceFileInputSchema>
+
+// 114.a.6
+export const HeadTextReasonSchema = z.enum(['not_a_repository', 'over_limit'])
+export type HeadTextReason = z.infer<typeof HeadTextReasonSchema>
+
+/** The committed (HEAD) version of one file, for the diff editor. `text` is null when absent, binary or over 1 MiB. */
+export const WorkspaceHeadTextSchema = z.object({
+  /** Normalised, relative, posix. */
+  path: z.string(),
+  /** False for an untracked or new file, an unborn HEAD, or a worktree outside any repository (`reason`). */
+  existsInHead: z.boolean(),
+  /** The HEAD bytes decoded as UTF-8 (invalid bytes become U+FFFD). */
+  text: z.string().nullable(),
+  isBinary: z.boolean(),
+  reason: HeadTextReasonSchema.nullable()
+})
+export type WorkspaceHeadText = z.infer<typeof WorkspaceHeadTextSchema>
+
+// 114.b.E
+/** How a file differs from HEAD: `added` is staged new, `untracked` is new and not staged. */
+export const WorkingTreeChangeSchema = z.enum(['modified', 'added', 'deleted', 'untracked'])
+export type WorkingTreeChange = z.infer<typeof WorkingTreeChangeSchema>
+
+/** One file of the worktree that differs from HEAD. */
+export const WorkspaceChangedFileSchema = z.object({
+  /** Posix path relative to the worktree. */
+  path: z.string(),
+  change: WorkingTreeChangeSchema
+})
+export type WorkspaceChangedFile = z.infer<typeof WorkspaceChangedFileSchema>
+
+/** The worktree's branch and its changed files (the editor's header, explorer markers and Changes list). */
+export const WorkspaceGitStatusSchema = z.object({
+  /** False when git is missing on the node or the worktree is in no repository; then nothing else is set. */
+  isRepository: z.boolean(),
+  /** The checked-out branch; null for a detached HEAD or no repository. */
+  branch: z.string().nullable(),
+  /** In git's order; at most 2,000 (`truncated` when cut). */
+  changes: z.array(WorkspaceChangedFileSchema),
+  truncated: z.boolean()
+})
+export type WorkspaceGitStatus = z.infer<typeof WorkspaceGitStatusSchema>
+
+/** IPC channels of the workspace (114.a.4 §6.4). Spread into {@link IpcChannel}. */
+export const WorkspaceIpcChannel = {
+  statWorkspacePaths: 'slo:workspace:stat',
+  listWorkspaceDirectory: 'slo:workspace:list',
+  listWorkspaceFiles: 'slo:workspace:list-files',
+  readWorkspaceFile: 'slo:workspace:read-file',
+  // 114.a.5
+  writeWorkspaceFile: 'slo:workspace:write-file',
+  // 114.a.6
+  readWorkspaceHeadText: 'slo:workspace:head-text',
+  // 114.b.E
+  readWorkspaceGitStatus: 'slo:workspace:git-status'
+} as const
+
+/** The workspace methods of the renderer bridge (114.a.4 §6.4). Every request names the session whose worktree confines it. */
+export interface WorkspaceBridge {
+  statWorkspacePaths(input: StatWorkspacePathsInput): Promise<WorkspaceStatItem[]>
+  listWorkspaceDirectory(input: WorkspaceDirectoryInput): Promise<WorkspaceDirectoryListing>
+  listWorkspaceFiles(input: SessionReferenceInput): Promise<WorkspaceFileIndex>
+  /** Reads the whole file (up to 5 MiB) in chunks in main; the renderer sees one result. */
+  readWorkspaceFile(input: WorkspacePathInput): Promise<WorkspaceFile>
+  // 114.a.5
+  /**
+   * Saves the whole text if the file is still `expectedVersion` (or absent, for `must_not_exist`) and returns the
+   * new version. Fails with `file_changed` otherwise; a save that timed out is verified in main, never resent.
+   */
+  writeWorkspaceFile(input: WriteWorkspaceFileInput): Promise<FileVersion>
+  // 114.a.6
+  /** The file as HEAD has it (the left side of "Open diff in editor"). The path may be deleted on disk. */
+  readWorkspaceHeadText(input: WorkspacePathInput): Promise<WorkspaceHeadText>
+  // 114.b.E
+  /** The worktree's branch and the files that differ from HEAD. A worktree without git answers `isRepository: false`. */
+  readWorkspaceGitStatus(input: SessionReferenceInput): Promise<WorkspaceGitStatus>
+}
+
+// ── Settings tab (114.b.S) ────────────────────────────────────────────────────
+// Saved Slo settings and user skills of one node (114.b.S §4.5). The helper owns every rule (catalog, values,
+// confinement); these schemas check shape. A secret's value is never in a view; only a reveal carries it.
+
+/** How a setting's value is read: an absolute path, text, a secret, a whole number, a number > 0, 0/1, or a listed word. */
+export const SloSettingKindSchema = z.enum(['path', 'text', 'secret', 'integer', 'number', 'flag', 'choice'])
+export type SloSettingKind = z.infer<typeof SloSettingKindSchema>
+
+/** Longest value a setting may hold (the helper's `SETTING_VALUE_MAX_CHARS`). */
+export const SLO_SETTING_VALUE_MAX_CHARS = 4_096
+/** Most changes one save may carry. */
+export const SLO_SETTINGS_CHANGES_MAX = 100
+
+const SloSettingRevisionSchema = z.string().regex(/^[0-9a-f]{64}$/)
+const SloSettingNameSchema = z.string().regex(/^[A-Z][A-Z0-9_]{0,127}$/)
+
+/** One setting as the page shows it. `savedValue` and `environmentValue` are null for a secret. */
+export const SloSettingSchema = z.object({
+  name: z.string(),
+  label: z.string(),
+  group: z.string(),
+  description: z.string(),
+  kind: SloSettingKindSchema,
+  choices: z.array(z.string()),
+  defaultHint: z.string(),
+  isSecret: z.boolean(),
+  savedValue: z.string().nullable(),
+  hasSavedValue: z.boolean(),
+  /** What the helper's own environment sets; it wins over the saved value where both exist. */
+  environmentValue: z.string().nullable(),
+  isSetByEnvironment: z.boolean()
+})
+export type SloSetting = z.infer<typeof SloSettingSchema>
+
+export const SloSettingsViewSchema = z.object({
+  /** The node's settings file, shown to the user. */
+  settingsFile: z.string(),
+  /** sha256 of the file; null when there is none. A save names it, so a hand edit in between is a conflict. */
+  revision: SloSettingRevisionSchema.nullable(),
+  settings: z.array(SloSettingSchema)
+})
+export type SloSettingsView = z.infer<typeof SloSettingsViewSchema>
+
+/** One change of a save: a new value, or null to remove the saved value (back to Slo's default). */
+export const SloSettingChangeSchema = z.object({
+  name: SloSettingNameSchema,
+  value: z.string().max(SLO_SETTING_VALUE_MAX_CHARS).nullable()
+})
+export type SloSettingChange = z.infer<typeof SloSettingChangeSchema>
+
+/** Settings and skills of one node; an absent node is the local one. */
+export const SettingsNodeInputSchema = z.object({ nodeId: NodeIdSchema.optional() })
+export type SettingsNodeInput = z.infer<typeof SettingsNodeInputSchema>
+
+export const SaveSloSettingsInputSchema = z.object({
+  nodeId: NodeIdSchema.optional(),
+  revision: SloSettingRevisionSchema.nullable(),
+  changes: z.array(SloSettingChangeSchema).min(1).max(SLO_SETTINGS_CHANGES_MAX)
+})
+export type SaveSloSettingsInput = z.infer<typeof SaveSloSettingsInputSchema>
+
+export const RevealSloSettingInputSchema = z.object({ nodeId: NodeIdSchema.optional(), name: SloSettingNameSchema })
+export type RevealSloSettingInput = z.infer<typeof RevealSloSettingInputSchema>
+
+/** One user skill: its folder (`slug`), its SKILL.md, and the name and description of its front matter. */
+export const UserSkillSummarySchema = z.object({
+  slug: z.string(),
+  path: z.string(),
+  name: z.string(),
+  description: z.string()
+})
+export type UserSkillSummary = z.infer<typeof UserSkillSummarySchema>
+
+export const UserSkillListSchema = z.object({
+  /** The user skills folder on the node, shown to the user. */
+  folder: z.string(),
+  skills: z.array(UserSkillSummarySchema),
+  /** True when the 500-skill limit or the helper's walk deadline stopped the scan. */
+  truncated: z.boolean()
+})
+export type UserSkillList = z.infer<typeof UserSkillListSchema>
+
+/** Kebab-case, as the create-user-skill skill prescribes: one folder name, no slash or dot. */
+export const UserSkillSlugSchema = z.string().max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
+
+export const CreateUserSkillInputSchema = z.object({
+  nodeId: NodeIdSchema.optional(),
+  slug: UserSkillSlugSchema,
+  description: z
+    .string()
+    .min(1)
+    .max(300)
+    .refine((description: string): boolean => !/[\u0000-\u001f\u007f]/.test(description), { message: 'The description must be one line.' })
+})
+export type CreateUserSkillInput = z.infer<typeof CreateUserSkillInputSchema>
+
+export const UserSkillCreatedSchema = z.object({ path: z.string(), version: FileVersionSchema })
+export type UserSkillCreated = z.infer<typeof UserSkillCreatedSchema>
+
+/** The skill editor's file inputs: the workspace inputs with the user skills folder in place of a session. */
+export const UserSkillPathInputSchema = WorkspacePathInputSchema.omit({ sessionId: true })
+export type UserSkillPathInput = z.infer<typeof UserSkillPathInputSchema>
+
+export const UserSkillDirectoryInputSchema = WorkspaceDirectoryInputSchema.omit({ sessionId: true })
+export type UserSkillDirectoryInput = z.infer<typeof UserSkillDirectoryInputSchema>
+
+export const StatUserSkillPathsInputSchema = StatWorkspacePathsInputSchema.omit({ sessionId: true })
+export type StatUserSkillPathsInput = z.infer<typeof StatUserSkillPathsInputSchema>
+
+export const WriteUserSkillFileInputSchema = WriteWorkspaceFileInputSchema.innerType()
+  .omit({ sessionId: true })
+  .refine((input): boolean => input.precondition !== 'version_matches' || input.expectedVersion !== undefined, {
+    message: 'version_matches needs expectedVersion.'
+  })
+export type WriteUserSkillFileInput = z.infer<typeof WriteUserSkillFileInputSchema>
+
+// 114.b.S2
+// The SLO.md tabs: a node's `~/.slo/SLO.md` (read first in every prompt) and `~/.slo/ALWAYS_FOLLOW.md` (read last).
+// The helper confines every request to these two files; the path enum only checks shape early.
+
+/** The two instruction files the tabs edit, relative to the node's `~/.slo`. */
+export const SloInstructionPathSchema = z.enum(['SLO.md', 'ALWAYS_FOLLOW.md'])
+export type SloInstructionPath = z.infer<typeof SloInstructionPathSchema>
+
+/** How Slo reads a file: `global` first in every prompt, `always_follow` last. */
+export const SloInstructionRoleSchema = z.enum(['global', 'always_follow'])
+export type SloInstructionRole = z.infer<typeof SloInstructionRoleSchema>
+
+export const SloInstructionDocumentSchema = z.object({
+  path: SloInstructionPathSchema,
+  role: SloInstructionRoleSchema,
+  /** A blank file exists, but Slo skips it. */
+  exists: z.boolean()
+})
+export type SloInstructionDocument = z.infer<typeof SloInstructionDocumentSchema>
+
+export const SloInstructionListSchema = z.object({
+  /** The node's `~/.slo`, shown to the user. */
+  folder: z.string(),
+  /** SLO.md first, then ALWAYS_FOLLOW.md. */
+  documents: z.array(SloInstructionDocumentSchema)
+})
+export type SloInstructionList = z.infer<typeof SloInstructionListSchema>
+
+export const SloInstructionPathInputSchema = z.object({ nodeId: NodeIdSchema.optional(), path: SloInstructionPathSchema })
+export type SloInstructionPathInput = z.infer<typeof SloInstructionPathInputSchema>
+
+export const StatSloInstructionPathsInputSchema = z.object({
+  nodeId: NodeIdSchema.optional(),
+  paths: z.array(SloInstructionPathSchema).min(1).max(SloInstructionPathSchema.options.length)
+})
+export type StatSloInstructionPathsInput = z.infer<typeof StatSloInstructionPathsInputSchema>
+
+export const WriteSloInstructionFileInputSchema = WriteWorkspaceFileInputSchema.innerType()
+  .omit({ sessionId: true })
+  .extend({ path: SloInstructionPathSchema })
+  .refine((input): boolean => input.precondition !== 'version_matches' || input.expectedVersion !== undefined, {
+    message: 'version_matches needs expectedVersion.'
+  })
+export type WriteSloInstructionFileInput = z.infer<typeof WriteSloInstructionFileInputSchema>
+
+/** IPC channels of the settings tab (114.b.S §5.3). Spread into {@link IpcChannel}. */
+export const SettingsIpcChannel = {
+  readSloSettings: 'slo:slo-settings:read',
+  saveSloSettings: 'slo:slo-settings:save',
+  revealSloSetting: 'slo:slo-settings:reveal',
+  listUserSkills: 'slo:user-skills:list',
+  createUserSkill: 'slo:user-skills:create',
+  statUserSkillPaths: 'slo:user-skills:stat',
+  listUserSkillDirectory: 'slo:user-skills:list-directory',
+  listUserSkillFiles: 'slo:user-skills:list-files',
+  readUserSkillFile: 'slo:user-skills:read-file',
+  writeUserSkillFile: 'slo:user-skills:write-file',
+  // 114.b.S2
+  listSloInstructions: 'slo:slo-instructions:list',
+  statSloInstructionPaths: 'slo:slo-instructions:stat',
+  readSloInstructionFile: 'slo:slo-instructions:read-file',
+  writeSloInstructionFile: 'slo:slo-instructions:write-file'
+} as const
+
+/** The settings tab's methods of the renderer bridge (114.b.S §5.3). Each request goes to the named node's helper. */
+export interface SettingsBridge {
+  readSloSettings(input: SettingsNodeInput): Promise<SloSettingsView>
+  /** Saves when the file is still `revision`; `file_changed` otherwise. Resolves with the view after the save. */
+  saveSloSettings(input: SaveSloSettingsInput): Promise<SloSettingsView>
+  /** The saved value of one setting (a secret's Show). Null when nothing is saved. */
+  revealSloSetting(input: RevealSloSettingInput): Promise<string | null>
+  listUserSkills(input: SettingsNodeInput): Promise<UserSkillList>
+  /** Creates `<slug>/SKILL.md` from the template; `user_skill_exists` when the slug has one. */
+  createUserSkill(input: CreateUserSkillInput): Promise<UserSkillCreated>
+  statUserSkillPaths(input: StatUserSkillPathsInput): Promise<WorkspaceStatItem[]>
+  listUserSkillDirectory(input: UserSkillDirectoryInput): Promise<WorkspaceDirectoryListing>
+  listUserSkillFiles(input: SettingsNodeInput): Promise<WorkspaceFileIndex>
+  readUserSkillFile(input: UserSkillPathInput): Promise<WorkspaceFile>
+  writeUserSkillFile(input: WriteUserSkillFileInput): Promise<FileVersion>
+  // 114.b.S2
+  listSloInstructions(input: SettingsNodeInput): Promise<SloInstructionList>
+  statSloInstructionPaths(input: StatSloInstructionPathsInput): Promise<WorkspaceStatItem[]>
+  readSloInstructionFile(input: SloInstructionPathInput): Promise<WorkspaceFile>
+  /** Saves the whole text against `expectedVersion`, or creates the file with `must_not_exist`. */
+  writeSloInstructionFile(input: WriteSloInstructionFileInput): Promise<FileVersion>
+}
+
 // ── IPC envelope ───────────────────────────────────────────────────────────────
 
 /**
@@ -599,14 +1073,20 @@ export const IpcChannel = {
   cancelProviderSignIn: 'slo:auth:cancel',
   openAuthorizationPage: 'slo:auth:open-page',
   copyAuthorizationLink: 'slo:auth:copy-link',
-  providerSignInUpdate: 'slo:auth:update' // main → renderer
+  providerSignInUpdate: 'slo:auth:update', // main → renderer
+  // 114.b.P
+  listSlashCommands: 'slo:commands:list',
+  // 114.a.4
+  ...WorkspaceIpcChannel,
+  // 114.b.S
+  ...SettingsIpcChannel
 } as const
 export type IpcChannelName = (typeof IpcChannel)[keyof typeof IpcChannel]
 
 // ── The bridge the renderer uses ───────────────────────────────────────────────
 
 /** The renderer-side bridge. Built by `createDesktopBridge` over `SloDesktopPreloadBridge`. */
-export interface SloDesktopBridge {
+export interface SloDesktopBridge extends WorkspaceBridge, SettingsBridge {
   // 113.a.2.1
   listSessions(): Promise<SidebarSession[]>
   readSessionHistory(input: ReadSessionHistoryInput): Promise<HistoryPage>
@@ -628,7 +1108,7 @@ export interface SloDesktopBridge {
   hideSession(input: SessionReferenceInput): Promise<void>
   getPreferences(): Promise<DesktopPreferences>
   savePreferences(input: PreferencesUpdate): Promise<DesktopPreferences>
-  /** Hidden, still-stopped sessions for the **Show hidden** toggle; not sidebar rows. */
+  /** Hidden, still-stopped local sessions for Settings › Sessions (114.b.S); not sidebar rows. */
   listHiddenSessions(): Promise<LocalSessionSummary[]>
   unhideSession(input: SessionReferenceInput): Promise<void>
   // 113.a.2.4
@@ -664,6 +1144,9 @@ export interface SloDesktopBridge {
   /** Main copies the page link to the clipboard; same error as above. */
   copyAuthorizationLink(input: ProviderSignInReferenceInput): Promise<void>
   onProviderSignInUpdate(listener: (update: ProviderSignInUpdate) => void): () => void
+  // 114.b.P
+  /** The node's slash commands in display order. Defaults to the local node. */
+  listSlashCommands(input?: NodeReferenceInput): Promise<SlashCommand[]>
 }
 
 /**

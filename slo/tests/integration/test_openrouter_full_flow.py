@@ -34,6 +34,14 @@ from src.tui.authentication.widgets.api_key_input import ApiKeyInputWidget
 from src.tui.authentication.widgets.provider_select import ProviderSelectWidget
 from textual.widgets import Button, Input, Static
 from langchain_core.tools import tool
+from tests.tui.authentication._painted_output import wait_for_condition
+
+_FAIR_WAIT_SECONDS: float = 10.0
+"""Harness bound for the catalog refresh to enter and finish; never a timing oracle.
+
+A loaded CI runner can stall the event loop for seconds. Each wait ends as soon as
+its condition holds, so a passing test is never slower.
+"""
 
 
 async def test_default_transports_are_blocked(isolated_catalog: CredentialStore) -> None:
@@ -339,10 +347,10 @@ async def test_mounted_refresh_paints_session_router_count_and_check_time(
             with patch("src.agents.model_catalog.service.OpenRouterAPIClient", side_effect=client_factory):
                 task = asyncio.create_task(app._dispatch_slash_command(line="/model refresh"))
                 try:
-                    await asyncio.wait_for(entered.wait(), timeout=2)
+                    await asyncio.wait_for(entered.wait(), timeout=_FAIR_WAIT_SECONDS)
                     assert not task.done()
                     release.set()
-                    await asyncio.wait_for(task, timeout=5)
+                    await asyncio.wait_for(task, timeout=_FAIR_WAIT_SECONDS)
                     await pilot.pause()
                     checked = ModelCatalogService.lifecycle_status().catalog_checked_at
                     assert checked is not None
@@ -534,18 +542,21 @@ async def test_mounted_openrouter_auth_picker_router_session_and_resume_flow(
                 key_input = auth_screen.query_one(ApiKeyInputWidget)
                 key_input.query_one("#api-key-input", Input).value = candidate_key
                 await key_input._handle_save()
-                for _ in range(20):
-                    await pilot.pause()
-                    if candidate_verified.is_set():
-                        break
-                assert candidate_verified.is_set()
-                for _ in range(20):
-                    await pilot.pause()
-                    if "Key verified; catalog checked." in "".join(
-                        strip.text for strip in auth_screen._compositor.render_strips()
-                    ):
-                        break
-                painted_auth = "".join(strip.text for strip in auth_screen._compositor.render_strips())
+                await wait_for_condition(
+                    pilot=pilot, predicate=candidate_verified.is_set, description="candidate key verified"
+                )
+
+                def read_painted_auth() -> str:
+                    """Join the authentication screen's painted rows."""
+                    return "".join(strip.text for strip in auth_screen._compositor.render_strips())
+
+                await wait_for_condition(
+                    pilot=pilot,
+                    predicate=lambda: "Key verified; catalog checked." in read_painted_auth(),
+                    description="authentication screen paints the verified key",
+                    read_last_value=read_painted_auth,
+                )
+                painted_auth = read_painted_auth()
                 assert "Key verified; catalog checked." in painted_auth
                 assert candidate_key not in painted_auth
                 await auth_screen.on_success_widget_closed(type("Closed", (), {})())
@@ -562,12 +573,16 @@ async def test_mounted_openrouter_auth_picker_router_session_and_resume_flow(
                 await first_app._dispatch_slash_command(line=f"/model {route}")
                 assert first_session.active_model_name == route
                 await first_app._submit_or_queue_prompt(text="run the tool")
-                for _ in range(30):
-                    await pilot.pause()
-                    if not first_session.is_running:
-                        break
-                assert not first_session.is_running
-                first_transcript = first_app.query_one(ChatTranscriptComponent).logical_copy_text()
+                first_transcript_text = first_app.query_one(ChatTranscriptComponent).logical_copy_text
+                # The channel poller starts the run later, so an idle session alone does not mean it ended.
+                await wait_for_condition(
+                    pilot=pilot,
+                    predicate=lambda: "first mounted answer" in first_transcript_text()
+                    and not first_session.is_running,
+                    description="first run drew its answer and ended",
+                    read_last_value=first_transcript_text,
+                )
+                first_transcript = first_transcript_text()
                 assert "first mounted answer" in first_transcript
                 assert reasoning_secret not in first_transcript
 
@@ -587,12 +602,15 @@ async def test_mounted_openrouter_auth_picker_router_session_and_resume_flow(
                 await pilot.pause()
                 assert resumed_app._input is not None
                 await resumed_app._submit_or_queue_prompt(text="continue")
-                for _ in range(30):
-                    await pilot.pause()
-                    if not resumed_session.is_running:
-                        break
-                assert not resumed_session.is_running
-                resumed_transcript = resumed_app.query_one(ChatTranscriptComponent).logical_copy_text()
+                resumed_transcript_text = resumed_app.query_one(ChatTranscriptComponent).logical_copy_text
+                await wait_for_condition(
+                    pilot=pilot,
+                    predicate=lambda: "second mounted answer" in resumed_transcript_text()
+                    and not resumed_session.is_running,
+                    description="resumed run drew its answer and ended",
+                    read_last_value=resumed_transcript_text,
+                )
+                resumed_transcript = resumed_transcript_text()
                 assert "second mounted answer" in resumed_transcript
                 assert reasoning_secret not in resumed_transcript
             ModelCatalogService.reset()

@@ -16,6 +16,7 @@ import { defaultSessionHostCommand, SessionHostSupervisor } from '../src/main/se
 import { registerCatalogIpc } from '../src/main/ipc/registerCatalogIpc'
 import { registerSessionHostIpc } from '../src/main/ipc/registerSessionHostIpc'
 import { registerSessionIpc } from '../src/main/ipc/registerSessionIpc'
+import { registerWorkspaceIpc } from '../src/main/ipc/registerWorkspaceIpc'
 import {
   IpcChannel,
   LOCAL_NODE_ID,
@@ -171,6 +172,7 @@ function registerChannels({
   })
   registerSessionHostIpc({ window, supervisor, catalog })
   registerCatalogIpc({ window, catalog })
+  registerWorkspaceIpc({ window, helperFor: ({ nodeId }: { readonly nodeId: NodeId }): SloHelperProcess => nodes.helperFor({ nodeId }) })
 }
 
 function buildAddInput(overrides: Partial<AddRemoteNodeInput>): AddRemoteNodeInput {
@@ -478,5 +480,25 @@ describe('local-only session actions refuse a remote nodeId (113.a.2.9 §6, A16)
 
     expect(errorCodeOf({ result: withoutNode })).toBe('session_not_found')
     expect(errorCodeOf({ result: localNode })).toBe('session_not_found')
+  })
+})
+
+describe('registerWorkspaceIpc routes file reads by nodeId (114.a.4 §2.3 rule 2)', () => {
+  it('WHEN a file read names a remote node THEN the remote helper reads it over ssh, and the local helper is not asked', async () => {
+    const harness: Harness = buildHarness({ localScenario: 'reject-with-error' })
+    const nodeId: string = await addConnectedNode({ nodes: harness.nodes })
+
+    const remote = await harness.invoke({
+      channel: IpcChannel.readWorkspaceFile,
+      payload: { sessionId: SESSION_ID, nodeId, path: 'src/auth/session.ts' }
+    })
+    const local = await harness.invoke({ channel: IpcChannel.readWorkspaceFile, payload: { sessionId: SESSION_ID, path: 'src/auth/session.ts' } })
+
+    // The fixture refuses any key besides the four wire keys, so `nodeId` did not reach the remote helper.
+    expect(remote).toMatchObject({
+      ok: true,
+      value: { path: 'src/auth/session.ts', text: 'read by fake-helper: src/auth/session.ts\n', isEditable: true }
+    })
+    expect(errorCodeOf({ result: local })).toBe('session_not_found')
   })
 })

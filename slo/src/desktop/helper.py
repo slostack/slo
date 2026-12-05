@@ -51,12 +51,39 @@ from src.desktop.protocol import (
     StartProviderSignInPayloadDAO,
     StopFollowingPayloadDAO,
     SubmitAuthorizationResponsePayloadDAO,
+    WorkspaceGitStatusPayloadDAO,
+    WorkspaceHeadTextPayloadDAO,
+    WorkspaceListFilesPayloadDAO,
+    WorkspaceListPayloadDAO,
+    WorkspaceReadPayloadDAO,
+    WorkspaceStatPayloadDAO,
 )
 from src.desktop.sessions.dao import LocalSessionSummaryDAO
 from src.desktop.sessions.finder import LiveSessionFinder
+from src.desktop.commands.catalog import DesktopSlashCommandCatalog
 from src.desktop.settings.catalog import DesktopModelCatalog
 from src.desktop.settings.dao import SessionSettingsViewDAO, SettingsReceiptDAO
 from src.desktop.settings.sender import DesktopSettingsSender
+from src.desktop.slo_instructions.dao import (
+    SloInstructionsReadPayloadDAO,
+    SloInstructionsStatPayloadDAO,
+    SloInstructionsWritePayloadDAO,
+)
+from src.desktop.slo_instructions.folder import SloInstructionsFolder
+from src.desktop.slo_settings.dao import SloSettingRevealPayloadDAO, SloSettingsWritePayloadDAO
+from src.desktop.slo_settings.service import SloSettingsService
+from src.desktop.user_skills.catalog import UserSkillCatalog
+from src.desktop.user_skills.dao import (
+    UserSkillCreatePayloadDAO,
+    UserSkillsListDirectoryPayloadDAO,
+    UserSkillsListFilesPayloadDAO,
+    UserSkillsReadPayloadDAO,
+    UserSkillsStatPayloadDAO,
+    UserSkillsWritePayloadDAO,
+)
+from src.desktop.user_skills.folder import UserSkillsFolder
+from src.desktop.workspace.dao import WorkspaceWritePayloadDAO
+from src.desktop.workspace.service import WorkspaceFileService
 from src.utils.json_line_stdio import FrameLineReader, FrameWriter, JsonLineTooLargeError
 
 __all__ = ["DesktopHelper"]
@@ -134,6 +161,13 @@ class DesktopHelper:
         settings: DesktopSettingsSender,
         models: DesktopModelCatalog,
         authentication: DesktopAuthenticationService,
+        workspace: WorkspaceFileService,
+        slash_commands: Optional[DesktopSlashCommandCatalog] = None,
+        slo_settings: Optional[SloSettingsService] = None,
+        user_skills: Optional[UserSkillCatalog] = None,
+        user_skill_files: Optional[WorkspaceFileService] = None,
+        slo_instructions: Optional[SloInstructionsFolder] = None,
+        slo_instruction_files: Optional[WorkspaceFileService] = None,
     ) -> None:
         """Compose the helper from its collaborators.
 
@@ -148,6 +182,21 @@ class DesktopHelper:
             models (DesktopModelCatalog): Serves list_models.
             authentication (DesktopAuthenticationService): Serves the provider sign-in operations,
                 and cancels its running attempt when the helper stops.
+            workspace (WorkspaceFileService): Serves the workspace operations (114.a.4 reads, 114.a.5 writes,
+                114.a.6 HEAD text).
+            slash_commands (Optional[DesktopSlashCommandCatalog]): Serves list_slash_commands (114.b.P).
+                Defaults to the shipped registry.
+            slo_settings (Optional[SloSettingsService]): Serves the saved Slo settings operations (114.b.S).
+                Defaults to this process's settings file and environment.
+            user_skills (Optional[UserSkillCatalog]): Serves ``user_skills_list`` and ``user_skill_create``.
+                Defaults to the configured user skills folder.
+            user_skill_files (Optional[WorkspaceFileService]): Serves the skill editor's file operations, confined
+                to the user skills folder. Defaults to a workspace service over that folder.
+            slo_instructions (Optional[SloInstructionsFolder]): Serves ``slo_instructions_list`` (114.b.S2).
+                Defaults to the node's global instructions folder, ``~/.slo``.
+            slo_instruction_files (Optional[WorkspaceFileService]): Serves the SLO.md tabs' file operations,
+                confined to that folder; their payloads allow only the two instruction files. Defaults to a
+                workspace service over ``slo_instructions``.
         """
         self._finder: LiveSessionFinder = finder
         self._reader: SessionHistoryReader = reader
@@ -156,6 +205,19 @@ class DesktopHelper:
         self._settings: DesktopSettingsSender = settings
         self._models: DesktopModelCatalog = models
         self._authentication: DesktopAuthenticationService = authentication
+        self._workspace: WorkspaceFileService = workspace
+        self._slash_commands: DesktopSlashCommandCatalog = (
+            slash_commands if slash_commands is not None else DesktopSlashCommandCatalog()
+        )
+        self._slo_settings: SloSettingsService = slo_settings or SloSettingsService.for_this_process()
+        self._user_skills: UserSkillCatalog = user_skills or UserSkillCatalog(folder=UserSkillsFolder())
+        self._user_skill_files: WorkspaceFileService = user_skill_files or WorkspaceFileService(
+            workdirs=UserSkillsFolder()
+        )
+        self._slo_instructions: SloInstructionsFolder = slo_instructions or SloInstructionsFolder()
+        self._slo_instruction_files: WorkspaceFileService = slo_instruction_files or WorkspaceFileService(
+            workdirs=self._slo_instructions
+        )
         self._subscriptions: _FollowSubscriptions = _FollowSubscriptions()
         # Tasks that cancel an attempt whose event could not be written. Held so they are not collected early.
         self._sign_in_teardowns: set[asyncio.Task[None]] = set()
@@ -315,6 +377,124 @@ class DesktopHelper:
                 return await self._cancel_provider_sign_in(
                     payload=_payload_of(model=CancelProviderSignInPayloadDAO, request=request)
                 )
+            case "workspace_stat":
+                return (
+                    await self._workspace.stat(
+                        payload=_payload_of(model=WorkspaceStatPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "workspace_list":
+                return (
+                    await self._workspace.list_directory(
+                        payload=_payload_of(model=WorkspaceListPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "workspace_list_files":
+                return (
+                    await self._workspace.list_files(
+                        payload=_payload_of(model=WorkspaceListFilesPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "workspace_read":
+                return (
+                    await self._workspace.read_chunk(
+                        payload=_payload_of(model=WorkspaceReadPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "workspace_write":
+                return (
+                    await self._workspace.write_file(
+                        payload=_payload_of(model=WorkspaceWritePayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "workspace_head_text":
+                return (
+                    await self._workspace.head_text(
+                        payload=_payload_of(model=WorkspaceHeadTextPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "list_slash_commands":
+                return self._slash_commands.list_commands().model_dump(mode="json")
+            case "workspace_git_status":
+                return (
+                    await self._workspace.git_status(
+                        payload=_payload_of(model=WorkspaceGitStatusPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            # 114.b.S
+            case "slo_settings_read":
+                return (await self._slo_settings.read()).model_dump(mode="json")
+            case "slo_settings_write":
+                return (
+                    await self._slo_settings.write(
+                        payload=_payload_of(model=SloSettingsWritePayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "slo_settings_reveal":
+                return (
+                    await self._slo_settings.reveal(
+                        payload=_payload_of(model=SloSettingRevealPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "user_skills_list":
+                return (await self._user_skills.list_skills()).model_dump(mode="json")
+            case "user_skill_create":
+                return (
+                    await self._user_skills.create_skill(
+                        payload=_payload_of(model=UserSkillCreatePayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "user_skills_stat":
+                return (
+                    await self._user_skill_files.stat(
+                        payload=_payload_of(model=UserSkillsStatPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "user_skills_list_directory":
+                return (
+                    await self._user_skill_files.list_directory(
+                        payload=_payload_of(model=UserSkillsListDirectoryPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "user_skills_list_files":
+                return (
+                    await self._user_skill_files.list_files(
+                        payload=_payload_of(model=UserSkillsListFilesPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "user_skills_read":
+                return (
+                    await self._user_skill_files.read_chunk(
+                        payload=_payload_of(model=UserSkillsReadPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "user_skills_write":
+                return (
+                    await self._user_skill_files.write_file(
+                        payload=_payload_of(model=UserSkillsWritePayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            # 114.b.S2
+            case "slo_instructions_list":
+                return (await self._slo_instructions.list_documents()).model_dump(mode="json")
+            case "slo_instructions_stat":
+                return (
+                    await self._slo_instruction_files.stat(
+                        payload=_payload_of(model=SloInstructionsStatPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "slo_instructions_read":
+                return (
+                    await self._slo_instruction_files.read_chunk(
+                        payload=_payload_of(model=SloInstructionsReadPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "slo_instructions_write":
+                return (
+                    await self._slo_instruction_files.write_file(
+                        payload=_payload_of(model=SloInstructionsWritePayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
             case _:
                 raise DesktopRequestError(
                     code="unknown_operation", message="This helper does not serve that operation."

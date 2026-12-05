@@ -83,6 +83,38 @@ afterEach(() => {
   for (const root of mountedRoots.splice(0)) root.remove()
 })
 
+/** 114.b.P §5.3: the command menu opens a chip's menu for /model and /reasoning. */
+describe('SettingsChips.open', () => {
+  it('opens the named menu when its chip could, and says so', async () => {
+    const { root, chips } = mountChips()
+    chips.update(liveState())
+
+    expect(chips.open({ name: 'reasoning' })).toBe(true)
+
+    expect(chip(root, 'reasoning').getAttribute('aria-expanded')).toBe('true')
+    await vi.waitFor(() => expect(menuItems(root, 'data-reasoning-level')).toEqual(['low', 'high']))
+  })
+
+  it('opens nothing for a chip that cannot change, and says so', () => {
+    const { root, chips } = mountChips()
+    chips.update(liveState({ canChange: false, availability: 'stopped', settings: { ...LIVE_SETTINGS, source: 'saved', canChange: false } }))
+
+    expect(chips.open({ name: 'reasoning' })).toBe(false)
+
+    expect(root.querySelector('.settings-menu')).toBeNull()
+  })
+
+  it('keeps an open menu open', () => {
+    const { root, chips } = mountChips()
+    chips.update(liveState())
+    chips.open({ name: 'model' })
+
+    expect(chips.open({ name: 'model' })).toBe(true)
+
+    expect(root.querySelector('.settings-menu--model')).not.toBeNull()
+  })
+})
+
 describe('SettingsChips rendering', () => {
   it('shows the model and the reasoning level of a live session', () => {
     const { root, chips } = mountChips()

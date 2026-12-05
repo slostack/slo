@@ -10,6 +10,14 @@ from tests.agents.slo_agent.herdr.test_viewer_authority_closure import active_re
 from tests.state_isolation import FakeHerdrFixture
 from src.agents.slo_agent.herdr.dao import HerdrViewerOperation
 
+_FAIR_WAIT_SECONDS: float = 10.0
+"""Harness bound for the fake Herdr, a test barrier or a drain; never a timing oracle.
+
+A loaded CI runner can take seconds to start the fake Herdr process or to run a
+thread-pool hop. Each wait ends as soon as its condition holds, so a passing
+test is never slower; a regression still fails instead of hanging.
+"""
+
 PARENT = "a81d92fa-7a2e-4ccd-9975-445832a91d5e"
 
 
@@ -52,7 +60,7 @@ def test_operation_refused(tmp_path: Path, reason: str) -> None:
 
 async def test_send_uses_real_transport(tmp_path: Path, fake_herdr: FakeHerdrFixture) -> None:
     """The real guarded executable receives only one admitted command."""
-    owner = active_reporter(root=tmp_path)
+    owner = active_reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     viewer = owner.build_visualizer()
     viewer._attempt_by_parent[PARENT] = HerdrVisualizerAttemptDAO(state="split_attempted")
@@ -74,7 +82,7 @@ async def test_split_retains_result(tmp_path: Path, fake_herdr: FakeHerdrFixture
     fake_herdr.guard.require_registered(path=fake_herdr.executable)
     with fake_herdr.executable.open("a") as stream:
         stream.write('print(\'{"result":{"pane":{"pane_id":"pane-2"}}}\')\n' if split_ok else "print('{}')\n")
-    owner = active_reporter(root=tmp_path)
+    owner = active_reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     viewer = owner.build_visualizer()
     viewer._attempt_by_parent[PARENT] = HerdrVisualizerAttemptDAO(state="split_attempted")
@@ -96,7 +104,7 @@ async def test_simultaneous_then_retained(tmp_path: Path, fake_herdr: FakeHerdrF
     import asyncio
     from src.agents.slo_agent.herdr.dao import HerdrVisualizerRequestDAO
 
-    owner = active_reporter(root=tmp_path)
+    owner = active_reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     viewer = owner.build_visualizer()
     request = HerdrVisualizerRequestDAO(parent_session_id=PARENT, history_root=tmp_path)
@@ -116,13 +124,13 @@ async def test_close_joins_pending(tmp_path: Path, fake_herdr: FakeHerdrFixture)
     import asyncio
     from src.agents.slo_agent.herdr.dao import HerdrVisualizerRequestDAO
 
-    owner = active_reporter(root=tmp_path)
+    owner = active_reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     viewer = owner.build_visualizer()
     request = HerdrVisualizerRequestDAO(parent_session_id=PARENT, history_root=tmp_path)
     await owner._transport._command_lock.acquire()
     waiter = asyncio.create_task(coro=viewer.invoke(request=request))
     try:
-        async with asyncio.timeout(0.5):
+        async with asyncio.timeout(_FAIR_WAIT_SECONDS):
             while not owner._transport._command_lock._waiters:
                 await asyncio.sleep(0)
         await viewer.close()
@@ -147,7 +155,7 @@ async def test_queued_operation_revocation(
     import asyncio
     from tests.agents.slo_agent.herdr.test_viewer_authority_closure import change_authority
 
-    owner = active_reporter(root=tmp_path)
+    owner = active_reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     viewer = owner.build_visualizer()
     viewer._attempt_by_parent[PARENT] = HerdrVisualizerAttemptDAO(state="pane_known", pane_id="pane-2")
@@ -157,7 +165,7 @@ async def test_queued_operation_revocation(
         coro=viewer._send_viewer_operation(parent_session_id=PARENT, operation=operation)
     )
     try:
-        async with asyncio.timeout(0.5):
+        async with asyncio.timeout(_FAIR_WAIT_SECONDS):
             while not lock._waiters:
                 await asyncio.sleep(0)
         change_authority(owner=owner, field=field, value=value)

@@ -5,11 +5,9 @@ import {
   type AddRemoteNodeInput,
   type DesktopPreferences,
   type HelperStatus,
-  type HistoryFollowUpdate,
   type HistoryPage,
   type HostStartResult,
   type HostStoppedNotice,
-  type LocalSessionSummary,
   type NodeId,
   type NodeReferenceInput,
   type NodeView,
@@ -23,19 +21,46 @@ import {
 import { ProviderAuthenticationDialog } from '../auth/providerAuthenticationDialog'
 import { ProviderSignInFlow, type ProviderSignInView } from '../auth/providerSignInFlow'
 import { ChatActions } from '../chat/chatActions'
-import type { ChatEntry, ChatTranscript, SettingsLineChatEntry } from '../chat/chatTranscript'
+import type { ChatEntry, ChatTranscript, SettingsLineChatEntry, ToolChatRow } from '../chat/chatTranscript'
 import { ChatView } from '../chat/chatView'
 import { interpretCommandLine, type CommandLineInterpretation, type WindowCommandAction } from '../chat/windowCommands'
 import { Composer, type ComposerAvailability, type ComposerSubmission } from '../chat/composer'
 import { SettingsChangeTracker, type SettingsChangeTimings } from '../chat/settingsChangeTracker'
-import { SettingsChips, type PendingSettingsChange, type SettingsChipsState, type SettingsChoice } from '../chat/settingsChips'
+import {
+  SettingsChips,
+  type PendingSettingsChange,
+  type SettingsChipName,
+  type SettingsChipsState,
+  type SettingsChoice
+} from '../chat/settingsChips'
 import { buildElement } from '../dom/buildElement'
-import { AddNodePanel } from '../nodes/addNodeForm'
 import { NodeRoster, type NodeTransition } from '../nodes/nodeRoster'
 import { isSameSessionRef, sessionKeyOf } from '../nodes/sessionRef'
+import { createSpawnChipsSection } from '../chat/sections/spawnChipsSection'
+import { createChatToolRowSections, type ToolRowSections } from '../chat/toolRowSections'
+import { resolveSelection, type ResolvedSelection } from '../session/resolveSelection'
+import { SessionFollowManager, type FollowedUpdate, type FollowPosition, type ReconcileOutcome } from '../session/sessionFollowManager'
+import { SessionTabStrip } from '../session/sessionTabStrip'
+import {
+  buildSessionTabSet,
+  firstAgentTabOf,
+  lastTurnStateOf,
+  layoutTabRows,
+  tabStatusOf,
+  type SessionTab,
+  type SessionTabSet,
+  type TabStatus
+} from '../session/sessionTabs'
+import { spawnChipsByRowKey, type SpawnChip } from '../session/spawnLinks'
+import { MAX_CONCURRENT_FOLLOWS, planTabFollows, type TabFollowPlan } from '../session/tabFollowPlanner'
+import { TabOrderBook } from '../session/tabOrderBook'
+import { UnreadTracker, type TabActivityMarker } from '../session/unreadTracker'
+import { SettingsView, type SettingsActions } from '../settings/settingsView'
 import { SessionSidebar } from '../sidebar/sessionSidebar'
 import { describeError } from './bridgeErrors'
-import { composerAvailabilityFor, remoteReadOnlyReasonOf } from './composerAvailability'
+import { EditorWiring } from './editorWiring'
+import { buildComposerSlashCommands } from './composerSlashCommands'
+import { SUB_AGENT_READ_ONLY_REASON, composerAvailabilityFor, remoteReadOnlyReasonOf } from './composerAvailability'
 import { HelperBanner } from './helperBanner'
 import { PromptDispatcher, type PromptDispatchOutcome } from './promptDispatcher'
 import { Toast } from './toast'
@@ -55,6 +80,8 @@ export interface DesktopAppOptions {
   readonly root: HTMLElement
   /** How a pending settings change is followed. Tests pass short real values; production uses the defaults. */
   readonly settingsTimings?: SettingsChangeTimings
+  /** 114.b.S2: milliseconds since the epoch, read on every sidebar render. Defaults to `Date.now`; tests fix it. */
+  readonly clock?: () => number
 }
 
 /**
@@ -74,9 +101,13 @@ interface PendingSelection {
  * actions into bridge calls (113.a.2.1 §5.1, 113.a.2.3 §6.4, 113.a.2.4 §6.5, 113.a.2.9 §7).
  *
  * Selecting a session reads its history from sequence 0, then follows from the last applied
- * sequence. Each async step carries a version number, so an answer for a previous selection, or a
- * subscription the user already left, is dropped and unsubscribed at once. Sessions are identified
- * by their reference (node and session id), never by the session id alone.
+ * sequence. Each async step carries a version number, so an answer for a previous selection is dropped.
+ * Sessions are identified by their reference (node and session id), never by the session id alone.
+ *
+ * Sub-agent tabs (114 §5): the **selected session** is always a root (sidebar highlight, saved preference,
+ * prompts, Stop, settings chips); the **viewed session** is the active tab of that root (transcript, header,
+ * composer state). `SessionFollowManager` owns every live follow; after each list refresh and tab change the
+ * app plans the follows of the root's tabs under the node's budget and reconciles them.
  */
 export class DesktopApp {
   private readonly bridge: SloDesktopBridge
@@ -91,13 +122,21 @@ export class DesktopApp {
   private readonly promptDispatcher: PromptDispatcher
   private readonly settingsChips: SettingsChips
   private readonly settingsTracker: SettingsChangeTracker
-  /** The provider sign-in state machine (113.a.2.8). The dialog renders its view; `receiveUpdate` takes the helper's updates. */
+  /**
+   * The one provider sign-in state machine (113.a.2.8). The dialog renders its view; `receiveUpdate` takes the helper's
+   * updates. Settings › Providers and `/auth` both open it.
+   */
   private readonly providerSignIn: ProviderSignInFlow
   private readonly providerDialog: ProviderAuthenticationDialog
-  /** The nodes the sidebar shows, with their latest views (113.a.2.9 §7.1). */
+  /** The nodes the sidebar and Settings › Remote nodes show, with their latest views (113.a.2.9 §7.1). */
   private readonly nodes: NodeRoster = new NodeRoster()
-  /** The "Add remote node" panel (113.a.2.9 §7.2). It is appended to the root when the app starts. */
-  private readonly addNodePanel: AddNodePanel
+  /** The editor panel right of the chat (114.a.4); `/code` opens files through it. */
+  private readonly editor: EditorWiring
+  /**
+   * The Settings page (114.b.S): providers, remote nodes, hidden sessions, and the node's saved settings, SLO.md and
+   * user skills. Its provider, node and Restore choices come back to this app, their one owner.
+   */
+  private readonly settingsView: SettingsView
   /** Numbers each node list read, like the session list. A status event or a removal overtakes the reads in flight. */
   private latestNodeListRequest: number = 0
   private appliedNodeListRequest: number = 0
@@ -117,8 +156,6 @@ export class DesktopApp {
   private chatNotice: string | null = null
   private helperStatus: HelperStatus = 'connected'
   private pendingSelection: PendingSelection | null = null
-  private showHidden: boolean = false
-  private hiddenSessions: readonly LocalSessionSummary[] = []
   private isStartingSession: boolean = false
   /** Session keys with a send in flight. They disable Resume and Stop, not the composer (the composer guards its own sends). */
   private readonly sendingSessionIds: Set<string> = new Set()
@@ -128,30 +165,54 @@ export class DesktopApp {
   private readonly requestedStopSessionIds: Set<string> = new Set()
   private appliedComposerSignature: string | null = null
   private selectionVersion: number = 0
-  private followVersion: number = 0
-  private unsubscribeFollow: (() => void) | null = null
+  /** Every live follow of the window (114 §5.3). It only asks each node's one helper for subscriptions. */
+  private readonly followManager: SessionFollowManager
+  private readonly tabStrip: SessionTabStrip
+  private readonly tabOrder: TabOrderBook = new TabOrderBook()
+  private readonly unread: UnreadTracker = new UnreadTracker()
+  /** Root session key → the session id of its active tab. A root without an entry shows Main. Memory only. */
+  private readonly activeTabByRootKey: Map<string, string> = new Map()
+  /** Session key → revision of the page just read, for the follow that starts after it (113.a.2.1 §5.5). */
+  private readonly readRevisionBySessionKey: Map<string, string> = new Map()
+  /** Session keys whose history read is in flight. Their follow waits for the read, so it resumes from it. */
+  private readonly readsInFlight: Set<string> = new Set()
+  /** Session key → why its live updates stopped or never started. Shown while that tab is viewed. */
+  private readonly followNoticeBySessionKey: Map<string, string> = new Map()
+  /** Spawn chips of the viewed transcript by tool row key, refreshed before each chat render (114 §5.7). */
+  private spawnChipsByRow: ReadonlyMap<string, readonly SpawnChip[]> = new Map()
+  /** What the chat header showed at the last chat render, so a refresh re-renders only when it changed. */
+  private renderedHeaderSignature: string | null = null
   private readonly unsubscribeBridgeListeners: (() => void)[] = []
   private refreshTimerId: number | null = null
   private readonly handleWindowFocus = (): void => void this.refreshSessions()
+  /** The render instant of the sidebar's 40-day window (114.b.S2). */
+  private readonly clock: () => number
 
-  constructor({ bridge, root, settingsTimings }: DesktopAppOptions) {
+  constructor({ bridge, root, settingsTimings, clock = Date.now }: DesktopAppOptions) {
     this.bridge = bridge
     this.root = root
-    this.chatView = new ChatView({ copyText: (input: { readonly text: string }): Promise<void> => bridge.copyText(input) })
+    this.clock = clock
+    this.followManager = new SessionFollowManager({ bridge })
+    this.chatView = new ChatView({
+      copyText: (input: { readonly text: string }): Promise<void> => bridge.copyText(input),
+      toolRowSections: this.buildToolRowSections(),
+      onOpenSessionTab: ({ sessionId }: { readonly sessionId: string }): void => void this.activateTab({ sessionId }),
+      // 114.a.6: read at click time; the editor wiring is built below.
+      editor: {
+        openInEditor: (request) => this.editor.chatEditor.openInEditor(request),
+        showNotice: (input) => this.editor.chatEditor.showNotice(input),
+        readFileText: (input) => this.editor.chatEditor.readFileText(input)
+      }
+    })
+    this.tabStrip = new SessionTabStrip({ onActivate: ({ sessionId }: { readonly sessionId: string }): void => void this.activateTab({ sessionId }) })
     this.helperBanner = new HelperBanner({ onReconnect: (): void => void this.reconnectHelper() })
-    this.addNodePanel = new AddNodePanel({ onSubmit: (input: AddRemoteNodeInput): Promise<void> => this.addRemoteNode(input) })
     this.sessionSidebar = new SessionSidebar({
       onSelect: (session: SessionRef): void => void this.selectSession(session),
+      onOpenAgents: (root: SessionRef): void => void this.openFirstAgent({ root }),
       onHide: (session: SessionRef): void => void this.hideSession(session),
-      onRestoreHidden: ({ sessionId }: { readonly sessionId: string }): void => void this.restoreHiddenSession({ sessionId }),
-      onToggleHidden: (): void => void this.toggleHiddenSessions(),
       onNewSession: (): void => void this.startNewSession(),
       onResizeEnd: ({ widthPx }: { readonly widthPx: number }): void => void this.saveSidebarWidth({ widthPx }),
-      onOpenProviders: (): void => void this.providerSignIn.open(),
-      onAddNode: (): void => this.addNodePanel.open(),
-      onConnectNode: (input: RemoteNodeReferenceInput): void => void this.connectNode(input),
-      onDisconnectNode: (input: RemoteNodeReferenceInput): void => void this.disconnectNode(input),
-      onRemoveNode: (input: RemoteNodeReferenceInput): void => void this.removeNode(input)
+      onOpenSettings: (): void => void this.settingsView.open({ section: 'environment' })
     })
     this.chatActions = new ChatActions({
       onResume: (): void => void this.resumeSelectedSession(),
@@ -164,7 +225,15 @@ export class DesktopApp {
     })
     this.composer = new Composer({
       root: this.chatView.composerRoot(),
-      onSubmit: (submission: ComposerSubmission): Promise<void> => this.submitPrompt(submission)
+      onSubmit: (submission: ComposerSubmission): Promise<void> => this.submitPrompt(submission),
+      onAction: (): void => void this.showMainTab(),
+      // 114.b.P
+      slashCommands: buildComposerSlashCommands({
+        bridge,
+        selectedSession: (): SidebarSession | null => this.selectedSession,
+        selectedModelName: (): string | null => this.selectedPendingSettings()?.choice.modelName ?? this.selectedSessionSettings()?.modelName ?? null,
+        openSettingsPicker: ({ picker }: { readonly picker: SettingsChipName }): boolean => this.settingsChips.open({ name: picker })
+      })
     })
     this.settingsChips = new SettingsChips({
       root: this.chatView.settingsRoot(),
@@ -186,17 +255,27 @@ export class DesktopApp {
       onChange: (view: ProviderSignInView): void => this.providerDialog.render(view)
     })
     this.providerDialog = new ProviderAuthenticationDialog({ flow: this.providerSignIn })
+    this.editor = new EditorWiring({
+      bridge,
+      // The viewed tab, not the selected root: a sub-agent may run in another worktree (D9).
+      viewedSession: (): SidebarSession | null => this.viewedSession(),
+      nodeLabelOf: ({ nodeId }: { readonly nodeId: NodeId }): string => this.nodes.labelOf({ nodeId }) ?? 'this node',
+      isNodeConnected: (input: NodeReferenceInput): boolean => this.canFollowOn(input),
+      showNotice: ({ message }: { readonly message: string }): void => this.toast.show({ message })
+    })
+    this.settingsView = new SettingsView({ bridge, actions: this.buildSettingsActions() })
   }
 
   start(): void {
     this.root.replaceChildren(
       this.helperBanner.element,
-      buildElement({ tagName: 'div', className: 'app', children: [this.sessionSidebar.element, this.chatView.element] }),
+      buildElement({ tagName: 'div', className: 'app', children: [this.sessionSidebar.element, this.chatView.element, this.editor.element] }),
       this.toast.element,
       this.providerDialog.element,
-      this.addNodePanel.element
+      this.settingsView.element
     )
     this.chatView.element.append(this.chatActions.element)
+    this.chatView.tabsRoot().append(this.tabStrip.element)
     this.unsubscribeBridgeListeners.push(
       this.bridge.onHelperStatus((status: HelperStatus): void => this.receiveHelperStatus({ status })),
       this.bridge.onHostStopped((notice: HostStoppedNotice): void => this.handleHostStopped({ notice })),
@@ -213,11 +292,13 @@ export class DesktopApp {
   dispose(): void {
     if (this.refreshTimerId !== null) window.clearInterval(this.refreshTimerId)
     window.removeEventListener('focus', this.handleWindowFocus)
-    this.releaseFollow()
+    this.followManager.releaseAll()
     this.settingsTracker.stopTracking()
     // Closing the flow cancels a sign-in still running in the helper (113.a.2.8 A10).
     void this.providerSignIn.close()
     this.chatView.dispose()
+    this.editor.dispose()
+    this.settingsView.dispose()
     for (const unsubscribe of this.unsubscribeBridgeListeners.splice(0)) unsubscribe()
   }
 
@@ -264,13 +345,15 @@ export class DesktopApp {
     if (!this.claimSessionListRequest({ request })) return
     this.sessions = sessions
     this.sidebarErrorMessage = null
-    if (this.showHidden) await this.refreshHiddenSessions()
     await this.settlePendingSelection()
+    this.refreshSelectedSession()
     this.renderSidebar()
     // Rebuilding the chat drops the user's text selection, so it re-renders only when the header changed.
-    if (this.refreshSelectedSession()) this.renderChat()
+    if (this.viewedHeaderSignature() !== this.renderedHeaderSignature) this.renderChat()
+    else this.renderTabs()
     this.renderControls()
     void this.readSelectedSettings()
+    void this.reconcileFollows()
   }
 
   /** True when this read is newer than the last applied one. Applying it makes it the last applied read. */
@@ -317,28 +400,36 @@ export class DesktopApp {
     this.renderControls()
   }
 
-  private async refreshHiddenSessions(): Promise<void> {
-    try {
-      this.hiddenSessions = await this.bridge.listHiddenSessions()
-    } catch (error: unknown) {
-      this.sidebarErrorMessage = describeError(error)
-    }
+  /** Copies the latest summary of the selected root. A root the list no longer shows keeps its last summary. */
+  private refreshSelectedSession(): void {
+    const previousSession: SidebarSession | null = this.selectedSession
+    if (previousSession === null) return
+    this.selectedSession =
+      this.sessions.find((session: SidebarSession): boolean => isSameSessionRef({ left: session, right: previousSession })) ?? previousSession
   }
 
-  /** Copies the latest summary of the selected session. Returns true when a field the chat header shows changed. */
-  private refreshSelectedSession(): boolean {
-    const previousSession: SidebarSession | null = this.selectedSession
-    if (previousSession === null) return false
-    const refreshedSession: SidebarSession | undefined = this.sessions.find((session: SidebarSession): boolean =>
-      isSameSessionRef({ left: session, right: previousSession })
-    )
-    if (refreshedSession === undefined) return false
-    this.selectedSession = refreshedSession
+  /** The viewed tab: the selected root's active tab, or the root itself (Main). A tab the list no longer shows falls back to Main. */
+  private viewedSession(): SidebarSession | null {
+    const root: SidebarSession | null = this.selectedSession
+    if (root === null) return null
+    const activeSessionId: string | undefined = this.activeTabByRootKey.get(sessionKeyOf(root))
+    if (activeSessionId === undefined || activeSessionId === root.sessionId) return root
     return (
-      previousSession.label !== refreshedSession.label ||
-      previousSession.activity !== refreshedSession.activity ||
-      previousSession.projectPath !== refreshedSession.projectPath
+      this.sessions.find((session: SidebarSession): boolean => session.nodeId === root.nodeId && session.sessionId === activeSessionId) ?? root
     )
+  }
+
+  /** True while a sub-agent tab, not Main, is viewed. */
+  private isSubAgentTabViewed(): boolean {
+    const viewed: SidebarSession | null = this.viewedSession()
+    return viewed !== null && !isSameSessionRef({ left: viewed, right: this.selectedSession })
+  }
+
+  /** The fields the chat header shows for the viewed session. */
+  private viewedHeaderSignature(): string | null {
+    const viewed: SidebarSession | null = this.viewedSession()
+    if (viewed === null) return null
+    return JSON.stringify([sessionKeyOf(viewed), viewed.label, viewed.activity, viewed.projectPath, viewed.availability])
   }
 
   /** Opens the pending selection once the helper lists it. A saved selection the helper no longer lists is cleared. */
@@ -357,36 +448,85 @@ export class DesktopApp {
   }
 
   /**
-   * Opens a session. Re-selecting the open session does nothing while its live updates run. Otherwise it
-   * reads and follows again. A failed read and a stopped follow both leave no live follow, so checking for
-   * one covers the failure notices too. Only a local selection is saved (113.a.2.9 §7.5).
+   * Opens a session (a row, a restored preference, a deep link). Any session resolves to its root with that
+   * session as the active tab (114 §5.6). Only a local root is saved (113.a.2.9 §7.5).
    */
   private async selectSession(ref: SessionRef): Promise<void> {
     // A user choice, or a settled restore, always wins over a pending selection.
     this.pendingSelection = null
-    const session: SidebarSession | undefined = this.sessions.find((candidate: SidebarSession): boolean =>
-      isSameSessionRef({ left: candidate, right: ref })
-    )
-    if (session === undefined) return
-    const isAlreadySelected: boolean = isSameSessionRef({ left: session, right: this.selectedSession })
-    if (isAlreadySelected && this.unsubscribeFollow !== null) return
+    const resolved: ResolvedSelection | null = resolveSelection({ ref, sessions: this.sessions })
+    if (resolved === null) return
+    await this.openTab({ root: resolved.root, sessionId: resolved.activeSessionId })
+  }
 
-    this.releaseFollow()
-    this.selectionVersion += 1
-    const version: number = this.selectionVersion
-    this.selectedSession = session
-    this.chatNotice = LOADING_NOTICE
-    this.renderAll()
-    void this.readSelectedSettings()
-    if (!isAlreadySelected && isLocalSession({ session })) void this.saveSelection({ sessionId: session.sessionId })
-    await this.loadHistory({ session, version })
+  /** The sidebar badge (114 §5.5): open the root with its first agent that is not stopped, else its first agent. */
+  private async openFirstAgent({ root }: { readonly root: SessionRef }): Promise<void> {
+    this.pendingSelection = null
+    const rootSession: SidebarSession | undefined = this.sessions.find((session: SidebarSession): boolean =>
+      isSameSessionRef({ left: session, right: root })
+    )
+    if (rootSession === undefined) return
+    const firstAgent: SessionTab = firstAgentTabOf({ tabSet: this.tabSetOf({ root: rootSession }) })
+    await this.openTab({ root: rootSession, sessionId: firstAgent.ref.sessionId })
+  }
+
+  /** A tab of the selected root was chosen: from the strip, a spawn chip or **Back to Main**. */
+  private async activateTab({ sessionId }: { readonly sessionId: string }): Promise<void> {
+    const root: SidebarSession | null = this.selectedSession
+    if (root === null) return
+    await this.openTab({ root, sessionId })
+  }
+
+  private async showMainTab(): Promise<void> {
+    if (this.selectedSession !== null) await this.activateTab({ sessionId: this.selectedSession.sessionId })
   }
 
   /**
-   * Re-applies the session's history into its own transcript. `applyPage` keeps pending prompt
-   * bubbles, so a prompt sent before the read finished stays visible.
+   * Makes a root selected and one of its tabs viewed. Re-opening the viewed tab does nothing while its live
+   * updates run; otherwise the tab is read again and followed again.
+   */
+  private async openTab({ root, sessionId }: { readonly root: SidebarSession; readonly sessionId: string }): Promise<void> {
+    const rootKey: string = sessionKeyOf(root)
+    const isSameRoot: boolean = isSameSessionRef({ left: root, right: this.selectedSession })
+    const isSameTab: boolean = isSameRoot && (this.activeTabByRootKey.get(rootKey) ?? root.sessionId) === sessionId
+    this.selectedSession = root
+    this.activeTabByRootKey.set(rootKey, sessionId)
+    const viewed: SidebarSession = this.viewedSession() ?? root
+    if (isSameTab && this.followManager.isFollowing(viewed)) return
+    if (!isSameRoot) {
+      void this.readSelectedSettings()
+      if (isLocalSession({ session: root })) void this.saveSelection({ sessionId: root.sessionId })
+    }
+    await this.showViewedSession({ viewed })
+  }
+
+  /**
+   * Shows the viewed tab. A tab that is followed already holds its transcript, so it only renders (a tab switch
+   * reads nothing). Any other tab is read from sequence 0 and then followed.
+   */
+  private async showViewedSession({ viewed }: { readonly viewed: SidebarSession }): Promise<void> {
+    this.selectionVersion += 1
+    const version: number = this.selectionVersion
+    if (this.followManager.isFollowing(viewed)) {
+      this.chatNotice = null
+      this.renderAll()
+      await this.reconcileFollows()
+      return
+    }
+    this.followManager.retry({ session: viewed })
+    this.followNoticeBySessionKey.delete(sessionKeyOf(viewed))
+    this.chatNotice = LOADING_NOTICE
+    this.renderAll()
+    await this.loadHistory({ session: viewed, version })
+  }
+
+  /**
+   * Re-applies the session's history into its own transcript, then follows it. `applyPage` keeps pending
+   * prompt bubbles, so a prompt sent before the read finished stays visible.
    */
   private async loadHistory({ session, version }: { readonly session: SessionRef; readonly version: number }): Promise<void> {
+    const sessionKey: string = sessionKeyOf(session)
+    this.readsInFlight.add(sessionKey)
     try {
       const page: HistoryPage = await this.bridge.readSessionHistory({
         sessionId: session.sessionId,
@@ -396,55 +536,80 @@ export class DesktopApp {
       if (version !== this.selectionVersion) return
       const replacedPromptIds: string[] = this.transcripts.transcriptFor(session).applyPage(page)
       void this.promptDispatcher.settleReplacedPrompts({ session, clientMessageIds: replacedPromptIds })
+      this.readRevisionBySessionKey.set(sessionKey, page.revision)
       this.chatNotice = null
       this.renderChat()
-      await this.followSelectedSession({ revision: page.revision })
     } catch (error: unknown) {
       if (version !== this.selectionVersion) return
       this.chatNotice = `Could not read this session: ${describeError(error)}`
       this.renderChat()
+      return
+    } finally {
+      this.readsInFlight.delete(sessionKey)
+    }
+    await this.reconcileFollows()
+  }
+
+  /**
+   * Follows the planned tabs of the selected root (114 §5.3). A refusal for the node's cap lowers its budget,
+   * so the plan is made again under the lower budget at once rather than at the next refresh.
+   */
+  private async reconcileFollows(): Promise<void> {
+    for (let attempt: number = 0; attempt <= MAX_CONCURRENT_FOLLOWS; attempt += 1) {
+      const outcome: ReconcileOutcome = await this.followManager.reconcile({
+        follow: this.desiredFollows(),
+        resumeFrom: (session: SessionRef): FollowPosition => this.followPositionOf({ session }),
+        onUpdate: (update: FollowedUpdate): void => this.applyFollowUpdate(update),
+        onFailure: ({ session, message }: { readonly session: SessionRef; readonly message: string }): void =>
+          this.showFollowNotice({ session, notice: `Live updates unavailable: ${message}` })
+      })
+      if (!outcome.budgetLowered) return
     }
   }
 
   /**
-   * Follows the selected session from the last applied sequence. Used after a selection, a reconnect or a status change.
-   * A follow that starts right after a read passes that page's revision, so a log rewritten between the read and the follow is reset.
+   * The sessions to follow now: the plan for the selected root's tabs, without a tab whose read is still in
+   * flight (it follows once the read applied). None while the root's node cannot serve follows.
    */
-  private async followSelectedSession({ revision }: { readonly revision?: string } = {}): Promise<void> {
-    const session: SidebarSession | null = this.selectedSession
-    if (session === null) return
-
-    this.releaseFollow()
-    const version: number = this.followVersion
-    try {
-      const unsubscribe: () => void = await this.bridge.followSessionHistory({
-        sessionId: session.sessionId,
-        nodeId: session.nodeId,
-        afterSequence: this.transcripts.transcriptFor(session).lastAppliedSequence,
-        revision,
-        onUpdate: (update: HistoryFollowUpdate): void => {
-          if (version === this.followVersion) this.applyFollowUpdate({ session, update })
-        }
-      })
-      if (version !== this.followVersion) {
-        unsubscribe()
-        return
-      }
-      this.unsubscribeFollow = unsubscribe
-    } catch (error: unknown) {
-      if (version !== this.followVersion) return
-      this.chatNotice = `Live updates unavailable: ${describeError(error)}`
-      this.renderChat()
-    }
+  private desiredFollows(): SessionRef[] {
+    const root: SidebarSession | null = this.selectedSession
+    const viewed: SidebarSession | null = this.viewedSession()
+    if (root === null || viewed === null || !this.canFollowOn({ nodeId: root.nodeId })) return []
+    const plan: TabFollowPlan = planTabFollows({
+      tabSet: this.tabSetOf({ root }),
+      activeSessionId: viewed.sessionId,
+      currentlyFollowed: this.followManager.followedSessions(),
+      budget: this.followManager.budgetFor({ nodeId: root.nodeId })
+    })
+    return plan.desired.filter((session: SessionRef): boolean => !this.readsInFlight.has(sessionKeyOf(session)))
   }
 
-  private applyFollowUpdate({ session, update }: { readonly session: SessionRef; readonly update: HistoryFollowUpdate }): void {
+  /** The local helper serves follows while it is connected; a remote node while it is connected. */
+  private canFollowOn({ nodeId }: NodeReferenceInput): boolean {
+    if (nodeId === LOCAL_NODE_ID) return this.helperStatus === 'connected'
+    return this.nodes.stateOf({ nodeId }) === 'connected'
+  }
+
+  /** A follow resumes after the last applied sequence; right after a read it also carries that page's revision. */
+  private followPositionOf({ session }: { readonly session: SessionRef }): FollowPosition {
+    const sessionKey: string = sessionKeyOf(session)
+    const revision: string | undefined = this.readRevisionBySessionKey.get(sessionKey)
+    this.readRevisionBySessionKey.delete(sessionKey)
+    return { afterSequence: this.transcripts.transcriptFor(session).lastAppliedSequence, revision }
+  }
+
+  /**
+   * Applies one follow update to its session's transcript. Only the viewed session re-renders the chat; a
+   * background tab only redraws the strip, for its status and unread dot (114 §5.3 rule 4).
+   */
+  private applyFollowUpdate({ session, update }: FollowedUpdate): void {
     const transcript: ChatTranscript = this.transcripts.transcriptFor(session)
     switch (update.kind) {
       case 'history_events':
         if (update.page !== null) {
           const replacedPromptIds: string[] = transcript.appendEvents(update.page.events)
           void this.promptDispatcher.settleReplacedPrompts({ session, clientMessageIds: replacedPromptIds })
+          this.reportAgentFileChanges({ session, paths: transcript.takeChangedFilePaths() })
         }
         break
       case 'history_reset':
@@ -454,25 +619,39 @@ export class DesktopApp {
         }
         break
       case 'follow_failed':
-        // The helper ends a failed subscription, so no further updates are expected from it.
-        this.releaseFollow()
-        this.chatNotice = `Live updates stopped: ${update.error?.message ?? 'unknown error'}. Select the session again to retry.`
-        break
+        // The manager already ended this follow: the helper ends a failed subscription.
+        this.showFollowNotice({
+          session,
+          notice: `Live updates stopped: ${update.error?.message ?? 'unknown error'}. Select the session again to retry.`
+        })
+        return
     }
-    this.renderChat()
+    this.renderSessionChange({ session })
   }
 
-  private releaseFollow(): void {
-    this.followVersion += 1
-    this.unsubscribeFollow?.()
-    this.unsubscribeFollow = null
+  /** 114.a.6: the agent changed files in a session's worktree; the editor checks its open files at once. */
+  private reportAgentFileChanges({ session, paths }: { readonly session: SessionRef; readonly paths: readonly string[] }): void {
+    const listed: SidebarSession | undefined = this.sessions.find((candidate: SidebarSession): boolean => isSameSessionRef({ left: candidate, right: session }))
+    if (paths.length > 0 && listed !== undefined) this.editor.agentChangedFiles({ session: listed })
+  }
+
+  private showFollowNotice({ session, notice }: { readonly session: SessionRef; readonly notice: string }): void {
+    this.followNoticeBySessionKey.set(sessionKeyOf(session), notice)
+    this.renderSessionChange({ session })
+  }
+
+  /** Re-renders the chat when the session is viewed, else only the tab strip. */
+  private renderSessionChange({ session }: { readonly session: SessionRef }): void {
+    if (isSameSessionRef({ left: session, right: this.viewedSession() })) this.renderChat()
+    else this.renderTabs()
   }
 
   private receiveHelperStatus({ status }: { readonly status: HelperStatus }): void {
     this.helperStatus = status
+    this.editor.nodeConnectivityChanged()
     if (status === 'offline') {
       // The local helper's subscriptions die with it. A remote follow runs on its own node, so it stays.
-      if (isLocalSession({ session: this.selectedSession })) this.releaseFollow()
+      this.followManager.releaseNode({ nodeId: LOCAL_NODE_ID })
       this.helperBanner.showOffline()
       this.renderControls()
       return
@@ -488,7 +667,7 @@ export class DesktopApp {
    */
   private async recoverAfterHelperReturns(): Promise<void> {
     await this.refreshSessions()
-    if (isLocalSession({ session: this.selectedSession })) await this.followSelectedSession()
+    if (isLocalSession({ session: this.selectedSession })) await this.reconcileFollows()
     await this.promptDispatcher.reconcileUnknownPrompts({ nodeId: LOCAL_NODE_ID })
   }
 
@@ -512,6 +691,7 @@ export class DesktopApp {
   private receiveNodeStatus({ node }: { readonly node: NodeView }): void {
     this.discardPendingNodeReads()
     this.updateNodeView({ node })
+    this.editor.nodeConnectivityChanged()
     void this.refreshSessions()
     this.renderSidebar()
     this.renderControls()
@@ -521,13 +701,13 @@ export class DesktopApp {
   private updateNodeView({ node }: { readonly node: NodeView }): void {
     const transition: NodeTransition = this.nodes.recordNodeView({ node })
     if (node.nodeId === LOCAL_NODE_ID) return
-    if (transition.leftConnected && this.isSelectedOnNode({ nodeId: node.nodeId })) this.releaseFollow()
+    if (transition.leftConnected) this.followManager.releaseNode({ nodeId: node.nodeId })
     if (transition.becameConnected) void this.recoverRemoteNode({ nodeId: node.nodeId })
   }
 
   /** A remote node came back: follow the selected session when it is on that node, then settle that node's unknown prompts. */
   private async recoverRemoteNode({ nodeId }: NodeReferenceInput): Promise<void> {
-    if (this.isSelectedOnNode({ nodeId })) await this.followSelectedSession()
+    if (this.isSelectedOnNode({ nodeId })) await this.reconcileFollows()
     await this.promptDispatcher.reconcileUnknownPrompts({ nodeId })
   }
 
@@ -562,6 +742,7 @@ export class DesktopApp {
     await this.refreshSessions()
   }
 
+  /** **Restore** in Settings › Sessions (113.a.2.3 §6.4). Hidden sessions are local only; a refusal shows as a toast. */
   private async restoreHiddenSession({ sessionId }: { readonly sessionId: string }): Promise<void> {
     try {
       await this.bridge.unhideSession({ sessionId, nodeId: LOCAL_NODE_ID })
@@ -572,16 +753,10 @@ export class DesktopApp {
     await this.refreshSessions()
   }
 
-  private async toggleHiddenSessions(): Promise<void> {
-    this.showHidden = !this.showHidden
-    if (this.showHidden) await this.refreshHiddenSessions()
-    this.renderSidebar()
-  }
-
   /** Clears the selection. Only a local selection is saved as cleared: the saved value names local sessions (113.a.2.9 §7.5). */
   private async clearSelection(): Promise<void> {
     const wasLocal: boolean = isLocalSession({ session: this.selectedSession })
-    this.releaseFollow()
+    this.followManager.releaseAll()
     this.selectionVersion += 1
     this.selectedSession = null
     this.chatNotice = null
@@ -651,13 +826,17 @@ export class DesktopApp {
       case 'open-authentication':
         await this.providerSignIn.open()
         return
+      case 'open-editor':
+        await this.editor.open({ request: action.request })
+        return
     }
   }
 
-  /** `/clear` hides what the selected chat shows. History is untouched, and a reload shows it all again. */
+  /** `/clear` hides what the viewed chat shows. History is untouched, and a reload shows it all again. */
   private clearSelectedChat(): void {
-    if (this.selectedSession === null) return
-    this.transcripts.transcriptFor(this.selectedSession).clearView()
+    const viewed: SidebarSession | null = this.viewedSession()
+    if (viewed === null) return
+    this.transcripts.transcriptFor(viewed).clearView()
     this.renderChat()
   }
 
@@ -830,8 +1009,8 @@ export class DesktopApp {
   }
 
   /**
-   * Adds a remote node from the panel (113.a.2.9 §7.2). A refusal rejects, so the panel shows it and stays open.
-   * The new node is connecting; its sessions arrive with the status events and the list refresh.
+   * Adds a remote node from the Settings panel (113.a.2.9 §7.2). A refusal rejects, so the panel shows it and stays
+   * open. The new node is connecting; its sessions arrive with the status events and the list refresh.
    */
   private async addRemoteNode(input: AddRemoteNodeInput): Promise<void> {
     const node: NodeView = await this.bridge.addRemoteNode(input)
@@ -840,7 +1019,10 @@ export class DesktopApp {
     this.renderSidebar()
   }
 
-  /** The node actions of §7.1. Each one is reported to the user when it fails; the node's status event shows the result. */
+  /**
+   * The node actions of §7.1, chosen in Settings › Remote nodes. Each one is reported to the user when it fails; the
+   * node's status event shows the result.
+   */
   private async connectNode({ nodeId }: RemoteNodeReferenceInput): Promise<void> {
     try {
       await this.bridge.connectRemoteNode({ nodeId })
@@ -884,27 +1066,105 @@ export class DesktopApp {
     this.renderControls()
   }
 
+  /** Draws the sidebar, and the roster wherever else it shows: Settings › Remote nodes. */
   private renderSidebar(): void {
+    const nodes: readonly NodeView[] = this.nodes.list()
     this.sessionSidebar.render({
-      nodes: this.nodes.list(),
+      nodes,
       sessions: this.sessions,
       selectedSession: this.selectedSession,
       errorMessage: this.sidebarErrorMessage,
       isStartingSession: this.isStartingSession,
-      showHidden: this.showHidden,
-      hiddenSessions: this.hiddenSessions
+      nowMs: this.clock()
     })
+    this.settingsView.showRemoteNodes({ nodes, sessions: this.sessions })
   }
 
+  /** Renders the viewed tab's transcript and the tab strip. */
   private renderChat(): void {
-    const transcript: ChatTranscript | null =
-      this.selectedSession === null ? null : this.transcripts.transcriptFor(this.selectedSession)
+    const viewed: SidebarSession | null = this.viewedSession()
+    const transcript: ChatTranscript | null = viewed === null ? null : this.transcripts.transcriptFor(viewed)
     const entries: readonly ChatEntry[] = transcript === null ? [] : transcript.entries()
-    this.chatView.render({ session: this.selectedSession, entries, notice: this.chatNotice })
+    this.spawnChipsByRow =
+      viewed === null ? new Map() : spawnChipsByRowKey({ entries, sessions: this.sessions, main: viewed, statusOf: this.tabStatusRule() })
+    const notice: string | null = this.chatNotice ?? (viewed === null ? null : (this.followNoticeBySessionKey.get(sessionKeyOf(viewed)) ?? null))
+    this.renderedHeaderSignature = this.viewedHeaderSignature()
+    this.chatView.render({ session: viewed, entries, notice })
+    this.renderTabs()
+    // Drafts and settings lines belong to the root, whose composer and chips they answer; a sub-agent has neither.
+    if (this.isSubAgentTabViewed()) return
     // A command such as `/queue edit 1` hands a prompt back; only the window that sent it gets the draft.
     for (const draft of transcript?.takeDraftRestorations() ?? []) this.composer.restoreDraft({ text: draft })
     // The settings line is the owner's proof that a requested change applied (113.a.2.7 §4).
     for (const line of transcript?.takeSettingsLines() ?? []) this.acknowledgeSettingsLine({ line })
+  }
+
+  /** Draws the tab strip of the selected root. The viewed tab is always seen, so it never shows the unread dot. */
+  private renderTabs(): void {
+    const root: SidebarSession | null = this.selectedSession
+    const viewed: SidebarSession | null = this.viewedSession()
+    if (root === null || viewed === null) {
+      this.tabStrip.render({ rows: null, allTabs: [] })
+      return
+    }
+    this.unread.markSeen({ sessionKey: sessionKeyOf(viewed), marker: this.activityMarkerOf({ session: viewed }) })
+    const tabSet: SessionTabSet = this.tabSetOf({ root })
+    this.tabStrip.render({
+      rows: layoutTabRows({ tabSet, activeSessionId: viewed.sessionId }),
+      allTabs: [tabSet.main, ...tabSet.descendants]
+    })
+  }
+
+  /** The tabs of one root, with status from the list and the transcript, and unread from the tracker. */
+  private tabSetOf({ root }: { readonly root: SidebarSession }): SessionTabSet {
+    const viewed: SidebarSession | null = this.viewedSession()
+    return buildSessionTabSet({
+      root,
+      sessions: this.sessions,
+      statusOf: this.tabStatusRule(),
+      unreadOf: ({ session }: { readonly session: SidebarSession }): boolean =>
+        this.unread.hasUnread({
+          sessionKey: sessionKeyOf(session),
+          marker: this.activityMarkerOf({ session }),
+          isActive: isSameSessionRef({ left: session, right: viewed })
+        }),
+      tabOrder: this.tabOrder
+    })
+  }
+
+  /** A tab's status: the list's availability and activity, and the last turn of a loaded transcript (decision D8). */
+  private tabStatusRule(): (input: { readonly session: SidebarSession }) => TabStatus {
+    return ({ session }: { readonly session: SidebarSession }): TabStatus =>
+      tabStatusOf({ session, lastTurnState: lastTurnStateOf({ entries: this.transcripts.transcriptFor(session).entries() }) })
+  }
+
+  /** How far a tab has got: its transcript's sequence while followed, else the list's `updatedAt` (114 §5.4). */
+  private activityMarkerOf({ session }: { readonly session: SidebarSession }): TabActivityMarker {
+    const sequence: number | null = this.followManager.isFollowing(session) ? this.transcripts.transcriptFor(session).lastAppliedSequence : null
+    return { sequence, updatedAt: session.updatedAt }
+  }
+
+  /** What Settings asks of this app, the one owner of the provider dialog, the node roster and hidden sessions. */
+  private buildSettingsActions(): SettingsActions {
+    return {
+      openProviders: (): Promise<void> => this.providerSignIn.open(),
+      restoreHiddenSession: (input: { readonly sessionId: string }): Promise<void> => this.restoreHiddenSession(input),
+      addRemoteNode: (input: AddRemoteNodeInput): Promise<void> => this.addRemoteNode(input),
+      connectRemoteNode: (input: RemoteNodeReferenceInput): Promise<void> => this.connectNode(input),
+      disconnectRemoteNode: (input: RemoteNodeReferenceInput): Promise<void> => this.disconnectNode(input),
+      removeRemoteNode: (input: RemoteNodeReferenceInput): Promise<void> => this.removeNode(input)
+    }
+  }
+
+  /** The chat's tool-row sections plus the spawn chips, which read the app's session list (114 §5.7). */
+  private buildToolRowSections(): ToolRowSections {
+    const sections: ToolRowSections = createChatToolRowSections({ worktreePathOf: (): string | null => this.viewedSession()?.projectPath ?? null })
+    sections.register({
+      section: createSpawnChipsSection({
+        source: { chipsFor: ({ row }: { readonly row: ToolChatRow }): readonly SpawnChip[] => this.spawnChipsByRow.get(row.key) ?? [] }
+      })
+    })
+    return sections
   }
 
   private acknowledgeSettingsLine({ line }: { readonly line: SettingsLineChatEntry }): void {
@@ -923,7 +1183,7 @@ export class DesktopApp {
     const isHostChanging: boolean = this.isInFlight({ inFlight: this.hostChangingSessionIds, session })
     const isSending: boolean = this.isInFlight({ inFlight: this.sendingSessionIds, session })
     this.applyComposerAvailability({ isHostChanging })
-    this.chatActions.render({ state: { session, isBusy: isHostChanging || isSending } })
+    this.chatActions.render({ state: { session, isBusy: isHostChanging || isSending, isSubAgentTab: this.isSubAgentTabViewed() } })
     this.applySettingsChips()
   }
 
@@ -932,23 +1192,36 @@ export class DesktopApp {
     const session: SidebarSession | null = this.selectedSession
     this.chatView.settingsRoot().hidden = session === null
     if (session === null) return
-    const settings: SessionSettings | null =
-      this.sessionSettings !== null && isSameSessionRef({ left: this.sessionSettings.session, right: session })
-        ? this.sessionSettings.settings
-        : null
-    const pending: PendingSettingsChange | null =
-      this.pendingSettings !== null && isSameSessionRef({ left: this.pendingSettings.session, right: session }) ? this.pendingSettings : null
+    const settings: SessionSettings | null = this.selectedSessionSettings()
+    const pending: PendingSettingsChange | null = this.selectedPendingSettings()
     const state: SettingsChipsState = {
       settings,
       pending,
       canChange: settings?.canChange ?? false,
       availability: session.availability,
-      readOnlyReason: remoteReadOnlyReasonOf({ session, nodeState: this.nodes.stateOf({ nodeId: session.nodeId }) })
+      // In a sub-agent tab the chips stay the root's, read-only, like the composer (114 §5.6).
+      readOnlyReason: this.isSubAgentTabViewed()
+        ? SUB_AGENT_READ_ONLY_REASON
+        : remoteReadOnlyReasonOf({ session, nodeState: this.nodes.stateOf({ nodeId: session.nodeId }) })
     }
     const signature: string = JSON.stringify({ session: sessionKeyOf(session), state })
     if (signature === this.appliedSettingsChipsSignature) return
     this.appliedSettingsChipsSignature = signature
     this.settingsChips.update(state)
+  }
+
+  /** The last settings read, while its session is still the selected one. */
+  private selectedSessionSettings(): SessionSettings | null {
+    const session: SidebarSession | null = this.selectedSession
+    if (this.sessionSettings === null || !isSameSessionRef({ left: this.sessionSettings.session, right: session })) return null
+    return this.sessionSettings.settings
+  }
+
+  /** The requested settings change, while its session is still the selected one. */
+  private selectedPendingSettings(): PendingSettingsChange | null {
+    const session: SidebarSession | null = this.selectedSession
+    if (this.pendingSettings === null || !isSameSessionRef({ left: this.pendingSettings.session, right: session })) return null
+    return this.pendingSettings
   }
 
   /** Sends the composer its availability only when it changed, so typing is not reset by a refresh. */
@@ -957,7 +1230,8 @@ export class DesktopApp {
       session: this.selectedSession,
       helperStatus: this.helperStatus,
       nodeState: this.nodes.stateOf({ nodeId: this.selectedSession?.nodeId ?? LOCAL_NODE_ID }),
-      isBusy: isHostChanging
+      isBusy: isHostChanging,
+      isSubAgentTab: this.isSubAgentTabViewed()
     })
     const signature: string = JSON.stringify(availability)
     if (signature === this.appliedComposerSignature) return

@@ -49,6 +49,7 @@ INHERITED_STATE_OVERRIDES: tuple[str, ...] = (
     "SLO_CHANNEL_PARTICIPANT_NAME",
     "SLO_HEADLESS_FOLLOWUP_TURNS",
     "SLO_CLAUDE_BRIDGE_ENABLED",
+    "SLO_SETTINGS_FILE",
 )
 """State and content overrides that must not escape the test-owned home.
 
@@ -99,6 +100,10 @@ disables follow-up turns. Tests that need a non-default value set it
 themselves through ``monkeypatch``."""
 
 
+HERDR_SLO_SETTINGS: tuple[str, ...] = ("SLO_HERDR_METADATA_PROFILE", "SLO_HERDR_COMMAND_TIMEOUT_SECONDS")
+"""Slo-side Herdr tuning settings that must never leak from the launching shell."""
+
+
 def inherited_herdr_names() -> tuple[str, ...]:
     """Select inherited integration keys without retaining their values.
 
@@ -106,9 +111,7 @@ def inherited_herdr_names() -> tuple[str, ...]:
         tuple[str, ...]: Names to remove before imports and per-test rebinding.
     """
     return tuple(
-        name
-        for name in os.environ
-        if name.upper().startswith("HERDR_") or name.upper() == "SLO_HERDR_METADATA_PROFILE"
+        name for name in os.environ if name.upper().startswith("HERDR_") or name.upper() in HERDR_SLO_SETTINGS
     )
 
 
@@ -162,6 +165,12 @@ class FakeHerdrFixture:
     capture: Path
     barrier: Path
     guard: FakeHerdrSpawnGuard
+    command_timeout_seconds: float
+    """Herdr command deadline the fixture configures for the fake.
+
+    The fixture exports it as ``SLO_HERDR_COMMAND_TIMEOUT_SECONDS``; tests that
+    build ``HerdrReporterConfigDAO`` directly pass it as ``command_timeout_seconds``.
+    """
 
 
 def isolate_suite_slo_home() -> Path:

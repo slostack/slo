@@ -1,7 +1,8 @@
 /*
- * GitHub-style diff view (113.a.2.10 §4). The card frame is `.codecard` (chat.css). Colours come from the
- * --diff-* tokens in tokens.css, so light and dark follow the theme. Both layouts are in the DOM; the
- * section's data-layout attribute picks one, and the Split/Unified button flips that attribute.
+ * GitHub-style diff view (113.a.2.10 §4, 114 §4.4). The card frame is `.codecard` (chat.css). Colours come from the
+ * --diff-* tokens in tokens.css, so light and dark follow the theme. Only the active layout is in the DOM: the
+ * Split/Unified button re-renders that card (DiffCardController). Folds and collapses are attributes and classes,
+ * never `style=`, so the strict CSP holds.
  */
 
 .codecard--diff .diff-file + .diff-file { border-top: 1px solid var(--app-rule); }
@@ -15,7 +16,22 @@
 .diff-file__stats { display: inline-flex; gap: 6px; white-space: nowrap; }
 .diff-stat--add { color: var(--slo-success); }
 .diff-stat--del { color: var(--slo-error); }
-.diff-file__toggle { height: 24px; padding: 0 8px; font-size: 11.5px; }
+/* 114.b.D: Unified | Split as one segment, then Copy (this file), as in design §3. */
+.diff-seg { display: inline-flex; flex: none; border: 1px solid var(--app-rule); border-radius: 7px; overflow: hidden; }
+.diff-seg__btn { height: 22px; padding: 0 8px; border: 0; border-radius: 0; font-size: 11.5px; }
+.diff-seg__btn + .diff-seg__btn { border-left: 1px solid var(--app-rule); }
+.diff-seg__btn[aria-pressed="true"] { background: var(--slo-accent-wash); color: var(--slo-fg-bright); }
+.diff-file__copy { flex: none; height: 24px; padding: 0 8px; font-size: 11.5px; }
+.diff-file__fold { width: 22px; height: 22px; padding: 0; font-size: 11px; color: var(--app-text-dim); }
+.diff-file[data-collapsed="on"] .diff-file__head { border-bottom: 0; }
+
+/* Three files or more: a list of every file and its counts above the sections. */
+.diff-filelist {
+  margin: 0; padding: 6px 12px; list-style: none; border-bottom: 1px solid var(--app-rule);
+  font: 12px/1.6 var(--slo-font-mono);
+}
+.diff-filelist li { display: flex; gap: 10px; }
+.diff-filelist__path { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--slo-fg); }
 
 .diff-scroll { overflow-x: auto; }
 .diff-table {
@@ -49,5 +65,21 @@
 .diff-code--del { background: var(--diff-del-bg); }
 .diff-code--empty { background: var(--diff-gutter); }
 
-.diff-file[data-layout="unified"] .diff-rows--split,
-.diff-file[data-layout="split"] .diff-rows--unified { display: none; }
+/* A folded run of unchanged lines: one row with an Expand button (only when the full text is known). */
+.diff-line--fold > td { padding: 0; background: var(--diff-hunk-bg); }
+.diff-fold {
+  display: block; width: 100%; padding: 2px 12px; border: 0; background: none; text-align: left; cursor: pointer;
+  font: inherit; color: var(--app-text-dim);
+}
+.diff-fold:hover { color: var(--slo-fg-bright); }
+
+/* A tool row's diff shows its first 40 rows until Show all; the button is the snippet card's (chat.css). */
+.codecard--diff[data-collapsed="on"] .diff-rows > tr:nth-child(n + 41) { display: none; }
+
+/* Tool rows: a diff sits in the row body, under a "Not applied" label when the call failed. */
+.tool .codecard--diff { margin: 6px 14px 8px 34px; }
+.tool__note { margin: 0; padding: 8px 14px 0 34px; font: 12px var(--slo-font-mono); color: var(--app-text-dim); }
+.tool__note--failed { color: var(--slo-error); }
+
+/* 114.a.6: Open file / Open diff in editor in a file header. */
+.diff-file__open { flex: none; height: 24px; padding: 0 8px; font-size: 11.5px; }

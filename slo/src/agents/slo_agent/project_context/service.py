@@ -9,26 +9,34 @@ relative path wins.
 The discovery walk no longer stops at ``.git`` boundaries so parent directories
 in a monorepo layout (above the innermost repo root) are also searched.
 A separate global tier loads ``~/.slo/`` first so user-level instructions
-are prepended before any project-tier files.
+are prepended before any project-tier files. ``~/.slo/ALWAYS_FOLLOW.md`` (114.b.S2) is
+read last, so the prompts the user always wants followed come after every project file.
+A blank global file counts as absent.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import ClassVar, Iterable, Optional
+from typing import ClassVar, Iterable, Literal, Optional
 
 from src.agents.slo_agent.project_context.dao import ContextFileEntryDAO
 from src.agents.slo_agent.workspace.dao import WorkspaceFolderDAO
 
-__all__ = ["ProjectContextDiscovery"]
+__all__ = ["ALWAYS_FOLLOW_FILE_NAME", "GLOBAL_INSTRUCTIONS_FILE_NAME", "ProjectContextDiscovery"]
+
+GLOBAL_INSTRUCTIONS_FILE_NAME: str = "SLO.md"
+"""The node's own SLO.md in the global folder; the desktop's SLO.md tab edits it (114.b.S2)."""
+ALWAYS_FOLLOW_FILE_NAME: str = "ALWAYS_FOLLOW.md"
+"""Prompts the user wants in every session, read from the global folder after every project file (114.b.S2)."""
 
 
 class ProjectContextDiscovery:
     """Discover project instruction files by walking up from a starting cwd.
 
     Walks all the way to the filesystem root (no ``.git`` hard stop).
-    Prepends a global user tier from ``~/.slo/`` before project-tier results.
-    Returns ``ContextFileEntryDAO`` objects in global-first, deepest-project-first order.
+    Prepends a global user tier from ``~/.slo/`` before project-tier results and appends
+    ``~/.slo/ALWAYS_FOLLOW.md`` after them. Returns ``ContextFileEntryDAO`` objects in
+    global-first, deepest-project-first, always-follow-last order.
     """
 
     _PROJECT_CONTEXT_PATHS: ClassVar[tuple[str, ...]] = (
@@ -51,7 +59,7 @@ class ProjectContextDiscovery:
         then walks from ``cwd`` to the filesystem root collecting project-tier files.
         When ``workspace_folders`` is supplied, the same walk runs from each
         workspace folder and contributes ``workspace_folder`` entries after the
-        cwd-derived project entries.
+        cwd-derived project entries. ``~/.slo/ALWAYS_FOLLOW.md`` comes last.
 
         Args:
             cwd: Starting directory; resolved to an absolute path before walking.
@@ -60,7 +68,7 @@ class ProjectContextDiscovery:
         Returns:
             list[ContextFileEntryDAO]: All discovered instruction files,
                 global tier first, then project tier deepest-first, then
-                workspace-folder entries.
+                workspace-folder entries, then the always-follow prompts.
         """
         results: list[ContextFileEntryDAO] = []
         seen_paths: set[str] = set()
@@ -83,7 +91,24 @@ class ProjectContextDiscovery:
             )
             results.extend(workspace_entries)
 
+        always_follow_entry: Optional[ContextFileEntryDAO] = cls._load_always_follow()
+        if always_follow_entry is not None:
+            results.append(always_follow_entry)
+
         return results
+
+    @classmethod
+    def global_folder(cls) -> Path:
+        """Return the node's global instructions folder, ``~/.slo``.
+
+        WHAT: The one owner of where the global SLO.md and the always-follow prompts live. It follows ``HOME``,
+            not ``SLO_HOME``, like the saved settings file, because ``SLO_HOME`` is itself a setting.
+        WHO: Discovery, and the desktop helper's instructions folder (114.b.S2).
+
+        Returns:
+            Path: ``Path.home() / ".slo"``; it may not exist.
+        """
+        return Path.home() / ".slo"
 
     @classmethod
     def _collect_project_entries(
@@ -137,30 +162,53 @@ class ProjectContextDiscovery:
         """Load the global user-level instruction file from ``~/.slo/``.
 
         Checks each relative path in ``_PROJECT_CONTEXT_PATHS`` in order and returns
-        the first readable file found.
+        the first readable file with text. A blank file is skipped, so an empty
+        ``SLO.md`` the desktop created never hides ``~/.slo/AGENTS.md``.
 
         Returns:
             Optional[ContextFileEntryDAO]: The global file entry if found, else ``None``.
         """
-        global_dir = Path.home() / ".slo"
-        if not global_dir.is_dir():
-            return None
-
         for relative_path in cls._PROJECT_CONTEXT_PATHS:
-            candidate = global_dir / relative_path
-            if not candidate.is_file():
-                continue
-            try:
-                content = candidate.read_text(encoding="utf-8")
-                return ContextFileEntryDAO(
-                    path=str(candidate),
-                    content=content,
-                    tier="global",
-                )
-            except OSError:
-                continue
-
+            entry: Optional[ContextFileEntryDAO] = cls._read_global_file(
+                relative_path=relative_path, tier="global"
+            )
+            if entry is not None:
+                return entry
         return None
+
+    @classmethod
+    def _load_always_follow(cls) -> Optional[ContextFileEntryDAO]:
+        """Load ``~/.slo/ALWAYS_FOLLOW.md``, the prompts the user wants followed in every session.
+
+        Returns:
+            Optional[ContextFileEntryDAO]: The ``always_follow`` entry, or ``None`` when the file is missing,
+                unreadable or blank.
+        """
+        return cls._read_global_file(relative_path=ALWAYS_FOLLOW_FILE_NAME, tier="always_follow")
+
+    @classmethod
+    def _read_global_file(
+        cls, *, relative_path: str, tier: Literal["global", "always_follow"]
+    ) -> Optional[ContextFileEntryDAO]:
+        """Read one file of the global folder when it holds text.
+
+        Args:
+            relative_path (str): The file, relative to ``~/.slo``.
+            tier (Literal["global", "always_follow"]): The tier of the entry.
+
+        Returns:
+            Optional[ContextFileEntryDAO]: The entry, or ``None`` when the file is missing, unreadable or blank.
+        """
+        candidate: Path = cls.global_folder() / relative_path
+        if not candidate.is_file():
+            return None
+        try:
+            content: str = candidate.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        if not content.strip():
+            return None
+        return ContextFileEntryDAO(path=str(candidate), content=content, tier=tier)
 
     @classmethod
     def _collect_workspace_entries(

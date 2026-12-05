@@ -66,7 +66,7 @@ async def test_save_worker_continues_latest(
     fake_herdr: FakeHerdrFixture, tmp_path: Path, plain_slo: Path, change: str
 ) -> None:
     """Real worker sends only newest display and the exact surviving saved policy."""
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     owner._transport._config = owner._config
     store = BarrierStore(root=tmp_path)
@@ -148,7 +148,7 @@ async def test_close_joins_worker_admitted_child(
             " import select\n"
             f" while not Path({str(fake_herdr.barrier)!r}).read_text(): select.select([], [], [], 0.001)\n"
         )
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     owner._transport._config = owner._config
     owner.publish(publication=publication())
@@ -201,7 +201,7 @@ async def test_close_joins_pending_save_and_worker(
     failure: str,
 ) -> None:
     """Close joins the real worker and thread before returning or propagating cancellation."""
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     owner._transport._config = owner._config
     store = BarrierStore(root=tmp_path, fail=failure == "save")

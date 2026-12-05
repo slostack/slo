@@ -17,8 +17,9 @@ import json
 from datetime import datetime
 from typing import Any, Literal, Optional, TypeGuard, get_args
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 
+from config.logger import log_warning
 from src.agents.slo_agent.history.dao import (
     HistoryEventKind,
     SessionHistoryEventDAO,
@@ -30,13 +31,18 @@ from src.desktop.protocol import DesktopErrorDAO
 __all__ = [
     "DESKTOP_EVENT_KINDS",
     "DesktopEventKind",
+    "EditPairDAO",
     "HistoryEventViewDAO",
     "HistoryFollowUpdateDAO",
     "HistoryPageDAO",
     "SessionActivity",
+    "TOOL_FILE_CHANGES_PER_PAGE_MAX_BYTES",
+    "TOOL_FILE_CHANGE_MAX_BYTES",
     "TOOL_INPUT_PREVIEW_MAX_CHARS",
     "TOOL_OUTPUT_MAX_CHARS",
     "TOOL_OUTPUT_TRUNCATED_SUFFIX",
+    "ToolFileChangeBudget",
+    "ToolFileChangeDAO",
 ]
 
 DesktopEventKind = Literal[
@@ -67,8 +73,175 @@ TOOL_OUTPUT_MAX_CHARS: int = 65_536
 TOOL_OUTPUT_TRUNCATED_SUFFIX: str = "…[truncated]"
 """Appended after a tool output cut at TOOL_OUTPUT_MAX_CHARS; the cut text is not marked otherwise."""
 
+TOOL_FILE_CHANGE_MAX_BYTES: int = 131_072
+"""Largest UTF-8 size of path + every old/new text + content of one edit or write that is sent whole."""
+
+TOOL_FILE_CHANGES_PER_PAGE_MAX_BYTES: int = 393_216
+"""UTF-8 budget of all tool file changes in one page; later ones are sent without their change.
+
+A page's window is at most 1 MiB, so with this budget a page frame stays well under ``MAX_FRAME_BYTES``.
+"""
+
 _TOOL_OUTPUT_KINDS: frozenset[str] = frozenset({"tool_result", "tool_output_update"})
 _SLASH_COMMAND_STATUSES: frozenset[str] = frozenset(get_args(SlashCommandStatus))
+
+
+class EditPairDAO(BaseModel):
+    """One exact-text replacement of an ``edit`` call."""
+
+    model_config = ConfigDict(frozen=True)
+
+    old_text: str = Field(description="Text the agent asked to replace.")
+    new_text: str = Field(description="Replacement text.")
+
+
+class ToolFileChangeDAO(BaseModel):
+    """The file change of an ``edit`` or ``write`` tool call, whole, for the desktop diff view (114 §4.5).
+
+    The helper is the one module that knows the tool schemas, so it alone decides which tool
+    calls are file changes. ``tool_input_preview`` stays as it was; this field travels beside it.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    operation: Literal["edit", "write"] = Field(description="Which tool made the call.")
+    path: str = Field(min_length=1, description="Path exactly as the agent wrote it (relative or absolute).")
+    edits: list[EditPairDAO] = Field(default_factory=list, description="Edit pairs; empty for write.")
+    content: Optional[str] = Field(default=None, description="Full new content for write; None for edit.")
+
+    @property
+    def byte_size(self) -> int:
+        """UTF-8 bytes of the path and every text; the unit of both size caps."""
+        texts: list[str] = [
+            self.path,
+            *(text for pair in self.edits for text in (pair.old_text, pair.new_text)),
+        ]
+        if self.content is not None:
+            texts.append(self.content)
+        return sum(len(text.encode("utf-8")) for text in texts)
+
+    @classmethod
+    def from_tool_call(
+        cls, *, tool_name: Optional[str], tool_input: Optional[dict[str, Any]], session_id: str
+    ) -> Optional[ToolFileChangeDAO]:
+        """Return the change of an ``edit`` or ``write`` call, or None.
+
+        WHAT: Reads the stored tool input with the tools' own field names (``oldText``,
+            ``newText``) and keeps it whole, without coercing any value.
+        WHO: ``HistoryEventViewDAO.from_event`` for ``tool_call`` events.
+        WHEN: On each page read and follow tick. Never raises: anything it cannot read gives
+            None, and the renderer falls back to the input preview.
+
+        Args:
+            tool_name (Optional[str]): Stored tool name; only ``edit`` and ``write`` produce a change.
+            tool_input (Optional[dict[str, Any]]): Stored tool input.
+            session_id (str): Session of the event, for the warning when a change is too large.
+
+        Returns:
+            Optional[ToolFileChangeDAO]: The change; None for another tool, a malformed input, or a
+            change over TOOL_FILE_CHANGE_MAX_BYTES.
+        """
+        change: Optional[ToolFileChangeDAO] = _parse_tool_file_change(
+            tool_name=tool_name, tool_input=tool_input
+        )
+        if change is None or change.byte_size <= TOOL_FILE_CHANGE_MAX_BYTES:
+            return change
+        log_warning(msg="desktop_tool_file_change_omitted", session_id=session_id, reason="over_cap")
+        return None
+
+
+class ToolFileChangeBudget:
+    """The page budget of tool file changes (114 §4.5): one page carries at most 384 KiB of them."""
+
+    @classmethod
+    def omit_changes_over_budget(
+        cls, *, views: list[HistoryEventViewDAO], session_id: str
+    ) -> list[HistoryEventViewDAO]:
+        """Return the page's views with every change that no longer fits the budget removed.
+
+        WHAT: Walks the views in page order and keeps each change while the budget lasts; a change
+            that does not fit is dropped (its view and preview stay), and a later smaller one may still fit.
+        WHO: ``SessionHistoryReader`` where it builds a page.
+        WHEN: Once per page, for reads and follow ticks alike.
+
+        Args:
+            views (list[HistoryEventViewDAO]): Shown views in rising sequence order.
+            session_id (str): Session of the page, for the omission warning.
+
+        Returns:
+            list[HistoryEventViewDAO]: The same views, in order, some without their change.
+        """
+        remaining_bytes: int = TOOL_FILE_CHANGES_PER_PAGE_MAX_BYTES
+        budgeted: list[HistoryEventViewDAO] = []
+        for view in views:
+            change: Optional[ToolFileChangeDAO] = view.tool_file_change
+            if change is not None and change.byte_size > remaining_bytes:
+                log_warning(
+                    msg="desktop_tool_file_change_omitted", session_id=session_id, reason="page_budget"
+                )
+                view = view.model_copy(update={"tool_file_change": None})
+            elif change is not None:
+                remaining_bytes -= change.byte_size
+            budgeted.append(view)
+        return budgeted
+
+
+class _EditPairInputDAO(BaseModel):
+    """One item of the stored ``edit`` input; other keys are ignored, as ``EditOperationDAO`` does."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    oldText: StrictStr
+    newText: StrictStr
+
+
+class _EditInputDAO(BaseModel):
+    """The stored ``edit`` input, read strictly: a wrong type is no change, not a coerced one."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    path: StrictStr = Field(min_length=1)
+    edits: list[_EditPairInputDAO] = Field(min_length=1)
+
+
+class _WriteInputDAO(BaseModel):
+    """The stored ``write`` input, read strictly."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    path: StrictStr = Field(min_length=1)
+    content: StrictStr
+
+
+def _parse_tool_file_change(
+    *, tool_name: Optional[str], tool_input: Optional[dict[str, Any]]
+) -> Optional[ToolFileChangeDAO]:
+    """Read a stored tool input as a file change, before any size cap.
+
+    Args:
+        tool_name (Optional[str]): Stored tool name.
+        tool_input (Optional[dict[str, Any]]): Stored tool input.
+
+    Returns:
+        Optional[ToolFileChangeDAO]: The change, or None for another tool or an input of the wrong shape.
+    """
+    if tool_input is None:
+        return None
+    try:
+        if tool_name == "edit":
+            edit_input: _EditInputDAO = _EditInputDAO.model_validate(tool_input)
+            edits: list[EditPairDAO] = [
+                EditPairDAO(old_text=pair.oldText, new_text=pair.newText) for pair in edit_input.edits
+            ]
+            return ToolFileChangeDAO(operation="edit", path=edit_input.path, edits=edits, content=None)
+        if tool_name == "write":
+            write_input: _WriteInputDAO = _WriteInputDAO.model_validate(tool_input)
+            return ToolFileChangeDAO(
+                operation="write", path=write_input.path, edits=[], content=write_input.content
+            )
+    except ValidationError:
+        return None
+    return None
 
 
 class HistoryEventViewDAO(BaseModel):
@@ -116,6 +289,10 @@ class HistoryEventViewDAO(BaseModel):
     reasoning_level: Optional[str] = Field(
         description="Reasoning level after a session_settings_changed event; None for other kinds."
     )
+    tool_file_change: Optional[ToolFileChangeDAO] = Field(
+        description="Whole edit or write of a tool_call (114 §4.5); None for other events, a too large change, "
+        "or a change beyond the page budget."
+    )
 
     @classmethod
     def from_event(cls, *, event: SessionHistoryEventDAO) -> Optional[HistoryEventViewDAO]:
@@ -162,6 +339,7 @@ class HistoryEventViewDAO(BaseModel):
             ),
             model_name=_settings_line_text(kind=kind, metadata=payload.metadata, key="model_name"),
             reasoning_level=_settings_line_text(kind=kind, metadata=payload.metadata, key="reasoning_level"),
+            tool_file_change=_tool_file_change(event=event),
         )
 
 
@@ -278,6 +456,22 @@ def _tool_input_preview(*, tool_input: Optional[dict[str, Any]]) -> Optional[str
         return None
     rendered: str = json.dumps(tool_input, ensure_ascii=False, default=str)
     return rendered[:TOOL_INPUT_PREVIEW_MAX_CHARS]
+
+
+def _tool_file_change(*, event: SessionHistoryEventDAO) -> Optional[ToolFileChangeDAO]:
+    """Return the file change of a ``tool_call`` event; None for every other kind.
+
+    Args:
+        event (SessionHistoryEventDAO): Event being projected.
+
+    Returns:
+        Optional[ToolFileChangeDAO]: The change, or None.
+    """
+    if event.kind != "tool_call":
+        return None
+    return ToolFileChangeDAO.from_tool_call(
+        tool_name=event.payload.tool_name, tool_input=event.payload.tool_input, session_id=event.session_id
+    )
 
 
 def _tool_output(*, event: SessionHistoryEventDAO) -> Optional[str]:

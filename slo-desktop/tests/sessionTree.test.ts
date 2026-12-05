@@ -1,11 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { SidebarSession } from '../src/shared/contract'
-import {
-  buildSessionForest,
-  listAncestorSessionIds,
-  listVisibleSessionTreeNodes,
-  type SessionTreeNode
-} from '../src/renderer/src/sidebar/sessionTree'
+import { buildSessionForest, listSidebarRoots, type SessionTreeNode } from '../src/renderer/src/sidebar/sessionTree'
 
 /** 113.a.2.12 §4: a session nests under its parent when the parent is in the same list, at any depth. */
 
@@ -47,6 +42,11 @@ function sessionWith({
     hidden: false,
     hostedByThisDesktop: false
   }
+}
+
+/** Every node of a forest, depth first. */
+function everyNodeOf({ nodes }: { readonly nodes: readonly SessionTreeNode[] }): SessionTreeNode[] {
+  return nodes.flatMap((node: SessionTreeNode): SessionTreeNode[] => [node, ...everyNodeOf({ nodes: node.children })])
 }
 
 function labelsOf({ nodes }: { readonly nodes: readonly SessionTreeNode[] }): string[] {
@@ -136,7 +136,7 @@ describe('buildSessionForest (113.a.2.12 §4)', () => {
       ]
     })
 
-    const visible: readonly SessionTreeNode[] = listVisibleSessionTreeNodes({ roots: forest, isExpanded: (): boolean => true })
+    const visible: readonly SessionTreeNode[] = everyNodeOf({ nodes: forest })
     expect(labelsOf({ nodes: visible }).sort()).toEqual(['Child', 'Headless', 'Primary'])
     expect(visible).toHaveLength(3)
   })
@@ -183,50 +183,45 @@ describe('buildSessionForest (113.a.2.12 §4)', () => {
   })
 })
 
-describe('listVisibleSessionTreeNodes (113.a.2.12 §4)', () => {
-  const forest: readonly SessionTreeNode[] = buildSessionForest({
-    sessions: [
-      sessionWith({ sessionId: PRIMARY_ID, label: 'Primary', updatedAt: LATEST }),
-      sessionWith({ sessionId: HEADLESS_ID, label: 'Headless', parentSessionId: PRIMARY_ID, updatedAt: LATER }),
-      sessionWith({ sessionId: SUB_AGENT_ID, label: 'Sub-agent', parentSessionId: HEADLESS_ID, updatedAt: EARLIER }),
-      sessionWith({ sessionId: DEEP_SUB_AGENT_ID, label: 'Second child', parentSessionId: PRIMARY_ID, updatedAt: EARLIER })
-    ]
-  })
-
-  it('WHEN every parent is expanded THEN rows come depth first, each child right after its parent', () => {
-    const visible: readonly SessionTreeNode[] = listVisibleSessionTreeNodes({ roots: forest, isExpanded: (): boolean => true })
-
-    expect(labelsOf({ nodes: visible })).toEqual(['Primary', 'Headless', 'Sub-agent', 'Second child'])
-  })
-
-  it('WHEN a parent is collapsed THEN its descendants are left out and the parent stays', () => {
-    const visible: readonly SessionTreeNode[] = listVisibleSessionTreeNodes({
-      roots: forest,
-      isExpanded: ({ node }: { readonly node: SessionTreeNode }): boolean => node.session.sessionId !== PRIMARY_ID
+describe('listSidebarRoots (114 §5.5)', () => {
+  it('WHEN a descendant was updated after its root THEN the row carries the newest update of the tree (114.b.S2)', () => {
+    const roots = listSidebarRoots({
+      sessions: [
+        sessionWith({ sessionId: PRIMARY_ID, label: 'Primary', updatedAt: EARLIER }),
+        sessionWith({ sessionId: HEADLESS_ID, label: 'Run', parentSessionId: PRIMARY_ID, updatedAt: LATEST }),
+        sessionWith({ sessionId: SUB_AGENT_ID, label: 'Agent', parentSessionId: HEADLESS_ID, updatedAt: LATER })
+      ]
     })
 
-    expect(labelsOf({ nodes: visible })).toEqual(['Primary'])
-  })
-})
-
-describe('listAncestorSessionIds (113.a.2.12 §4)', () => {
-  const forest: readonly SessionTreeNode[] = buildSessionForest({
-    sessions: [
-      sessionWith({ sessionId: PRIMARY_ID, label: 'Primary' }),
-      sessionWith({ sessionId: HEADLESS_ID, label: 'Headless', parentSessionId: PRIMARY_ID }),
-      sessionWith({ sessionId: SUB_AGENT_ID, label: 'Sub-agent', parentSessionId: HEADLESS_ID })
-    ]
+    expect(roots.map((root) => [root.session.sessionId, root.latestUpdatedAt])).toEqual([[PRIMARY_ID, LATEST]])
   })
 
-  it('WHEN the session is two levels deep THEN its ancestors come from the root down to its parent', () => {
-    expect(listAncestorSessionIds({ roots: forest, sessionId: SUB_AGENT_ID })).toEqual([PRIMARY_ID, HEADLESS_ID])
+  it('WHEN a root has descendants at any depth THEN it is the only row and counts them all', () => {
+    const roots = listSidebarRoots({
+      sessions: [
+        sessionWith({ sessionId: PRIMARY_ID, label: 'Primary' }),
+        sessionWith({ sessionId: HEADLESS_ID, label: 'Run', parentSessionId: PRIMARY_ID }),
+        sessionWith({ sessionId: SUB_AGENT_ID, label: 'Agent', parentSessionId: HEADLESS_ID })
+      ]
+    })
+
+    expect(roots.map((root) => [root.session.sessionId, root.agentCount, root.hasRunningAgent])).toEqual([[PRIMARY_ID, 2, false]])
   })
 
-  it('WHEN the session is a root THEN it has no ancestors', () => {
-    expect(listAncestorSessionIds({ roots: forest, sessionId: PRIMARY_ID })).toEqual([])
+  it('WHEN a session names a parent that is not listed THEN it is a root that records the missing parent', () => {
+    const roots = listSidebarRoots({ sessions: [sessionWith({ sessionId: SUB_AGENT_ID, label: 'Orphan', parentSessionId: MISSING_PARENT_ID })] })
+
+    expect(roots.map((root) => [root.session.sessionId, root.agentCount, root.orphanParentId])).toEqual([[SUB_AGENT_ID, 0, MISSING_PARENT_ID]])
   })
 
-  it('WHEN the session is not in the forest THEN it has no ancestors', () => {
-    expect(listAncestorSessionIds({ roots: forest, sessionId: MISSING_PARENT_ID })).toEqual([])
+  it('WHEN a child is listed on another node than its parent THEN it is a root there and not counted', () => {
+    const remoteChild: SidebarSession = { ...sessionWith({ sessionId: SUB_AGENT_ID, label: 'Elsewhere', parentSessionId: PRIMARY_ID }), nodeId: '5e1d3f20-7c4b-4a9e-8f6d-2b1a0c9e8d71' }
+
+    const roots = listSidebarRoots({ sessions: [sessionWith({ sessionId: PRIMARY_ID, label: 'Primary' }), remoteChild] })
+
+    expect(roots.map((root) => [root.session.sessionId, root.agentCount])).toEqual([
+      [PRIMARY_ID, 0],
+      [SUB_AGENT_ID, 0]
+    ])
   })
 })

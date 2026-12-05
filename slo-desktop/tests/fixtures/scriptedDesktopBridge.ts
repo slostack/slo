@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import {
   DesktopBridgeError,
   LOCAL_NODE_ID,
@@ -8,6 +9,7 @@ import {
   type GetPromptReceiptInput,
   type GetSettingsReceiptInput,
   type HelperStatus,
+  type HistoryEventView,
   type HistoryFollowUpdate,
   type HistoryPage,
   type HostStartResult,
@@ -34,7 +36,41 @@ import {
   type SidebarSession,
   type SloDesktopBridge,
   type StartProviderSignInInput,
-  type SubmitAuthorizationResponseInput
+  type SubmitAuthorizationResponseInput,
+  type StatWorkspacePathsInput,
+  type WorkspaceDirectoryInput,
+  type WorkspaceDirectoryListing,
+  type WorkspaceEntry,
+  type WorkspaceFile,
+  type WorkspaceFileIndex,
+  type WorkspacePathInput,
+  type WorkspaceStatItem,
+  type FileVersion,
+  type WriteWorkspaceFileInput,
+  type WorkspaceHeadText,
+  type SlashCommand,
+  type WorkspaceChangedFile,
+  type WorkspaceGitStatus,
+  // 114.b.S
+  type CreateUserSkillInput,
+  type RevealSloSettingInput,
+  type SaveSloSettingsInput,
+  type SettingsNodeInput,
+  type SloSetting,
+  type SloSettingsView,
+  type StatUserSkillPathsInput,
+  type UserSkillCreated,
+  type UserSkillDirectoryInput,
+  type UserSkillList,
+  type UserSkillPathInput,
+  type UserSkillSummary,
+  type WriteUserSkillFileInput,
+  // 114.b.S2
+  SloInstructionPathSchema,
+  type SloInstructionList,
+  type SloInstructionPathInput,
+  type StatSloInstructionPathsInput,
+  type WriteSloInstructionFileInput
 } from '../../src/shared/contract'
 import { DesktopApp } from '../../src/renderer/src/app/desktopApp'
 
@@ -54,6 +90,8 @@ export interface BridgeScript {
   hiddenSessions: LocalSessionSummary[]
   preferences: DesktopPreferences
   hideSession: (input: SessionReferenceInput) => Promise<void>
+  /** What `unhideSession` does. Defaults to taking the session out of `hiddenSessions`, as the catalog does. */
+  unhideSession: (input: SessionReferenceInput) => Promise<void>
   startSession: () => Promise<HostStartResult>
   resumeSession: (input: SessionReferenceInput) => Promise<HostStartResult>
   sendPrompt: (input: SendPromptInput) => Promise<PromptReceipt>
@@ -85,6 +123,57 @@ export interface BridgeScript {
   cancelProviderSignIn: (input: ProviderSignInReferenceInput) => Promise<void>
   openAuthorizationPage: (input: ProviderSignInReferenceInput) => Promise<void>
   copyAuthorizationLink: (input: ProviderSignInReferenceInput) => Promise<void>
+  // 114.a.4
+  /** The worktree every session sees: file text by relative posix path. The workspace defaults read from it. */
+  workspaceFiles: Record<string, string>
+  readWorkspaceFile: (input: WorkspacePathInput) => Promise<WorkspaceFile>
+  listWorkspaceDirectory: (input: WorkspaceDirectoryInput) => Promise<WorkspaceDirectoryListing>
+  listWorkspaceFiles: (input: SessionReferenceInput) => Promise<WorkspaceFileIndex>
+  statWorkspacePaths: (input: StatWorkspacePathsInput) => Promise<WorkspaceStatItem[]>
+  /** 114.a.5: honours the precondition like the helper, then stores the text in `workspaceFiles`. */
+  writeWorkspaceFile: (input: WriteWorkspaceFileInput) => Promise<FileVersion>
+  /** 114.a.6: the committed text by relative posix path. A path without an entry is not in HEAD. */
+  headFiles: Record<string, string>
+  readWorkspaceHeadText: (input: WorkspacePathInput) => Promise<WorkspaceHeadText>
+  /**
+   * 114.b.E: the checked-out branch. Null (the default) is a worktree without git. A string makes the worktree a
+   * repository whose changes the default `readWorkspaceGitStatus` derives from `workspaceFiles` against `headFiles`.
+   */
+  gitBranch: string | null
+  readWorkspaceGitStatus: (input: SessionReferenceInput) => Promise<WorkspaceGitStatus>
+  // 114.a.3
+  /** Runs before a follow is accepted. Reject to refuse it (for example `too_many_subscriptions`); delay to hold the answer. */
+  followSessionHistory: (input: FollowSessionHistoryInput) => Promise<void>
+  /** Events `readSessionHistory` returns per session id. A session without an entry reads as empty. */
+  historyEvents: Record<string, HistoryEventView[]>
+  // 114.b.P
+  /** What `listSlashCommands` does. Defaults to {@link SCRIPTED_SLASH_COMMANDS}, the same list for every node. */
+  listSlashCommands: (input: { readonly nodeId: NodeId }) => Promise<SlashCommand[]>
+  // 114.b.S
+  /** The node's settings as the helper shows them. A secret row never holds its value; `secretValues` does. */
+  sloSettings: SloSettingsView
+  /** Saved secret values by name: what a reveal returns. */
+  secretValues: Record<string, string>
+  readSloSettings: (input: SettingsNodeInput) => Promise<SloSettingsView>
+  /** Honours the revision like the helper (`file_changed`), then applies the changes to `sloSettings`. */
+  saveSloSettings: (input: SaveSloSettingsInput) => Promise<SloSettingsView>
+  revealSloSetting: (input: RevealSloSettingInput) => Promise<string | null>
+  /** The user skills folder: file text by relative posix path (`<slug>/SKILL.md`). */
+  userSkillFiles: Record<string, string>
+  listUserSkills: (input: SettingsNodeInput) => Promise<UserSkillList>
+  createUserSkill: (input: CreateUserSkillInput) => Promise<UserSkillCreated>
+  statUserSkillPaths: (input: StatUserSkillPathsInput) => Promise<WorkspaceStatItem[]>
+  listUserSkillDirectory: (input: UserSkillDirectoryInput) => Promise<WorkspaceDirectoryListing>
+  listUserSkillFiles: (input: SettingsNodeInput) => Promise<WorkspaceFileIndex>
+  readUserSkillFile: (input: UserSkillPathInput) => Promise<WorkspaceFile>
+  writeUserSkillFile: (input: WriteUserSkillFileInput) => Promise<FileVersion>
+  // 114.b.S2
+  /** The node's `~/.slo` instruction files: text by name (`SLO.md`, `ALWAYS_FOLLOW.md`); absent means no file. */
+  sloInstructionFiles: Record<string, string>
+  listSloInstructions: (input: SettingsNodeInput) => Promise<SloInstructionList>
+  statSloInstructionPaths: (input: StatSloInstructionPathsInput) => Promise<WorkspaceStatItem[]>
+  readSloInstructionFile: (input: SloInstructionPathInput) => Promise<WorkspaceFile>
+  writeSloInstructionFile: (input: WriteSloInstructionFileInput) => Promise<FileVersion>
 }
 
 export interface ScriptedDesktopBridge {
@@ -105,7 +194,32 @@ export interface ScriptedDesktopBridge {
   emitFollowUpdate(update: HistoryFollowUpdate): void
   /** Number of follow subscriptions that were opened and not yet released. */
   openFollowCount(): number
+  // 114.a.3
+  /** Delivers a follow update to the open subscriptions of one session only. */
+  emitFollowUpdateTo(input: { readonly sessionId: string; readonly update: HistoryFollowUpdate }): void
+  /** Session ids of the open subscriptions, in the order they opened. */
+  openFollowSessionIds(): string[]
+  /** `start:<id>` when a follow is asked for and `stop:<id>` when one is released, in order. */
+  readonly followLog: readonly string[]
 }
+
+/** One registry command as the helper lists it (114.b.P). Tests override only the fields they read. */
+export function buildSlashCommand(input: Partial<SlashCommand> & { readonly name: string }): SlashCommand {
+  return { description: `${input.name} command`, aliases: [], argumentMode: 'none', usage: null, argumentHint: null, argumentChoices: [], ...input }
+}
+
+/** A cut of the real registry: one command per menu action (114.b.P §5.3), in display order. */
+export const SCRIPTED_SLASH_COMMANDS: readonly SlashCommand[] = [
+  buildSlashCommand({ name: 'help', description: 'this message', aliases: ['h', '?'] }),
+  buildSlashCommand({ name: 'clear', description: 'clear the transcript' }),
+  buildSlashCommand({ name: 'exit', description: 'quit the TUI', aliases: ['quit', 'q'] }),
+  buildSlashCommand({ name: 'code', description: 'open a file', argumentMode: 'free_text', usage: '/code <path>', argumentHint: 'path' }),
+  buildSlashCommand({ name: 'model', description: 'list, refresh, or switch supported models', argumentMode: 'enumerated', argumentChoices: ['refresh'] }),
+  buildSlashCommand({ name: 'reasoning', description: 'list or switch reasoning level', argumentMode: 'enumerated' }),
+  buildSlashCommand({ name: 'tree', description: 'show session history as a tree', argumentMode: 'enumerated', argumentChoices: ['textual', 'markdown', 'html'] }),
+  buildSlashCommand({ name: 'compact', description: 'compact session history now' }),
+  buildSlashCommand({ name: 'rename', description: 'rename the current session', argumentMode: 'free_text', argumentHint: 'session name' })
+]
 
 export interface CreateScriptedBridgeOptions {
   readonly sessions: readonly SidebarSession[]
@@ -113,6 +227,35 @@ export interface CreateScriptedBridgeOptions {
 }
 
 const DEFAULT_PREFERENCES: DesktopPreferences = { selectedSessionId: null, sidebarWidthPx: 300 }
+
+// 114.b.S
+/** One settings row as the helper would send it; tests override what they need. */
+export function buildSloSetting(input: Partial<SloSetting> & { readonly name: string }): SloSetting {
+  return {
+    label: input.name,
+    group: 'Folders',
+    description: `What ${input.name} does.`,
+    kind: 'text',
+    choices: [],
+    defaultHint: '',
+    isSecret: false,
+    savedValue: null,
+    hasSavedValue: false,
+    environmentValue: null,
+    isSetByEnvironment: false,
+    ...input
+  }
+}
+
+/** A small catalog: a folder, a choice and a secret, in two groups. */
+const DEFAULT_SLO_SETTINGS: readonly SloSetting[] = [
+  buildSloSetting({ name: 'SLO_KB_DIR', label: 'Knowledge base folder', kind: 'path', defaultHint: '$SLO_HOME/KnowledgeBase/KB' }),
+  buildSloSetting({ name: 'SLO_LOG_LEVEL', label: 'Log level', group: 'Diagnostics', kind: 'choice', choices: ['DEBUG', 'INFO'], defaultHint: 'INFO' }),
+  buildSloSetting({ name: 'SLO_OPENROUTER_API_KEY', label: 'OpenRouter API key', group: 'Models and providers', kind: 'secret', isSecret: true })
+]
+
+/** Scripted skill and instruction writes reuse the workspace write; the session id is a placeholder the helper never sees. */
+const SCRIPTED_FOLDER_SESSION_ID: string = '00000000-0000-4000-8000-000000000000'
 
 const SCRIPTED_REMOTE_NODE_ID: string = '0b7e6c52-9f1a-4d4e-8c2b-3a5f6e7d8c90'
 
@@ -219,6 +362,9 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     hiddenSessions: [],
     preferences: { ...preferences },
     hideSession: async (): Promise<void> => undefined,
+    unhideSession: async ({ sessionId }: SessionReferenceInput): Promise<void> => {
+      script.hiddenSessions = script.hiddenSessions.filter((hidden: LocalSessionSummary): boolean => hidden.sessionId !== sessionId)
+    },
     startSession: async (): Promise<HostStartResult> => ({ outcome: 'cancelled' }),
     resumeSession: async ({ sessionId }: SessionReferenceInput): Promise<HostStartResult> => ({ outcome: 'ready', sessionId }),
     sendPrompt: async (input: SendPromptInput): Promise<PromptReceipt> => queuedReceipt(input),
@@ -270,8 +416,68 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     submitAuthorizationResponse: async (): Promise<void> => undefined,
     cancelProviderSignIn: async (): Promise<void> => undefined,
     openAuthorizationPage: async (): Promise<void> => undefined,
-    copyAuthorizationLink: async (): Promise<void> => undefined
+    copyAuthorizationLink: async (): Promise<void> => undefined,
+    workspaceFiles: {},
+    readWorkspaceFile: async ({ path }: WorkspacePathInput): Promise<WorkspaceFile> => readScriptedFile({ files: script.workspaceFiles, path }),
+    listWorkspaceDirectory: async ({ directory }: WorkspaceDirectoryInput): Promise<WorkspaceDirectoryListing> => ({
+      directory,
+      entries: listScriptedDirectory({ files: script.workspaceFiles, directory }),
+      truncated: false
+    }),
+    listWorkspaceFiles: async (): Promise<WorkspaceFileIndex> => ({ paths: Object.keys(script.workspaceFiles).sort(), truncated: false }),
+    statWorkspacePaths: async ({ paths }: StatWorkspacePathsInput): Promise<WorkspaceStatItem[]> =>
+      paths.map((path: string): WorkspaceStatItem => statScriptedFile({ files: script.workspaceFiles, path })),
+    writeWorkspaceFile: async (input: WriteWorkspaceFileInput): Promise<FileVersion> => writeScriptedFile({ files: script.workspaceFiles, input }),
+    headFiles: {},
+    readWorkspaceHeadText: async ({ path }: WorkspacePathInput): Promise<WorkspaceHeadText> => {
+      const relative: string = normaliseScriptedPath({ path })
+      const text: string | undefined = script.headFiles[relative]
+      return { path: relative, existsInHead: text !== undefined, text: text ?? null, isBinary: false, reason: null }
+    },
+    gitBranch: null,
+    readWorkspaceGitStatus: async (): Promise<WorkspaceGitStatus> =>
+      script.gitBranch === null
+        ? { isRepository: false, branch: null, changes: [], truncated: false }
+        : { isRepository: true, branch: script.gitBranch, changes: scriptedChanges({ files: script.workspaceFiles, headFiles: script.headFiles }), truncated: false },
+    followSessionHistory: async (): Promise<void> => undefined,
+    historyEvents: {},
+    listSlashCommands: async (): Promise<SlashCommand[]> => SCRIPTED_SLASH_COMMANDS.map((command) => ({ ...command })),
+    sloSettings: { settingsFile: '/home/me/.slo/settings.json', revision: null, settings: [...DEFAULT_SLO_SETTINGS] },
+    secretValues: {},
+    readSloSettings: async (): Promise<SloSettingsView> => script.sloSettings,
+    saveSloSettings: async (input: SaveSloSettingsInput): Promise<SloSettingsView> => saveScriptedSettings({ script, input }),
+    revealSloSetting: async ({ name }: RevealSloSettingInput): Promise<string | null> => script.secretValues[name] ?? null,
+    userSkillFiles: {},
+    listUserSkills: async (): Promise<UserSkillList> => ({ folder: '/home/me/.slo/user_skills', skills: listScriptedSkills({ files: script.userSkillFiles }), truncated: false }),
+    createUserSkill: async (input: CreateUserSkillInput): Promise<UserSkillCreated> => createScriptedSkill({ files: script.userSkillFiles, input }),
+    statUserSkillPaths: async ({ paths }: StatUserSkillPathsInput): Promise<WorkspaceStatItem[]> =>
+      paths.map((path: string): WorkspaceStatItem => statScriptedFile({ files: script.userSkillFiles, path })),
+    listUserSkillDirectory: async ({ directory }: UserSkillDirectoryInput): Promise<WorkspaceDirectoryListing> => ({
+      directory,
+      entries: listScriptedDirectory({ files: script.userSkillFiles, directory }),
+      truncated: false
+    }),
+    listUserSkillFiles: async (): Promise<WorkspaceFileIndex> => ({ paths: Object.keys(script.userSkillFiles).sort(), truncated: false }),
+    readUserSkillFile: async ({ path }: UserSkillPathInput): Promise<WorkspaceFile> => readScriptedFile({ files: script.userSkillFiles, path }),
+    writeUserSkillFile: async (input: WriteUserSkillFileInput): Promise<FileVersion> =>
+      writeScriptedFile({ files: script.userSkillFiles, input: { ...input, sessionId: SCRIPTED_FOLDER_SESSION_ID } }),
+    // 114.b.S2
+    sloInstructionFiles: {},
+    listSloInstructions: async (): Promise<SloInstructionList> => ({
+      folder: '/home/me/.slo',
+      documents: SloInstructionPathSchema.options.map((path) => ({
+        path,
+        role: path === 'SLO.md' ? ('global' as const) : ('always_follow' as const),
+        exists: script.sloInstructionFiles[path] !== undefined
+      }))
+    }),
+    statSloInstructionPaths: async ({ paths }: StatSloInstructionPathsInput): Promise<WorkspaceStatItem[]> =>
+      paths.map((path: string): WorkspaceStatItem => statScriptedFile({ files: script.sloInstructionFiles, path })),
+    readSloInstructionFile: async ({ path }: SloInstructionPathInput): Promise<WorkspaceFile> => readScriptedFile({ files: script.sloInstructionFiles, path }),
+    writeSloInstructionFile: async (input: WriteSloInstructionFileInput): Promise<FileVersion> =>
+      writeScriptedFile({ files: script.sloInstructionFiles, input: { ...input, sessionId: SCRIPTED_FOLDER_SESSION_ID } })
   }
+  const followLog: string[] = []
   const openFollows: { readonly sessionId: string; readonly onUpdate: (update: HistoryFollowUpdate) => void }[] = []
   const helperStatusListeners: ((status: HelperStatus) => void)[] = []
 
@@ -283,19 +489,27 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
   const bridge: SloDesktopBridge = {
     listSessions: () => record('listSessions', undefined, async () => [...script.sessions]),
     readSessionHistory: (input) =>
-      record('readSessionHistory', input, async (): Promise<HistoryPage> => ({
-        sessionId: input.sessionId,
-        events: [],
-        lastSequence: 0,
-        revision: 'rev-1',
-        earlierOmitted: false
-      })),
+      record('readSessionHistory', input, async (): Promise<HistoryPage> => {
+        const events: HistoryEventView[] = script.historyEvents[input.sessionId] ?? []
+        return {
+          sessionId: input.sessionId,
+          events: [...events],
+          lastSequence: events.reduce((highest: number, event: HistoryEventView): number => Math.max(highest, event.sequence), 0),
+          revision: 'rev-1',
+          earlierOmitted: false
+        }
+      }),
     followSessionHistory: (input: FollowSessionHistoryInput & { onUpdate: (update: HistoryFollowUpdate) => void }) =>
       record('followSessionHistory', { sessionId: input.sessionId, nodeId: input.nodeId, afterSequence: input.afterSequence, revision: input.revision }, async () => {
+        followLog.push(`start:${input.sessionId}`)
+        await script.followSessionHistory(input)
         const follow = { sessionId: input.sessionId, onUpdate: input.onUpdate }
         openFollows.push(follow)
         return (): void => {
-          openFollows.splice(openFollows.indexOf(follow), 1)
+          const index: number = openFollows.indexOf(follow)
+          if (index < 0) return
+          followLog.push(`stop:${input.sessionId}`)
+          openFollows.splice(index, 1)
         }
       }),
     reconnect: () => record('reconnect', undefined, () => script.reconnect()),
@@ -323,7 +537,7 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
         return { ...script.preferences }
       }),
     listHiddenSessions: () => record('listHiddenSessions', undefined, async () => [...script.hiddenSessions]),
-    unhideSession: (input) => record('unhideSession', input, async () => undefined),
+    unhideSession: (input) => record('unhideSession', input, () => script.unhideSession(input)),
     startSession: () => record('startSession', undefined, () => script.startSession()),
     resumeSession: (input) => record('resumeSession', input, () => script.resumeSession(input)),
     stopSession: (input) => record('stopSession', input, () => script.stopSession(input)),
@@ -339,6 +553,30 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     cancelProviderSignIn: (input) => record('cancelProviderSignIn', input, () => script.cancelProviderSignIn(input)),
     openAuthorizationPage: (input) => record('openAuthorizationPage', input, () => script.openAuthorizationPage(input)),
     copyAuthorizationLink: (input) => record('copyAuthorizationLink', input, () => script.copyAuthorizationLink(input)),
+    statWorkspacePaths: (input) => record('statWorkspacePaths', input, () => script.statWorkspacePaths(input)),
+    listWorkspaceDirectory: (input) => record('listWorkspaceDirectory', input, () => script.listWorkspaceDirectory(input)),
+    listWorkspaceFiles: (input) => record('listWorkspaceFiles', input, () => script.listWorkspaceFiles(input)),
+    readWorkspaceFile: (input) => record('readWorkspaceFile', input, () => script.readWorkspaceFile(input)),
+    writeWorkspaceFile: (input) => record('writeWorkspaceFile', input, () => script.writeWorkspaceFile(input)),
+    readWorkspaceHeadText: (input) => record('readWorkspaceHeadText', input, () => script.readWorkspaceHeadText(input)),
+    listSlashCommands: (input) => record('listSlashCommands', input, () => script.listSlashCommands({ nodeId: input?.nodeId ?? LOCAL_NODE_ID })),
+    readWorkspaceGitStatus: (input) => record('readWorkspaceGitStatus', input, () => script.readWorkspaceGitStatus(input)),
+    // 114.b.S
+    readSloSettings: (input) => record('readSloSettings', input, () => script.readSloSettings(input)),
+    saveSloSettings: (input) => record('saveSloSettings', input, () => script.saveSloSettings(input)),
+    revealSloSetting: (input) => record('revealSloSetting', input, () => script.revealSloSetting(input)),
+    listUserSkills: (input) => record('listUserSkills', input, () => script.listUserSkills(input)),
+    createUserSkill: (input) => record('createUserSkill', input, () => script.createUserSkill(input)),
+    statUserSkillPaths: (input) => record('statUserSkillPaths', input, () => script.statUserSkillPaths(input)),
+    listUserSkillDirectory: (input) => record('listUserSkillDirectory', input, () => script.listUserSkillDirectory(input)),
+    listUserSkillFiles: (input) => record('listUserSkillFiles', input, () => script.listUserSkillFiles(input)),
+    readUserSkillFile: (input) => record('readUserSkillFile', input, () => script.readUserSkillFile(input)),
+    writeUserSkillFile: (input) => record('writeUserSkillFile', input, () => script.writeUserSkillFile(input)),
+    // 114.b.S2
+    listSloInstructions: (input) => record('listSloInstructions', input, () => script.listSloInstructions(input)),
+    statSloInstructionPaths: (input) => record('statSloInstructionPaths', input, () => script.statSloInstructionPaths(input)),
+    readSloInstructionFile: (input) => record('readSloInstructionFile', input, () => script.readSloInstructionFile(input)),
+    writeSloInstructionFile: (input) => record('writeSloInstructionFile', input, () => script.writeSloInstructionFile(input)),
     onProviderSignInUpdate: (listener: (update: ProviderSignInUpdate) => void) => {
       providerSignInListeners.push(listener)
       return (): void => {
@@ -381,7 +619,12 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     emitFollowUpdate: (update: HistoryFollowUpdate): void => {
       for (const follow of [...openFollows]) follow.onUpdate(update)
     },
-    openFollowCount: (): number => openFollows.length
+    openFollowCount: (): number => openFollows.length,
+    emitFollowUpdateTo: ({ sessionId, update }: { readonly sessionId: string; readonly update: HistoryFollowUpdate }): void => {
+      for (const follow of openFollows.filter((candidate) => candidate.sessionId === sessionId)) follow.onUpdate(update)
+    },
+    openFollowSessionIds: (): string[] => openFollows.map((follow) => follow.sessionId),
+    followLog
   }
 }
 
@@ -392,10 +635,102 @@ export interface MountedDesktopApp {
 }
 
 /** Starts a real `DesktopApp` in a detached-from-test root, and returns a disposer that removes it. */
+/** The worktree root of every scripted session (`buildSidebarSession` sets it as `projectPath`). */
+const SCRIPTED_PROJECT_PATH: string = '/work/slo'
+
+/** The helper's path normalisation, enough for renderer tests: `./x`, `x` and the absolute spelling are one file. */
+function normaliseScriptedPath({ path }: { readonly path: string }): string {
+  const withoutRoot: string = path.startsWith(`${SCRIPTED_PROJECT_PATH}/`) ? path.slice(SCRIPTED_PROJECT_PATH.length + 1) : path
+  return withoutRoot.replace(/^(\.\/)+/, '')
+}
+
+/** Reads a scripted file as the helper and main would: not found, a folder, or the whole text. */
+function readScriptedFile({ files, path }: { readonly files: Record<string, string>; readonly path: string }): WorkspaceFile {
+  const relative: string = normaliseScriptedPath({ path })
+  if (path.split('/').includes('..')) {
+    throw new DesktopBridgeError({ code: 'path_outside_worktree', message: "This path is outside the session's worktree." })
+  }
+  const text: string | undefined = files[relative]
+  if (text === undefined) {
+    const isFolder: boolean = Object.keys(files).some((filePath: string) => filePath.startsWith(`${relative}/`))
+    throw isFolder
+      ? new DesktopBridgeError({ code: 'not_a_file', message: 'That path is a folder, not a file.' })
+      : new DesktopBridgeError({ code: 'file_not_found', message: 'File not found.' })
+  }
+  const version: FileVersion = scriptedVersionOf({ text })
+  return {
+    path: relative,
+    text,
+    version,
+    totalBytes: version.sizeBytes,
+    isEditable: true,
+    readOnlyReason: null,
+    lineEnding: text.includes('\n') ? 'lf' : 'none'
+  }
+}
+
+/**
+ * A scripted file's version, derived from its text alone: any change of the text changes the stamp and the hash, so
+ * a stat sees an "agent edit" made by assigning `script.workspaceFiles[path]`.
+ */
+export function scriptedVersionOf({ text }: { readonly text: string }): FileVersion {
+  const sha256: string = createHash('sha256').update(text, 'utf8').digest('hex')
+  return { mtimeNs: `17648400${BigInt(`0x${sha256.slice(0, 12)}`)}`, sizeBytes: new TextEncoder().encode(text).length, sha256 }
+}
+
+/** Stats a scripted file as the helper would: its stamp, or `file_not_found` in place. */
+function statScriptedFile({ files, path }: { readonly files: Record<string, string>; readonly path: string }): WorkspaceStatItem {
+  const text: string | undefined = files[normaliseScriptedPath({ path })]
+  if (text === undefined) {
+    return { path, outcome: 'error', entry: null, stamp: null, error: { code: 'file_not_found', message: 'File not found.' } }
+  }
+  const { mtimeNs, sizeBytes } = scriptedVersionOf({ text })
+  return { path, outcome: 'ok', entry: null, stamp: { mtimeNs, sizeBytes }, error: null }
+}
+
+/** Writes a scripted file only when its precondition holds, like `workspace_write` (D13). */
+function writeScriptedFile({ files, input }: { readonly files: Record<string, string>; readonly input: WriteWorkspaceFileInput }): FileVersion {
+  const relative: string = normaliseScriptedPath({ path: input.path })
+  const current: string | undefined = files[relative]
+  const holds: boolean =
+    input.precondition === 'must_not_exist'
+      ? current === undefined
+      : current !== undefined && scriptedVersionOf({ text: current }).sha256 === input.expectedVersion?.sha256
+  if (!holds) throw new DesktopBridgeError({ code: 'file_changed', message: 'The file changed on disk after it was opened.' })
+  files[relative] = input.text
+  return scriptedVersionOf({ text: input.text })
+}
+
+/** The direct children of one scripted folder: folders first, then files, by name. */
+function listScriptedDirectory({ files, directory }: { readonly files: Record<string, string>; readonly directory: string }): WorkspaceEntry[] {
+  const prefix: string = directory === '' ? '' : `${directory}/`
+  const children: Map<string, WorkspaceEntry> = new Map()
+  for (const filePath of Object.keys(files)) {
+    if (!filePath.startsWith(prefix)) continue
+    const [name, ...rest] = filePath.slice(prefix.length).split('/')
+    const kind: WorkspaceEntry['kind'] = rest.length > 0 ? 'directory' : 'file'
+    children.set(name, { name, path: `${prefix}${name}`, kind, sizeBytes: kind === 'file' ? files[filePath].length : null, isSymlink: false })
+  }
+  return [...children.values()].sort(
+    (left: WorkspaceEntry, right: WorkspaceEntry) => Number(left.kind === 'file') - Number(right.kind === 'file') || left.name.localeCompare(right.name)
+  )
+}
+
+/**
+ * 114.b.S2: the instant the mounted app renders its sidebar at. Fixed, so the fixture sessions (late November 2026)
+ * stay inside the 40-day window whatever day the tests run.
+ */
+export const SCRIPTED_NOW_MS: number = Date.parse('2026-12-04T12:00:00Z')
+
 export function mountDesktopApp({ bridge }: { readonly bridge: SloDesktopBridge }): MountedDesktopApp {
   const root: HTMLElement = document.createElement('div')
   document.body.append(root)
-  const app: DesktopApp = new DesktopApp({ bridge, root, settingsTimings: { pollIntervalMs: 5, giveUpAfterMs: 5_000 } })
+  const app: DesktopApp = new DesktopApp({
+    bridge,
+    root,
+    settingsTimings: { pollIntervalMs: 5, giveUpAfterMs: 5_000 },
+    clock: (): number => SCRIPTED_NOW_MS
+  })
   app.start()
   return {
     root,
@@ -429,4 +764,53 @@ export function chatHeadingText(root: HTMLElement): string | null {
 /** The reason line under a disabled composer, or an empty string. */
 export function composerReasonText(root: HTMLElement): string {
   return root.querySelector('.composer-foot__reason')?.textContent ?? ''
+}
+
+/** 114.b.E: how the scripted worktree differs from HEAD, as `git status` would say it (sorted by path). */
+function scriptedChanges({ files, headFiles }: { readonly files: Record<string, string>; readonly headFiles: Record<string, string> }): WorkspaceChangedFile[] {
+  const paths: string[] = [...new Set([...Object.keys(files), ...Object.keys(headFiles)])].sort()
+  return paths.flatMap((path: string): WorkspaceChangedFile[] => {
+    if (!(path in headFiles)) return [{ path, change: 'untracked' }]
+    if (!(path in files)) return [{ path, change: 'deleted' }]
+    return files[path] === headFiles[path] ? [] : [{ path, change: 'modified' }]
+  })
+}
+
+// 114.b.S
+/** Saves like `slo_settings_write`: the revision must match, a secret's value goes to `secretValues` only. */
+function saveScriptedSettings({ script, input }: { readonly script: BridgeScript; readonly input: SaveSloSettingsInput }): SloSettingsView {
+  if (input.revision !== script.sloSettings.revision) {
+    throw new DesktopBridgeError({ code: 'file_changed', message: 'Settings changed on this node since they were read. They were reloaded.' })
+  }
+  const settings: SloSetting[] = script.sloSettings.settings.map((setting: SloSetting): SloSetting => {
+    const change = input.changes.find((candidate) => candidate.name === setting.name)
+    if (change === undefined) return setting
+    if (!setting.isSecret) return { ...setting, savedValue: change.value, hasSavedValue: change.value !== null }
+    if (change.value === null) delete script.secretValues[setting.name]
+    else script.secretValues[setting.name] = change.value
+    return { ...setting, hasSavedValue: change.value !== null }
+  })
+  const revision: string = createHash('sha256').update(JSON.stringify([settings, script.secretValues])).digest('hex')
+  script.sloSettings = { ...script.sloSettings, revision, settings }
+  return script.sloSettings
+}
+
+/** Lists `<slug>/SKILL.md` files, named by their `name:` and `description:` front matter lines. */
+function listScriptedSkills({ files }: { readonly files: Record<string, string> }): UserSkillSummary[] {
+  return Object.keys(files)
+    .filter((path: string) => path.endsWith('/SKILL.md'))
+    .sort()
+    .map((path: string): UserSkillSummary => {
+      const slug: string = path.slice(0, -'/SKILL.md'.length)
+      const text: string = files[path]
+      return { slug, path, name: /^name: (.+)$/m.exec(text)?.[1] ?? slug, description: /^description: (.+)$/m.exec(text)?.[1] ?? '' }
+    })
+}
+
+/** Creates a skill like `user_skill_create`: refused when the slug has a SKILL.md. */
+function createScriptedSkill({ files, input }: { readonly files: Record<string, string>; readonly input: CreateUserSkillInput }): UserSkillCreated {
+  const path: string = `${input.slug}/SKILL.md`
+  if (files[path] !== undefined) throw new DesktopBridgeError({ code: 'user_skill_exists', message: `A skill named ${input.slug} already exists.` })
+  files[path] = `---\nname: ${input.slug}\ndescription: ${input.description}\n---\n\n# ${input.slug}\n\n## Guidance\n\nFollow the steps.\n`
+  return { path, version: scriptedVersionOf({ text: files[path] }) }
 }

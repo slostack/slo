@@ -1,4 +1,5 @@
 import type { SidebarSession } from '../../../shared/contract'
+import { isSessionInProgress } from './sessionVisibility'
 
 /**
  * The session forest of one node (113.a.2.12 §4). A session nests under its parent when the parent is in the
@@ -9,7 +10,7 @@ import type { SidebarSession } from '../../../shared/contract'
  * Order: roots keep the order of the list they came in, which is the sidebar order main decides (live, then
  * headless, then stopped, each newest first). Only the children of one parent are sorted here, newest first.
  *
- * Pure: the sidebar passes the sessions of one node and draws the forest it gets back.
+ * Pure. Since 114 §5.5 the sidebar draws only the roots (`listSidebarRoots`); the sub-agent tabs walk the forest.
  */
 
 /** One session in the forest, with its place in it. */
@@ -21,8 +22,19 @@ export interface SessionTreeNode {
   readonly orphanParentId: string | null
   /** Children in display order: newest `updatedAt` first. */
   readonly children: readonly SessionTreeNode[]
-  /** Direct children the finished sub-agent filter removed (sessionVisibility.ts). Always 0 from `buildSessionForest`. */
-  readonly hiddenChildCount: number
+}
+
+/** A sidebar row (114 §5.5): a top-level session and how many sub-agents its tabs hold. */
+export interface SidebarRoot {
+  readonly session: SidebarSession
+  /** All descendants, any depth, as listed on the same node. */
+  readonly agentCount: number
+  /** True when any descendant is in progress (`isSessionInProgress`). */
+  readonly hasRunningAgent: boolean
+  /** The missing parent of an orphan root, for the muted `parent <short id>` hint. Null otherwise. */
+  readonly orphanParentId: string | null
+  /** 114.b.S2: the newest `updatedAt` of the root and every descendant, as listed (ISO-8601). */
+  readonly latestUpdatedAt: string
 }
 
 /**
@@ -59,57 +71,35 @@ export function buildSessionForest({ sessions }: { readonly sessions: readonly S
 }
 
 /**
- * The rows a sidebar draws from a forest, in display order: each node, then its visible descendants.
+ * The rows of a roots-only sidebar (114 §5.5): each forest root with its descendant count.
  *
- * A node whose `isExpanded` is false keeps its own row and hides every descendant. Collapsing is a view
- * decision, so the forest itself never changes.
+ * Forests are built per node, so a session never counts under a parent on another node, and roots keep the
+ * order of the list (main's `sortForSidebar` order). An orphan is a root, as in the forest.
  *
- * @param {object} input - The forest and the expansion rule.
- * @param {readonly SessionTreeNode[]} input.roots - The roots from `buildSessionForest`.
- * @param {(input: {node: SessionTreeNode}) => boolean} input.isExpanded - Tells whether a node shows its children.
- * @returns {SessionTreeNode[]} The nodes to draw, depth first.
+ * @param {object} input - The sessions to list.
+ * @param {readonly SidebarSession[]} input.sessions - Sessions of one or more nodes, in sidebar order.
+ * @returns {readonly SidebarRoot[]} One row per root, in list order within each node.
  */
-export function listVisibleSessionTreeNodes({
-  roots,
-  isExpanded
-}: {
-  readonly roots: readonly SessionTreeNode[]
-  readonly isExpanded: (input: { readonly node: SessionTreeNode }) => boolean
-}): SessionTreeNode[] {
-  return roots.flatMap((root: SessionTreeNode): SessionTreeNode[] => visibleSubtreeOf({ node: root, isExpanded }))
+export function listSidebarRoots({ sessions }: { readonly sessions: readonly SidebarSession[] }): readonly SidebarRoot[] {
+  const nodeIds: string[] = [...new Set(sessions.map((session: SidebarSession): string => session.nodeId))]
+  return nodeIds.flatMap((nodeId: string): SidebarRoot[] =>
+    buildSessionForest({ sessions: sessions.filter((session: SidebarSession): boolean => session.nodeId === nodeId) }).map(
+      (root: SessionTreeNode): SidebarRoot => {
+        const descendants: SidebarSession[] = descendantSessionsOf({ node: root })
+        return {
+          session: root.session,
+          agentCount: descendants.length,
+          hasRunningAgent: descendants.some((session: SidebarSession): boolean => isSessionInProgress({ session })),
+          orphanParentId: root.orphanParentId,
+          latestUpdatedAt: [root.session, ...descendants].sort(compareNewestFirst)[0].updatedAt
+        }
+      }
+    )
+  )
 }
 
-/**
- * The ancestors of one session, from its root down to its parent. The sidebar expands them so the session's
- * row shows, and marks a collapsed one that hides it.
- *
- * @param {object} input - The forest and the session to find.
- * @param {readonly SessionTreeNode[]} input.roots - The roots from `buildSessionForest`.
- * @param {string} input.sessionId - The session whose ancestors are wanted.
- * @returns {string[]} Ancestor session ids, root first. Empty for a root and for a session not in the forest.
- */
-export function listAncestorSessionIds({
-  roots,
-  sessionId
-}: {
-  readonly roots: readonly SessionTreeNode[]
-  readonly sessionId: string
-}): string[] {
-  for (const root of roots) {
-    const ancestorIds: string[] | null = ancestorIdsBelow({ node: root, sessionId })
-    if (ancestorIds !== null) return ancestorIds
-  }
-  return []
-}
-
-/** The ids from `node` down to the parent of `sessionId`; empty when `node` is that session, null when it is not below `node`. */
-function ancestorIdsBelow({ node, sessionId }: { readonly node: SessionTreeNode; readonly sessionId: string }): string[] | null {
-  if (node.session.sessionId === sessionId) return []
-  for (const child of node.children) {
-    const ancestorIds: string[] | null = ancestorIdsBelow({ node: child, sessionId })
-    if (ancestorIds !== null) return [node.session.sessionId, ...ancestorIds]
-  }
-  return null
+function descendantSessionsOf({ node }: { readonly node: SessionTreeNode }): SidebarSession[] {
+  return node.children.flatMap((child: SessionTreeNode): SidebarSession[] => [child.session, ...descendantSessionsOf({ node: child })])
 }
 
 function compareNewestFirst(left: SidebarSession, right: SidebarSession): number {
@@ -224,24 +214,9 @@ function buildTreeNode({
     session,
     depth,
     orphanParentId,
-    hiddenChildCount: 0,
     children: childSessions.map(
       (child: SidebarSession): SessionTreeNode =>
         buildTreeNode({ session: child, depth: depth + 1, orphanParentId: null, childSessionsByParentId })
     )
   }
-}
-
-function visibleSubtreeOf({
-  node,
-  isExpanded
-}: {
-  readonly node: SessionTreeNode
-  readonly isExpanded: (input: { readonly node: SessionTreeNode }) => boolean
-}): SessionTreeNode[] {
-  if (!isExpanded({ node })) return [node]
-  return [
-    node,
-    ...node.children.flatMap((child: SessionTreeNode): SessionTreeNode[] => visibleSubtreeOf({ node: child, isExpanded }))
-  ]
 }

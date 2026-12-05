@@ -560,6 +560,53 @@ class FilesystemSessionHistoryStore:
             max_events=max_events,
         )
 
+    async def observation_stamp(self, *, session_id: str) -> Optional[str]:
+        """Return ``dev:ino:size:mtime_ns`` of the active events file, or None when it is absent.
+
+        WHAT: A cheap no-follow ``os.stat`` of the session directory and its events file, run in a
+            worker thread. Equal stamps mean the file was neither appended to nor replaced, so a
+            follow tick may skip ``load_observation_window`` (114 §5.3, decision D15). The stamp is
+            only a change hint: the window read keeps all of its own safety checks.
+        WHO: SessionHistoryReader.follow, once per tick.
+        WHEN: Before each follow tick decides whether to read the window.
+
+        Args:
+            session_id (str): Validated session under this store's configured root.
+
+        Returns:
+            Optional[str]: The stamp, or None for a missing, symlinked or non-regular source.
+
+        Raises:
+            ValueError: Invalid identity.
+            OSError: A stat failure other than missing/refused (for example EACCES).
+        """
+        self._validate_observation_identity(session_id=session_id)
+        return await asyncio.to_thread(self._observation_stamp_sync, session_id=session_id)
+
+    def _observation_stamp_sync(self, *, session_id: str) -> Optional[str]:
+        """Stat the session directory and events file without following symlinks.
+
+        Args:
+            session_id (str): Validated single-component session identity.
+
+        Returns:
+            Optional[str]: ``dev:ino:size:mtime_ns``, or None when there is no regular log to read.
+        """
+        try:
+            session_status: os.stat_result = os.stat(
+                self._session_dir(session_id=session_id), follow_symlinks=False
+            )
+            file_status: os.stat_result = os.stat(
+                self._events_path(session_id=session_id), follow_symlinks=False
+            )
+        except OSError as exc:
+            if exc.errno not in _OBSERVATION_UNAVAILABLE_ERRNOS:
+                raise
+            return None
+        if not (stat.S_ISDIR(session_status.st_mode) and stat.S_ISREG(file_status.st_mode)):
+            return None
+        return f"{file_status.st_dev}:{file_status.st_ino}:{file_status.st_size}:{file_status.st_mtime_ns}"
+
     async def session_exists(self, *, session_id: str) -> bool:
         """Return ``True`` iff the session directory and metadata exist.
 

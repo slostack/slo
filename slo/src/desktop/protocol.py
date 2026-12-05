@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from src.agents.model_catalog.dao import ReasoningLevel
 from src.auth.credential_dao import ProviderName
+from src.desktop.workspace.limits import READ_CHUNK_MAX_BYTES, STAT_MAX_PATHS
 
 __all__ = [
     "DESKTOP_HELPER_PROTOCOL_VERSION",
@@ -47,6 +48,12 @@ __all__ = [
     "StartProviderSignInPayloadDAO",
     "StopFollowingPayloadDAO",
     "SubmitAuthorizationResponsePayloadDAO",
+    "WorkspaceGitStatusPayloadDAO",
+    "WorkspaceHeadTextPayloadDAO",
+    "WorkspaceListFilesPayloadDAO",
+    "WorkspaceListPayloadDAO",
+    "WorkspaceReadPayloadDAO",
+    "WorkspaceStatPayloadDAO",
 ]
 
 DESKTOP_PROTOCOL_VERSION: int = 1
@@ -77,6 +84,35 @@ DesktopOperation = Literal[
     "start_provider_sign_in",
     "submit_authorization_response",
     "cancel_provider_sign_in",
+    # Workspace, read side (114.a.4)
+    "workspace_stat",
+    "workspace_list",
+    "workspace_list_files",
+    "workspace_read",
+    # Workspace, write side (114.a.5)
+    "workspace_write",
+    # Workspace, HEAD text for the diff editor (114.a.6)
+    "workspace_head_text",
+    # Slash commands for the composer's autocomplete and command menu (114.b.P)
+    "list_slash_commands",
+    # Workspace, working-tree status for the Changes list and explorer markers (114.b.E)
+    "workspace_git_status",
+    # Settings tab: saved Slo settings and user skills (114.b.S)
+    "slo_settings_read",
+    "slo_settings_write",
+    "slo_settings_reveal",
+    "user_skills_list",
+    "user_skill_create",
+    "user_skills_stat",
+    "user_skills_list_directory",
+    "user_skills_list_files",
+    "user_skills_read",
+    "user_skills_write",
+    # SLO.md tabs: the node's global SLO.md and always-follow prompts (114.b.S2)
+    "slo_instructions_list",
+    "slo_instructions_stat",
+    "slo_instructions_read",
+    "slo_instructions_write",
 ]
 
 DesktopErrorCode = Literal[
@@ -100,6 +136,18 @@ DesktopErrorCode = Literal[
     "sign_in_method_unsupported",
     "authorization_response_already_submitted",
     "credential_store_unavailable",
+    # Workspace (114.a.4 §2.3)
+    "path_invalid",
+    "path_outside_worktree",
+    "file_not_found",
+    "not_a_file",
+    "workspace_unavailable",
+    # Workspace writes (114.a.5 §2.3)
+    "file_too_large",
+    "file_read_only",
+    "file_changed",
+    # Settings tab (114.b.S)
+    "user_skill_exists",
 ]
 
 
@@ -360,3 +408,73 @@ class SessionListDAO(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     sessions: list[JsonObject] = Field(description="LocalSessionSummaryDAO.model_dump(mode='json') items.")
+
+
+# ── Workspace, read side (114.a.4 §6.3.4) ─────────────────────────────────────────
+
+
+class WorkspaceStatPayloadDAO(BaseModel):
+    """Payload of ``workspace_stat``: stamps for up to 32 paths of one session's worktree."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    session_id: str = Field(description="Session whose workdir confines the paths.")
+    paths: list[str] = Field(
+        min_length=1, max_length=STAT_MAX_PATHS, description="Paths as the editor holds them."
+    )
+
+
+class WorkspaceListPayloadDAO(BaseModel):
+    """Payload of ``workspace_list``: the entries of one folder."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    session_id: str = Field(description="Session whose workdir confines the folder.")
+    directory: str = Field(description="Folder relative to the workdir; '' is the workdir itself.")
+
+
+class WorkspaceListFilesPayloadDAO(BaseModel):
+    """Payload of ``workspace_list_files``: the quick-open index of the whole worktree."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    session_id: str = Field(description="Session whose workdir is indexed.")
+
+
+class WorkspaceReadPayloadDAO(BaseModel):
+    """Payload of ``workspace_read``: one chunk of one file. Main asks again until ``is_last``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    session_id: str = Field(description="Session whose workdir confines the path.")
+    path: str = Field(description="Relative to the workdir, or absolute inside it.")
+    offset_bytes: int = Field(default=0, ge=0, description="First byte of the chunk.")
+    max_bytes: int = Field(
+        default=READ_CHUNK_MAX_BYTES,
+        ge=1,
+        le=READ_CHUNK_MAX_BYTES,
+        description="Largest chunk to return.",
+    )
+
+
+# ── Workspace, HEAD text (114.a.6 §6.3.4) ─────────────────────────────────────────
+
+
+class WorkspaceHeadTextPayloadDAO(BaseModel):
+    """Payload of ``workspace_head_text``: the committed (HEAD) version of one file, for the diff editor."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    session_id: str = Field(description="Session whose workdir confines the path and runs git.")
+    path: str = Field(description="Relative to the workdir, or absolute inside it. It may be deleted on disk.")
+
+
+# ── Workspace, working-tree status (114.b.E) ──────────────────────────────────────
+
+
+class WorkspaceGitStatusPayloadDAO(BaseModel):
+    """Payload of ``workspace_git_status``: the branch and changed files of the session's worktree."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    session_id: str = Field(description="Session whose workdir git reads.")

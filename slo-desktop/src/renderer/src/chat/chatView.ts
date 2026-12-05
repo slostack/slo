@@ -1,10 +1,21 @@
 import type { SessionActivity, SidebarSession } from '../../../shared/contract'
 import { buildElement } from '../dom/buildElement'
-import { rawDiffFor, restoreDiffLayouts, toggleDiffLayout } from '../markdown/codeDiff'
-import { DIAGRAM_EXPAND_ACTION, DiagramRenderer } from '../markdown/diagramRenderer'
+import { DiagramRenderer } from '../markdown/diagramRenderer'
 import { DiagramViewer } from '../markdown/diagramViewer'
-import { renderMarkdown } from '../markdown/renderMarkdown'
+import { DiffCardController } from '../markdown/diff/diffCardController'
+import { HighlightRepaint } from '../markdown/highlighter/highlightRepaint'
+import type { CodeHighlighter } from '../markdown/highlighter/types'
+import { markdownCodeHighlighter, renderMarkdown, renderSnippetCardHtml } from '../markdown/renderMarkdown'
+import { SnippetViewStateStore } from '../markdown/snippet/snippetViewState'
 import { sessionKeyOf } from '../nodes/sessionRef'
+import { TimedCopyFeedback, type CopyText } from './actions/cardCopy'
+import { registerDiagramActions } from './actions/diagramActions'
+import { registerDiffActions } from './actions/diffActions'
+import { registerEditorActions, type ChatEditor } from './actions/editorActions'
+import { registerSessionActions } from './actions/sessionActions'
+import { registerSnippetActions } from './actions/snippetActions'
+import { ChatActionRegistry } from './chatActionRegistry'
+import { chatEditContexts, type EditContextBook } from './editContextBook'
 import type {
   AnswerChatBlock,
   AssistantChatTurn,
@@ -19,6 +30,7 @@ import type {
   ToolChatRow,
   ToolRowState
 } from './chatTranscript'
+import { createChatToolRowSections, type ToolRowSections } from './toolRowSections'
 
 /**
  * Renders the chat (113.a.2.1 §7.2). The column is rebuilt from the entries on each change.
@@ -48,11 +60,8 @@ interface OpenStateScope {
 
 const ANSWER_HTML_CACHE_LIMIT: number = 200
 const TAIL_TOLERANCE_PX: number = 48
-const COPIED_LABEL: string = 'Copied'
-const COPY_FAILED_LABEL: string = 'Copy failed'
 const COPY_LABEL: string = 'Copy'
-/** How long the session id button keeps showing its result (113.a.2.7 §6). */
-const COPY_FEEDBACK_MS: number = 1_500
+const COPY_PATH_LABEL: string = 'Copy path'
 /** How often a running command's elapsed seconds are refreshed (113.a.2.7 §3). */
 const ELAPSED_TICK_MS: number = 1_000
 const SETTINGS_UNCHANGED_LABEL: string = 'Settings changed'
@@ -90,15 +99,33 @@ const PROMPT_STATE_LABEL: Record<PendingPromptState, string> = {
 
 export interface ChatViewOptions {
   /** Puts text on the system clipboard (the bridge's `copyText`). Without it every Copy button reports a failure. */
-  readonly copyText?: (input: { readonly text: string }) => Promise<void>
+  readonly copyText?: CopyText
+  /** Colours code fences (114 §3.3). Defaults to the window's shared highlighter; tests pass their own to read its counters. */
+  readonly highlighter?: CodeHighlighter
+  /** The tool-row body sections (114 §3.5). Defaults to the chat's sections. */
+  readonly toolRowSections?: ToolRowSections
+  /** A spawn chip asked for a sub-agent tab of the open root (114 §5.7). Without it the chips do nothing. */
+  readonly onOpenSessionTab?: (input: { readonly sessionId: string }) => void
+  /**
+   * 114.a.6: the editor behind every "open in editor" button and file link, bound by the app to the viewed session.
+   * Without it those buttons do nothing.
+   */
+  readonly editor?: ChatEditor
+  /** 114.a.6: edit-row contexts; defaults to the window's book (the tool-row section reads the same one). */
+  readonly editContexts?: EditContextBook
 }
 
-/** What the session id button shows after a click, until {@link COPY_FEEDBACK_MS} passes. */
-type CopyFeedback = typeof COPIED_LABEL | typeof COPY_FAILED_LABEL
+/** Where the transcript of one session was scrolled when the user left it (114 §5.9). */
+interface ScrollMemory {
+  readonly scrollTop: number
+  readonly wasAtTail: boolean
+}
 
 export class ChatView {
   readonly element: HTMLElement
   private readonly headerElement: HTMLElement
+  /** Mount point for the sub-agent tab strip (114 §5.1), between the header and the transcript. */
+  private readonly tabsRootElement: HTMLElement
   private readonly transcriptElement: HTMLElement
   private readonly columnElement: HTMLElement
   /** Mount point for the prompt composer. Rebuilds of the transcript never touch it. */
@@ -107,6 +134,7 @@ export class ChatView {
   private readonly settingsRootElement: HTMLElement
   /** Open state by `data-key`. Set from user toggles, so it survives rebuilds. */
   private readonly openStateByKey: Map<string, boolean> = new Map()
+  /** Sanitized answer HTML by worktree and source (114.a.6: the worktree decides the editor buttons). */
   private readonly answerHtmlBySource: Map<string, string> = new Map()
   /** Draws the mermaid slots after each transcript rebuild (113.a.2.10 §3). One instance keeps the drawn-diagram cache. */
   private readonly diagramRenderer: DiagramRenderer
@@ -115,15 +143,49 @@ export class ChatView {
   /** The session key (113.a.2.9 §7.5) of the session last rendered: a session id on another node is another session. */
   private renderedSessionKey: string | null = null
   private renderedSession: SidebarSession | null = null
-  private readonly copyText: NonNullable<ChatViewOptions['copyText']>
-  private copyFeedback: CopyFeedback | null = null
-  private copyFeedbackTimerId: ReturnType<typeof setTimeout> | null = null
+  private readonly copyText: CopyText
+  private readonly highlighter: CodeHighlighter
+  /** Snippet toggles by snippet key, put back after each rebuild (114 §3.4). */
+  private readonly snippetViewStates: SnippetViewStateStore = new SnippetViewStateStore()
+  /** Colours snippet cards drawn before their colours were cached (114 §2.4). */
+  private readonly highlightRepaint: HighlightRepaint
+  /** Owns the diff cards: their layout, folds and late colours, each re-rendered alone (114 §4.4). */
+  private readonly diffCards: DiffCardController
+  /** Every click in the chat that names a `data-action` (114 §3.5). */
+  private readonly actionRegistry: ChatActionRegistry = new ChatActionRegistry()
+  private readonly toolRowSections: ToolRowSections
+  private readonly onOpenSessionTab: NonNullable<ChatViewOptions['onOpenSessionTab']>
+  private readonly editor: ChatEditor | null
+  private readonly editContexts: EditContextBook
+  /** The last state drawn, so a late change (an edit row's context) can redraw without the app. */
+  private lastState: ChatViewState | null = null
+  /** Scroll position per session key, saved when a render switches away from that session. Memory only. */
+  private readonly scrollMemoryBySessionKey: Map<string, ScrollMemory> = new Map()
+  /** The outcome the header's session id button shows after a click (113.a.2.7 §6). */
+  private readonly sessionIdCopy: TimedCopyFeedback
+  /** The outcome the header's worktree path button shows after a click; the editor header uses the same helper. */
+  private readonly worktreePathCopy: TimedCopyFeedback
   private elapsedTimerId: ReturnType<typeof setInterval> | null = null
 
-  constructor({ copyText = rejectCopy }: ChatViewOptions = {}) {
+  constructor({
+    copyText = rejectCopy,
+    highlighter = markdownCodeHighlighter,
+    toolRowSections,
+    onOpenSessionTab = (): void => undefined,
+    editor,
+    editContexts = chatEditContexts
+  }: ChatViewOptions = {}) {
     this.copyText = copyText
+    this.sessionIdCopy = new TimedCopyFeedback({ copyText, onLabelChange: (): void => this.renderHeader() })
+    this.worktreePathCopy = new TimedCopyFeedback({ copyText, onLabelChange: (): void => this.renderHeader() })
+    this.onOpenSessionTab = onOpenSessionTab
+    this.highlighter = highlighter
+    this.editor = editor ?? null
+    this.editContexts = editContexts
+    this.toolRowSections = toolRowSections ?? createChatToolRowSections({ highlighter, editContexts, worktreePathOf: (): string | null => this.worktreePath() })
     this.diagramRenderer = new DiagramRenderer({ applyLateChange: (change: () => void): void => this.keepTail({ change }) })
     this.headerElement = buildElement({ tagName: 'header', className: 'chat-head drag' })
+    this.tabsRootElement = buildElement({ tagName: 'div', className: 'tabs-root' })
     this.columnElement = buildElement({ tagName: 'div', className: 'col' })
     this.transcriptElement = buildElement({ tagName: 'div', className: 'transcript', children: [this.columnElement] })
     this.composerRootElement = buildElement({ tagName: 'div', className: 'composer-root' })
@@ -137,17 +199,33 @@ export class ChatView {
       tagName: 'main',
       className: 'chat',
       attributes: { 'aria-label': 'Session' },
-      children: [this.headerElement, this.transcriptElement, composerWrapElement]
+      children: [this.headerElement, this.tabsRootElement, this.transcriptElement, composerWrapElement]
     })
-    this.element.addEventListener('click', (event: Event): void => this.handleClick({ event }))
+    this.highlightRepaint = new HighlightRepaint({
+      highlighter,
+      root: this.columnElement,
+      renderSnippetCard: ({ code, info }: { readonly code: string; readonly info: string }): string =>
+        renderSnippetCardHtml({ code, info, highlighter, worktreePath: this.worktreePath() }),
+      applyLateChange: (change: () => void): void => this.keepTail({ change })
+    })
+    this.diffCards = new DiffCardController({
+      root: this.columnElement,
+      highlighter,
+      worktreePathOf: (): string | null => this.worktreePath(),
+      applyLateChange: (change: () => void): void => this.keepTail({ change })
+    })
+    this.registerActions()
+    this.element.addEventListener('click', (event: MouseEvent): void => void this.actionRegistry.dispatch({ event }))
     this.transcriptElement.addEventListener('toggle', (event: Event): void => this.rememberOpenState({ event }), true)
   }
 
   render(state: ChatViewState): void {
+    this.lastState = state
     const sessionKey: string | null = state.session === null ? null : sessionKeyOf(state.session)
     const isNewSession: boolean = sessionKey !== this.renderedSessionKey
     // Measure before the rebuild: replacing children changes scrollHeight.
-    const shouldStickToTail: boolean = isNewSession || isNearBottom({ element: this.transcriptElement })
+    const shouldStickToTail: boolean = isNearBottom({ element: this.transcriptElement })
+    if (isNewSession) this.rememberScroll({ sessionKey: this.renderedSessionKey })
     this.renderedSessionKey = sessionKey
 
     this.renderedSession = state.session
@@ -155,10 +233,46 @@ export class ChatView {
     this.renderHeader()
     this.columnElement.replaceChildren(...this.buildColumnNodes({ state }))
     // The rebuilt column starts from cached HTML: put back what the user chose and what was already drawn.
-    restoreDiffLayouts({ root: this.columnElement })
+    this.diffCards.restore()
+    // Cached answer HTML may hold cards drawn before their colours were ready; swap them before putting toggles back.
+    this.highlightRepaint.repaintReadyCards()
+    this.snippetViewStates.restore({ root: this.columnElement })
     this.diagramRenderer.hydrate({ root: this.columnElement })
     this.syncElapsedTicker()
-    if (shouldStickToTail) this.scrollToTail()
+    if (isNewSession) this.restoreScroll({ sessionKey })
+    else if (shouldStickToTail) this.scrollToTail()
+  }
+
+  /**
+   * The viewed session's worktree (114.a.6): editor buttons and file links show only for paths likely inside it. It
+   * is part of every cache key of rendered HTML, because the same answer shows other buttons in another worktree.
+   */
+  private worktreePath(): string | null {
+    return this.renderedSession?.projectPath ?? null
+  }
+
+  /** Draws the last state again, for a change that arrived between renders. */
+  private redraw(): void {
+    if (this.lastState !== null) this.render(this.lastState)
+  }
+
+  /** Saves where the leaving session was scrolled, so a tab switch back lands there (114 §5.9). */
+  private rememberScroll({ sessionKey }: { readonly sessionKey: string | null }): void {
+    if (sessionKey === null) return
+    this.scrollMemoryBySessionKey.set(sessionKey, {
+      scrollTop: this.transcriptElement.scrollTop,
+      wasAtTail: isNearBottom({ element: this.transcriptElement })
+    })
+  }
+
+  /** A session seen before returns to its place, or to the tail when it was there; a new one opens at the tail. */
+  private restoreScroll({ sessionKey }: { readonly sessionKey: string | null }): void {
+    const memory: ScrollMemory | undefined = sessionKey === null ? undefined : this.scrollMemoryBySessionKey.get(sessionKey)
+    if (memory === undefined || memory.wasAtTail) {
+      this.scrollToTail()
+      return
+    }
+    this.transcriptElement.scrollTop = memory.scrollTop
   }
 
   /** Applies a change made between renders, such as a diagram that finished drawing, and stays at the tail if the transcript was there. */
@@ -175,6 +289,7 @@ export class ChatView {
 
   /** Stops the timers. The view is unusable for ticking afterwards, so call it when the window goes away. */
   dispose(): void {
+    this.highlightRepaint.dispose()
     this.stopElapsedTicker()
     this.clearCopyFeedback()
     this.diagramViewer.close()
@@ -183,6 +298,11 @@ export class ChatView {
   /** The element the prompt composer renders into. It is the same element for the life of the view. */
   composerRoot(): HTMLElement {
     return this.composerRootElement
+  }
+
+  /** The element the sub-agent tab strip renders into. It is the same element for the life of the view. */
+  tabsRoot(): HTMLElement {
+    return this.tabsRootElement
   }
 
   /** The element the settings chips render into. It is the same element for the life of the view. */
@@ -216,7 +336,7 @@ export class ChatView {
     switch (entry.kind) {
       case 'user':
       case 'pending-user':
-        return buildUserTurn({ text: entry.text, delivery: entry.delivery })
+        return this.buildUserTurn({ text: entry.text, delivery: entry.delivery })
       case 'assistant':
         return this.buildAssistantTurn({ turn: entry, sessionKey })
       case 'command-result':
@@ -251,6 +371,16 @@ export class ChatView {
       attributes: { 'aria-label': 'Command result', 'data-status': entry.status },
       children: [body]
     })
+  }
+
+  /** A user bubble (114.b.P §5.1): the prompt as Markdown with its line breaks kept, then its delivery state, if any. */
+  private buildUserTurn({ text, delivery }: { readonly text: string; readonly delivery: PromptDelivery | null }): HTMLElement {
+    const bubble: HTMLElement = buildElement({ tagName: 'div', className: 'bubble md' })
+    // Safe: renderMarkdown output is sanitized by DOMPurify and raw HTML in the source is escaped.
+    bubble.innerHTML = this.answerHtml({ source: text, keepLineBreaks: true })
+    const children: Node[] = [bubble]
+    if (delivery !== null) children.push(buildPromptState({ delivery }))
+    return buildElement({ tagName: 'article', className: 'turn turn--user', attributes: { 'aria-label': 'You' }, children })
   }
 
   private buildAssistantTurn({ turn, sessionKey }: { readonly turn: AssistantChatTurn; readonly sessionKey: string | null }): HTMLElement {
@@ -330,12 +460,8 @@ export class ChatView {
     })
   }
 
-  /** Tool text is plain: the output is shown in `<pre>` and never parsed as Markdown. */
+  /** The row's body comes from the tool-row sections (114 §3.5); tool text is plain and never parsed as Markdown. */
   private buildToolRow({ row, scope }: { readonly row: ToolChatRow; readonly scope: OpenStateScope }): HTMLElement {
-    const bodyNodes: Node[] = []
-    if (row.output !== null) bodyNodes.push(buildElement({ tagName: 'pre', className: 'tool__out', text: row.output }))
-    if (row.errorMessage !== null) bodyNodes.push(buildElement({ tagName: 'p', className: 'tool__error', text: row.errorMessage }))
-
     return buildElement({
       tagName: 'details',
       className: 'tool',
@@ -346,21 +472,27 @@ export class ChatView {
           children: [
             buildElement({ tagName: 'span', className: `st ${TOOL_GLYPH_CLASS[row.state]}`, attributes: { 'aria-hidden': 'true' } }),
             buildElement({ tagName: 'span', className: 'tool__verb', text: row.toolName }),
-            buildElement({ tagName: 'span', className: 'tool__arg', text: row.inputPreview ?? '' }),
-            buildElement({ tagName: 'span', className: 'tool__meta', text: TOOL_STATE_LABEL[row.state] })
+            // 114.b.D: an edit or write names its file; its whole input is drawn as the diff in the body.
+            buildElement({ tagName: 'span', className: 'tool__arg', text: row.fileChange?.path ?? row.inputPreview ?? '' }),
+            buildElement({ tagName: 'span', className: 'tool__meta', text: TOOL_STATE_LABEL[row.state] }),
+            ...this.toolRowSections.buildHeader({ row })
           ]
         }),
-        ...bodyNodes
+        ...this.toolRowSections.buildBody({ row })
       ]
     })
   }
 
-  private answerHtml({ source }: { readonly source: string }): string {
-    const cachedHtml: string | undefined = this.answerHtmlBySource.get(source)
+  /** Sanitized Markdown HTML for an answer, a command result or (114.b.P) a user prompt, cached by worktree and mode. */
+  private answerHtml({ source, keepLineBreaks = false }: { readonly source: string; readonly keepLineBreaks?: boolean }): string {
+    const worktreePath: string | null = this.worktreePath()
+    const cacheKey: string = `${worktreePath ?? ''}\u0000${keepLineBreaks ? 'lines' : 'soft'}\u0000${source}`
+    const cachedHtml: string | undefined = this.answerHtmlBySource.get(cacheKey)
     if (cachedHtml !== undefined) return cachedHtml
-    const html: string = renderMarkdown({ source })
+    // markdown-it ends each block with a newline; trimmed, a bubble's text is exactly what the user wrote.
+    const html: string = renderMarkdown({ source, highlighter: this.highlighter, worktreePath, keepLineBreaks }).trim()
     if (this.answerHtmlBySource.size >= ANSWER_HTML_CACHE_LIMIT) this.answerHtmlBySource.clear()
-    this.answerHtmlBySource.set(source, html)
+    this.answerHtmlBySource.set(cacheKey, html)
     return html
   }
 
@@ -377,36 +509,33 @@ export class ChatView {
   }
 
   private renderHeader(): void {
-    this.headerElement.replaceChildren(...buildHeaderNodes({ session: this.renderedSession, copyLabel: this.copyFeedback ?? COPY_LABEL }))
+    this.headerElement.replaceChildren(
+      ...buildHeaderNodes({
+        session: this.renderedSession,
+        copyLabel: this.sessionIdCopy.labelOr({ idleLabel: COPY_LABEL }),
+        copyPathLabel: this.worktreePathCopy.labelOr({ idleLabel: COPY_PATH_LABEL })
+      })
+    )
   }
 
   /** Copies the full id of the open session and shows the outcome on the button for 1.5 s. */
   private async copySessionId(): Promise<void> {
     const sessionId: string | undefined = this.renderedSession?.sessionId
     if (sessionId === undefined) return
-    try {
-      await this.copyText({ text: sessionId })
-      this.showCopyFeedback({ feedback: COPIED_LABEL })
-    } catch {
-      this.showCopyFeedback({ feedback: COPY_FAILED_LABEL })
-    }
+    await this.sessionIdCopy.copy({ text: sessionId })
   }
 
-  private showCopyFeedback({ feedback }: { readonly feedback: CopyFeedback }): void {
-    this.clearCopyFeedback()
-    this.copyFeedback = feedback
-    this.copyFeedbackTimerId = setTimeout((): void => {
-      this.copyFeedback = null
-      this.copyFeedbackTimerId = null
-      this.renderHeader()
-    }, COPY_FEEDBACK_MS)
-    this.renderHeader()
+  /** Copies the open session's worktree path and shows the outcome on the button beside it for 1.5 s. */
+  private async copyWorktreePath(): Promise<void> {
+    const worktreePath: string | null = this.worktreePath()
+    if (worktreePath === null) return
+    await this.worktreePathCopy.copy({ text: worktreePath })
   }
 
+  /** Drops both header buttons' outcomes: another session shows, or the view is disposed. */
   private clearCopyFeedback(): void {
-    if (this.copyFeedbackTimerId !== null) clearTimeout(this.copyFeedbackTimerId)
-    this.copyFeedbackTimerId = null
-    this.copyFeedback = null
+    this.sessionIdCopy.clear()
+    this.worktreePathCopy.clear()
   }
 
   /** Runs the one-second tick while a running command is on screen, and only then. */
@@ -435,66 +564,20 @@ export class ChatView {
     }
   }
 
-  private handleClick({ event }: { readonly event: Event }): void {
-    const target: EventTarget | null = event.target
-    if (!(target instanceof Element)) return
-    if (target.closest('button[data-action="copy-session-id"]') !== null) {
-      void this.copySessionId()
-      return
-    }
-    const diffLayoutButton: HTMLButtonElement | null = target.closest<HTMLButtonElement>('button[data-action="diff-layout"]')
-    if (diffLayoutButton !== null) {
-      toggleDiffLayout({ button: diffLayoutButton })
-      return
-    }
-    const copyDiffButton: HTMLButtonElement | null = target.closest<HTMLButtonElement>('button[data-action="copy-diff"]')
-    if (copyDiffButton !== null) {
-      void this.copyDiff({ button: copyDiffButton })
-      return
-    }
-    const expandTarget: Element | null = target.closest(`[data-action="${DIAGRAM_EXPAND_ACTION}"]`)
-    if (expandTarget !== null) {
-      this.expandDiagram({ slot: expandTarget.closest('figure.diagram') })
-      return
-    }
-    const copyButton: HTMLButtonElement | null = target.closest<HTMLButtonElement>('button[data-action="copy"]')
-    if (copyButton === null) return
-    void this.copyCodeBlock({ button: copyButton })
-  }
-
-  /** Opens the drawn image of a diagram slot enlarged over the window. A slot without a drawn image is ignored. */
-  private expandDiagram({ slot }: { readonly slot: Element | null }): void {
-    const image: HTMLImageElement | null = slot?.querySelector<HTMLImageElement>('img.diagram__image') ?? null
-    if (image !== null) this.diagramViewer.open({ image })
-  }
-
-  /** Copies the raw diff of the card that holds the button. A diff that is no longer kept counts as a failed copy. */
-  private async copyDiff({ button }: { readonly button: HTMLButtonElement }): Promise<void> {
-    await this.copyCardText({ button, text: rawDiffFor({ button }) })
-  }
-
-  /** Copies the text of the code card that holds the button. */
-  private async copyCodeBlock({ button }: { readonly button: HTMLButtonElement }): Promise<void> {
-    await this.copyCardText({ button, text: button.closest('.codecard')?.querySelector('code')?.textContent ?? null })
-  }
-
-  /**
-   * Copies a card's text through the bridge, the only clipboard path (113.a.2.7 §6), and shows the outcome on
-   * the card's button. The label lasts until the chat renders again.
-   */
-  private async copyCardText({ button, text }: { readonly button: HTMLButtonElement; readonly text: string | null }): Promise<void> {
-    const copyFeedback: CopyFeedback = await this.copyThroughBridge({ text })
-    button.textContent = copyFeedback
-  }
-
-  /** Sends the text to the clipboard bridge. A card without text, or a refusal by the bridge, is a failed copy. */
-  private async copyThroughBridge({ text }: { readonly text: string | null }): Promise<CopyFeedback> {
-    if (text === null) return COPY_FAILED_LABEL
-    try {
-      await this.copyText({ text })
-      return COPIED_LABEL
-    } catch {
-      return COPY_FAILED_LABEL
+  /** Registers every chat action, one module per area (114 §3.5). */
+  private registerActions(): void {
+    const registry: ChatActionRegistry = this.actionRegistry
+    registerSnippetActions({ registry, copyText: this.copyText, viewStates: this.snippetViewStates })
+    registerDiffActions({ registry, copyText: this.copyText, diffCards: this.diffCards })
+    registerSessionActions({
+      registry,
+      copySessionId: (): Promise<void> => this.copySessionId(),
+      copyWorktreePath: (): Promise<void> => this.copyWorktreePath(),
+      openSessionTab: (input: { readonly sessionId: string }): void => this.onOpenSessionTab(input)
+    })
+    registerDiagramActions({ registry, diagramViewer: this.diagramViewer })
+    if (this.editor !== null) {
+      registerEditorActions({ registry, editor: this.editor, editContexts: this.editContexts, onEditContextChanged: (): void => this.redraw() })
     }
   }
 }
@@ -505,18 +588,6 @@ export class ChatView {
  */
 function openStateKeyOf({ scope, blockKey }: { readonly scope: OpenStateScope; readonly blockKey: string }): string {
   return JSON.stringify([scope.sessionKey, scope.turnKey, blockKey])
-}
-
-/** A user bubble. A bubble with a delivery state shows that state under the text. */
-function buildUserTurn({ text, delivery }: { readonly text: string; readonly delivery: PromptDelivery | null }): HTMLElement {
-  const children: Node[] = [buildElement({ tagName: 'div', className: 'bubble', text })]
-  if (delivery !== null) children.push(buildPromptState({ delivery }))
-  return buildElement({
-    tagName: 'article',
-    className: 'turn turn--user',
-    attributes: { 'aria-label': 'You' },
-    children
-  })
 }
 
 function buildPromptState({ delivery }: { readonly delivery: PromptDelivery }): HTMLElement {
@@ -662,7 +733,15 @@ function settingsPart({
   return [document.createTextNode(`${name} `), buildElement({ tagName: 'strong', text: value })]
 }
 
-function buildHeaderNodes({ session, copyLabel }: { readonly session: SidebarSession | null; readonly copyLabel: string }): Node[] {
+function buildHeaderNodes({
+  session,
+  copyLabel,
+  copyPathLabel
+}: {
+  readonly session: SidebarSession | null
+  readonly copyLabel: string
+  readonly copyPathLabel: string
+}): Node[] {
   if (session === null) return [buildElement({ tagName: 'h1', text: 'Slo' })]
   return [
     buildElement({
@@ -691,6 +770,12 @@ function buildHeaderNodes({ session, copyLabel }: { readonly session: SidebarSes
           attributes: { title: session.projectPath },
           children: [
             buildElement({ tagName: 'span', text: session.projectPath }),
+            buildElement({
+              tagName: 'button',
+              className: 'path-copy',
+              attributes: { type: 'button', 'data-action': 'copy-worktree-path', 'aria-label': 'Copy worktree path', title: 'Copy worktree path' },
+              text: copyPathLabel
+            }),
             buildElement({ tagName: 'code', className: 'id-chip', attributes: { title: 'Session id' }, text: session.sessionId }),
             buildElement({
               tagName: 'button',

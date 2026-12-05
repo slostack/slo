@@ -43,8 +43,14 @@ _RUN_ID: str = "7d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"
 _RESTARTED_RUN_ID: str = "11111111-2222-4333-8444-555555555555"
 _EXECUTION_ID: str = "0f9a4c1e-6a1b-4f5e-9d3c-2b7a8e6f1c40"
 _SECRET_SENTINEL: str = "SECRET-SENTINEL-prompt-text-9f3"
-_BOUNDED_SECONDS: float = 2.0
-"""Deadline for operations that must not block; never a timing oracle."""
+_BOUNDED_SECONDS: float = 10.0
+"""Deadline for operations that must not block; never a timing oracle.
+
+Each test chains several of these waits around real file and executor work, so
+the fair bound is 10 s: a loaded CI runner (two six-worker jobs sharing six
+vCPUs) can stall a thread-pool hop for seconds. The controller's clock is the
+manual ``_ManualClock``, so no product deadline depends on this value.
+"""
 
 _T = TypeVar("_T")
 

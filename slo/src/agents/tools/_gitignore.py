@@ -46,7 +46,7 @@ class GitignoreFilter:
     scoped: list[_ScopedSpec]
     repo_root: Path
 
-    def is_ignored(self, path: Path) -> bool:
+    def is_ignored(self, path: Path, *, is_directory: bool = False) -> bool:
         """Return True iff ``path`` matches a gitignore pattern in scope.
 
         ``path`` may be relative or absolute. Patterns deeper in the tree
@@ -55,18 +55,22 @@ class GitignoreFilter:
 
         Args:
             path: Path to test.
+            is_directory: True when ``path`` names a folder. Directory-only
+                patterns such as ``build/`` match only a path written with a
+                trailing slash, so a folder must be tested that way.
 
         Returns:
             True iff at least one in-scope gitignore spec matches ``path``.
         """
         absolute = path.resolve()
+        suffix = "/" if is_directory else ""
         matched = False
         for scope in self.scoped:
             try:
                 rel = absolute.relative_to(scope.base)
             except ValueError:
                 continue
-            if scope.spec.match_file(str(rel)):
+            if scope.spec.match_file(f"{rel}{suffix}"):
                 matched = True
         return matched
 

@@ -10,13 +10,21 @@ from src.agents.slo_agent.herdr.dao import HerdrVisualizerRequestDAO
 from tests.agents.slo_agent.herdr.test_reporter import reporter, SESSION
 from tests.state_isolation import FakeHerdrFixture
 
+_FAIR_WAIT_SECONDS: float = 10.0
+"""Harness bound for the fake Herdr, a test barrier or a drain; never a timing oracle.
+
+A loaded CI runner can take seconds to start the fake Herdr process or to run a
+thread-pool hop. Each wait ends as soon as its condition holds, so a passing
+test is never slower; a regression still fails instead of hanging.
+"""
+
 
 @pytest.mark.parametrize(argnames="case", argvalues=["suffix", "overflow", "error"])
 async def test_short_read_refusal_blocks_report_and_queued_viewer(
     tmp_path: Path, fake_herdr: FakeHerdrFixture, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     """No sendable ticket or executable entry follows corrupt reservation-time reads."""
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     owner._sequence_store.acquire()
     owner._sequence_store.reserve(source="custom:slo")
@@ -48,7 +56,7 @@ async def test_short_read_refusal_blocks_report_and_queued_viewer(
         )
     )
     try:
-        async with asyncio.timeout(delay=2):
+        async with asyncio.timeout(delay=_FAIR_WAIT_SECONDS):
             while not lock._waiters:
                 await asyncio.sleep(delay=0)
         with monkeypatch.context() as patch:

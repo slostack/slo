@@ -867,7 +867,7 @@ Spec section: `/private/tmp/slo114/specs/S-settings.md` (to be merged into the 1
   `EditorWorkspace` + its own `MonacoEngine` over `UserSkillSource` (the 114 §6.9 `FileSource`). A second Monaco
   surface in the window is fine (themes are global). `path_outside_worktree` keeps its worktree wording for skills.
 - **Renderer.** `SettingsView` is a full-window page (`.settings-view`, z-index 80) mounted once by `DesktopApp`;
-  sidebar footer buttons `data-control="settings"` / `"user-skills"`. One status line (`.settings-status`) for both
+  the sidebar footer's `data-control="settings"` opens it (the User skills button is gone: see "Settings navigation"). One status line (`.settings-status`) for both
   sections. Older helpers answer `unknown_operation` → "The Slo on {node} is too old for settings…". The node picker
   lists the local node plus connected remote nodes, re-read on every open.
 - **Test traps.** A node-environment test must not import `tests/fixtures/scriptedDesktopBridge.ts` (it imports the DOM
@@ -1010,3 +1010,40 @@ failed with `herdr_command_unavailable` for reasons unrelated to their subject.
   unless the deadline is its subject.
 - **Reading `capture.jsonl` while a fake runs.** The fake may be mid-write. Parse only newline-terminated records
   (`text.split("\n")[:-1]`), as `commands()` in `tests/tui/test_herdr_activation_composed.py` does.
+
+## Settings navigation: the sidebar keeps Settings as its only navigation (114.b.S follow-up)
+
+The user asked for "Settings as the sidebar's only navigation button" and a copyable worktree path. A Slo session
+started it (branch `114h-settings-navigation`); the review fixed ownership and finished it.
+
+- **Where each control lives.**
+
+  | Control | Place |
+  |---|---|
+  | New session (Starting… while the folder picker is open) | Sidebar top, right of the Slo mark. It is an action, not navigation. |
+  | Hide | Sidebar row, local stopped sessions only (unchanged). |
+  | Settings | Sidebar footer, beside the "Slo" wordmark: the footer's only button. |
+  | Providers | Settings › Providers › Manage providers (opens the one provider dialog; `/auth` opens the same one). |
+  | Remote nodes: add, connect/retry, disconnect, remove | Settings › Remote nodes. Sidebar node headers show state and failure only (`showsRemoteActions: false`). |
+  | Hidden sessions and Restore | Settings › Sessions (local node only). Replaces the sidebar's Show hidden toggle and list. |
+  | Environment, SLO.md, User skills | Settings, node-scoped. The node picker hides for Providers, Remote nodes and Sessions. |
+  | Copy path | Chat header (beside the path) and editor header (beside "path · branch"). |
+
+- **One owner per behaviour.** `DesktopApp` owns the provider flow and dialog, the node roster, the node actions
+  (roster update, follow release, clearing a selection on a removed node) and hide/restore. `SettingsView` reports
+  choices through `SettingsActions`; it never calls those bridge methods itself. `RemoteSection` draws the roster
+  `DesktopApp` pushes (`showRemoteNodes` from `renderSidebar`) and dispatches through
+  `Record<NodeActionControl, …>`; `NodeActionControl` / `isNodeActionControl` live in `sidebar/nodeSection.ts`.
+  `SessionsSection` reads `listHiddenSessions` itself and tells the owner to restore.
+- **One copy helper.** `TimedCopyFeedback` (`chat/actions/cardCopy.ts`) copies through `copyText` and shows
+  Copied / Copy failed for `COPY_FEEDBACK_MS` (1.5 s). The chat's session-id and path buttons and the editor's
+  Copy path button use it. `EditorPanel` leaves the button out without `copyText` (the Settings file editors).
+- **Trap: opening Settings, then clicking the nav at once.** `SettingsView.open` awaits the node list before it shows
+  its default section. It used to show that default over a section the user picked meanwhile; it now skips its
+  default when `showSection` ran during the read (`sectionShowCount`). Journey tests click the nav right after the
+  page shows, so they catch a regression.
+- **Tests.** Journeys with the scripted bridge: `desktopApp.hosting.test.ts` (Hide → Settings › Sessions → Restore,
+  refusal toast, unreadable list, New session Starting…), `desktopApp.nodes.test.ts` (Remote nodes: add, refusal,
+  actions per state, connect/retry/disconnect, refused connect, remove), `desktopApp.auth.test.ts` (Settings ›
+  Providers), `desktopApp.progress.test.ts` / `desktopApp.editor.test.ts` (copy path). The fixture's
+  `script.unhideSession` moves a session out of `hiddenSessions`, as the catalog does.

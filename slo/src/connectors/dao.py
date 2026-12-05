@@ -244,6 +244,21 @@ AuditDecision = Literal[
 ]
 
 
+class LockWaitLimitsDAO(BaseModel):
+    """Separate a lock's own start-up time from waiting on another owner.
+
+    Start-up (in-process gate, lock file, flock worker thread, first flock attempt) may take up to
+    ``startup_budget_seconds`` on a loaded host. Only an owner actually seen holding the lock, still
+    holding it after ``contention_window_seconds``, makes the lock unavailable early.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    startup_budget_seconds: float = Field(gt=0, description="Longest wall time for the whole acquisition.")
+    contention_window_seconds: float = Field(
+        gt=0, description="How long another owner may keep the lock after it was first seen held."
+    )
+
+
 class SessionLeaseTokenDAO(BaseModel):
     """Typed proof for borrowing a connection's already-held local session lease."""
 

@@ -18,8 +18,29 @@ from pathlib import Path
 from typing import AsyncIterator, Optional
 from uuid import uuid4
 
-from src.connectors.dao import SessionLeaseTokenDAO
-from src.connectors.errors import ConnectorSecurityError
+from src.connectors.dao import LockWaitLimitsDAO, SessionLeaseTokenDAO
+from src.connectors.errors import ConnectorBusyError, ConnectorSecurityError
+
+# A free session lease must never be reported busy because a loaded host started its flock worker
+# slowly, yet a lease held by another owner is reported busy quickly (CI runner: 6 vCPUs, 2 jobs).
+_SESSION_LEASE_STARTUP_BUDGET_SECONDS: float = 10.0
+_SESSION_LEASE_CONTENTION_WINDOW_SECONDS: float = 0.1
+_SESSION_LEASE_WAIT_LIMITS: LockWaitLimitsDAO = LockWaitLimitsDAO(
+    startup_budget_seconds=_SESSION_LEASE_STARTUP_BUDGET_SECONDS,
+    contention_window_seconds=_SESSION_LEASE_CONTENTION_WINDOW_SECONDS,
+)
+
+
+class _LockUnavailableError(Exception):
+    """A bounded acquisition gave up before the lock was held; raised only before a lock is owned."""
+
+
+class _FlockOutcome(Enum):
+    """How one flock worker finished."""
+
+    ACQUIRED = "acquired"
+    CONTENDED = "contended"
+    STOPPED = "stopped"
 
 
 class _LockRank(int, Enum):
@@ -58,14 +79,18 @@ class CrossProcessFileLock:
         self._acquire_lock: asyncio.Lock = asyncio.Lock()
         self._is_acquired: bool = False
 
-    async def acquire(self, *, exclusive: bool) -> None:
+    async def acquire(self, *, exclusive: bool, wait_limits: Optional[LockWaitLimitsDAO] = None) -> None:
         """Acquire flock on a dedicated thread and settle the worker before cancellation returns.
 
         Args:
             exclusive (bool): Whether to acquire ``LOCK_EX`` instead of ``LOCK_SH``.
+            wait_limits (Optional[LockWaitLimitsDAO]): Start-up budget and contention window.
+                Defaults to ``None``, which waits for another owner without limit.
 
         Raises:
             OSError: The path is unsafe or the lock cannot be opened.
+            _LockUnavailableError: Within ``wait_limits``, another owner kept the lock past the
+                contention window, or start-up exhausted its budget. Nothing stays held.
             asyncio.CancelledError: Acquisition was cancelled after worker settlement and fd cleanup.
         """
         async with self._acquire_lock:
@@ -80,45 +105,56 @@ class CrossProcessFileLock:
             )
             self._worker = worker
             lock_operation: int = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-            lock_future: asyncio.Future[bool] = loop.run_in_executor(
+            lock_future: asyncio.Future[_FlockOutcome] = loop.run_in_executor(
                 worker,
                 partial(
                     self._acquire_flock_until_stopped,
                     file_descriptor=file_descriptor,
                     lock_operation=lock_operation,
                     stop_event=stop_event,
+                    contention_window_seconds=(
+                        wait_limits.contention_window_seconds if wait_limits is not None else None
+                    ),
                 ),
             )
             try:
-                lock_acquired: bool = await asyncio.shield(lock_future)
+                async with asyncio.timeout(
+                    wait_limits.startup_budget_seconds if wait_limits is not None else None
+                ):
+                    flock_outcome: _FlockOutcome = await asyncio.shield(lock_future)
             except asyncio.CancelledError:
                 stop_event.set()
                 try:
-                    lock_acquired = await self._settle_flock_future(lock_future=lock_future)
+                    flock_outcome = await self._settle_flock_future(lock_future=lock_future)
                 except BaseException:
-                    lock_acquired = False
+                    flock_outcome = _FlockOutcome.STOPPED
                 try:
-                    if lock_acquired:
+                    if flock_outcome is _FlockOutcome.ACQUIRED:
                         fcntl.flock(file_descriptor, fcntl.LOCK_UN)
                 finally:
                     os.close(file_descriptor)
                     worker.shutdown(wait=True)
                     self._worker = None
                 raise
-            except BaseException:
+            except BaseException as error:
                 stop_event.set()
                 try:
                     await self._settle_flock_future(lock_future=lock_future)
                 except BaseException:
                     pass
+                # Closing the only descriptor also drops a flock the worker took at the deadline.
                 os.close(file_descriptor)
                 worker.shutdown(wait=True)
                 self._worker = None
+                if isinstance(error, TimeoutError):
+                    raise _LockUnavailableError("lock start-up budget exhausted") from None
                 raise
-            if not lock_acquired:
+            if flock_outcome is not _FlockOutcome.ACQUIRED:
                 os.close(file_descriptor)
                 worker.shutdown(wait=True)
                 self._worker = None
+                if flock_outcome is _FlockOutcome.CONTENDED:
+                    raise _LockUnavailableError("lock held by another owner")
                 raise RuntimeError("flock worker stopped without cancellation")
             self._file_descriptor = file_descriptor
             self._is_acquired = True
@@ -164,18 +200,31 @@ class CrossProcessFileLock:
         file_descriptor: int,
         lock_operation: int,
         stop_event: threading.Event,
-    ) -> bool:
-        """Poll nonblocking flock until acquired or the async owner requests stop."""
+        contention_window_seconds: Optional[float],
+    ) -> _FlockOutcome:
+        """Poll nonblocking flock until acquired, stopped, or held elsewhere past the window.
+
+        The contention window starts at the first attempt that finds the lock held, never at
+        submission, so a slowly started worker is not mistaken for contention. Each poll tries
+        flock before checking the window, so a lock freed during a long deschedule is taken.
+        """
+        contended_since: Optional[float] = None
         while not stop_event.is_set():
             try:
                 fcntl.flock(file_descriptor, lock_operation | fcntl.LOCK_NB)
-                return True
+                return _FlockOutcome.ACQUIRED
             except BlockingIOError:
-                stop_event.wait(self._poll_interval_seconds)
-        return False
+                contended_since = time.monotonic() if contended_since is None else contended_since
+            if (
+                contention_window_seconds is not None
+                and time.monotonic() - contended_since >= contention_window_seconds
+            ):
+                return _FlockOutcome.CONTENDED
+            stop_event.wait(self._poll_interval_seconds)
+        return _FlockOutcome.STOPPED
 
     @staticmethod
-    async def _settle_flock_future(*, lock_future: asyncio.Future[bool]) -> bool:
+    async def _settle_flock_future(*, lock_future: asyncio.Future[_FlockOutcome]) -> _FlockOutcome:
         """Wait for a flock worker despite further cancellation requests."""
         while not lock_future.done():
             try:
@@ -244,6 +293,9 @@ class ConnectorLockManager:
 
         Raises:
             ConnectorSecurityError: A borrowed token is not the active same-owner lease.
+            ConnectorBusyError: ``session_lease_busy`` when another owner keeps the lease past
+                ``_SESSION_LEASE_CONTENTION_WINDOW_SECONDS`` or acquisition outlasts
+                ``_SESSION_LEASE_STARTUP_BUDGET_SECONDS``.
         """
         active_lease: Optional[SessionLeaseTokenDAO] = self._active_session_leases.get(connection_id)
         if borrowed_lease is not None:
@@ -252,17 +304,24 @@ class ConnectorLockManager:
             yield borrowed_lease
             return
         lock_path: Path = self._locks_dir / f"{connection_id}.session.lock"
-        async with self._ranked_file_lock(path=lock_path, rank=_LockRank.SESSION, exclusive=True):
-            session_lease: SessionLeaseTokenDAO = SessionLeaseTokenDAO(
-                connection_id=connection_id,
-                lease_id=str(uuid4()),
-                acquired_at=datetime.now(timezone.utc),
-            )
-            self._active_session_leases[connection_id] = session_lease
-            try:
-                yield session_lease
-            finally:
-                self._active_session_leases.pop(connection_id, None)
+        # Only acquisition raises the private error: SESSION is the top rank, so the body cannot
+        # take another lock from this manager, and other managers translate their own.
+        try:
+            async with self._ranked_file_lock(
+                path=lock_path, rank=_LockRank.SESSION, exclusive=True, wait_limits=_SESSION_LEASE_WAIT_LIMITS
+            ):
+                session_lease: SessionLeaseTokenDAO = SessionLeaseTokenDAO(
+                    connection_id=connection_id,
+                    lease_id=str(uuid4()),
+                    acquired_at=datetime.now(timezone.utc),
+                )
+                self._active_session_leases[connection_id] = session_lease
+                try:
+                    yield session_lease
+                finally:
+                    self._active_session_leases.pop(connection_id, None)
+        except _LockUnavailableError:
+            raise ConnectorBusyError("session_lease_busy") from None
 
     @asynccontextmanager
     async def _ranked_file_lock(
@@ -271,11 +330,17 @@ class ConnectorLockManager:
         path: Path,
         rank: _LockRank,
         exclusive: bool,
+        wait_limits: Optional[LockWaitLimitsDAO] = None,
     ) -> AsyncIterator[None]:
-        """Validate lock rank, serialize in-process access, and own one flock lifecycle."""
+        """Validate lock rank, serialize in-process access, and own one flock lifecycle.
+
+        Raises:
+            _LockUnavailableError: ``wait_limits`` expired before the lock was held.
+        """
         self._ensure_lock_rank_ascending(rank=rank)
         coroutine_lock: asyncio.Lock = self._coroutine_lock_for(path=path)
-        async with coroutine_lock:
+        await self._acquire_coroutine_gate(coroutine_lock=coroutine_lock, wait_limits=wait_limits)
+        try:
             current_task: Optional[asyncio.Task[object]] = asyncio.current_task()
             held_lock_ranks: tuple[_LockRank, ...] = _held_lock_ranks.get()
             if _held_lock_owner.get() is not current_task:
@@ -288,7 +353,7 @@ class ConnectorLockManager:
             )
             file_lock: CrossProcessFileLock = self._file_lock_for(path=path)
             try:
-                await file_lock.acquire(exclusive=exclusive)
+                await file_lock.acquire(exclusive=exclusive, wait_limits=wait_limits)
                 try:
                     yield
                 finally:
@@ -296,6 +361,28 @@ class ConnectorLockManager:
             finally:
                 _held_lock_ranks.reset(rank_token)
                 _held_lock_owner.reset(owner_token)
+        finally:
+            coroutine_lock.release()
+
+    @staticmethod
+    async def _acquire_coroutine_gate(
+        *, coroutine_lock: asyncio.Lock, wait_limits: Optional[LockWaitLimitsDAO]
+    ) -> None:
+        """Enter the in-process gate; with limits, a same-process owner counts as contention.
+
+        A free gate is taken without suspending, so only a waiting caller meets the window.
+
+        Raises:
+            _LockUnavailableError: Another task kept the gate past the contention window.
+        """
+        if wait_limits is None:
+            await coroutine_lock.acquire()
+            return
+        try:
+            async with asyncio.timeout(wait_limits.contention_window_seconds):
+                await coroutine_lock.acquire()
+        except TimeoutError:
+            raise _LockUnavailableError("lock held by another task") from None
 
     def _ensure_lock_rank_ascending(self, *, rank: _LockRank) -> None:
         """Reject equal or descending lock ranks in the current async context."""

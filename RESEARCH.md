@@ -938,3 +938,23 @@ slowly there than locally. Timing flakes never reproduce on a laptop, even in Do
   unless its script expects both endings.
 - **`SessionProgressScreen` is pushed before its task text arrives.** `#task-description` is filled by the first
   `apply_snapshot`; wait for the text, not only for the screen.
+
+## Connector session lease: start-up budget vs contention window (114.c)
+
+A cold session lease (`ConnectorLockManager.session_lease`, `slo/src/connectors/locks.py`) used to fail with
+`session_lease_busy` after a flat 0.1 s. That 0.1 s also covered its own start-up (in-process gate, lock file,
+`connector-flock` worker thread, first `flock`), so on the loaded CI runner a free lease was reported busy and
+connect promotion never wrote its journal.
+
+- **Two limits, one owner.** `LockWaitLimitsDAO` carries `_SESSION_LEASE_STARTUP_BUDGET_SECONDS` = 10.0 (whole
+  acquisition) and `_SESSION_LEASE_CONTENTION_WINDOW_SECONDS` = 0.1. The window starts only when a `flock` attempt
+  finds the lock held (or the in-process gate is held by another task). Slow start-up is never busy; a real
+  holder is reported busy in about 0.1 s.
+- **Why not a flat 10 s.** Every caller waits for the lease while holding the connection's lifecycle lock
+  (exclusive, cross-process). A 10 s contended wait stalls tool-call admission in the process that owns a warm
+  session, and breaks `test_competing_service_disconnect_fails_fast_while_telegram_session_is_warm`.
+- **Callers do not add their own timeouts.** `ConnectorService` calls `session_lease` directly, and Telegram's
+  `_HeldSessionLease` propagates the lease's own error instead of a separate 0.1 s wait.
+- **Testing slow start-up honestly.** Block the event loop for 0.5 s just after the session lock file appears
+  (`test_session_journal_reconciliation_acquires_uncontended_lease_when_startup_is_slow`). The worker takes the free
+  lock meanwhile; a flat timeout fires first and reports busy. A lock held for 0.5 s is contention, not start-up.

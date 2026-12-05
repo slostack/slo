@@ -165,6 +165,12 @@ class FakeHerdrFixture:
     capture: Path
     barrier: Path
     guard: FakeHerdrSpawnGuard
+    command_timeout_seconds: float
+    """Herdr command deadline the fixture configures for the fake.
+
+    The fixture exports it as ``SLO_HERDR_COMMAND_TIMEOUT_SECONDS``; tests that
+    build ``HerdrReporterConfigDAO`` directly pass it as ``command_timeout_seconds``.
+    """
 
 
 def isolate_suite_slo_home() -> Path:

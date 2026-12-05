@@ -2,7 +2,7 @@
 
 import asyncio
 from pathlib import Path
-from typing import cast
+from typing import Optional, cast
 
 import pytest
 
@@ -11,12 +11,34 @@ from src.agents.slo_agent.herdr.service import HerdrCliTransport
 from tests.agents.slo_agent.herdr.test_cli_transport import RecordingAdmission
 from tests.state_isolation import FakeHerdrFixture
 
+PRODUCT_DEFAULT_COMMAND_TIMEOUT_SECONDS: float = 1.0
+"""The unconfigured product deadline, for tests whose subject is that deadline."""
 
-def transport_for(*, fake: FakeHerdrFixture, root: Path) -> HerdrCliTransport:
-    """Build an inert transport bound to this registered fixture only."""
+
+def transport_for(
+    *, fake: FakeHerdrFixture, root: Path, command_timeout_seconds: Optional[float] = None
+) -> HerdrCliTransport:
+    """Build an inert transport bound to this registered fixture only.
+
+    Args:
+        fake (FakeHerdrFixture): Registered fake Herdr capability.
+        root (Path): Test-owned state root.
+        command_timeout_seconds (Optional[float], optional): Command deadline;
+            tests that prove a timeout pass it. Defaults to None, which selects
+            the fixture's load-tolerant deadline.
+
+    Returns:
+        HerdrCliTransport: Unstarted transport that spawns only the fake.
+    """
     return HerdrCliTransport(
         config=HerdrReporterConfigDAO(
-            pane_id="p", binary_path=fake.executable, state_root=root, metadata_profile="compact"
+            pane_id="p",
+            binary_path=fake.executable,
+            state_root=root,
+            metadata_profile="compact",
+            command_timeout_seconds=(
+                fake.command_timeout_seconds if command_timeout_seconds is None else command_timeout_seconds
+            ),
         ),
         environment={},
     )
@@ -25,7 +47,9 @@ def transport_for(*, fake: FakeHerdrFixture, root: Path) -> HerdrCliTransport:
 @pytest.mark.parametrize(argnames="case", argvalues=["stale", "timeout", "cancel", "close"])
 async def test_transport_waiter(fake_herdr: FakeHerdrFixture, tmp_path: Path, case: str) -> None:
     """Queued invocations cannot admit after revocation or touch the lock owner."""
-    transport = transport_for(fake=fake_herdr, root=tmp_path)
+    transport = transport_for(
+        fake=fake_herdr, root=tmp_path, command_timeout_seconds=PRODUCT_DEFAULT_COMMAND_TIMEOUT_SECONDS
+    )
     owner = RecordingAdmission()
     await transport._command_lock.acquire()
     task = asyncio.create_task(
@@ -213,7 +237,9 @@ async def test_ignores_term_timeout(fake_herdr: FakeHerdrFixture, tmp_path: Path
     assert fake_herdr.executable.resolve().is_relative_to(tmp_path.resolve())
     with fake_herdr.executable.open(mode="a", encoding="utf-8") as script:
         script.write("\nimport signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(30)\n")
-    transport = transport_for(fake=fake_herdr, root=tmp_path)
+    transport = transport_for(
+        fake=fake_herdr, root=tmp_path, command_timeout_seconds=PRODUCT_DEFAULT_COMMAND_TIMEOUT_SECONDS
+    )
     owner = RecordingAdmission()
     before = asyncio.get_running_loop().time()
     result = await transport.invoke(command=HerdrCliCommandDAO(argv=("pane", "split")), admission=owner)

@@ -55,9 +55,20 @@ async def test_mounted_probe_fault_preserves_original_prompt_and_suppresses_new(
 @pytest.mark.parametrize("phase", ["activation", "claim", "restore", "shutdown", "clear"])
 @pytest.mark.parametrize("effect", ["reject", "timeout"])
 async def test_mounted_wire_fault_close_authority(
-    tmp_path: Path, fake_herdr: FakeHerdrFixture, native_factory: MagicMock, phase: str, effect: str
+    tmp_path: Path,
+    fake_herdr: FakeHerdrFixture,
+    native_factory: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    effect: str,
 ) -> None:
-    """Real ambiguous CLI completion differs from confirmed release and display failure."""
+    """Real ambiguous CLI completion differs from confirmed release and display failure.
+
+    A ``timeout`` fault proves the product's default deadline inside the fixed
+    close budget, so it removes the fixture's longer deadline.
+    """
+    if effect == "timeout":
+        monkeypatch.delenv(name="SLO_HERDR_COMMAND_TIMEOUT_SECONDS")
     fake_herdr.guard.require_registered(path=fake_herdr.executable)
     script = fake_herdr.executable.read_text()
     target = {

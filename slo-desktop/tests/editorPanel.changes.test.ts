@@ -106,6 +106,53 @@ describe('the worktree header (114.b.E)', () => {
   })
 })
 
+describe('copying the worktree path from the header (113.a.2.7 §6)', () => {
+  function copyPathButtonOf(shownPanel: EditorPanel): HTMLButtonElement | null {
+    return shownPanel.element.querySelector<HTMLButtonElement>('.editor-panel__head button[data-panel-action="copy-path"]')
+  }
+
+  it('offers no copy button when its owner gives the panel no clipboard', () => {
+    expect(copyPathButtonOf(panel)).toBeNull()
+  })
+
+  it('shows Copy failed for 1.5 seconds when the clipboard refuses, then Copy path again', async () => {
+    vi.useFakeTimers()
+    const copiedPanel: EditorPanel = new EditorPanel({
+      onOpenFile: (): void => undefined,
+      copyText: async (): Promise<void> => {
+        throw new Error('denied')
+      },
+      viewportWidthPx: (): number => 1_000
+    })
+    copiedPanel.showWorkspace({ workspace })
+
+    copyPathButtonOf(copiedPanel)!.click()
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(copyPathButtonOf(copiedPanel)?.textContent).toBe('Copy failed')
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(copyPathButtonOf(copiedPanel)?.textContent).toBe('Copy path')
+    vi.useRealTimers()
+  })
+
+  it('hides the copy button while the shown worktree has no path', () => {
+    const copiedPanel: EditorPanel = new EditorPanel({ onOpenFile: (): void => undefined, copyText: async (): Promise<void> => undefined })
+    const client: WorkspaceClient = new WorkspaceClient({ bridge: scripted.bridge, sessionId: SESSION_ID, nodeId: LOCAL_NODE_ID })
+    const pathlessWorkspace: EditorWorkspace = new EditorWorkspace({
+      key: KEY,
+      files: client,
+      listing: client,
+      engine,
+      nodeLabel: 'devbox',
+      onDocumentsChanged: (): void => copiedPanel.render()
+    })
+
+    copiedPanel.showWorkspace({ workspace: pathlessWorkspace })
+
+    expect(copyPathButtonOf(copiedPanel)?.hidden).toBe(true)
+  })
+})
+
 describe('explorer change markers (114.b.E)', () => {
   it('marks modified and untracked files and leaves clean files alone', async () => {
     await workspace.refreshGitStatus()

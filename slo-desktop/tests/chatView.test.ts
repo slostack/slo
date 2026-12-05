@@ -507,7 +507,7 @@ describe('ChatView header session id (113.a.2.7 §6)', () => {
     expect(copyButton(view).textContent).toBe('Copy')
   })
 
-  it('copies the full worktree path and shows feedback until the timer expires', async () => {
+  it('copies the full worktree path and shows Copied beside it for 1.5 seconds, also across re-renders', async () => {
     vi.useFakeTimers()
     const copied: string[] = []
     const view: ChatView = new ChatView({ copyText: async ({ text }) => void copied.push(text) })
@@ -517,22 +517,29 @@ describe('ChatView header session id (113.a.2.7 §6)', () => {
     await vi.advanceTimersByTimeAsync(0)
 
     expect(copied).toEqual([SESSION.projectPath])
-    expect(copyWorktreePathButton(view).textContent).toBe('Path copied')
+    expect(copyWorktreePathButton(view).textContent).toBe('Copied')
+    expect(copyButton(view).textContent).toBe('Copy')
     renderSession(view)
-    expect(copyWorktreePathButton(view).textContent).toBe('Path copied')
+    expect(copyWorktreePathButton(view).textContent).toBe('Copied')
     await vi.advanceTimersByTimeAsync(1_500)
     expect(copyWorktreePathButton(view).textContent).toBe('Copy path')
   })
 
-  it('reports failure when the bridge cannot copy the worktree path', async () => {
+  it('shows Copy failed on the path button when the bridge cannot copy the worktree path', async () => {
     vi.useFakeTimers()
-    const view: ChatView = new ChatView({ copyText: async () => { throw new Error('denied') } })
+    const view: ChatView = new ChatView({
+      copyText: async (): Promise<void> => {
+        throw new Error('denied')
+      }
+    })
     renderSession(view)
 
     copyWorktreePathButton(view).click()
     await vi.advanceTimersByTimeAsync(0)
 
-    expect(copyWorktreePathButton(view).textContent).toBe('Copy path failed')
+    expect(copyWorktreePathButton(view).textContent).toBe('Copy failed')
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(copyWorktreePathButton(view).textContent).toBe('Copy path')
   })
 
   it('shows Copy failed when the bridge cannot copy', async () => {

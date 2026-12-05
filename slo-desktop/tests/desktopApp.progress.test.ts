@@ -164,6 +164,6 @@ describe('Header copy buttons (113.a.2.7 §6)', () => {
 
     await vi.waitFor(() => expect(scripted.callsTo('copyText')).toHaveLength(1))
     expect(scripted.callsTo('copyText')[0].input).toEqual({ text: '/work/slo' })
-    await vi.waitFor(() => expect(root.querySelector('button[data-action="copy-worktree-path"]')?.textContent).toBe('Path copied'))
+    await vi.waitFor(() => expect(root.querySelector('button[data-action="copy-worktree-path"]')?.textContent).toBe('Copied'))
   })
 })

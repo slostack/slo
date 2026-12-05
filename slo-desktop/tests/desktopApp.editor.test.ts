@@ -399,6 +399,19 @@ describe('open in editor from the chat (114.a.6)', () => {
 })
 
 describe('the worktree git status and the status bar in the app (114.b.E)', () => {
+  it('copies the worktree path from the editor header through the bridge, as the chat header does', async () => {
+    const scripted: ScriptedDesktopBridge = await mountViewedSession()
+    pressEnterWithDraft({ root: mounted!.root, text: '/code src/app.ts' })
+    await vi.waitFor(() => expect(editorPanel().querySelector('.editor-panel__location')?.textContent).toContain('/work/slo'))
+    const copyPathButton: HTMLButtonElement = editorPanel().querySelector<HTMLButtonElement>('.editor-panel__head button[data-panel-action="copy-path"]')!
+    expect(copyPathButton.textContent).toBe('Copy path')
+
+    copyPathButton.click()
+
+    await vi.waitFor(() => expect(scripted.callsTo('copyText').map((call) => call.input)).toEqual([{ text: '/work/slo' }]))
+    await vi.waitFor(() => expect(copyPathButton.textContent).toBe('Copied'))
+  })
+
   it('shows the branch, lists the changes and opens the HEAD diff of a chosen change', async () => {
     const scripted: ScriptedDesktopBridge = await mountViewedSession()
     scripted.script.gitBranch = 'feat/grace-window'

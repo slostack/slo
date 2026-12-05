@@ -8,7 +8,7 @@ import type { CodeHighlighter } from '../markdown/highlighter/types'
 import { markdownCodeHighlighter, renderMarkdown, renderSnippetCardHtml } from '../markdown/renderMarkdown'
 import { SnippetViewStateStore } from '../markdown/snippet/snippetViewState'
 import { sessionKeyOf } from '../nodes/sessionRef'
-import { COPIED_LABEL, COPY_FAILED_LABEL, type CopyFeedback, type CopyText } from './actions/cardCopy'
+import { TimedCopyFeedback, type CopyText } from './actions/cardCopy'
 import { registerDiagramActions } from './actions/diagramActions'
 import { registerDiffActions } from './actions/diffActions'
 import { registerEditorActions, type ChatEditor } from './actions/editorActions'
@@ -62,9 +62,6 @@ const ANSWER_HTML_CACHE_LIMIT: number = 200
 const TAIL_TOLERANCE_PX: number = 48
 const COPY_LABEL: string = 'Copy'
 const COPY_PATH_LABEL: string = 'Copy path'
-const COPY_PATH_FAILED_LABEL: string = 'Copy path failed'
-/** How long the session id button keeps showing its result (113.a.2.7 §6). */
-const COPY_FEEDBACK_MS: number = 1_500
 /** How often a running command's elapsed seconds are refreshed (113.a.2.7 §3). */
 const ELAPSED_TICK_MS: number = 1_000
 const SETTINGS_UNCHANGED_LABEL: string = 'Settings changed'
@@ -164,12 +161,10 @@ export class ChatView {
   private lastState: ChatViewState | null = null
   /** Scroll position per session key, saved when a render switches away from that session. Memory only. */
   private readonly scrollMemoryBySessionKey: Map<string, ScrollMemory> = new Map()
-  /** What the session id button shows after a click, until {@link COPY_FEEDBACK_MS} passes. */
-  private copyFeedback: CopyFeedback | null = null
-  private copyFeedbackTimerId: ReturnType<typeof setTimeout> | null = null
-  /** What the worktree path button shows after a copy attempt. */
-  private copyPathFeedback: string | null = null
-  private copyPathFeedbackTimerId: ReturnType<typeof setTimeout> | null = null
+  /** The outcome the header's session id button shows after a click (113.a.2.7 §6). */
+  private readonly sessionIdCopy: TimedCopyFeedback
+  /** The outcome the header's worktree path button shows after a click; the editor header uses the same helper. */
+  private readonly worktreePathCopy: TimedCopyFeedback
   private elapsedTimerId: ReturnType<typeof setInterval> | null = null
 
   constructor({
@@ -181,6 +176,8 @@ export class ChatView {
     editContexts = chatEditContexts
   }: ChatViewOptions = {}) {
     this.copyText = copyText
+    this.sessionIdCopy = new TimedCopyFeedback({ copyText, onLabelChange: (): void => this.renderHeader() })
+    this.worktreePathCopy = new TimedCopyFeedback({ copyText, onLabelChange: (): void => this.renderHeader() })
     this.onOpenSessionTab = onOpenSessionTab
     this.highlighter = highlighter
     this.editor = editor ?? null
@@ -232,10 +229,7 @@ export class ChatView {
     this.renderedSessionKey = sessionKey
 
     this.renderedSession = state.session
-    if (isNewSession) {
-      this.clearCopyFeedback()
-      this.clearCopyPathFeedback()
-    }
+    if (isNewSession) this.clearCopyFeedback()
     this.renderHeader()
     this.columnElement.replaceChildren(...this.buildColumnNodes({ state }))
     // The rebuilt column starts from cached HTML: put back what the user chose and what was already drawn.
@@ -298,7 +292,6 @@ export class ChatView {
     this.highlightRepaint.dispose()
     this.stopElapsedTicker()
     this.clearCopyFeedback()
-    this.clearCopyPathFeedback()
     this.diagramViewer.close()
   }
 
@@ -519,8 +512,8 @@ export class ChatView {
     this.headerElement.replaceChildren(
       ...buildHeaderNodes({
         session: this.renderedSession,
-        copyLabel: this.copyFeedback ?? COPY_LABEL,
-        copyPathLabel: this.copyPathFeedback ?? COPY_PATH_LABEL
+        copyLabel: this.sessionIdCopy.labelOr({ idleLabel: COPY_LABEL }),
+        copyPathLabel: this.worktreePathCopy.labelOr({ idleLabel: COPY_PATH_LABEL })
       })
     )
   }
@@ -529,58 +522,20 @@ export class ChatView {
   private async copySessionId(): Promise<void> {
     const sessionId: string | undefined = this.renderedSession?.sessionId
     if (sessionId === undefined) return
-    try {
-      await this.copyText({ text: sessionId })
-      this.showCopyFeedback({ feedback: COPIED_LABEL })
-    } catch {
-      this.showCopyFeedback({ feedback: COPY_FAILED_LABEL })
-    }
+    await this.sessionIdCopy.copy({ text: sessionId })
   }
 
-  /** Copies the open session's worktree path and briefly reports success or failure beside the path. */
+  /** Copies the open session's worktree path and shows the outcome on the button beside it for 1.5 s. */
   private async copyWorktreePath(): Promise<void> {
-    const worktreePath: string | undefined = this.renderedSession?.projectPath
-    if (worktreePath === undefined) return
-    try {
-      await this.copyText({ text: worktreePath })
-      this.showCopyPathFeedback({ feedback: 'Path copied' })
-    } catch {
-      this.showCopyPathFeedback({ feedback: COPY_PATH_FAILED_LABEL })
-    }
+    const worktreePath: string | null = this.worktreePath()
+    if (worktreePath === null) return
+    await this.worktreePathCopy.copy({ text: worktreePath })
   }
 
-  private showCopyPathFeedback({ feedback }: { readonly feedback: string }): void {
-    this.clearCopyPathFeedback()
-    this.copyPathFeedback = feedback
-    this.copyPathFeedbackTimerId = setTimeout((): void => {
-      this.copyPathFeedback = null
-      this.copyPathFeedbackTimerId = null
-      this.renderHeader()
-    }, COPY_FEEDBACK_MS)
-    this.renderHeader()
-  }
-
-  private clearCopyPathFeedback(): void {
-    if (this.copyPathFeedbackTimerId !== null) clearTimeout(this.copyPathFeedbackTimerId)
-    this.copyPathFeedbackTimerId = null
-    this.copyPathFeedback = null
-  }
-
-  private showCopyFeedback({ feedback }: { readonly feedback: CopyFeedback }): void {
-    this.clearCopyFeedback()
-    this.copyFeedback = feedback
-    this.copyFeedbackTimerId = setTimeout((): void => {
-      this.copyFeedback = null
-      this.copyFeedbackTimerId = null
-      this.renderHeader()
-    }, COPY_FEEDBACK_MS)
-    this.renderHeader()
-  }
-
+  /** Drops both header buttons' outcomes: another session shows, or the view is disposed. */
   private clearCopyFeedback(): void {
-    if (this.copyFeedbackTimerId !== null) clearTimeout(this.copyFeedbackTimerId)
-    this.copyFeedbackTimerId = null
-    this.copyFeedback = null
+    this.sessionIdCopy.clear()
+    this.worktreePathCopy.clear()
   }
 
   /** Runs the one-second tick while a running command is on screen, and only then. */

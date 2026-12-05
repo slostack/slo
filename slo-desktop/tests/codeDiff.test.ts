@@ -4,6 +4,7 @@ import { DiffCardController, renderCodeDiff } from '../src/renderer/src/markdown
 import { renderDiffCardHtml } from '../src/renderer/src/markdown/diff/diffCardController'
 import { DiffDocumentRegistry } from '../src/renderer/src/markdown/diff/diffDocumentRegistry'
 import { diffFromTexts } from '../src/renderer/src/markdown/diff/diffFromTexts'
+import { diffFromUnified } from '../src/renderer/src/markdown/diff/diffFromUnified'
 import { DiffViewStateStore } from '../src/renderer/src/markdown/diff/diffViewState'
 import { markdownCodeHighlighter, renderMarkdown } from '../src/renderer/src/markdown/renderMarkdown'
 
@@ -502,8 +503,10 @@ describe('escaped and attribute-free output (113.a.2.10 A9)', () => {
 describe('truncation (113.a.2.10 §5)', () => {
   it('WHEN a diff has more than 5,000 lines THEN the first 5,000 lines are rendered and a Diff truncated row ends the section', () => {
     const lines: string[] = Array.from({ length: 5_001 }, (_: unknown, index: number): string => `+line ${index + 1}`)
-
-    const container: HTMLElement = renderDiffFence({ body: lines.join('\n') })
+    // The card alone, parsed once: the Markdown wrapper adds a second sanitising pass and parse of the same 5,000 rows
+    // without changing what this test proves, and that doubled cost brushed the time limit on a loaded runner.
+    const container: HTMLElement = document.createElement('div')
+    container.innerHTML = renderCodeDiff({ source: lines.join('\n') + '\n', defaultLanguage: null, highlighter: markdownCodeHighlighter })
 
     const section: HTMLElement = sectionsOf({ container })[0]
     expect(section.querySelectorAll('tbody.diff-rows--unified tr.diff-line--add')).toHaveLength(5_000)
@@ -627,19 +630,37 @@ describe('diff card views (114 §4.4)', () => {
         ` export { value${index} }`
       ]).flat()
     ].join('\n')
-    const coloured: HTMLElement = await renderColouredDiffFence({ body })
+    const documents: DiffDocumentRegistry = new DiffDocumentRegistry()
+    const viewStates: DiffViewStateStore = new DiffViewStateStore({ storage: null })
+    let documentBuilds: number = 0
+    const renderCard = (): string =>
+      renderDiffCardHtml({
+        input: 'large-diff',
+        buildDocument: () => {
+          documentBuilds += 1
+          return diffFromUnified({ source: body + '\n', defaultLanguageName: null })
+        },
+        highlighter: markdownCodeHighlighter,
+        documents,
+        viewStates
+      })
+    renderCard()
+    await markdownCodeHighlighter.settled()
+    const colouredHtml: string = renderCard()
+    const coloured: HTMLElement = document.createElement('div')
+    coloured.innerHTML = colouredHtml
+    const tokenizeCallsBeforeRebuild: number = markdownCodeHighlighter.stats().tokenizeCalls
 
-    const started: number = performance.now()
-    // The fence body as markdown-it hands it over: ending in a line break.
-    const rebuilt: string = renderCodeDiff({ source: body + '\n', defaultLanguage: null, highlighter: markdownCodeHighlighter })
-    const rebuildMs: number = performance.now() - started
+    const rebuilt: string = renderCard()
 
     expect(coloured.querySelectorAll('tr.diff-line:not(.diff-line--hunk)')).toHaveLength(4_800)
     expect(coloured.querySelector('.codecard--diff')?.hasAttribute('data-highlight')).toBe(false)
-    expect(new TextEncoder().encode(coloured.innerHTML).length).toBeLessThanOrEqual(1_300_000)
-    expect(rebuilt).toContain('data-diff-key')
-    // Budget 5 ms (114 §7.2), with the ×3 margin of the other timing tests: the hash of the input and two lookups.
-    expect(rebuildMs).toBeLessThan(15)
+    expect(new TextEncoder().encode(colouredHtml).length).toBeLessThanOrEqual(1_300_000)
+    // A rebuild is a cache lookup, proved by what it does rather than by a wall clock that a loaded runner stretches:
+    // the document is never parsed again and no source is tokenised again.
+    expect(documentBuilds).toBe(1)
+    expect(markdownCodeHighlighter.stats().tokenizeCalls).toBe(tokenizeCallsBeforeRebuild)
+    expect(rebuilt).toBe(colouredHtml)
   }, 20_000)
 })
 

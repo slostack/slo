@@ -930,5 +930,11 @@ slowly there than locally. Timing flakes never reproduce on a laptop, even in Do
   forced rows at the iteration-0 boundary before the first provider call. A test that forces a row "mid-run" must first
   wait until the gated model has entered its call (`len(model.provider_calls) == 1`), or the forced row joins the first
   call instead of reviving the run.
+- **An abort races the provider call it is meant to stop.** Ctrl+C sets the cooperative abort, and after
+  `_ABORT_HARD_CANCEL_GRACE_SECONDS` (2.0 s) the poller hard-cancels the run (`ChannelPoller.cancel_current_after`).
+  An abort before the first provider call ends the run with no call; a hard cancel inside a gated call ends it before
+  the faux model pops its answer. Either way the aborted run consumes no scripted answer, and the next row gets it.
+  A test must abort only after the gated call is entered, and must not release the gate before the aborted run ended,
+  unless its script expects both endings.
 - **`SessionProgressScreen` is pushed before its task text arrives.** `#task-description` is filled by the first
   `apply_snapshot`; wait for the text, not only for the screen.

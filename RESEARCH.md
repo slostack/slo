@@ -1068,3 +1068,26 @@ started it (branch `114h-settings-navigation`); the review fixed ownership and f
   actions per state, connect/retry/disconnect, refused connect, remove), `desktopApp.auth.test.ts` (Settings ›
   Providers), `desktopApp.progress.test.ts` / `desktopApp.editor.test.ts` (copy path). The fixture's
   `script.unhideSession` moves a session out of `hiddenSessions`, as the catalog does.
+
+## Packaging Slo Desktop as a macOS DMG
+
+- **Built on a Mac, not in CI.** electron-builder's DMG target shells out to `hdiutil`, which exists only on
+  macOS, and GitLab's hosted macOS runners need a paid plan (the core-27 group is on Free). The project's only
+  runner, mgr-01, is Linux. `slo-desktop/scripts/build-dmg.sh` therefore runs on a developer Mac after a tag.
+  The pipeline has no DMG job; adding one needs a registered macOS runner first.
+- **Versioned storage.** `--publish` uploads each DMG and its `.sha256` to the generic package registry at
+  `slo-desktop/<version>/` and links them from the GitLab release of the tag with a fixed `direct_asset_path`
+  (`/slo-desktop-macos-arm64.dmg`, `/slo-desktop-macos-x64.dmg`). The release must already exist: the tag
+  pipeline's `create-gitlab-release` job creates it. Reruns replace the link rather than adding a second one.
+- **The website depends on every release having DMGs.** get-slo.sh/desktop links to
+  `/-/releases/permalink/latest/downloads/slo-desktop-macos-<arch>.dmg`. A newer release without DMGs makes
+  those links 404 until they are published.
+- **Ad-hoc signing needs `hardenedRuntime: false`.** With hardened runtime, library validation rejects
+  Electron's own pre-signed frameworks under an ad-hoc signature, and the app fails to launch.
+- **Only `zod` is a runtime dependency.** The renderer's libraries are bundled by Vite and live in
+  `devDependencies`, so electron-builder ships `out/` plus `zod` (externalized by the main process) instead of
+  Monaco and Mermaid twice.
+- **Finder's PATH.** An app opened from Finder or the Dock inherits launchd's PATH
+  (`/usr/bin:/bin:/usr/sbin:/sbin`), which lacks `~/.local/bin` where pipx installs `slo`. The packaged app adopts
+  the login shell's PATH at startup (`loginShellPath.ts`: `$SHELL -ilc`, marker-delimited, 3 s cap; any failure
+  keeps the inherited PATH). `npm run dev` runs from a terminal and skips it.

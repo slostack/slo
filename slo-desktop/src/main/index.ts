@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, Menu, session, shell, type BrowserWindowConstructorOptions } from 'electron'
+import { userInfo } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
@@ -19,6 +20,7 @@ import { registerSessionHostIpc } from './ipc/registerSessionHostIpc'
 import { registerSessionIpc } from './ipc/registerSessionIpc'
 import { registerSettingsIpc } from './ipc/registerSettingsIpc'
 import { registerWorkspaceIpc } from './ipc/registerWorkspaceIpc'
+import { loginShellPath } from './process/loginShellPath'
 import { guardSingleInstance } from './singleInstance'
 
 /** Services live for the whole app run. Windows come and go on macOS, so they are not tied to one. */
@@ -181,6 +183,23 @@ function withoutFragment(url: string): string | null {
   return parsed.href
 }
 
+/** Time the login shell has to print PATH at startup. A slow profile delays the window by at most this much. */
+const LOGIN_SHELL_PATH_TIMEOUT_MS = 3_000
+
+/**
+ * A packaged app opened from Finder or the Dock starts with launchd's minimal PATH, so `slo` and other tools
+ * the user installed are not found. Adopt the login shell's PATH before any child process starts. `npm run dev`
+ * already runs from a terminal, and a failed lookup keeps the PATH the app was given.
+ */
+async function adoptLoginShellPath(): Promise<void> {
+  if (!app.isPackaged || process.platform === 'win32') return
+  const shellPath: string | null = await loginShellPath({
+    shell: userInfo().shell ?? '/bin/sh',
+    timeoutMs: LOGIN_SHELL_PATH_TIMEOUT_MS
+  })
+  if (shellPath !== null) process.env.PATH = shellPath
+}
+
 // The lock comes before any runtime, helper or window (113.a.2.11 §5.1). A refused lock quits here and starts nothing.
 guardSingleInstance({
   app,
@@ -188,11 +207,15 @@ guardSingleInstance({
   startup: () => {
     // A failed start leaves nothing running, so exit at once rather than quit through before-quit.
     // The error box matters because an app launched from Finder has no visible console.
-    app.whenReady().then(startDesktop).catch((error: unknown) => {
-      console.error('[slo-desktop] startup failed', error)
-      dialog.showErrorBox('Slo Desktop could not start', 'The desktop database could not be opened. See the log for details.')
-      app.exit(1)
-    })
+    app
+      .whenReady()
+      .then(adoptLoginShellPath)
+      .then(startDesktop)
+      .catch((error: unknown) => {
+        console.error('[slo-desktop] startup failed', error)
+        dialog.showErrorBox('Slo Desktop could not start', 'The desktop database could not be opened. See the log for details.')
+        app.exit(1)
+      })
   }
 })
 

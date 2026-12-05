@@ -31,6 +31,7 @@ import type {
   ToolRowState
 } from './chatTranscript'
 import { createChatToolRowSections, type ToolRowSections } from './toolRowSections'
+import { SLO_MARK_URL } from '../app/sloMark'
 
 /**
  * Renders the chat (113.a.2.1 §7.2). The column is rebuilt from the entries on each change.
@@ -397,7 +398,7 @@ export class ChatView {
             buildElement({
               tagName: 'img',
               className: 'slo-mark',
-              attributes: { src: '/slo-mark.svg', alt: 'Slo' }
+              attributes: { src: SLO_MARK_URL, alt: 'Slo' }
             }),
             buildElement({ tagName: 'b', text: 'Slo' })
           ]

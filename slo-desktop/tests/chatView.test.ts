@@ -468,6 +468,10 @@ describe('ChatView header session id (113.a.2.7 §6)', () => {
     return view.element.querySelector<HTMLButtonElement>('.chat-head button[data-action="copy-session-id"]')!
   }
 
+  function copyWorktreePathButton(view: ChatView): HTMLButtonElement {
+    return view.element.querySelector<HTMLButtonElement>('.chat-head button[data-action="copy-worktree-path"]')!
+  }
+
   function renderSession(view: ChatView): void {
     view.render({ session: SESSION, entries: [], notice: null })
   }
@@ -480,6 +484,8 @@ describe('ChatView header session id (113.a.2.7 §6)', () => {
     expect(view.element.querySelector('.chat-head h1')?.textContent).toBe('Desktop table rendering fix')
     expect(view.element.querySelector('.chat-head .id-chip')?.textContent).toBe(SESSION.sessionId)
     expect(copyButton(view).textContent).toBe('Copy')
+    expect(copyWorktreePathButton(view).textContent).toBe('Copy path')
+    expect(copyWorktreePathButton(view).getAttribute('aria-label')).toBe('Copy worktree path')
   })
 
   it('copies the full id and shows Copied for 1.5 seconds, also across re-renders', async () => {
@@ -499,6 +505,34 @@ describe('ChatView header session id (113.a.2.7 §6)', () => {
     expect(copyButton(view).textContent).toBe('Copied')
     await vi.advanceTimersByTimeAsync(1)
     expect(copyButton(view).textContent).toBe('Copy')
+  })
+
+  it('copies the full worktree path and shows feedback until the timer expires', async () => {
+    vi.useFakeTimers()
+    const copied: string[] = []
+    const view: ChatView = new ChatView({ copyText: async ({ text }) => void copied.push(text) })
+    renderSession(view)
+
+    copyWorktreePathButton(view).click()
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(copied).toEqual([SESSION.projectPath])
+    expect(copyWorktreePathButton(view).textContent).toBe('Path copied')
+    renderSession(view)
+    expect(copyWorktreePathButton(view).textContent).toBe('Path copied')
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(copyWorktreePathButton(view).textContent).toBe('Copy path')
+  })
+
+  it('reports failure when the bridge cannot copy the worktree path', async () => {
+    vi.useFakeTimers()
+    const view: ChatView = new ChatView({ copyText: async () => { throw new Error('denied') } })
+    renderSession(view)
+
+    copyWorktreePathButton(view).click()
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(copyWorktreePathButton(view).textContent).toBe('Copy path failed')
   })
 
   it('shows Copy failed when the bridge cannot copy', async () => {
@@ -522,6 +556,7 @@ describe('ChatView header session id (113.a.2.7 §6)', () => {
     view.render({ session: null, entries: [], notice: null })
 
     expect(view.element.querySelector('.id-chip')).toBeNull()
+    expect(view.element.querySelector('[data-action="copy-worktree-path"]')).toBeNull()
   })
 })
 

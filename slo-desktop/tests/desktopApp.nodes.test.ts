@@ -434,13 +434,14 @@ describe('DesktopApp node status at startup (113.a.2.9 §5.5)', () => {
   })
 })
 
-describe('DesktopApp node actions (113.a.2.9 §7.1, §7.2, §8)', () => {
+describe('DesktopApp node actions in Settings › Remote nodes (113.a.2.9 §7.1, §7.2, §8)', () => {
   it('WHEN Add remote node is used with a valid form THEN addRemoteNode gets the trimmed input and the panel closes with the node shown as connecting', async () => {
     const { scripted, root } = mountWith({ sessions: [], nodes: [buildLocalNodeView()] })
     await vi.waitFor(() => expect(scripted.callsTo('listNodes').length).toBeGreaterThan(0))
+    const remoteSection: HTMLElement = await openRemoteNodes({ root })
 
-    root.querySelector<HTMLButtonElement>('button[data-control="add-node"]')!.click()
-    const dialog: HTMLElement = root.querySelector<HTMLElement>('.add-node')!
+    remoteSection.querySelector<HTMLButtonElement>('button[data-remote-action="add"]')!.click()
+    const dialog: HTMLElement = remoteSection.querySelector<HTMLElement>('.add-node')!
     expect(dialog.hidden).toBe(false)
     fieldInput({ root, labelText: 'Name' }).value = 'devbox'
     fieldInput({ root, labelText: 'Host' }).value = 'devbox.example.com'
@@ -456,6 +457,7 @@ describe('DesktopApp node actions (113.a.2.9 §7.1, §7.2, §8)', () => {
       sloPath: null
     })
     await vi.waitFor(() => expect(dialog.hidden).toBe(true))
+    expect(remoteNodeHeaderOf({ element: remoteSection, nodeId: ADDED_NODE_ID }).querySelector('.node-header__state')?.textContent).toBe('connecting…')
     const section: HTMLElement = root.querySelector<HTMLElement>(`details.node[data-collapse-key="node:${ADDED_NODE_ID}"]`)!
     expect(section.querySelector('.node-header__state')?.textContent).toBe('connecting…')
   })
@@ -466,14 +468,38 @@ describe('DesktopApp node actions (113.a.2.9 §7.1, §7.2, §8)', () => {
       throw new DesktopBridgeError({ code: 'node_already_added', message: 'This node is already in the list.' })
     }
     await vi.waitFor(() => expect(scripted.callsTo('listNodes').length).toBeGreaterThan(0))
-    root.querySelector<HTMLButtonElement>('button[data-control="add-node"]')!.click()
-    const dialog: HTMLElement = root.querySelector<HTMLElement>('.add-node')!
+    const remoteSection: HTMLElement = await openRemoteNodes({ root })
+    remoteSection.querySelector<HTMLButtonElement>('button[data-remote-action="add"]')!.click()
+    const dialog: HTMLElement = remoteSection.querySelector<HTMLElement>('.add-node')!
     fieldInput({ root, labelText: 'Host' }).value = 'devbox.example.com'
 
     submitButtonOf(dialog).click()
 
     await vi.waitFor(() => expect(dialog.querySelector('.add-node__form-error')?.textContent).toBe('This node is already in the list.'))
     expect(dialog.hidden).toBe(false)
+  })
+
+  it('WHEN the remote nodes are listed THEN each offers the actions of its state and the local node is not listed', async () => {
+    const disconnectedGpuId: string = '9a4c2e7b-1d3f-4b8a-a5e6-7c8d9e0f1a2b'
+    const { root } = mountWith({
+      sessions: [],
+      nodes: [
+        buildLocalNodeView(),
+        remoteNodeView({}),
+        { ...remoteNodeView({ state: 'disconnected' }), nodeId: disconnectedGpuId, label: 'gpu-box' }
+      ]
+    })
+    await vi.waitFor(() => expect(root.querySelector(`details.node[data-collapse-key="node:${disconnectedGpuId}"]`)).not.toBeNull())
+
+    const remoteSection: HTMLElement = await openRemoteNodes({ root })
+
+    const actionLabelsOf = (nodeId: string): string[] =>
+      [...remoteNodeHeaderOf({ element: remoteSection, nodeId }).querySelectorAll<HTMLButtonElement>('button[data-control]')].map(
+        (button: HTMLButtonElement): string => button.textContent ?? ''
+      )
+    expect(actionLabelsOf(REMOTE_NODE_ID)).toEqual(['Disconnect', 'Remove'])
+    expect(actionLabelsOf(disconnectedGpuId)).toEqual(['Connect', 'Remove'])
+    expect(remoteSection.querySelectorAll('.node-header')).toHaveLength(2)
   })
 
   it('WHEN Disconnect is pressed on a connected node and Retry on a failed one THEN each action names its node', async () => {
@@ -486,17 +512,32 @@ describe('DesktopApp node actions (113.a.2.9 §7.1, §7.2, §8)', () => {
         { ...remoteNodeView({ state: 'failed', failure: { kind: 'unreachable', message: 'Could not reach the node. Check the host, port and network.', detail: null, willRetry: false } }), nodeId: failedGpuId, label: 'gpu-box' }
       ]
     })
-    await vi.waitFor(() => expect(root.querySelector(`button[data-control="node-connect"][data-node-id="${failedGpuId}"]`)).not.toBeNull())
+    await vi.waitFor(() => expect(root.querySelector(`details.node[data-collapse-key="node:${failedGpuId}"]`)).not.toBeNull())
+    const remoteSection: HTMLElement = await openRemoteNodes({ root })
 
-    root.querySelector<HTMLButtonElement>(`button[data-control="node-disconnect"][data-node-id="${REMOTE_NODE_ID}"]`)!.click()
-    root.querySelector<HTMLButtonElement>(`button[data-control="node-connect"][data-node-id="${failedGpuId}"]`)!.click()
+    remoteSection.querySelector<HTMLButtonElement>(`button[data-control="node-disconnect"][data-node-id="${REMOTE_NODE_ID}"]`)!.click()
+    remoteSection.querySelector<HTMLButtonElement>(`button[data-control="node-connect"][data-node-id="${failedGpuId}"]`)!.click()
 
     await vi.waitFor(() => expect(scripted.callsTo('connectRemoteNode')).toHaveLength(1))
     expect(scripted.callsTo('disconnectRemoteNode').map((call) => call.input)).toEqual([{ nodeId: REMOTE_NODE_ID }])
     expect(scripted.callsTo('connectRemoteNode').map((call) => call.input)).toEqual([{ nodeId: failedGpuId }])
   })
 
-  it('WHEN the node of the selected session is removed THEN the chat is empty and the saved selection is not cleared', async () => {
+  it('WHEN Connect is refused THEN a toast says why and the node keeps its state', async () => {
+    const { scripted, root } = mountWith({ sessions: [], nodes: [buildLocalNodeView(), remoteNodeView({ state: 'disconnected' })] })
+    scripted.script.connectRemoteNode = async (): Promise<void> => {
+      throw new DesktopBridgeError({ code: 'node_not_connected', message: 'The node did not answer.' })
+    }
+    await vi.waitFor(() => expect(root.querySelector(`details.node[data-collapse-key="node:${REMOTE_NODE_ID}"]`)).not.toBeNull())
+    const remoteSection: HTMLElement = await openRemoteNodes({ root })
+
+    remoteSection.querySelector<HTMLButtonElement>(`button[data-control="node-connect"][data-node-id="${REMOTE_NODE_ID}"]`)!.click()
+
+    await vi.waitFor(() => expect(root.querySelector('.toast')?.textContent).toBe('Could not connect the node: The node did not answer.'))
+    expect(remoteNodeHeaderOf({ element: remoteSection, nodeId: REMOTE_NODE_ID }).querySelector('.node-header__state')?.textContent).toBe('disconnected')
+  })
+
+  it('WHEN the node of the selected session is removed THEN the chat is empty, the node leaves both lists and the saved selection is not cleared', async () => {
     const { scripted, root } = mountWith({
       sessions: [remoteSession({ sessionId: REMOTE_LIVE_ID, label: 'Remote work', availability: 'live' })]
     })
@@ -506,15 +547,37 @@ describe('DesktopApp node actions (113.a.2.9 §7.1, §7.2, §8)', () => {
     scripted.script.removeRemoteNode = async ({ nodeId }: { readonly nodeId: string }): Promise<void> => {
       scripted.script.nodes = scripted.script.nodes.filter((node: NodeView): boolean => node.nodeId !== nodeId)
     }
+    const remoteSection: HTMLElement = await openRemoteNodes({ root })
 
-    root.querySelector<HTMLButtonElement>(`button[data-control="node-remove"][data-node-id="${REMOTE_NODE_ID}"]`)!.click()
+    remoteSection.querySelector<HTMLButtonElement>(`button[data-control="node-remove"][data-node-id="${REMOTE_NODE_ID}"]`)!.click()
 
     await vi.waitFor(() => expect(root.querySelector('.chat-empty')?.textContent).toBe('Select a session on the left to read its conversation.'))
     expect(scripted.callsTo('removeRemoteNode').map((call) => call.input)).toEqual([{ nodeId: REMOTE_NODE_ID }])
     expect(scripted.callsTo('savePreferences')).toEqual([])
     expect(root.querySelector(`details.node[data-collapse-key="node:${REMOTE_NODE_ID}"]`)).toBeNull()
+    expect(remoteSection.querySelector('.node-header')).toBeNull()
+    expect(remoteSection.textContent).toContain('No remote nodes yet.')
   })
 })
+
+/** Opens Settings from the sidebar and shows its Remote nodes section. */
+async function openRemoteNodes({ root }: { readonly root: HTMLElement }): Promise<HTMLElement> {
+  root.querySelector<HTMLButtonElement>('.side-foot button[data-control="settings"]')!.click()
+  await vi.waitFor(() => expect(root.querySelector<HTMLElement>('.settings-view')?.hidden).toBe(false))
+  root.querySelector<HTMLButtonElement>('button[data-settings-section="remote"]')!.click()
+  const remoteSection: HTMLElement = root.querySelector<HTMLElement>('.settings-view section[aria-label="Remote nodes"]')!
+  await vi.waitFor(() => expect(remoteSection.hidden).toBe(false))
+  return remoteSection
+}
+
+/** The header of one remote node in Settings › Remote nodes, found by the node id its actions carry. */
+function remoteNodeHeaderOf({ element, nodeId }: { readonly element: HTMLElement; readonly nodeId: string }): HTMLElement {
+  const header: HTMLElement | undefined = [...element.querySelectorAll<HTMLElement>('.node-header')].find(
+    (candidate: HTMLElement): boolean => candidate.querySelector(`[data-node-id="${nodeId}"]`) !== null
+  )
+  if (header === undefined) throw new Error(`Settings lists no remote node ${nodeId}`)
+  return header
+}
 
 const MODEL_GPT: ModelOption = {
   modelName: 'gpt-5.5',

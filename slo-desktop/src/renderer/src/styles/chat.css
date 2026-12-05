@@ -27,6 +27,11 @@
   font: 11.5px var(--slo-font-mono); color: var(--app-text-dim); white-space: nowrap; overflow: hidden;
 }
 .crumbs > span { overflow: hidden; text-overflow: ellipsis; }
+.path-copy {
+  flex: none; height: 20px; padding: 0 6px; border: 1px solid transparent; border-radius: 5px; background: none;
+  font: 10px var(--slo-font-mono); color: var(--app-text-dim); cursor: pointer;
+}
+.path-copy:hover { border-color: var(--app-rule); background: var(--app-hover-strong); color: var(--slo-fg); }
 .id-chip {
   flex: none; padding: 1px 6px; border: 1px solid var(--app-rule-soft); border-radius: 4px; background: var(--slo-bg-2);
   font: 11px var(--slo-font-mono); color: var(--app-text-muted); user-select: all;
@@ -36,6 +41,7 @@
   font: 11px var(--slo-font-mono); color: var(--app-text-dim);
 }
 .id-copy:hover { background: var(--app-hover-strong); color: var(--slo-fg); }
+.path-copy:focus-visible { outline: 2px solid var(--app-sel-marker); outline-offset: 1px; }
 
 /* A size container, so a wide diagram can grow past the text column up to the transcript's width (diagram.css). */
 .transcript { flex: 1; min-height: 0; overflow-y: auto; container-type: inline-size; }

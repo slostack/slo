@@ -61,6 +61,8 @@ interface OpenStateScope {
 const ANSWER_HTML_CACHE_LIMIT: number = 200
 const TAIL_TOLERANCE_PX: number = 48
 const COPY_LABEL: string = 'Copy'
+const COPY_PATH_LABEL: string = 'Copy path'
+const COPY_PATH_FAILED_LABEL: string = 'Copy path failed'
 /** How long the session id button keeps showing its result (113.a.2.7 §6). */
 const COPY_FEEDBACK_MS: number = 1_500
 /** How often a running command's elapsed seconds are refreshed (113.a.2.7 §3). */
@@ -165,6 +167,9 @@ export class ChatView {
   /** What the session id button shows after a click, until {@link COPY_FEEDBACK_MS} passes. */
   private copyFeedback: CopyFeedback | null = null
   private copyFeedbackTimerId: ReturnType<typeof setTimeout> | null = null
+  /** What the worktree path button shows after a copy attempt. */
+  private copyPathFeedback: string | null = null
+  private copyPathFeedbackTimerId: ReturnType<typeof setTimeout> | null = null
   private elapsedTimerId: ReturnType<typeof setInterval> | null = null
 
   constructor({
@@ -227,7 +232,10 @@ export class ChatView {
     this.renderedSessionKey = sessionKey
 
     this.renderedSession = state.session
-    if (isNewSession) this.clearCopyFeedback()
+    if (isNewSession) {
+      this.clearCopyFeedback()
+      this.clearCopyPathFeedback()
+    }
     this.renderHeader()
     this.columnElement.replaceChildren(...this.buildColumnNodes({ state }))
     // The rebuilt column starts from cached HTML: put back what the user chose and what was already drawn.
@@ -290,6 +298,7 @@ export class ChatView {
     this.highlightRepaint.dispose()
     this.stopElapsedTicker()
     this.clearCopyFeedback()
+    this.clearCopyPathFeedback()
     this.diagramViewer.close()
   }
 
@@ -507,7 +516,13 @@ export class ChatView {
   }
 
   private renderHeader(): void {
-    this.headerElement.replaceChildren(...buildHeaderNodes({ session: this.renderedSession, copyLabel: this.copyFeedback ?? COPY_LABEL }))
+    this.headerElement.replaceChildren(
+      ...buildHeaderNodes({
+        session: this.renderedSession,
+        copyLabel: this.copyFeedback ?? COPY_LABEL,
+        copyPathLabel: this.copyPathFeedback ?? COPY_PATH_LABEL
+      })
+    )
   }
 
   /** Copies the full id of the open session and shows the outcome on the button for 1.5 s. */
@@ -520,6 +535,35 @@ export class ChatView {
     } catch {
       this.showCopyFeedback({ feedback: COPY_FAILED_LABEL })
     }
+  }
+
+  /** Copies the open session's worktree path and briefly reports success or failure beside the path. */
+  private async copyWorktreePath(): Promise<void> {
+    const worktreePath: string | undefined = this.renderedSession?.projectPath
+    if (worktreePath === undefined) return
+    try {
+      await this.copyText({ text: worktreePath })
+      this.showCopyPathFeedback({ feedback: 'Path copied' })
+    } catch {
+      this.showCopyPathFeedback({ feedback: COPY_PATH_FAILED_LABEL })
+    }
+  }
+
+  private showCopyPathFeedback({ feedback }: { readonly feedback: string }): void {
+    this.clearCopyPathFeedback()
+    this.copyPathFeedback = feedback
+    this.copyPathFeedbackTimerId = setTimeout((): void => {
+      this.copyPathFeedback = null
+      this.copyPathFeedbackTimerId = null
+      this.renderHeader()
+    }, COPY_FEEDBACK_MS)
+    this.renderHeader()
+  }
+
+  private clearCopyPathFeedback(): void {
+    if (this.copyPathFeedbackTimerId !== null) clearTimeout(this.copyPathFeedbackTimerId)
+    this.copyPathFeedbackTimerId = null
+    this.copyPathFeedback = null
   }
 
   private showCopyFeedback({ feedback }: { readonly feedback: CopyFeedback }): void {
@@ -573,6 +617,7 @@ export class ChatView {
     registerSessionActions({
       registry,
       copySessionId: (): Promise<void> => this.copySessionId(),
+      copyWorktreePath: (): Promise<void> => this.copyWorktreePath(),
       openSessionTab: (input: { readonly sessionId: string }): void => this.onOpenSessionTab(input)
     })
     registerDiagramActions({ registry, diagramViewer: this.diagramViewer })
@@ -733,7 +778,15 @@ function settingsPart({
   return [document.createTextNode(`${name} `), buildElement({ tagName: 'strong', text: value })]
 }
 
-function buildHeaderNodes({ session, copyLabel }: { readonly session: SidebarSession | null; readonly copyLabel: string }): Node[] {
+function buildHeaderNodes({
+  session,
+  copyLabel,
+  copyPathLabel
+}: {
+  readonly session: SidebarSession | null
+  readonly copyLabel: string
+  readonly copyPathLabel: string
+}): Node[] {
   if (session === null) return [buildElement({ tagName: 'h1', text: 'Slo' })]
   return [
     buildElement({
@@ -762,6 +815,12 @@ function buildHeaderNodes({ session, copyLabel }: { readonly session: SidebarSes
           attributes: { title: session.projectPath },
           children: [
             buildElement({ tagName: 'span', text: session.projectPath }),
+            buildElement({
+              tagName: 'button',
+              className: 'path-copy',
+              attributes: { type: 'button', 'data-action': 'copy-worktree-path', 'aria-label': 'Copy worktree path', title: 'Copy worktree path' },
+              text: copyPathLabel
+            }),
             buildElement({ tagName: 'code', className: 'id-chip', attributes: { title: 'Session id' }, text: session.sessionId }),
             buildElement({
               tagName: 'button',

@@ -8,7 +8,6 @@ import {
   type HistoryPage,
   type HostStartResult,
   type HostStoppedNotice,
-  type LocalSessionSummary,
   type NodeId,
   type NodeReferenceInput,
   type NodeView,
@@ -35,7 +34,6 @@ import {
   type SettingsChoice
 } from '../chat/settingsChips'
 import { buildElement } from '../dom/buildElement'
-import { AddNodePanel } from '../nodes/addNodeForm'
 import { NodeRoster, type NodeTransition } from '../nodes/nodeRoster'
 import { isSameSessionRef, sessionKeyOf } from '../nodes/sessionRef'
 import { createSpawnChipsSection } from '../chat/sections/spawnChipsSection'
@@ -57,7 +55,7 @@ import { spawnChipsByRowKey, type SpawnChip } from '../session/spawnLinks'
 import { MAX_CONCURRENT_FOLLOWS, planTabFollows, type TabFollowPlan } from '../session/tabFollowPlanner'
 import { TabOrderBook } from '../session/tabOrderBook'
 import { UnreadTracker, type TabActivityMarker } from '../session/unreadTracker'
-import { SettingsView } from '../settings/settingsView'
+import { SettingsView, type SettingsActions } from '../settings/settingsView'
 import { SessionSidebar } from '../sidebar/sessionSidebar'
 import { describeError } from './bridgeErrors'
 import { EditorWiring } from './editorWiring'
@@ -124,16 +122,20 @@ export class DesktopApp {
   private readonly promptDispatcher: PromptDispatcher
   private readonly settingsChips: SettingsChips
   private readonly settingsTracker: SettingsChangeTracker
-  /** The provider sign-in state machine (113.a.2.8). The dialog renders its view; `receiveUpdate` takes the helper's updates. */
+  /**
+   * The one provider sign-in state machine (113.a.2.8). The dialog renders its view; `receiveUpdate` takes the helper's
+   * updates. Settings › Providers and `/auth` both open it.
+   */
   private readonly providerSignIn: ProviderSignInFlow
   private readonly providerDialog: ProviderAuthenticationDialog
-  /** The nodes the sidebar shows, with their latest views (113.a.2.9 §7.1). */
+  /** The nodes the sidebar and Settings › Remote nodes show, with their latest views (113.a.2.9 §7.1). */
   private readonly nodes: NodeRoster = new NodeRoster()
-  /** The "Add remote node" panel (113.a.2.9 §7.2). It is appended to the root when the app starts. */
-  private readonly addNodePanel: AddNodePanel
   /** The editor panel right of the chat (114.a.4); `/code` opens files through it. */
   private readonly editor: EditorWiring
-  /** The Settings page (114.b.S): the node's saved settings and user skills. */
+  /**
+   * The Settings page (114.b.S): providers, remote nodes, hidden sessions, and the node's saved settings, SLO.md and
+   * user skills. Its provider, node and Restore choices come back to this app, their one owner.
+   */
   private readonly settingsView: SettingsView
   /** Numbers each node list read, like the session list. A status event or a removal overtakes the reads in flight. */
   private latestNodeListRequest: number = 0
@@ -154,8 +156,6 @@ export class DesktopApp {
   private chatNotice: string | null = null
   private helperStatus: HelperStatus = 'connected'
   private pendingSelection: PendingSelection | null = null
-  private showHidden: boolean = false
-  private hiddenSessions: readonly LocalSessionSummary[] = []
   private isStartingSession: boolean = false
   /** Session keys with a send in flight. They disable Resume and Stop, not the composer (the composer guards its own sends). */
   private readonly sendingSessionIds: Set<string> = new Set()
@@ -206,22 +206,13 @@ export class DesktopApp {
     })
     this.tabStrip = new SessionTabStrip({ onActivate: ({ sessionId }: { readonly sessionId: string }): void => void this.activateTab({ sessionId }) })
     this.helperBanner = new HelperBanner({ onReconnect: (): void => void this.reconnectHelper() })
-    this.addNodePanel = new AddNodePanel({ onSubmit: (input: AddRemoteNodeInput): Promise<void> => this.addRemoteNode(input) })
     this.sessionSidebar = new SessionSidebar({
       onSelect: (session: SessionRef): void => void this.selectSession(session),
       onOpenAgents: (root: SessionRef): void => void this.openFirstAgent({ root }),
       onHide: (session: SessionRef): void => void this.hideSession(session),
-      onRestoreHidden: ({ sessionId }: { readonly sessionId: string }): void => void this.restoreHiddenSession({ sessionId }),
-      onToggleHidden: (): void => void this.toggleHiddenSessions(),
       onNewSession: (): void => void this.startNewSession(),
       onResizeEnd: ({ widthPx }: { readonly widthPx: number }): void => void this.saveSidebarWidth({ widthPx }),
-      onOpenProviders: (): void => void this.providerSignIn.open(),
-      onAddNode: (): void => this.addNodePanel.open(),
-      onOpenSettings: (): void => void this.settingsView.open({ section: 'environment' }),
-      onOpenUserSkills: (): void => void this.settingsView.open({ section: 'user_skills' }),
-      onConnectNode: (input: RemoteNodeReferenceInput): void => void this.connectNode(input),
-      onDisconnectNode: (input: RemoteNodeReferenceInput): void => void this.disconnectNode(input),
-      onRemoveNode: (input: RemoteNodeReferenceInput): void => void this.removeNode(input)
+      onOpenSettings: (): void => void this.settingsView.open({ section: 'environment' })
     })
     this.chatActions = new ChatActions({
       onResume: (): void => void this.resumeSelectedSession(),
@@ -272,7 +263,7 @@ export class DesktopApp {
       isNodeConnected: (input: NodeReferenceInput): boolean => this.canFollowOn(input),
       showNotice: ({ message }: { readonly message: string }): void => this.toast.show({ message })
     })
-    this.settingsView = new SettingsView({ bridge })
+    this.settingsView = new SettingsView({ bridge, actions: this.buildSettingsActions() })
   }
 
   start(): void {
@@ -281,7 +272,6 @@ export class DesktopApp {
       buildElement({ tagName: 'div', className: 'app', children: [this.sessionSidebar.element, this.chatView.element, this.editor.element] }),
       this.toast.element,
       this.providerDialog.element,
-      this.addNodePanel.element,
       this.settingsView.element
     )
     this.chatView.element.append(this.chatActions.element)
@@ -355,7 +345,6 @@ export class DesktopApp {
     if (!this.claimSessionListRequest({ request })) return
     this.sessions = sessions
     this.sidebarErrorMessage = null
-    if (this.showHidden) await this.refreshHiddenSessions()
     await this.settlePendingSelection()
     this.refreshSelectedSession()
     this.renderSidebar()
@@ -409,14 +398,6 @@ export class DesktopApp {
     for (const node of nodes) this.updateNodeView({ node })
     this.renderSidebar()
     this.renderControls()
-  }
-
-  private async refreshHiddenSessions(): Promise<void> {
-    try {
-      this.hiddenSessions = await this.bridge.listHiddenSessions()
-    } catch (error: unknown) {
-      this.sidebarErrorMessage = describeError(error)
-    }
   }
 
   /** Copies the latest summary of the selected root. A root the list no longer shows keeps its last summary. */
@@ -761,6 +742,7 @@ export class DesktopApp {
     await this.refreshSessions()
   }
 
+  /** **Restore** in Settings › Sessions (113.a.2.3 §6.4). Hidden sessions are local only; a refusal shows as a toast. */
   private async restoreHiddenSession({ sessionId }: { readonly sessionId: string }): Promise<void> {
     try {
       await this.bridge.unhideSession({ sessionId, nodeId: LOCAL_NODE_ID })
@@ -769,12 +751,6 @@ export class DesktopApp {
       return
     }
     await this.refreshSessions()
-  }
-
-  private async toggleHiddenSessions(): Promise<void> {
-    this.showHidden = !this.showHidden
-    if (this.showHidden) await this.refreshHiddenSessions()
-    this.renderSidebar()
   }
 
   /** Clears the selection. Only a local selection is saved as cleared: the saved value names local sessions (113.a.2.9 §7.5). */
@@ -1033,8 +1009,8 @@ export class DesktopApp {
   }
 
   /**
-   * Adds a remote node from the panel (113.a.2.9 §7.2). A refusal rejects, so the panel shows it and stays open.
-   * The new node is connecting; its sessions arrive with the status events and the list refresh.
+   * Adds a remote node from the Settings panel (113.a.2.9 §7.2). A refusal rejects, so the panel shows it and stays
+   * open. The new node is connecting; its sessions arrive with the status events and the list refresh.
    */
   private async addRemoteNode(input: AddRemoteNodeInput): Promise<void> {
     const node: NodeView = await this.bridge.addRemoteNode(input)
@@ -1043,7 +1019,10 @@ export class DesktopApp {
     this.renderSidebar()
   }
 
-  /** The node actions of §7.1. Each one is reported to the user when it fails; the node's status event shows the result. */
+  /**
+   * The node actions of §7.1, chosen in Settings › Remote nodes. Each one is reported to the user when it fails; the
+   * node's status event shows the result.
+   */
   private async connectNode({ nodeId }: RemoteNodeReferenceInput): Promise<void> {
     try {
       await this.bridge.connectRemoteNode({ nodeId })
@@ -1087,17 +1066,18 @@ export class DesktopApp {
     this.renderControls()
   }
 
+  /** Draws the sidebar, and the roster wherever else it shows: Settings › Remote nodes. */
   private renderSidebar(): void {
+    const nodes: readonly NodeView[] = this.nodes.list()
     this.sessionSidebar.render({
-      nodes: this.nodes.list(),
+      nodes,
       sessions: this.sessions,
       selectedSession: this.selectedSession,
       errorMessage: this.sidebarErrorMessage,
       isStartingSession: this.isStartingSession,
-      showHidden: this.showHidden,
-      hiddenSessions: this.hiddenSessions,
       nowMs: this.clock()
     })
+    this.settingsView.showRemoteNodes({ nodes, sessions: this.sessions })
   }
 
   /** Renders the viewed tab's transcript and the tab strip. */
@@ -1162,6 +1142,18 @@ export class DesktopApp {
   private activityMarkerOf({ session }: { readonly session: SidebarSession }): TabActivityMarker {
     const sequence: number | null = this.followManager.isFollowing(session) ? this.transcripts.transcriptFor(session).lastAppliedSequence : null
     return { sequence, updatedAt: session.updatedAt }
+  }
+
+  /** What Settings asks of this app, the one owner of the provider dialog, the node roster and hidden sessions. */
+  private buildSettingsActions(): SettingsActions {
+    return {
+      openProviders: (): Promise<void> => this.providerSignIn.open(),
+      restoreHiddenSession: (input: { readonly sessionId: string }): Promise<void> => this.restoreHiddenSession(input),
+      addRemoteNode: (input: AddRemoteNodeInput): Promise<void> => this.addRemoteNode(input),
+      connectRemoteNode: (input: RemoteNodeReferenceInput): Promise<void> => this.connectNode(input),
+      disconnectRemoteNode: (input: RemoteNodeReferenceInput): Promise<void> => this.disconnectNode(input),
+      removeRemoteNode: (input: RemoteNodeReferenceInput): Promise<void> => this.removeNode(input)
+    }
   }
 
   /** The chat's tool-row sections plus the spawn chips, which read the app's session list (114 §5.7). */

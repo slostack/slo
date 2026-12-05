@@ -20,6 +20,9 @@ describe('Desktop application branding', (): void => {
     expect(logo).not.toBeNull()
     expect(logo?.getAttribute('src')).toBe('/slo-mark.svg')
     expect(logo?.getAttribute('alt')).toBe('Slo')
-    expect(mounted.root.querySelector('.side-top .slo-brand__wordmark')?.textContent).toBe('slo')
+    // The wordmark moved to the footer beside Settings, so New session keeps the top strip's right side.
+    expect(mounted.root.querySelector('.side-top .slo-brand__wordmark')).toBeNull()
+    expect(mounted.root.querySelector('.side-foot .side-foot__wordmark')?.textContent).toBe('Slo')
+    expect(mounted.root.querySelector('.side-top button[data-control="new-session"]')?.textContent).toBe('New session')
   })
 })

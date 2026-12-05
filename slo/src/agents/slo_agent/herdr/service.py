@@ -128,12 +128,15 @@ class HerdrEnvironmentGate:
             profile: Literal["compact", "detail"] = (
                 "detail" if environment.get("SLO_HERDR_METADATA_PROFILE") == "detail" else "compact"
             )
-            config = HerdrReporterConfigDAO(
-                pane_id=environment.get("HERDR_PANE_ID", ""),
-                binary_path=Path(environment.get("HERDR_BIN_PATH", "")),
-                state_root=state_root,
-                socket_path=environment.get("HERDR_SOCKET_PATH"),
-                metadata_profile=profile,
+            config = HerdrReporterConfigDAO.model_validate(
+                {
+                    "pane_id": environment.get("HERDR_PANE_ID", ""),
+                    "binary_path": Path(environment.get("HERDR_BIN_PATH", "")),
+                    "state_root": state_root,
+                    "socket_path": environment.get("HERDR_SOCKET_PATH"),
+                    "metadata_profile": profile,
+                    **cls._command_deadline_override(environment=environment),
+                }
             )
             cls._record_configuration_recovery(category="invalid_configuration")
             if profile_value in ("compact", "detail"):
@@ -142,6 +145,26 @@ class HerdrEnvironmentGate:
         except ValueError:
             cls._log_configuration_failure(category="invalid_configuration")
             return NullHerdrReporter(destination="unavailable")
+
+    @classmethod
+    def _command_deadline_override(cls, *, environment: Mapping[str, str]) -> dict[str, str]:
+        """Select the optional command deadline override for configuration validation.
+
+        WHAT: An unset or empty ``SLO_HERDR_COMMAND_TIMEOUT_SECONDS`` selects
+            nothing, so the configuration keeps its 1.0 s default. Any other
+            value is passed on unparsed; the configuration refuses a value that
+            is not a number from 1.0 to 12.0 as invalid configuration.
+        WHO: ``build`` while capturing enabled configuration.
+
+        Args:
+            environment (Mapping[str, str]): Inherited settings captured by session.
+
+        Returns:
+            dict[str, str]: Either no override or the raw configured deadline
+                keyed by its configuration field.
+        """
+        configured: str = environment.get("SLO_HERDR_COMMAND_TIMEOUT_SECONDS", "").strip()
+        return {"command_timeout_seconds": configured} if configured else {}
 
     @classmethod
     def _record_configuration_recovery(

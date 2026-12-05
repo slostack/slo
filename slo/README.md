@@ -428,7 +428,9 @@ live pane/restart evidence have separate gates; static failures remain unwaived.
 Start Slo normally from a Herdr pane that supplies `HERDR_ENV=1`, `HERDR_PANE_ID`
 and an absolute `HERDR_BIN_PATH` (`HERDR_SOCKET_PATH` is optional). The compact
 metadata profile is default; `SLO_HERDR_METADATA_PROFILE=detail` explicitly opts
-into additional numeric telemetry. Neither profile publishes conversation text,
+into additional numeric telemetry. Each Herdr command has a 1.0 s deadline;
+`SLO_HERDR_COMMAND_TIMEOUT_SECONDS` may raise it up to 12.0 s, and an invalid value makes
+the integration unavailable. Neither profile publishes conversation text,
 credentials, raw errors, arbitrary model/provider/session labels or private paths.
 See setup, privacy, retention and rollback in KB `slo/install-guide.md` → "Optional Herdr integration"
 before enabling or testing it.

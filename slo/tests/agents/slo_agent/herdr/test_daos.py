@@ -228,6 +228,40 @@ def test_viewer_schemas() -> None:
             dao.HerdrVisualizerAttemptDAO.model_validate({"state": state, "pane_id": None if pane else "p1"})
 
 
+@pytest.mark.parametrize(argnames="seconds", argvalues=[1.0, 10.0, 12.0])
+def test_config_accepts_command_deadline_within_range(seconds: float) -> None:
+    """A configured command deadline from 1.0 to 12.0 seconds is kept as given."""
+    from src.agents.slo_agent.herdr import dao
+
+    config = dao.HerdrReporterConfigDAO.model_validate(
+        {
+            "pane_id": "p1",
+            "binary_path": "/not-probed/herdr",
+            "state_root": "/private",
+            "metadata_profile": "compact",
+            "command_timeout_seconds": seconds,
+        }
+    )
+    assert config.command_timeout_seconds == seconds
+
+
+@pytest.mark.parametrize(argnames="seconds", argvalues=[0.99, 12.01])
+def test_config_refuses_command_deadline_outside_range(seconds: float) -> None:
+    """A command deadline below 1.0 or above 12.0 seconds is refused."""
+    from src.agents.slo_agent.herdr import dao
+
+    with pytest.raises(ValidationError):
+        dao.HerdrReporterConfigDAO.model_validate(
+            {
+                "pane_id": "p1",
+                "binary_path": "/not-probed/herdr",
+                "state_root": "/private",
+                "metadata_profile": "compact",
+                "command_timeout_seconds": seconds,
+            }
+        )
+
+
 def test_config_sequence_and_command() -> None:
     """Construction is inert; filesystem eligibility belongs to activation."""
     from src.agents.slo_agent.herdr import dao

@@ -8,6 +8,7 @@ so one compositor-reading implementation exists.
 
 from __future__ import annotations
 
+import time
 from typing import Callable, Optional
 
 from rich.segment import Segment
@@ -19,6 +20,12 @@ from textual.widget import Widget
 
 _PAINT_ATTEMPTS: int = 100
 _PAINT_ATTEMPT_DELAY_SECONDS: float = 0.05
+
+# Longest a Pilot test waits for a condition before it fails. The CI runner shares
+# 6 vCPUs between two parallel jobs, so rendering and background runs are slower
+# there than locally. A wait returns on the first poll that sees its condition, so
+# this ceiling costs nothing while the code under test is healthy.
+TUI_CONDITION_TIMEOUT_SECONDS: float = 12.0
 
 
 def painted_widget_strips(*, app: App, widget: Widget) -> list[Strip]:
@@ -88,29 +95,45 @@ def painted_link_targets(*, strips: list[Strip]) -> set[str]:
     return {segment.style.link for segment in segments if segment.style is not None and segment.style.link}
 
 
-async def wait_for_condition(*, pilot: Pilot, predicate: Callable[[], bool], description: str) -> None:
-    """Pause until ``predicate`` holds or a bounded wait lapses, then fail with ``description``.
+async def wait_for_condition(
+    *,
+    pilot: Pilot,
+    predicate: Callable[[], bool],
+    description: str,
+    read_last_value: Optional[Callable[[], object]] = None,
+) -> None:
+    """Pause until ``predicate`` holds, or fail after ``TUI_CONDITION_TIMEOUT_SECONDS``.
 
     Fixed-count ``pilot.pause()`` loops lose the render race under parallel test
     execution, where cross-process CPU contention delays mounting past any chosen
     pause count. Poll the observable condition instead so the wait adapts to load.
+    The bound is wall-clock time, not a poll count, because each pause itself
+    takes longer on a loaded runner.
 
-    WHO: Pilot tests that assert on asynchronously mounted widgets.
-    WHEN: After an action whose visible result arrives from a background task.
+    WHO: Pilot tests that assert on asynchronously mounted widgets or background runs.
+    WHEN: After an action whose visible result arrives from a background task, and
+        before the assertion that needs that result.
 
     Args:
         pilot (Pilot): Pilot driving the harness.
         predicate (Callable[[], bool]): Condition polled after each pause.
         description (str): Human-readable condition named in the failure message.
+        read_last_value (Optional[Callable[[], object]], optional): Reads the value the
+            predicate checks; its repr is added to the failure message. Defaults to None.
 
     Raises:
-        AssertionError: The condition never held within the bounded wait.
+        AssertionError: The condition never held within ``TUI_CONDITION_TIMEOUT_SECONDS``.
     """
-    for _attempt in range(_PAINT_ATTEMPTS):
+    deadline: float = time.monotonic() + TUI_CONDITION_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
         await pilot.pause(_PAINT_ATTEMPT_DELAY_SECONDS)
         if predicate():
             return
-    raise AssertionError(f"Condition never held within the bounded wait: {description}")
+    last_value: str = "not read" if read_last_value is None else repr(read_last_value())
+    raise AssertionError(
+        f"Condition never held within {TUI_CONDITION_TIMEOUT_SECONDS} s: {description}; "
+        f"last value: {last_value}"
+    )
 
 
 async def wait_until_painted(*, pilot: Pilot, text: str, widget: Optional[Widget] = None) -> str:

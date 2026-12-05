@@ -16,6 +16,14 @@ from src.agents.slo_agent.herdr.dao import (
 )
 from tests.agents.slo_agent.herdr.test_reporter import publication, reporter, plain_slo
 
+_FAIR_WAIT_SECONDS: float = 12.0
+"""Harness bound for the fake Herdr process to start; never a timing oracle.
+
+A loaded CI runner (two six-worker jobs sharing six vCPUs) can take seconds to
+start the fake Herdr process. The product's own one-second command deadline
+still runs inside this wait and is not stretched.
+"""
+
 
 @pytest.mark.parametrize("changed_generation", [False, True])
 async def test_already_admitted_a_accounts_without_followup(
@@ -37,7 +45,7 @@ async def test_already_admitted_a_accounts_without_followup(
     owner.publish(publication=first)
     task = asyncio.create_task(coro=owner._publish_batch(publication=first, revision=1))
     try:
-        async with asyncio.timeout(0.5):
+        async with asyncio.timeout(_FAIR_WAIT_SECONDS):
             while not fake_herdr.capture.read_text():
                 await asyncio.sleep(0)
         ticket = owner._admitted_ticket

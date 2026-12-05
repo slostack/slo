@@ -9,6 +9,14 @@ import pytest
 from tests.agents.slo_agent.herdr.test_reporter import publication, reporter, plain_slo
 from tests.state_isolation import FakeHerdrFixture
 
+_FAIR_WAIT_SECONDS: float = 10.0
+"""Harness bound for each of this test's sequential waits; never a timing oracle.
+
+A loaded CI runner (two six-worker jobs sharing six vCPUs) can take seconds to
+start the fake Herdr process. The product's own one-second command deadline
+still runs inside these waits and is not stretched.
+"""
+
 
 @pytest.mark.parametrize("case", ["rejected", "timeout", "current_ok", "stale_ok", "stale_timeout"])
 async def test_restore_uncertainty_batch(
@@ -39,14 +47,14 @@ async def test_restore_uncertainty_batch(
     task = asyncio.create_task(coro=owner._consume_publication(publication=facts))
     try:
         if case.startswith("stale"):
-            async with asyncio.timeout(delay=0.8):
+            async with asyncio.timeout(delay=_FAIR_WAIT_SECONDS):
                 while "--herdr-restore" not in fake_herdr.capture.read_text():
                     await asyncio.sleep(delay=0)
             owner.publish(publication=publication(generation=1, eligible=True))
             if case == "stale_ok":
                 fake_herdr.guard.require_registered(path=fake_herdr.executable)
                 fake_herdr.barrier.write_text("release")
-        await asyncio.wait_for(fut=task, timeout=3)
+        await asyncio.wait_for(fut=task, timeout=_FAIR_WAIT_SECONDS)
         commands = [json.loads(line) for line in fake_herdr.capture.read_text().splitlines()]
         assert sum("--herdr-restore" in command for command in commands) == 1
         assert owner._binding is not None and owner._binding.certainty == "confirmed"
@@ -79,6 +87,6 @@ async def test_restore_uncertainty_batch(
         fake_herdr.executable.write_text(script)
         if not task.done():
             task.cancel()
-        await asyncio.wait_for(fut=asyncio.gather(task, return_exceptions=True), timeout=3)
+        await asyncio.wait_for(fut=asyncio.gather(task, return_exceptions=True), timeout=_FAIR_WAIT_SECONDS)
         await owner.close()
         await owner.close_transport()

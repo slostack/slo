@@ -916,8 +916,8 @@ Spec section: `/private/tmp/slo114/specs/S2-slo-md-and-sidebar.md` (to be merged
 
 ## TUI test waits on the loaded CI runner (114.c)
 
-The CI runner shares 6 vCPUs between two parallel jobs, so Pilot tests render and run background turns much more
-slowly there than locally. Timing flakes never reproduce on a laptop, even in Docker under `-n 6` load.
+The CI runner VM has 6 vCPUs and takes two jobs at once (only one of them pytest, since 114.e), so Pilot tests
+render and run background turns much more slowly there than locally. Timing flakes never reproduce on a laptop, even in Docker under `-n 6` load.
 
 - **Wait on the condition, never a pause count.** Use `wait_for_condition` (`slo/tests/tui/authentication/_painted_output.py`).
   It polls until the predicate holds and fails after `TUI_CONDITION_TIMEOUT_SECONDS` = 12.0 s of wall-clock time (the
@@ -958,3 +958,29 @@ connect promotion never wrote its journal.
 - **Testing slow start-up honestly.** Block the event loop for 0.5 s just after the session lock file appears
   (`test_session_journal_reconciliation_acquires_uncontended_lease_when_startup_is_slow`). The worker takes the free
   lock meanwhile; a flat timeout fires first and reports busy. A lock held for 0.5 s is contention, not start-up.
+
+## Test hang ceiling and one pytest suite per runner (114.e)
+
+MR !192 failed CI four times on timing flakes. Two causes: concurrent suites on one runner, and no per-test ceiling.
+
+- **Per-test ceiling: 120 s, `thread` method.** `slo/pyproject.toml` sets `timeout = 120` and
+  `timeout_method = "thread"` (`pytest-timeout` 2.4.0; 2.5.0 is yanked). A hang fails in two minutes instead of
+  holding the CI job until the job times out (one local hang lasted about 12 minutes).
+- **Why not `signal`.** Under SIGALRM, pytest-timeout raises its `Failed` (a `BaseException`) wherever the main thread
+  is. If that is inside an asyncio callback, `Handle._run` catches it, logs it, and the test runs on: a probe that
+  blocked a loop callback for 130 s *passed* under a 5 s `signal` timeout. `thread` always ends the hang.
+- **What a timeout looks like under xdist.** `thread` kills the worker: the report says
+  `worker 'gwN' crashed while running '<test>'` and xdist starts a new worker. The stack dump is not forwarded from
+  the worker; rerun the named test with `-n 0` to see it. Fixture teardown does not run for that test.
+- **Headroom.** Full suite in Docker under `-n 6` (2026-12-05): slowest test 46.5 s
+  (`test_herdr_full_flow.py::test_enabled_disabled_outside_exact_ordered_parity[retry]`), then several ~30 s
+  (`test_sleep_recovery.py`, `test_workflows_wiring.py`, `test_headless_channel.py` send/close race,
+  `test_worker_runtime.py`). No test needs `@pytest.mark.timeout`. A test that does must declare it with the reason.
+- **One pytest suite at a time in CI.** The `pytest` job has `resource_group: pytest-runner`, so pytest jobs from all
+  pipelines (MR, branch push, tag, `main`) run one at a time. Two concurrent suites (the MR pipeline and its
+  branch pipeline, same runner, 2026-12-04) had 6 and 11 failures; runs alone had 3 and 1. The cost is queueing:
+  an MR push runs the suite twice in sequence.
+- **Why not `workflow:rules` to drop duplicate branch pipelines.** The included `secret_detection` job runs in MR
+  pipelines only when `AST_ENABLE_MR_PIPELINES == "true"`, which this project does not set; otherwise it runs only in
+  branch pipelines. Suppressing branch pipelines for open MRs would silently stop secret detection on MR branches.
+  Set that variable first if duplicate pipelines are ever removed.

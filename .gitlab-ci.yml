@@ -40,6 +40,11 @@ pytest:
   # Full python:3.11 (not -slim): the Git-diff viewer tests shell out to `git`,
   # which the slim image does not ship. slo/pyproject.toml pins python >=3.11,<3.12.
   image: python:3.11
+  # One full suite at a time across every pipeline in the project. The runner VM takes two
+  # jobs at once; two concurrent suites (an MR pipeline and its branch push pipeline) raised
+  # timing-flake failures from 1-3 to 6-11 per run. A queued pytest job waits for the
+  # resource without occupying a runner slot.
+  resource_group: pytest-runner
   variables:
     # tests/compat extracts frozen v0.20.1 with git archive; missing tags fail the suite.
     GIT_DEPTH: '0'
@@ -76,9 +81,9 @@ pytest:
   - pip install "poetry==$POETRY_VERSION"
   - cd slo
   - poetry install --no-interaction
-  # One xdist worker per runner vCPU. The runner VM has 6 vCPUs and runs two jobs
-  # at once (MR and push pipelines), so 12 workers per job meant 24 on 6 vCPUs and
-  # timing-bound tests failed nondeterministically. Raise this only with the VM's vCPUs.
+  # One xdist worker per runner vCPU. The runner VM has 6 vCPUs; resource_group above
+  # keeps a second pytest job off it, but it can still run one other, lighter job at the
+  # same time. Raise this only with the VM's vCPUs.
   script:
   - PYTEST_ADDOPTS="-q --junitxml=../report.xml" make test PYTEST_WORKERS=6
   artifacts:

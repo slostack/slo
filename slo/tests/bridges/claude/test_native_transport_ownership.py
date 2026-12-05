@@ -8,6 +8,10 @@ import pytest
 from claude_agent_sdk import ClaudeAgentOptions
 from src.bridges.claude.sdk.native_transport import ClaudeNativeTransport
 
+# Kill-and-reap confirmation bound for these tests. A refused kill fails at once and a successful one is
+# reaped at once, so a fair 10 s never slows a pass; a 10 ms bound expired when a loaded runner stalled the loop.
+FORCE_CLOSE_FAIR_SECONDS: float = 10.0
+
 
 async def test_failed_kill_retains_process_until_explicit_retry(tmp_path: Path) -> None:
     """Refused kill cannot clear ownership or permit reconnect."""
@@ -43,7 +47,7 @@ async def test_failed_kill_retains_process_until_explicit_retry(tmp_path: Path) 
         options=ClaudeAgentOptions(cli_path="/not-executed", cwd=tmp_path),
         process_factory=spawn,
         grace_seconds=0.01,
-        force_seconds=0.01,
+        force_seconds=FORCE_CLOSE_FAIR_SECONDS,
     )
     await transport.connect()
     with pytest.raises(RuntimeError, match="unconfirmed"):
@@ -97,7 +101,7 @@ async def test_cancelled_acquisition_retains_and_reaps_created_child(tmp_path: P
         options=ClaudeAgentOptions(cli_path="/not-executed", cwd=tmp_path),
         process_factory=spawn,
         grace_seconds=0.01,
-        force_seconds=1,
+        force_seconds=FORCE_CLOSE_FAIR_SECONDS,
     )
     connecting = asyncio.create_task(coro=transport.connect())
     try:

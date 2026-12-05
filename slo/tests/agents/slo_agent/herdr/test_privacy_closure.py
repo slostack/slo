@@ -165,7 +165,7 @@ async def test_four_provider_wire_privacy(
         f"print({sentinel!r}); print({sentinel!r}, file=sys.stderr)\n"
         "if sys.argv[2] == 'report-metadata': sys.exit(9)\n"
     )
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport = HerdrCliTransport(
         config=owner._config.model_copy(update={"binary_path": fake_herdr.executable}),
         environment={

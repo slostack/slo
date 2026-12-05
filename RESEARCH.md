@@ -938,6 +938,10 @@ render and run background turns much more slowly there than locally. Timing flak
   unless its script expects both endings.
 - **`SessionProgressScreen` is pushed before its task text arrives.** `#task-description` is filled by the first
   `apply_snapshot`; wait for the text, not only for the screen.
+- **An idle session is not a finished run (114.h).** `_submit_or_queue_prompt` hands the prompt to the channel
+  poller, which starts the run later. A loop that stops as soon as `session.is_running` is False can stop before the
+  run began (`test_mounted_openrouter_auth_picker_router_session_and_resume_flow` failed so in CI). Wait for the
+  answer in the transcript *and* `is_running is False`, with `wait_for_condition`.
 
 ## Connector session lease: start-up budget vs contention window (114.c)
 
@@ -1010,3 +1014,19 @@ failed with `herdr_command_unavailable` for reasons unrelated to their subject.
   unless the deadline is its subject.
 - **Reading `capture.jsonl` while a fake runs.** The fake may be mid-write. Parse only newline-terminated records
   (`text.split("\n")[:-1]`), as `commands()` in `tests/tui/test_herdr_activation_composed.py` does.
+- **Direct-construction tests bind it through the helper (114.h).** `reporter(root=..., command_timeout_seconds=...)`
+  (`tests/agents/slo_agent/herdr/test_reporter.py`) and `active_reporter` take the deadline; the
+  `owner._config.model_copy(update={"binary_path": ...})` rebinding keeps it. Every Herdr test that runs the fake
+  passes `fake_herdr.command_timeout_seconds`, except the deadline subjects: `test_public_timeout_retains_effect`,
+  `test_reporter_timeout_does_not_drain_independent_viewer`, and the cases `test_activation_lifetime[timeout|cancel]`
+  (the hung fake ends only at the deadline), `test_viewer_lock_waiter_superseded_report_never_spawns[timeout-*]`,
+  `test_shutdown_and_patch_cutoffs[release_timeout]`, `test_restore_uncertainty_batch[timeout|stale_timeout]`.
+  These are the only Herdr tests that take about 1 s; a newly bound test that suddenly takes about 10 s had the
+  deadline as its subject.
+- **Fair harness waits in Herdr tests (114.h).** Waits for the fake's capture, a barrier or a drain use a per-file
+  `_FAIR_WAIT_SECONDS` = 10.0 (was 0.5–5 s). `test_admitted_effect_survives_but_new_request_is_refused` and
+  `test_shutdown_and_patch_cutoffs[stale_between_patches]` failed in CI on 0.5 s and 0.8 s capture waits.
+- **Product close budget is fixed at 2.0 s.** `HerdrReporter.close` (`reporter.py`, `_close_deadline = now + 2.0`;
+  `HerdrReporterConfigDAO.close_timeout_seconds` is pinned 2.0) bounds every shutdown command. Tests that run
+  `close()` with real fake commands (`test_shutdown_and_patch_cutoffs[first_clear_failure]`, `test_shutdown_release`
+  sets the same 2 s by hand) can still miss it on a very slow runner. That is a product deadline; tests do not stretch it.

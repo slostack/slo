@@ -10,13 +10,21 @@ from tests.state_isolation import FakeHerdrFixture
 
 from tests.agents.slo_agent.herdr.test_reporter import publication, reporter
 
+_FAIR_WAIT_SECONDS: float = 10.0
+"""Harness bound for the fake Herdr, a test barrier or a drain; never a timing oracle.
+
+A loaded CI runner can take seconds to start the fake Herdr process or to run a
+thread-pool hop. Each wait ends as soon as its condition holds, so a passing
+test is never slower; a regression still fails instead of hanging.
+"""
+
 
 @pytest.mark.parametrize("case", ["corrupt", "overflow", "unsafe_mode"])
 async def test_counter_activation_refuses_without_send(
     fake_herdr: FakeHerdrFixture, tmp_path: Path, case: str
 ) -> None:
     """Invalid persisted counters disable activation without reset or executable entry."""
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     owner._transport._config = owner._config
     tmp_path.chmod(0o700)
@@ -47,7 +55,11 @@ async def test_counter_activation_refuses_without_send(
 @pytest.mark.parametrize("case", ["release_timeout", "first_clear_failure", "stale_between_patches"])
 async def test_shutdown_and_patch_cutoffs(fake_herdr: FakeHerdrFixture, tmp_path: Path, case: str) -> None:
     """Actual command entry stops on timeout, first clear failure or supersession."""
-    owner = reporter(root=tmp_path)
+    # "release_timeout" is the product's 1.0 s command deadline expiring; it keeps the default.
+    owner = reporter(
+        root=tmp_path,
+        command_timeout_seconds=None if case == "release_timeout" else fake_herdr.command_timeout_seconds,
+    )
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     tmp_path.chmod(0o700)
     owner._sequence_store.acquire()
@@ -74,7 +86,7 @@ async def test_shutdown_and_patch_cutoffs(fake_herdr: FakeHerdrFixture, tmp_path
     )
     try:
         if case == "stale_between_patches":
-            async with asyncio.timeout(delay=0.8):
+            async with asyncio.timeout(delay=_FAIR_WAIT_SECONDS):
                 while len(fake_herdr.capture.read_text().splitlines()) == before:
                     await asyncio.sleep(delay=0)
             owner.publish(publication=publication(generation=1))

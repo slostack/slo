@@ -19,6 +19,14 @@ from tests.state_isolation import FakeHerdrFixture
 from tests.agents.slo_agent.herdr.test_reporter import plain_slo, reporter
 from src.agents.slo_agent.herdr.dao import HerdrRestoreConfigDAO, HerdrRestoreReferenceDAO
 
+_FAIR_WAIT_SECONDS: float = 10.0
+"""Harness bound for the fake Herdr, a test barrier or a drain; never a timing oracle.
+
+A loaded CI runner can take seconds to start the fake Herdr process or to run a
+thread-pool hop. Each wait ends as soon as its condition holds, so a passing
+test is never slower; a regression still fails instead of hanging.
+"""
+
 
 class BarrierRestoreStore(HerdrRestoreStore):
     """Hold the first real immutable save until the session commits newer facts."""
@@ -46,7 +54,7 @@ async def test_cancellation_joins_actual_reporter_save(
     session = SloAgentSession.build(config=SessionConfigDAO(workdir=tmp_path, model_name="gpt-5.4"))
     await session.rename_session(session_name="existing")
     await session._prepare_herdr_capture_inputs(interactive=True)
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     store = BarrierRestoreStore(state_root=tmp_path)
     owner._restore_store = store
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
@@ -61,7 +69,7 @@ async def test_cancellation_joins_actual_reporter_save(
     assert publication is not None and publication.restore_capture is not None
     task = asyncio.create_task(coro=owner._consume_publication(publication=publication))
     try:
-        assert await asyncio.to_thread(store.entered.wait, timeout=5)
+        assert await asyncio.to_thread(store.entered.wait, timeout=_FAIR_WAIT_SECONDS)
         save_task = owner._save_task
         assert save_task is not None and not save_task.done()
         task.cancel()
@@ -74,7 +82,7 @@ async def test_cancellation_joins_actual_reporter_save(
         assert fake_herdr.capture.read_text() == ""
         store.release.set()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=5)
+            await asyncio.wait_for(task, timeout=_FAIR_WAIT_SECONDS)
         assert save_task.done() and not save_task.cancelled()
         assert owner._save_task is None and owner._restore_ack is None
         assert fake_herdr.capture.read_text() == ""
@@ -134,7 +142,7 @@ async def test_actual_prompt_cancellation_during_running_save(
         session = SloAgentSession.build(config=SessionConfigDAO(workdir=tmp_path, model_name="gpt-5.4"))
         await session.rename_session(session_name="existing")
         await session._prepare_herdr_capture_inputs(interactive=True)
-        owner = reporter(root=tmp_path)
+        owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
         store = BarrierRestoreStore(state_root=tmp_path)
         owner._restore_store = store
         owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
@@ -155,10 +163,10 @@ async def test_actual_prompt_cancellation_during_running_save(
 
         prompt = asyncio.create_task(coro=consume())
         try:
-            assert await asyncio.to_thread(store.entered.wait, timeout=5)
-            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert await asyncio.to_thread(store.entered.wait, timeout=_FAIR_WAIT_SECONDS)
+            await asyncio.wait_for(entered.wait(), timeout=_FAIR_WAIT_SECONDS)
             prompt.cancel()
-            events = await asyncio.wait_for(prompt, timeout=5)
+            events = await asyncio.wait_for(prompt, timeout=_FAIR_WAIT_SECONDS)
             assert any(event.kind == "run_aborted" for event in events)
             assert not session.is_running and not session._agent_is_injected
             assert not save_consumer.done()
@@ -172,7 +180,7 @@ async def test_actual_prompt_cancellation_during_running_save(
                 if event.kind in ("run_completed", "run_aborted", "run_failed")
             ] == ["run_aborted"]
             store.release.set()
-            await asyncio.wait_for(save_consumer, timeout=5)
+            await asyncio.wait_for(save_consumer, timeout=_FAIR_WAIT_SECONDS)
             assert owner._restore_ack is not None
             assert owner._restore_ack.capture == publication.restore_capture
         finally:
@@ -194,7 +202,7 @@ async def test_real_session_save_barrier_latest_publication(
     from src.auth.credential_dao import AuthType, CredentialDAO, ProviderName
     from src.auth.credential_resolver import CredentialResolver
 
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     store = BarrierRestoreStore(state_root=tmp_path)
     owner._restore_store = store
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
@@ -230,8 +238,8 @@ async def test_real_session_save_barrier_latest_publication(
         assert first is not None and first.restore_capture is not None
         task = asyncio.create_task(coro=owner._consume_publication(publication=first))
         try:
-            assert await asyncio.to_thread(store.entered.wait, timeout=5)
-            async with asyncio.timeout(5):
+            assert await asyncio.to_thread(store.entered.wait, timeout=_FAIR_WAIT_SECONDS)
+            async with asyncio.timeout(_FAIR_WAIT_SECONDS):
                 async for _ in session.invoke(text="private prompt sentinel"):
                     pass
             assert session.refresh_usage_snapshot().session_totals.total_tokens == 15
@@ -283,7 +291,7 @@ async def test_four_provider_publication_privacy_after_rotation(
     session = SloAgentSession.build(config=SessionConfigDAO(workdir=tmp_path, model_name="gpt-5.4"))
     await session.rename_session(session_name="initial")
     await session._prepare_herdr_capture_inputs(interactive=True)
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     assert tmp_path.resolve() == tmp_path and not tmp_path.is_symlink()
     tmp_path.chmod(0o700)
@@ -363,7 +371,7 @@ async def test_catalog_only_adoption_does_not_save_or_release(
     session = SloAgentSession.build(config=SessionConfigDAO(workdir=tmp_path, model_name="gpt-5.4"))
     await session.rename_session(session_name="existing")
     await session._prepare_herdr_capture_inputs(interactive=True)
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     tmp_path.chmod(0o700)
     owner._sequence_store.acquire()
@@ -469,7 +477,7 @@ async def test_real_routed_fallback_keeps_configured_capture(
         session = SloAgentSession.build(config=SessionConfigDAO(workdir=tmp_path, model_pool_dao=policy))
         await session.rename_session(session_name="existing")
         await session._prepare_herdr_capture_inputs(interactive=True)
-        owner = reporter(root=tmp_path)
+        owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
         owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
         tmp_path.chmod(0o700)
         owner._sequence_store.acquire()

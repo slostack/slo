@@ -6,6 +6,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import MethodType, ModuleType
+from typing import Optional
 from unittest.mock import Mock
 
 import pytest
@@ -15,6 +16,14 @@ from src.agents.slo_agent.herdr.reporter import HerdrReporter
 from tests.agents.slo_agent.herdr.test_cli_transport import RecordingAdmission
 from tests.state_isolation import FakeHerdrFixture
 from tests.agents.slo_agent.herdr.test_reporter import reporter
+
+_FAIR_WAIT_SECONDS: float = 10.0
+"""Harness bound for the fake Herdr, a test barrier or a drain; never a timing oracle.
+
+A loaded CI runner can take seconds to start the fake Herdr process or to run a
+thread-pool hop. Each wait ends as soon as its condition holds, so a passing
+test is never slower; a regression still fails instead of hanging.
+"""
 
 AUTHORITY_CHANGES = (
     ("_viewer_revoked", True),
@@ -33,12 +42,20 @@ def change_authority(*, owner: HerdrReporter, field: str, value: bool) -> None:
     setattr(target, field, value)
 
 
-def active_reporter(*, root: Path) -> HerdrReporter:
+def active_reporter(*, root: Path, command_timeout_seconds: Optional[float] = None) -> HerdrReporter:
     """Build inert collaborators and set only the two positive authority facts.
 
     No lease or activation I/O is claimed: these are independent policy inputs.
+
+    Args:
+        root (Path): Temporary root that owns the state and sequence files.
+        command_timeout_seconds (Optional[float], optional): Herdr command deadline, as for
+            ``reporter``. None keeps the product default. Defaults to None.
+
+    Returns:
+        HerdrReporter: Reporter that admits viewers.
     """
-    owner = reporter(root=root)
+    owner = reporter(root=root, command_timeout_seconds=command_timeout_seconds)
     owner._activation_released = owner._lease_held = True
     return owner
 
@@ -77,7 +94,7 @@ async def test_queued_live_authority(
     fake_herdr: FakeHerdrFixture, tmp_path: Path, field: str, value: bool
 ) -> None:
     """A queued command must observe changed authority before actual executable entry."""
-    owner = active_reporter(root=tmp_path)
+    owner = active_reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     transport = owner._transport
     transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     admission = LiveAdmission(owner=owner)
@@ -85,7 +102,7 @@ async def test_queued_live_authority(
     await transport._command_lock.acquire()
     invocation = asyncio.create_task(coro=transport.invoke(command=command, admission=admission))
     try:
-        async with asyncio.timeout(delay=0.5):
+        async with asyncio.timeout(delay=_FAIR_WAIT_SECONDS):
             while not transport._command_lock._waiters:
                 await asyncio.sleep(delay=0)
         assert not invocation.done() and admission.attempts == 0

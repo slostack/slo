@@ -20,8 +20,8 @@ _FAIR_WAIT_SECONDS: float = 12.0
 """Harness bound for the fake Herdr process to start; never a timing oracle.
 
 A loaded CI runner (two six-worker jobs sharing six vCPUs) can take seconds to
-start the fake Herdr process. The product's own one-second command deadline
-still runs inside this wait and is not stretched.
+start the fake Herdr process. Tests bind the fixture's command deadline, so a
+slow fake start is not a command timeout.
 """
 
 
@@ -36,7 +36,7 @@ async def test_already_admitted_a_accounts_without_followup(
         fake_herdr.executable.read_text()
         + f"\nif sys.argv[2] == 'report-agent':\n import select\n barrier = Path({str(fake_herdr.barrier)!r})\n while not barrier.read_text(): select.select([], [], [], 0.001)\n"
     )
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     tmp_path.chmod(0o700)
     owner._sequence_store.acquire()
@@ -92,7 +92,7 @@ async def test_failed_save_uncertain_release_blocks_replacement(
     fake_herdr: FakeHerdrFixture, tmp_path: Path, plain_slo: Path
 ) -> None:
     """Installed old reference survives uncertain withdrawal; no replacement leaks."""
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     tmp_path.chmod(0o700)
     owner._sequence_store.acquire()

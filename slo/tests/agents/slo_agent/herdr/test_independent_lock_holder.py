@@ -11,6 +11,14 @@ from tests.agents.slo_agent.herdr.test_cli_transport import RecordingAdmission
 from tests.agents.slo_agent.herdr.test_reporter import publication, reporter
 from tests.state_isolation import FakeHerdrFixture
 
+_FAIR_WAIT_SECONDS: float = 10.0
+"""Harness bound for the fake Herdr, a test barrier or a drain; never a timing oracle.
+
+A loaded CI runner can take seconds to start the fake Herdr process or to run a
+thread-pool hop. Each wait ends as soon as its condition holds, so a passing
+test is never slower; a regression still fails instead of hanging.
+"""
+
 
 async def test_reporter_timeout_does_not_drain_independent_viewer(
     fake_herdr: FakeHerdrFixture, tmp_path: Path
@@ -42,7 +50,7 @@ async def test_reporter_timeout_does_not_drain_independent_viewer(
         )
     )
     try:
-        async with asyncio.timeout(delay=5):
+        async with asyncio.timeout(delay=_FAIR_WAIT_SECONDS):
             while not fake_herdr.capture.read_text() or owner._transport._active is None:
                 await asyncio.sleep(delay=0)
         process = owner._transport._active

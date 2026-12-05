@@ -11,13 +11,21 @@ from tests.agents.slo_agent.herdr.test_cli_transport import RecordingAdmission
 from tests.agents.slo_agent.herdr.test_reporter import reporter
 from tests.state_isolation import FakeHerdrFixture
 
+_FAIR_WAIT_SECONDS: float = 10.0
+"""Harness bound for the fake Herdr, a test barrier or a drain; never a timing oracle.
+
+A loaded CI runner can take seconds to start the fake Herdr process or to run a
+thread-pool hop. Each wait ends as soon as its condition holds, so a passing
+test is never slower; a regression still fails instead of hanging.
+"""
+
 
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_retained_real_transport_drains_before_lease_release(
     fake_herdr: FakeHerdrFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
 ) -> None:
     """Final local drain joins a real child, never reaccounts or resends release."""
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     tmp_path.chmod(0o700)
     owner._sequence_store.acquire()
@@ -49,7 +57,7 @@ async def test_retained_real_transport_drains_before_lease_release(
         with pytest.raises(HerdrSequenceUnavailableError):
             contender.acquire()
         final_task = asyncio.create_task(coro=owner.drain_retained_external_resources())
-        await asyncio.wait_for(fut=entered.wait(), timeout=2)
+        await asyncio.wait_for(fut=entered.wait(), timeout=_FAIR_WAIT_SECONDS)
         retained = owner._retired_reporter_drain_task
         if cancel:
             for _ in range(2):

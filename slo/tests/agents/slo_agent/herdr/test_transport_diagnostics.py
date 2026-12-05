@@ -20,6 +20,7 @@ async def test_transport_failure_episode_recovers_once(
             binary_path=fake_herdr.executable,
             state_root=tmp_path,
             metadata_profile="compact",
+            command_timeout_seconds=fake_herdr.command_timeout_seconds,
         ),
         environment={},
     )

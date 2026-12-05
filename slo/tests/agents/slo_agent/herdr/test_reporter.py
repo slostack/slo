@@ -1,6 +1,7 @@
 """Reporter ownership and deterministic publication regressions."""
 
 from pathlib import Path
+from typing import Optional
 
 import pytest
 
@@ -22,6 +23,14 @@ from src.agents.slo_agent.herdr.dao import (
 from src.agents.slo_agent.herdr.service import HerdrCliTransport
 from src.agents.slo_agent.herdr.reporter import HerdrReporter
 from src.agents.slo_agent.herdr.sequence_store import HerdrSequenceStore
+
+_FAIR_WAIT_SECONDS: float = 10.0
+"""Harness bound for the fake Herdr, a test barrier or a drain; never a timing oracle.
+
+A loaded CI runner can take seconds to start the fake Herdr process or to run a
+thread-pool hop. Each wait ends as soon as its condition holds, so a passing
+test is never slower; a regression still fails instead of hanging.
+"""
 
 SESSION = "00000000-0000-4000-8000-000000000001"
 
@@ -50,7 +59,7 @@ async def test_missing_plain_slo_withdraws_installed_reference(
     """PATH loss releases an installed reference before identity-only replacement."""
     import json
 
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     tmp_path.chmod(0o700)
     owner._sequence_store.acquire()
@@ -120,10 +129,24 @@ def publication(*, generation: int = 0, eligible: bool = False) -> HerdrPublicat
     )
 
 
-def reporter(*, root: Path) -> HerdrReporter:
-    """Construct inert collaborators under the caller's temporary root."""
+def reporter(*, root: Path, command_timeout_seconds: Optional[float] = None) -> HerdrReporter:
+    """Construct inert collaborators under the caller's temporary root.
+
+    Args:
+        root (Path): Temporary root that owns the state and sequence files.
+        command_timeout_seconds (Optional[float], optional): Herdr command deadline. A test that runs
+            the fake Herdr passes ``fake_herdr.command_timeout_seconds`` so a slow fake start on a
+            loaded runner is not a timeout. None keeps the product default (1.0 s), for tests whose
+            subject is that deadline and tests that never run a command. Defaults to None.
+
+    Returns:
+        HerdrReporter: Reporter whose transport and copies of its config carry the deadline.
+    """
+    deadline: dict[str, float] = (
+        {} if command_timeout_seconds is None else {"command_timeout_seconds": command_timeout_seconds}
+    )
     config = HerdrReporterConfigDAO(
-        pane_id="p", binary_path=root / "fake", state_root=root, metadata_profile="compact"
+        pane_id="p", binary_path=root / "fake", state_root=root, metadata_profile="compact", **deadline
     )
     return HerdrReporter(
         config=config,
@@ -542,7 +565,7 @@ async def test_real_send_claim(fake_herdr: FakeHerdrFixture, tmp_path: Path) -> 
     """Real registered execution crosses durable reserve, admission and accounting."""
     import json
 
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     tmp_path.chmod(0o700)
     owner._sequence_store.acquire()
@@ -563,7 +586,7 @@ async def test_report_steps(fake_herdr: FakeHerdrFixture, tmp_path: Path) -> Non
     """Claim, semantic deduplication and two empty-display patches compose for real."""
     import json
 
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     tmp_path.chmod(0o700)
     owner._sequence_store.acquire()
@@ -587,7 +610,7 @@ async def test_bootstrap_batch(fake_herdr: FakeHerdrFixture, tmp_path: Path, pla
     """Bootstrap installs restore before display and never retries it in the same pass."""
     import json
 
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     tmp_path.chmod(0o700)
     owner._sequence_store.acquire()
@@ -615,7 +638,7 @@ async def test_shutdown_release(fake_herdr: FakeHerdrFixture, tmp_path: Path) ->
     import asyncio
     import json
 
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     tmp_path.chmod(0o700)
     owner._sequence_store.acquire()
@@ -666,7 +689,7 @@ async def test_activation(fake_herdr: FakeHerdrFixture, tmp_path: Path) -> None:
     """Activation withdraws retained claims exactly once before granting authority."""
     import json
 
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     owner._transport._config = owner._config
     tmp_path.chmod(0o700)
@@ -698,10 +721,10 @@ async def test_usage_update_during_identical_config_save_reuses_reference(
         def save(self, *, config: HerdrRestoreConfigDAO) -> HerdrRestoreReferenceDAO:
             """Wait for explicit publication supersession before completing storage."""
             entered.set()
-            assert release.wait(timeout=5)
+            assert release.wait(timeout=_FAIR_WAIT_SECONDS)
             return super().save(config=config)
 
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._restore_store = BarrierStore()
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     tmp_path.chmod(0o700)
@@ -711,7 +734,7 @@ async def test_usage_update_during_identical_config_save_reuses_reference(
     owner.publish(publication=first)
     task = asyncio.create_task(coro=owner._consume_publication(publication=first))
     try:
-        assert await asyncio.to_thread(entered.wait, timeout=5)
+        assert await asyncio.to_thread(entered.wait, timeout=_FAIR_WAIT_SECONDS)
         latest = first.model_copy(
             update={
                 "snapshot": first.snapshot.model_copy(
@@ -760,7 +783,11 @@ async def test_viewer_lock_waiter_superseded_report_never_spawns(
         " while not barrier.read_text(): select.select([], [], [], 0.001)\n"
     )
     fake_herdr.executable.write_text(script)
-    owner = reporter(root=tmp_path)
+    # The "timeout" cutoff is the product's 1.0 s command deadline expiring; it keeps the default.
+    owner = reporter(
+        root=tmp_path,
+        command_timeout_seconds=None if cutoff == "timeout" else fake_herdr.command_timeout_seconds,
+    )
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     tmp_path.chmod(0o700)
     owner._sequence_store.acquire()
@@ -771,7 +798,7 @@ async def test_viewer_lock_waiter_superseded_report_never_spawns(
         )
     )
     # Observe actual executable entry, not merely an invoke mock.
-    async with asyncio.timeout(0.5):
+    async with asyncio.timeout(_FAIR_WAIT_SECONDS):
         while not fake_herdr.capture.read_text():
             await asyncio.sleep(0)
     first = publication()

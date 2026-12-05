@@ -15,15 +15,42 @@ import select
 import socket
 import subprocess
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Protocol
 
-import pytest
+if TYPE_CHECKING:
+    # Writers import this module before acknowledging startup; keep pytest out of that path.
+    import pytest
 
 _CAPTURE_WRITER_SCRIPT: Path = (
     Path(__file__).resolve().parents[4] / "src/agents/slo_agent/orchestrator/capture_writer.py"
 )
 # Match production child argv without depending on one developer's virtualenv path.
 _HARNESS_PYTHON: str = sys.executable
+
+
+class AttributePatcher(Protocol):
+    """Replace one attribute for a lifetime the caller owns; ``pytest.MonkeyPatch`` conforms."""
+
+    def setattr(self, target: object, name: str, value: object) -> None:
+        """Replace ``target.name`` with ``value`` until the owner's lifetime ends."""
+
+
+class ChildProcessPatch:
+    """Patch attributes for the rest of one finite child process; process exit is the undo.
+
+    The writer bootstrap uses this instead of ``pytest.MonkeyPatch`` so that it
+    imports no test runner before production's 1 s startup acknowledgement.
+    """
+
+    def setattr(self, target: object, name: str, value: object) -> None:
+        """Replace ``target.name`` with ``value`` for the remaining process lifetime.
+
+        Args:
+            target (object): Module, class or object that owns the attribute.
+            name (str): Attribute to replace.
+            value (object): Replacement kept until the child process exits.
+        """
+        setattr(target, name, value)
 
 
 class CleanDrainScenario:
@@ -225,18 +252,19 @@ class CaptureLaunchContainment:
         writer/workload/helper scripts rooted in that test's resolved tmp path.
     """
 
-    def __init__(self, *, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, *, root: Path, monkeypatch: AttributePatcher) -> None:
         """Bind the resolved test root and install default-deny tripwires.
 
         Args:
             root (Path): Resolved pytest-owned root for scripts and outputs.
-            monkeypatch (pytest.MonkeyPatch): Scoped pytest patch owner.
+            monkeypatch (AttributePatcher): Scoped pytest patch owner, or a
+                ``ChildProcessPatch`` inside a finite child.
         """
         self._root: Path = root.resolve(strict=True)
         self._approved: dict[Path, tuple[int, ...]] = {}
         self.writer_pids: list[int] = []
         self._writer_bootstrap: Path | None = None
-        self._monkeypatch: pytest.MonkeyPatch = monkeypatch
+        self._monkeypatch: AttributePatcher = monkeypatch
         self._real_popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen
         self._real_create_subprocess_exec: Callable[..., Any] = asyncio_module.create_subprocess_exec
         self._install_network_guard()
@@ -257,28 +285,28 @@ class CaptureLaunchContainment:
                 "import os, sys, runpy, signal\nfrom pathlib import Path\n"
                 "signal.alarm(20)\n"
                 f"sys.path.insert(0, {str(_CAPTURE_WRITER_SCRIPT.parents[4])!r})\n"
-                "from tests.agents.slo_agent.orchestrator.capture_test_safety import CaptureLaunchContainment\n"
+                "from tests.agents.slo_agent.orchestrator.capture_test_safety import (\n"
+                "    CaptureLaunchContainment, ChildProcessPatch)\n"
                 f"root = Path({str(self._root)!r})\n"
                 "expected = tuple(int(os.environ[key]) for key in "
                 "('SLO_CAPTURE_WRITER_ACK_FD', 'SLO_CAPTURE_CONTROL_FD', 'SLO_CAPTURE_APPEND_LOCK_FD'))\n"
                 "CaptureLaunchContainment.install_child_audit(root=root, expected_fds=expected)\n"
                 "CaptureLaunchContainment.install_writer_fd_checks(root=root, expected_fds=expected)\n"
                 # Deny reporter until it too has a child-local admission proof.
-                "import pytest\n"
-                "CaptureLaunchContainment.install_reporter_bootstrap(root=root, monkeypatch=pytest.MonkeyPatch())\n"
+                "CaptureLaunchContainment.install_reporter_bootstrap(root=root, monkeypatch=ChildProcessPatch())\n"
                 f"runpy.run_path({str(_CAPTURE_WRITER_SCRIPT)!r}, run_name='__main__')\n"
             ),
         )
         self._writer_bootstrap = path
 
     @classmethod
-    def install_reporter_bootstrap(cls, *, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def install_reporter_bootstrap(cls, *, root: Path, monkeypatch: AttributePatcher) -> None:
         """Admit only the exact production reporter through an owned audited script.
 
         Args:
             root (Path): Validated capture test root inherited by the writer.
-            monkeypatch (pytest.MonkeyPatch): Caller-owned lifetime; pytest callers
-                must undo it at teardown. Finite children own it until process exit.
+            monkeypatch (AttributePatcher): Caller-owned lifetime; pytest callers
+                must undo it at teardown. Finite children pass ``ChildProcessPatch``.
         """
         guard = cls(root=root, monkeypatch=monkeypatch)
         original_popen = guard._real_popen
@@ -436,6 +464,8 @@ class CaptureLaunchContainment:
             if event == "call" and frame.f_code.co_name == "invoke":
                 evidence["entry"] = frame.f_globals["__name__"]
                 evidence["file"] = frame.f_globals["__file__"]
+                # The writer must acknowledge within production's 1 s startup budget.
+                evidence["test_runner_loaded"] = "pytest" in sys.modules
                 proof.write_text(json.dumps(evidence), encoding="utf-8")
             if frame.f_code.co_name != "_drain_capture_input":
                 return trace

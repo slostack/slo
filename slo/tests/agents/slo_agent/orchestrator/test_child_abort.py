@@ -43,8 +43,15 @@ from tests.agents.slo_agent.orchestrator.released_schemas import (
 _PARENT: str = "orch-1"
 _OWNER: str = "owner-1"
 _RUN_ID: str = "7d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"
-_BOUNDED_SECONDS: float = 2.0
-"""Deadline for operations that must not block; never a timing oracle."""
+_BOUNDED_SECONDS: float = 10.0
+"""Deadline for operations that must not block; never a timing oracle.
+
+A fair 10 s: on a loaded CI runner an abort that joins the reaped fake child, its
+terminal relay and the fleet-store writes took longer than the old 2 s. Every
+bounded wait here expects completion, none expects expiry, and the fake child's
+reap is immediate, so no product deadline depends on this value and a pass is
+never slower.
+"""
 
 _T = TypeVar("_T")
 

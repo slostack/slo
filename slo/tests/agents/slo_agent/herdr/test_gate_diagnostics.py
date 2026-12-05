@@ -15,7 +15,7 @@ def isolated_gate_diagnostics(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(target=HerdrEnvironmentGate, name="_failure_times", value={}, raising=False)
 
 
-@pytest.mark.parametrize(argnames="case", argvalues=["switch", "pane", "binary", "profile"])
+@pytest.mark.parametrize(argnames="case", argvalues=["switch", "pane", "binary", "profile", "deadline"])
 def test_invalid_gate_emits_fixed_diagnostic(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, case: str
 ) -> None:
@@ -26,6 +26,7 @@ def test_invalid_gate_emits_fixed_diagnostic(
         "pane": ("HERDR_PANE_ID", "private-pane\nsentinel"),
         "binary": ("HERDR_BIN_PATH", "private-relative-sentinel"),
         "profile": ("SLO_HERDR_METADATA_PROFILE", "private-profile-sentinel"),
+        "deadline": ("SLO_HERDR_COMMAND_TIMEOUT_SECONDS", "private-deadline-sentinel"),
     }[case]
     environment[key] = value
     result = HerdrEnvironmentGate.build(environment=environment, state_root=tmp_path / "state")

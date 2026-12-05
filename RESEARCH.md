@@ -984,3 +984,29 @@ MR !192 failed CI four times on timing flakes. Two causes: concurrent suites on 
   pipelines only when `AST_ENABLE_MR_PIPELINES == "true"`, which this project does not set; otherwise it runs only in
   branch pipelines. Suppressing branch pipelines for open MRs would silently stop secret detection on MR branches.
   Set that variable first if duplicate pipelines are ever removed.
+
+## Herdr command deadline: configurable range and the 10 s test deadline (114.e)
+
+Every Herdr CLI command runs under one lock-inclusive deadline, `HerdrReporterConfigDAO.command_timeout_seconds`
+(`slo/src/agents/slo_agent/herdr/dao.py`), applied by `asyncio.timeout` in `HerdrCliTransport.invoke`. It was pinned
+at exactly 1.0 s. On the loaded CI runner the Python fake Herdr sometimes started more than 1.0 s late, so tests
+failed with `herdr_command_unavailable` for reasons unrelated to their subject.
+
+- **Range 1.0–12.0 s, default 1.0 s.** `SLO_HERDR_COMMAND_TIMEOUT_SECONDS` overrides it. `HerdrEnvironmentGate`
+  reads it; unset or empty keeps 1.0 s, so users see no change. A value that is not a number from 1.0 to 12.0 is
+  `herdr_invalid_configuration` (Herdr reporting becomes unavailable), never a silent default. The 12 s ceiling
+  keeps a slow Herdr from holding the shared command lock long enough to stall reporting and viewers.
+- **Tests use 10 s.** The `fake_herdr` fixture exports `SLO_HERDR_COMMAND_TIMEOUT_SECONDS=10.0` and exposes it as
+  `FakeHerdrFixture.command_timeout_seconds`. Session, TUI, CLI and integration tests get it through the normal
+  environment path. Tests that build `HerdrReporterConfigDAO` directly pass it themselves
+  (`transport_for`, `test_visualizer_acceptance.py`).
+- **Deadline-subject tests keep 1.0 s.** A test that proves a timeout keeps the product default: env-path tests
+  `monkeypatch.delenv("SLO_HERDR_COMMAND_TIMEOUT_SECONDS")`; direct tests leave the field unset or pass 1.0.
+  Examples: `test_mounted_wire_fault_close_authority[timeout-*]` (a 10 s timeout overruns the fixed 2 s close
+  budget), `test_runner_retains_child_and_lease_until_final_drain`, `test_ignores_term_timeout`,
+  `test_transport_waiter`, `test_reservation_outlives_viewer_deadline`.
+- **Known gap.** Many direct-construction Herdr tests (`reporter(root=...)`, `active_reporter`) still use 1.0 s
+  with a real fake. If one flakes with `herdr_command_unavailable`, bind `fake_herdr.command_timeout_seconds`
+  unless the deadline is its subject.
+- **Reading `capture.jsonl` while a fake runs.** The fake may be mid-write. Parse only newline-terminated records
+  (`text.split("\n")[:-1]`), as `commands()` in `tests/tui/test_herdr_activation_composed.py` does.

@@ -173,6 +173,22 @@ def faux_pool(*, pool_dao: ModelPoolDAO, **kwargs: object) -> ModelPool:
     return ModelPool(pool_dao=pool_dao, models={entry.model_name: faux for entry in pool_dao.entries})
 
 
+def restore_records(*, capture: Path) -> list[list[str]]:
+    """Read the complete fake Herdr records that advertise a restore command.
+
+    A running fake may be mid-write, so only newline-terminated records count;
+    the text after the last newline is a partial record and is ignored.
+
+    Args:
+        capture (Path): The fake Herdr's argv capture file.
+
+    Returns:
+        list[list[str]]: Complete argv records containing ``--herdr-restore``, in write order.
+    """
+    records: list[str] = capture.read_text().split("\n")[:-1]
+    return [json.loads(line) for line in records if "--herdr-restore" in line]
+
+
 async def publish_session(*, session: SloAgentSession, capture: Path) -> None:
     """Keep actual mount/provenance and current history beyond the advertised revision."""
     app = SloTUI(session=session)
@@ -181,9 +197,9 @@ async def publish_session(*, session: SloAgentSession, capture: Path) -> None:
         async for _ in session.invoke(text="first offline prompt"):
             pass
         async with asyncio.timeout(15):
-            while "--herdr-restore" not in capture.read_text():
+            while not (advertised := restore_records(capture=capture)):
                 await asyncio.sleep(0.01)
-        row = next(json.loads(line) for line in capture.read_text().splitlines() if "--herdr-restore" in line)
+        row = advertised[0]
         index = row.index("--resume") - 1
         argv = row[index : index + 5]
         write_json(name="advertised.json", value=argv)

@@ -15,6 +15,8 @@ HOSTILE_NAMES: tuple[str, ...] = (
     "HERDR_FUTURE_SETTING",
     "SLO_HERDR_METADATA_PROFILE",
     "slo_herdr_metadata_profile",
+    "SLO_HERDR_COMMAND_TIMEOUT_SECONDS",
+    "slo_herdr_command_timeout_seconds",
 )
 
 
@@ -93,6 +95,7 @@ def test_default_fixture_disables_herdr_and_preserves_terminal_blocker() -> None
     assert os.environ.get("SLO_HERDR_DISABLED") == "1"
     assert not any(name.upper().startswith("HERDR_") for name in os.environ)
     assert "SLO_HERDR_METADATA_PROFILE" not in os.environ
+    assert "SLO_HERDR_COMMAND_TIMEOUT_SECONDS" not in os.environ
     assert getattr(VisualizerLauncher._default_spawn, "__test_stub__", False)
 
 

@@ -44,8 +44,12 @@ def native_factory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
 
 
 def commands(fake: FakeHerdrFixture) -> list[list[str]]:
-    """Read complete argv records from the identity-guarded temporary capture."""
-    return [json.loads(line) for line in fake.capture.read_text().splitlines()]
+    """Read complete argv records from the identity-guarded temporary capture.
+
+    A running fake may be mid-write, so only newline-terminated records count;
+    the text after the last newline is a partial record and is ignored.
+    """
+    return [json.loads(line) for line in fake.capture.read_text().split("\n")[:-1]]
 
 
 async def eventually(predicate: Callable[[], bool]) -> None:

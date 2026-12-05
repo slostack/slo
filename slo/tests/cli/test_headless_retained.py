@@ -44,7 +44,12 @@ def require_retained(reference: weakref.ReferenceType[RetainedOwner]) -> Retaine
 async def test_runner_retains_child_and_lease_until_final_drain(
     tmp_path: Path, fake_herdr: FakeHerdrFixture, monkeypatch: pytest.MonkeyPatch, persistent: bool
 ) -> None:
-    """Repeated runner cancellation cannot abandon its real quarantined session."""
+    """Repeated runner cancellation cannot abandon its real quarantined session.
+
+    The never-answering release must reach the product's default deadline, so
+    the test removes the fixture's longer deadline.
+    """
+    monkeypatch.delenv(name="SLO_HERDR_COMMAND_TIMEOUT_SECONDS")
     # Extend the registered regular file in place, preserving the guard's inode.
     fake_herdr.guard.require_registered(path=fake_herdr.executable)
     with fake_herdr.executable.open(mode="a", encoding="utf-8") as stream:

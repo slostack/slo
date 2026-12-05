@@ -24,8 +24,8 @@ _FAIR_WAIT_SECONDS: float = 12.0
 """Harness bound for the fake Herdr process to start; never a timing oracle.
 
 A loaded CI runner (two six-worker jobs sharing six vCPUs) can take seconds to
-start the fake Herdr process. The product's own one-second command deadline
-still runs inside this wait and is not stretched.
+start the fake Herdr process. Tests bind the fixture's configured command
+deadline, except the one whose subject is the product's 1.0 s default.
 """
 
 
@@ -43,7 +43,8 @@ async def test_operational_viewer_supersedes_queued_report(
     The lease is setup, but A is reserved only after the real viewer enters.
     Reservation completion and transport entry have distinct barriers: never
     poll for a waiter while the filesystem worker is still reserving A.
-    The real one-second deadline remains active throughout viewer contention.
+    The real configured deadline remains active throughout viewer contention;
+    the ``timeout`` ending waits for it to expire.
     """
     fake_herdr.guard.require_registered(path=fake_herdr.executable)
     with fake_herdr.executable.open(mode="a", encoding="utf-8") as stream:
@@ -53,7 +54,12 @@ async def test_operational_viewer_supersedes_queued_report(
             ' print(\'{"result":{"pane":{"pane_id":"pane-2"}}}\')\n'
         )
     owner = active_reporter(root=tmp_path)
-    owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
+    owner._transport._config = owner._config.model_copy(
+        update={
+            "binary_path": fake_herdr.executable,
+            "command_timeout_seconds": fake_herdr.command_timeout_seconds,
+        }
+    )
     owner._sequence_store.acquire()
     viewer = owner.build_visualizer()
     reserve_release = threading.Event()
@@ -102,7 +108,7 @@ async def test_operational_viewer_supersedes_queued_report(
         coro=viewer.invoke(request=HerdrVisualizerRequestDAO(parent_session_id=PARENT, history_root=tmp_path))
     )
     try:
-        async with asyncio.timeout(delay=2):
+        async with asyncio.timeout(delay=_FAIR_WAIT_SECONDS):
             while not fake_herdr.capture.read_text():
                 assert not launch.done(), "Viewer ended before executable entry"
                 await asyncio.sleep(delay=0)
@@ -125,7 +131,7 @@ async def test_operational_viewer_supersedes_queued_report(
         assert not old.done() and not launch.done()
         assert owner._transport._command_lock._waiters
         assert owner._admitted_ticket is None
-        assert owner._transport._config.command_timeout_seconds == 1.0
+        assert owner._transport._config.command_timeout_seconds == fake_herdr.command_timeout_seconds
         ticket = owner._reserved_ticket
         assert ticket is not None
         assert owner._sequence_store._load().lifecycle_sequence == ticket.sequence
@@ -186,7 +192,10 @@ async def test_operational_viewer_supersedes_queued_report(
 async def test_reservation_outlives_viewer_deadline(
     tmp_path: Path, fake_herdr: FakeHerdrFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An expired viewer is not queued-A evidence; superseded late A still cannot spawn."""
+    """An expired viewer is not queued-A evidence; superseded late A still cannot spawn.
+
+    The product's 1.0 s default deadline is this test's subject, so it keeps it.
+    """
     fake_herdr.guard.require_registered(path=fake_herdr.executable)
     with fake_herdr.executable.open(mode="a", encoding="utf-8") as stream:
         stream.write("if sys.argv[2] == 'split':\n import select\n select.select([], [], [], 10)\n")
@@ -254,7 +263,12 @@ async def test_public_viewer_joins_already_admitted_report(
             'if sys.argv[2] == \'split\': print(\'{"result":{"pane":{"pane_id":"pane-2"}}}\')\n'
         )
     owner = active_reporter(root=tmp_path)
-    owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
+    owner._transport._config = owner._config.model_copy(
+        update={
+            "binary_path": fake_herdr.executable,
+            "command_timeout_seconds": fake_herdr.command_timeout_seconds,
+        }
+    )
     owner._sequence_store.acquire()
     viewer = owner.build_visualizer()
     first = publication()
@@ -356,7 +370,12 @@ async def test_public_retained_outcome(tmp_path: Path, fake_herdr: FakeHerdrFixt
             '\'{"result":{"pane":{"pane_id":"pane-2"}}}\')\n'
         )
     owner = active_reporter(root=tmp_path)
-    owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
+    owner._transport._config = owner._config.model_copy(
+        update={
+            "binary_path": fake_herdr.executable,
+            "command_timeout_seconds": fake_herdr.command_timeout_seconds,
+        }
+    )
     viewer = owner.build_visualizer()
     request = HerdrVisualizerRequestDAO(parent_session_id=PARENT, history_root=tmp_path)
     try:
@@ -381,7 +400,12 @@ async def test_cancelled_waiter_does_not_cancel_shared_launch(
 ) -> None:
     """Cancel one public waiter twice while another receives the same owned result."""
     owner = active_reporter(root=tmp_path)
-    owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
+    owner._transport._config = owner._config.model_copy(
+        update={
+            "binary_path": fake_herdr.executable,
+            "command_timeout_seconds": fake_herdr.command_timeout_seconds,
+        }
+    )
     viewer = owner.build_visualizer()
     request = HerdrVisualizerRequestDAO(parent_session_id=PARENT, history_root=tmp_path)
     lock = owner._transport._command_lock

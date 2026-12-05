@@ -395,7 +395,10 @@ class HerdrReporterConfigDAO(HerdrDAO):
         description="Requested metadata projection profile."
     )
     command_timeout_seconds: float = Field(
-        default=1.0, ge=1.0, le=1.0, description="Fixed lock-inclusive deadline in seconds."
+        default=1.0,
+        ge=1.0,
+        le=12.0,
+        description="Lock-inclusive command deadline in seconds; 1.0 unless configured, at most 12.0.",
     )
     terminate_grace_seconds: float = Field(
         default=0.25, ge=0.25, le=0.25, description="Fixed terminate grace in seconds."

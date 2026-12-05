@@ -13,8 +13,8 @@ _FAIR_WAIT_SECONDS: float = 10.0
 """Harness bound for each of this test's sequential waits; never a timing oracle.
 
 A loaded CI runner (two six-worker jobs sharing six vCPUs) can take seconds to
-start the fake Herdr process. The product's own one-second command deadline
-still runs inside these waits and is not stretched.
+start the fake Herdr process. The "timeout" cases keep the product's 1.0 s
+command deadline, their subject; the others bind the fixture's deadline.
 """
 
 
@@ -23,7 +23,12 @@ async def test_restore_uncertainty_batch(
     fake_herdr: FakeHerdrFixture, tmp_path: Path, plain_slo: Path, case: str
 ) -> None:
     """An install failure retains identity; stale installs cannot send any old follow-up."""
-    owner = reporter(root=tmp_path)
+    # The "timeout" cases are the product's 1.0 s command deadline expiring; they keep the default.
+    deadline_cases = ("timeout", "stale_timeout")
+    owner = reporter(
+        root=tmp_path,
+        command_timeout_seconds=None if case in deadline_cases else fake_herdr.command_timeout_seconds,
+    )
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     assert tmp_path.resolve() == tmp_path and not tmp_path.is_symlink()
     tmp_path.chmod(0o700)

@@ -17,6 +17,14 @@ from src.agents.slo_agent.herdr.dao import (
 )
 from tests.agents.slo_agent.herdr.test_reporter import publication, reporter
 
+_FAIR_WAIT_SECONDS: float = 10.0
+"""Harness bound for the fake Herdr, a test barrier or a drain; never a timing oracle.
+
+A loaded CI runner can take seconds to start the fake Herdr process or to run a
+thread-pool hop. Each wait ends as soon as its condition holds, so a passing
+test is never slower; a regression still fails instead of hanging.
+"""
+
 
 async def test_save_success_does_not_recover_failed_install(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -140,7 +148,7 @@ async def test_actual_spawn_substitution_refused(
     import os
     from src.agents.slo_agent.herdr.dao import HerdrCliCommandDAO
 
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     target = fake_herdr.capture if case == "capture_replaced" else fake_herdr.executable
     assert target.resolve().parent == tmp_path.resolve() and not target.is_symlink()
     candidate = fake_herdr.executable
@@ -189,7 +197,7 @@ async def test_ordinary_operation_currentness(
     """Every ordinary ticket crosses real lock admission; stale work never spawns."""
     from src.agents.slo_agent.herdr.dao import HerdrRemoteBindingDAO
 
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     tmp_path.chmod(0o700)
     owner._sequence_store.acquire()
@@ -278,10 +286,10 @@ async def test_changed_capture_save_barrier(
         def save(self, *, config: HerdrRestoreConfigDAO) -> HerdrRestoreReferenceDAO:
             """Hold the finite write until the replacement has been published."""
             entered.set()
-            assert release.wait(timeout=5)
+            assert release.wait(timeout=_FAIR_WAIT_SECONDS)
             return super().save(config=config)
 
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     store = BarrierStore()
     owner._restore_store = store
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
@@ -290,7 +298,7 @@ async def test_changed_capture_save_barrier(
     owner.publish(publication=first)
     task = asyncio.create_task(coro=owner._consume_publication(publication=first))
     try:
-        assert await asyncio.to_thread(entered.wait, timeout=5)
+        assert await asyncio.to_thread(entered.wait, timeout=_FAIR_WAIT_SECONDS)
         assert first.restore_capture is not None
         capture: Optional[HerdrRestoreCaptureDAO] = first.restore_capture
         snapshot = first.snapshot
@@ -352,7 +360,7 @@ async def test_intermediate_close_preserves_remote_and_defect_evidence(
     from src.agents.slo_agent.herdr.dao import HerdrRemoteBindingDAO
     from src.agents.slo_agent.herdr.sequence_store import HerdrSequenceUnavailableError
 
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     owner._transport._config = owner._config
     tmp_path.chmod(0o700)
@@ -371,7 +379,7 @@ async def test_intermediate_close_preserves_remote_and_defect_evidence(
         owner._sequence_safe = False
     elif case == "cleanup":
         owner._cleanup_failed = True
-    contender = reporter(root=tmp_path)
+    contender = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     try:
         intermediate = await owner.close()
         assert intermediate.replacement == ("safe" if case == "normal" else "uncertain")

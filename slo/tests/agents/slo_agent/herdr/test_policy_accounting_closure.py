@@ -22,6 +22,14 @@ from src.agents.slo_agent.herdr.service import HerdrCliTransport
 from tests.state_isolation import FakeHerdrFixture
 from tests.agents.slo_agent.herdr.test_reporter import publication, reporter
 
+_FAIR_WAIT_SECONDS: float = 10.0
+"""Harness bound for the fake Herdr, a test barrier or a drain; never a timing oracle.
+
+A loaded CI runner can take seconds to start the fake Herdr process or to run a
+thread-pool hop. Each wait ends as soon as its condition holds, so a passing
+test is never slower; a regression still fails instead of hanging.
+"""
+
 
 def saved_restore() -> HerdrSavedRestoreDAO:
     """Build exact synthetic policy for pure admission and accounting tests."""
@@ -225,7 +233,7 @@ async def test_display_acknowledgement(
     cutoff: str,
 ) -> None:
     """Real admitted patches credit only current final success, not obsolete completions."""
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     assert tmp_path.resolve(strict=True) == tmp_path and not tmp_path.is_symlink()
     tmp_path.chmod(0o700)
@@ -257,7 +265,7 @@ async def test_display_acknowledgement(
         )
     )
     try:
-        await asyncio.wait_for(entered.wait(), timeout=2)
+        await asyncio.wait_for(entered.wait(), timeout=_FAIR_WAIT_SECONDS)
         assert owner._admitted_ticket is not None
         if cutoff == "revision":
             owner._revision += 1
@@ -291,7 +299,7 @@ async def test_definitive_spawn_failure(
     stale: bool,
 ) -> None:
     """Actual transport spawn-task failure restores exact pre-admission knowledge."""
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     assert tmp_path.resolve(strict=True) == tmp_path and not tmp_path.is_symlink()
     tmp_path.chmod(0o700)
@@ -349,7 +357,7 @@ async def test_claim_after_uncertain_install(tmp_path: Path, fake_herdr: FakeHer
     fake_herdr.guard.require_registered(path=fake_herdr.executable)
     script = fake_herdr.executable.read_text()
     fake_herdr.executable.write_text(script + "\nif '--herdr-restore' in sys.argv: sys.exit(9)\n")
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     assert tmp_path.resolve(strict=True) == tmp_path and not tmp_path.is_symlink()
     tmp_path.chmod(0o700)

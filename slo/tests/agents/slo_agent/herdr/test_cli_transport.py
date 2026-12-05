@@ -26,6 +26,7 @@ async def test_unexpected_finalizer_defect_seals_and_accounts(
             binary_path=fake_herdr.executable,
             state_root=tmp_path,
             metadata_profile="compact",
+            command_timeout_seconds=fake_herdr.command_timeout_seconds,
         ),
         environment={},
     )
@@ -329,7 +330,11 @@ async def test_invoke_admission(fake_herdr: FakeHerdrFixture, tmp_path: Path, al
 
     transport = HerdrCliTransport(
         config=HerdrReporterConfigDAO(
-            pane_id="p", binary_path=fake_herdr.executable, state_root=tmp_path, metadata_profile="compact"
+            pane_id="p",
+            binary_path=fake_herdr.executable,
+            state_root=tmp_path,
+            metadata_profile="compact",
+            command_timeout_seconds=fake_herdr.command_timeout_seconds,
         ),
         environment={},
     )

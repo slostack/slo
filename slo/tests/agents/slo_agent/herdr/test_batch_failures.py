@@ -14,7 +14,7 @@ async def test_batch_failure_cutoffs_and_refresh(
     fake_herdr: FakeHerdrFixture, tmp_path: Path, failure: str
 ) -> None:
     """Claim refusal stops all work; failed display does not prevent settlement."""
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     tmp_path.chmod(0o700)
     owner._sequence_store.acquire()

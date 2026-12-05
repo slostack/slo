@@ -15,13 +15,21 @@ from tests.agents.slo_agent.herdr.test_cli_transport import RecordingAdmission
 from tests.agents.slo_agent.herdr.test_reporter import publication, reporter
 from tests.state_isolation import FakeHerdrFixture
 
+_FAIR_WAIT_SECONDS: float = 10.0
+"""Harness bound for the fake Herdr, a test barrier or a drain; never a timing oracle.
+
+A loaded CI runner can take seconds to start the fake Herdr process or to run a
+thread-pool hop. Each wait ends as soon as its condition holds, so a passing
+test is never slower; a regression still fails instead of hanging.
+"""
+
 
 @pytest.mark.parametrize(argnames="cancel", argvalues=[False, True])
 async def test_shutdown_deadline_joins_durable_reservation(
     fake_herdr: FakeHerdrFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
 ) -> None:
     """Expiry seals release admission but cannot abandon the real reservation thread."""
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     assert tmp_path.resolve() == tmp_path and not tmp_path.is_symlink()
     tmp_path.chmod(0o700)
@@ -90,7 +98,7 @@ async def test_persistent_transport_failure_retains_real_lease(
     cancel: bool,
 ) -> None:
     """The final failed local attempt is cached with its actual child and pane lease."""
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     assert tmp_path.resolve() == tmp_path and not tmp_path.is_symlink()
     tmp_path.chmod(0o700)
@@ -167,7 +175,7 @@ async def test_real_lease_close_fault_retains_owner(
     fake_herdr: FakeHerdrFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, persistent: bool
 ) -> None:
     """Ambiguous close is inspection-only even when a second syscall would succeed."""
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     assert tmp_path.resolve() == tmp_path and not tmp_path.is_symlink()
     tmp_path.chmod(0o700)
@@ -192,13 +200,15 @@ async def test_real_lease_close_fault_retains_owner(
     try:
         with monkeypatch.context() as patch:
             patch.setattr(target=os, name="close", value=close_fd)
-            result = await asyncio.wait_for(fut=owner.close_transport(), timeout=2)
+            result = await asyncio.wait_for(fut=owner.close_transport(), timeout=_FAIR_WAIT_SECONDS)
             assert result.resources == "retained" and owner._lease_held
             assert owner._transport.closed and owner._transport.resources_drained
             assert owner._sequence_store._lease is lease and lease._fd == fd
             with pytest.raises(HerdrSequenceUnavailableError):
                 contender.acquire()
-            result = await asyncio.wait_for(fut=owner.drain_retained_external_resources(), timeout=2)
+            result = await asyncio.wait_for(
+                fut=owner.drain_retained_external_resources(), timeout=_FAIR_WAIT_SECONDS
+            )
             assert result.replacement == "uncertain"
             assert result.resources == "retained"
             assert owner._lease_held
@@ -210,7 +220,7 @@ async def test_real_lease_close_fault_retains_owner(
     finally:
         # The fixture knows no close occurred; production has no such evidence.
         original(fd)
-        await asyncio.wait_for(fut=owner._release_lease(), timeout=2)
+        await asyncio.wait_for(fut=owner._release_lease(), timeout=_FAIR_WAIT_SECONDS)
         contender.close()
 
 
@@ -219,7 +229,7 @@ async def test_admitted_cancellation_preserves_diagnostic_episode(
     fake_herdr: FakeHerdrFixture, tmp_path: Path, caplog: pytest.LogCaptureFixture, prior_failure: bool
 ) -> None:
     """Real admitted cancellation drains the child without failure or recovery diagnostics."""
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     assert tmp_path.resolve() == tmp_path and not tmp_path.is_symlink()
     tmp_path.chmod(0o700)
@@ -239,13 +249,13 @@ async def test_admitted_cancellation_preserves_diagnostic_episode(
         coro=owner._send_report_operation(operation="claim", publication=facts, revision=1)
     )
     try:
-        async with asyncio.timeout(delay=0.8):
+        async with asyncio.timeout(delay=_FAIR_WAIT_SECONDS):
             while not fake_herdr.capture.read_text():
                 await asyncio.sleep(delay=0)
         assert owner._admitted_ticket is not None
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(fut=task, timeout=2)
+            await asyncio.wait_for(fut=task, timeout=_FAIR_WAIT_SECONDS)
         assert owner._admitted_ticket is None and owner._transport.resources_drained
         assert owner._binding is not None and owner._binding.certainty == "possible"
         assert owner._lifecycle_ack is None
@@ -262,8 +272,8 @@ async def test_admitted_cancellation_preserves_diagnostic_episode(
     finally:
         if not task.done():
             task.cancel()
-        await asyncio.wait_for(fut=asyncio.gather(task, return_exceptions=True), timeout=3)
-        await asyncio.wait_for(fut=owner.close_transport(), timeout=2)
+        await asyncio.wait_for(fut=asyncio.gather(task, return_exceptions=True), timeout=_FAIR_WAIT_SECONDS)
+        await asyncio.wait_for(fut=owner.close_transport(), timeout=_FAIR_WAIT_SECONDS)
 
 
 @pytest.mark.parametrize(argnames="sink_throws", argvalues=[False, True])
@@ -275,7 +285,7 @@ async def test_retained_cleanup_emits_one_recovery_after_actual_drain(
     sink_throws: bool,
 ) -> None:
     """A successful final local reap ends its diagnostic episode, not remote uncertainty."""
-    owner = reporter(root=tmp_path)
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     assert tmp_path.resolve() == tmp_path and not tmp_path.is_symlink()
     tmp_path.chmod(0o700)
@@ -299,7 +309,7 @@ async def test_retained_cleanup_emits_one_recovery_after_actual_drain(
             fut=owner._transport.invoke(
                 command=HerdrCliCommandDAO(argv=("pane", "split")), admission=admission
             ),
-            timeout=2,
+            timeout=_FAIR_WAIT_SECONDS,
         )
         assert (await owner.close_transport()).resources == "retained"
         assert [record.message for record in caplog.records] == ["herdr_cleanup_unavailable"]
@@ -314,7 +324,9 @@ async def test_retained_cleanup_emits_one_recovery_after_actual_drain(
             original_warning(logger, message)
 
         monkeypatch.setattr(target=logging.Logger, name="warning", value=warning)
-        outcome = await asyncio.wait_for(fut=owner.drain_retained_external_resources(), timeout=2)
+        outcome = await asyncio.wait_for(
+            fut=owner.drain_retained_external_resources(), timeout=_FAIR_WAIT_SECONDS
+        )
         assert outcome.resources == "drained" and outcome.replacement == "uncertain"
         assert not owner._lease_held and owner._transport.resources_drained
         assert await owner.drain_retained_external_resources() is outcome
@@ -330,5 +342,7 @@ async def test_retained_cleanup_emits_one_recovery_after_actual_drain(
     finally:
         monkeypatch.setattr(target=owner._transport, name="_terminate_and_reap", value=original)
         if not owner._transport.resources_drained:
-            await asyncio.wait_for(fut=owner._transport._drain_quarantined_resources(), timeout=2)
-        await asyncio.wait_for(fut=owner._release_lease(), timeout=2)
+            await asyncio.wait_for(
+                fut=owner._transport._drain_quarantined_resources(), timeout=_FAIR_WAIT_SECONDS
+            )
+        await asyncio.wait_for(fut=owner._release_lease(), timeout=_FAIR_WAIT_SECONDS)

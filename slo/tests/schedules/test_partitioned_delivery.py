@@ -79,14 +79,23 @@ class GatedFreshRunner:
 
 
 class LeakingLease:
-    """A honker lock double that reports the lease lost on first renewal.
+    """A honker lock double that reports the lease lost once the run has started.
 
     honker is the third-party boundary here; the double exercises the engine's
-    renewal loop without waiting for a real TTL race.
+    renewal loop without waiting for a real TTL race. The loss waits for the
+    run's entry so the test always proves that a *started* delivery is
+    cancelled: on a loaded CI runner the first renewal (every third of the
+    one-second TTL) can otherwise fire before the delivery reaches its run.
     """
 
-    def __init__(self) -> None:
-        """Acquire trivially; every renewal fails."""
+    def __init__(self, *, run_entered: asyncio.Event) -> None:
+        """Acquire trivially; renewals fail once the run has entered.
+
+        Args:
+            run_entered (asyncio.Event): Set by the fresh-run double when the
+                delivery's run starts.
+        """
+        self._run_entered: asyncio.Event = run_entered
         self.renew_calls: int = 0
 
     def __enter__(self) -> "LeakingLease":
@@ -94,16 +103,17 @@ class LeakingLease:
         return self
 
     def renew(self, ttl: int | None = None) -> bool:
-        """Report the lease lost after the first renewal attempt.
+        """Keep the lease until the run has entered, then report it lost.
 
         Args:
             ttl (int | None): Unused; matches the honker signature.
 
         Returns:
-            bool: False — another owner took the expired lease.
+            bool: True before the run entered; False afterwards — another
+                owner took the expired lease.
         """
         self.renew_calls += 1
-        return False
+        return not self._run_entered.is_set()
 
     def __exit__(self, exc_type: object, exc: object, traceback: object) -> Literal[False]:
         """Release the lease."""
@@ -177,7 +187,15 @@ async def _create_schedule_with_two_invocations(*, tmp_path: Path, now: datetime
     return created.id, [first.id, second.id]
 
 
-async def _wait_for(*, event: asyncio.Event, timeout_seconds: float = 5.0) -> None:
+_FAIR_WAIT_SECONDS: float = 12.0
+"""Harness bound for one awaited event; never a timing oracle.
+
+A loaded CI runner (two six-worker jobs sharing six vCPUs) can take seconds
+to open the real databases before a delivery reaches its run.
+"""
+
+
+async def _wait_for(*, event: asyncio.Event, timeout_seconds: float = _FAIR_WAIT_SECONDS) -> None:
     """Await one event with a bound."""
     await asyncio.wait_for(event.wait(), timeout=timeout_seconds)
 
@@ -265,7 +283,7 @@ async def test_lost_lease_cancels_the_delivery(tmp_path: Path) -> None:
     schedule_id, invocation_ids = await _create_schedule_with_two_invocations(tmp_path=tmp_path, now=now)
     gate = asyncio.Event()
     runner = GatedFreshRunner(gate=gate)
-    lease = LeakingLease()
+    lease = LeakingLease(run_entered=runner.entered)
     engine = ScheduleEngine(
         db_path=tmp_path / "schedules.db",
         channel_db_path=tmp_path / "channels.db",

@@ -4,7 +4,6 @@ import {
   clampSidebarWidthPx,
   type LocalSessionSummary,
   type NodeView,
-  type RemoteNodeReferenceInput,
   type SessionActivity,
   type SessionRef,
   type SessionRole,
@@ -19,9 +18,11 @@ import { listSidebarRoots, type SidebarRoot } from './sessionTree'
 /**
  * The sidebar tree (113.a.2.1 §7.2, 113.a.2.9 §7.1): one section per node, then that node's project
  * groups and session rows. Only top-level sessions have rows; a root with sub-agents carries an "N agents"
- * badge, and its sub-agents open as tabs in the chat (114 §5.5, replacing the nested rows of 113.a.2.12 §4). It keeps the 113.a.2.3 and
- * 113.a.2.4 controls (a state label per row, **Hide** on local stopped rows, the **Show hidden** list,
- * **New session**, the resizer) and adds the node actions and **Add remote node**.
+ * badge, and its sub-agents open as tabs in the chat (114 §5.5, replacing the nested rows of 113.a.2.12 §4).
+ * It keeps **New session** at the top (113.a.2.4 §6.5), a state label and, on local stopped rows, **Hide** per
+ * row (113.a.2.3 §6.4), and the resizer. Its only navigation is **Settings** in the footer (114.b.S), beside the
+ * Slo wordmark: Providers, Remote nodes and their actions, the hidden sessions with Restore, User skills,
+ * Environment and SLO.md all live on the Settings page. Node headers here show state, never node actions.
  *
  * Pure view: `DesktopApp` owns the data and every decision and passes the state in. The view only
  * reports what the user asked for, through the callbacks in `SessionSidebarOptions`.
@@ -32,22 +33,11 @@ export interface SessionSidebarOptions {
   readonly onSelect: (input: SessionRef) => void
   /** A row's "N agents" badge was chosen: open that root with its first agent tab (114 §5.5). */
   readonly onOpenAgents: (input: SessionRef) => void
-  /** **Hide** on a local stopped row. Remote rows have no Hide control. */
+  /** **Hide** on a local stopped row. Remote rows have no Hide control. Restore lives in Settings › Sessions. */
   readonly onHide: (input: SessionRef) => void
-  readonly onRestoreHidden: (input: { readonly sessionId: string }) => void
-  readonly onToggleHidden: () => void
   readonly onNewSession: () => void
-  /** Opens the provider sign-in dialog (113.a.2.8 A1). */
-  readonly onOpenProviders: () => void
-  /** Opens the add-remote-node panel (113.a.2.9 §7.2). */
-  readonly onAddNode: () => void
-  /** Opens the Settings page on its Environment section (114.b.S). */
+  /** Opens the Settings page (114.b.S). */
   readonly onOpenSettings: () => void
-  /** Opens the Settings page on its User skills section (114.b.S). */
-  readonly onOpenUserSkills: () => void
-  readonly onConnectNode: (input: RemoteNodeReferenceInput) => void
-  readonly onDisconnectNode: (input: RemoteNodeReferenceInput) => void
-  readonly onRemoveNode: (input: RemoteNodeReferenceInput) => void
   /** Fired once per drag, on pointer release. Width changes during the drag do not call it. */
   readonly onResizeEnd: (input: { readonly widthPx: number }) => void
 }
@@ -60,10 +50,8 @@ export interface SessionSidebarState {
   readonly selectedSession: SessionRef | null
   /** Shown above the local node's list when the last refresh failed. The previous list stays visible. */
   readonly errorMessage: string | null
+  /** True while a New session start runs: the button reads Starting… and is disabled. */
   readonly isStartingSession: boolean
-  readonly showHidden: boolean
-  /** Read only while `showHidden` is true. */
-  readonly hiddenSessions: readonly LocalSessionSummary[]
   /** 114.b.S2: the render instant (ms since the epoch); roots quiet for 40 days before it lose their rows. */
   readonly nowMs: number
 }
@@ -127,11 +115,7 @@ export class SessionSidebar {
   private readonly options: SessionSidebarOptions
   private readonly scrollElement: HTMLElement
   private readonly newSessionButton: HTMLButtonElement
-  private readonly providersButton: HTMLButtonElement
-  private readonly addNodeButton: HTMLButtonElement
   private readonly settingsButton: HTMLButtonElement
-  private readonly userSkillsButton: HTMLButtonElement
-  private readonly showHiddenButton: HTMLButtonElement
   private readonly resizerElement: HTMLElement
   /** Collapse state survives re-renders. Keys follow `nodeCollapseKeyOf` and `projectCollapseKeyOf`. */
   private readonly collapsedKeys: Set<string> = new Set()
@@ -152,36 +136,12 @@ export class SessionSidebar {
       className: 'side-scroll',
       attributes: { 'aria-label': 'Sessions by node' }
     })
-    this.providersButton = buildElement({
-      tagName: 'button',
-      className: 'btn btn--ghost',
-      attributes: { type: 'button', 'data-control': 'providers' },
-      text: 'Providers'
-    })
-    this.addNodeButton = buildElement({
-      tagName: 'button',
-      className: 'btn btn--ghost',
-      attributes: { type: 'button', 'data-control': 'add-node' },
-      text: 'Add remote node'
-    })
     // 114.b.S
     this.settingsButton = buildElement({
       tagName: 'button',
       className: 'btn btn--ghost',
       attributes: { type: 'button', 'data-control': 'settings' },
       text: 'Settings'
-    })
-    this.userSkillsButton = buildElement({
-      tagName: 'button',
-      className: 'btn btn--ghost',
-      attributes: { type: 'button', 'data-control': 'user-skills' },
-      text: 'User skills'
-    })
-    this.showHiddenButton = buildElement({
-      tagName: 'button',
-      className: 'btn btn--ghost',
-      attributes: { type: 'button', 'data-control': 'toggle-hidden', 'aria-pressed': 'false' },
-      text: 'Show hidden'
     })
     this.resizerElement = buildElement({
       tagName: 'div',
@@ -206,8 +166,7 @@ export class SessionSidebar {
                   tagName: 'img',
                   className: 'slo-brand__mark',
                   attributes: { src: '/slo-mark.svg', alt: 'Slo' }
-                }),
-                buildElement({ tagName: 'span', className: 'slo-brand__wordmark', text: 'slo' })
+                })
               ]
             }),
             this.newSessionButton
@@ -217,7 +176,7 @@ export class SessionSidebar {
         buildElement({
           tagName: 'div',
           className: 'side-foot',
-          children: [this.providersButton, this.addNodeButton, this.showHiddenButton, this.settingsButton, this.userSkillsButton]
+          children: [buildElement({ tagName: 'span', className: 'side-foot__wordmark', text: 'Slo' }), this.settingsButton]
         }),
         this.resizerElement
       ]
@@ -241,8 +200,6 @@ export class SessionSidebar {
     this.drawNodeSections({ state })
     this.newSessionButton.disabled = state.isStartingSession
     this.newSessionButton.textContent = state.isStartingSession ? 'Starting…' : 'New session'
-    this.showHiddenButton.setAttribute('aria-pressed', String(state.showHidden))
-    this.showHiddenButton.classList.toggle('is-on', state.showHidden)
   }
 
   /** Replaces the node sections and keeps keyboard focus on the control it had, when that control still exists. */
@@ -289,35 +246,11 @@ export class SessionSidebar {
       case 'hide':
         if (nodeId !== undefined && sessionId !== undefined) this.options.onHide({ nodeId, sessionId })
         return
-      case 'restore':
-        if (sessionId !== undefined) this.options.onRestoreHidden({ sessionId })
-        return
-      case 'node-connect':
-        if (nodeId !== undefined) this.options.onConnectNode({ nodeId })
-        return
-      case 'node-disconnect':
-        if (nodeId !== undefined) this.options.onDisconnectNode({ nodeId })
-        return
-      case 'node-remove':
-        if (nodeId !== undefined) this.options.onRemoveNode({ nodeId })
-        return
-      case 'toggle-hidden':
-        this.options.onToggleHidden()
-        return
       case 'new-session':
         this.options.onNewSession()
         return
-      case 'providers':
-        this.options.onOpenProviders()
-        return
-      case 'add-node':
-        this.options.onAddNode()
-        return
       case 'settings':
         this.options.onOpenSettings()
-        return
-      case 'user-skills':
-        this.options.onOpenUserSkills()
         return
       default:
         return
@@ -333,19 +266,12 @@ export class SessionSidebar {
     else this.collapsedKeys.add(collapseKey)
   }
 
-  /**
-   * One section per node, in list order. The **Show hidden** list follows the local node, as it always did.
-   * Without a local view yet, the local section still shows, drawn from a connected local view.
-   */
+  /** One section per node, in list order. Without a local view yet, the local section still shows, drawn from a connected local view. */
   private buildNodeSections({ state }: { readonly state: SessionSidebarState }): HTMLElement[] {
-    return nodesToDraw({ nodes: state.nodes }).flatMap((node: NodeView): HTMLElement[] => {
-      const section: HTMLElement = this.buildNodeSection({ node, state })
-      const isLocal: boolean = node.nodeId === LOCAL_NODE_ID
-      return isLocal && state.showHidden ? [section, this.buildHiddenSection({ state })] : [section]
-    })
+    return nodesToDraw({ nodes: state.nodes }).map((node: NodeView): HTMLElement => this.buildNodeSection({ node, state }))
   }
 
-  /** A `details` section: a disclosure row, the node header (its own state, actions and failure), then the node's body. */
+  /** A `details` section: a disclosure row, the node header (its state and failure, no actions), then the node's body. */
   private buildNodeSection({ node, state }: { readonly node: NodeView; readonly state: SessionSidebarState }): HTMLElement {
     const sessions: SidebarSession[] = sessionsOfNode({ sessions: state.sessions, nodeId: node.nodeId })
     return buildElement({
@@ -355,7 +281,7 @@ export class SessionSidebar {
       children: [
         // The disclosure is a separate element: the header holds buttons, and a button inside a summary is fragile (113.a.2.9 §7.1).
         buildElement({ tagName: 'summary', className: 'node-disclosure', attributes: { 'aria-label': node.label } }),
-        buildNodeHeader({ node, sessions }),
+        buildNodeHeader({ node, sessions, showsRemoteActions: false }),
         ...this.buildNodeBody({ node, sessions, state })
       ]
     })
@@ -517,36 +443,6 @@ export class SessionSidebar {
     })
   }
 
-  /** The **Show hidden** list. Its rows are dimmed and each one offers **Restore**. */
-  private buildHiddenSection({ state }: { readonly state: SessionSidebarState }): HTMLElement {
-    const bodyNodes: Node[] =
-      state.hiddenSessions.length === 0
-        ? [buildElement({ tagName: 'p', className: 'side-empty', text: 'No hidden sessions.' })]
-        : [
-            buildElement({
-              tagName: 'ul',
-              className: 'sessions',
-              children: state.hiddenSessions.map((session: LocalSessionSummary): HTMLElement => buildHiddenRow({ session }))
-            })
-          ]
-    return buildElement({
-      tagName: 'section',
-      className: 'side-hidden',
-      attributes: { 'aria-label': 'Hidden sessions' },
-      children: [
-        buildElement({
-          tagName: 'div',
-          className: 'side-label',
-          children: [
-            buildElement({ tagName: 'span', text: 'Hidden' }),
-            buildElement({ tagName: 'span', className: 'count', text: String(state.hiddenSessions.length) })
-          ]
-        }),
-        ...bodyNodes
-      ]
-    })
-  }
-
   private disclosureAttributes({ collapseKey }: { readonly collapseKey: string }): Record<string, string> {
     const isOpen: boolean = !this.collapsedKeys.has(collapseKey)
     return isOpen ? { open: '', 'data-collapse-key': collapseKey } : { 'data-collapse-key': collapseKey }
@@ -603,24 +499,6 @@ function controlKeyOf({ button }: { readonly button: HTMLButtonElement }): strin
 
 function glyphClassOf({ session }: { readonly session: SidebarSession }): string {
   return session.availability === 'stopped' ? STOPPED_GLYPH_CLASS : ACTIVITY_GLYPH_CLASS[session.activity]
-}
-
-function buildHiddenRow({ session }: { readonly session: LocalSessionSummary }): HTMLElement {
-  return buildElement({
-    tagName: 'li',
-    className: 'session-row is-dimmed',
-    attributes: { 'data-availability': session.availability },
-    children: [
-      buildElement({ tagName: 'span', className: 'session__title', text: session.label, attributes: { title: session.projectPath } }),
-      buildElement({ tagName: 'span', className: 'session__state', text: describeSessionState({ session }) }),
-      buildElement({
-        tagName: 'button',
-        className: 'btn restore-btn',
-        attributes: { type: 'button', 'data-control': 'restore', 'data-session-id': session.sessionId },
-        text: 'Restore'
-      })
-    ]
-  })
 }
 
 /** 114.b.S2: says how many roots of a node the 40-day window left out, so a missing session is not a surprise. */

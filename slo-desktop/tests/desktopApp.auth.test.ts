@@ -13,7 +13,7 @@ import {
 } from './fixtures/scriptedDesktopBridge'
 
 /**
- * 113.a.2.8 A1, A2, A4, A13 through the whole desktop: the sidebar Providers button and `/auth` open one
+ * 113.a.2.8 A1, A2, A4, A13 through the whole desktop: Settings › Providers and `/auth` open one
  * dialog, the helper's updates reach it through the bridge subscription, and closing the window cancels
  * a running sign-in. `crypto.randomUUID` is pinned so the attempt id is known.
  */
@@ -55,6 +55,16 @@ async function mountWithSelectedSession({ providers }: { readonly providers: rea
   return { scripted, root: mounted.root }
 }
 
+/** Opens Settings from the sidebar, shows its Providers section and asks it for the provider dialog. */
+async function openProvidersFromSettings({ root }: { readonly root: HTMLElement }): Promise<void> {
+  root.querySelector<HTMLButtonElement>('.side-foot button[data-control="settings"]')!.click()
+  await vi.waitFor(() => expect(root.querySelector<HTMLElement>('.settings-view')?.hidden).toBe(false))
+  root.querySelector<HTMLButtonElement>('button[data-settings-section="providers"]')!.click()
+  const section: HTMLElement = root.querySelector<HTMLElement>('.settings-view section[aria-label="Providers"]')!
+  await vi.waitFor(() => expect(section.hidden).toBe(false))
+  section.querySelector<HTMLButtonElement>('button[data-providers-action="open"]')!.click()
+}
+
 function dialogOf(root: HTMLElement): HTMLElement {
   const dialog: HTMLElement | null = root.querySelector<HTMLElement>('[role="dialog"]')
   if (dialog === null) throw new Error('The provider dialog is not mounted')
@@ -91,7 +101,7 @@ function kimiUpdate(input: Pick<ProviderSignInUpdate, 'stage'> & Partial<Provide
 }
 
 describe('DesktopApp provider dialog (113.a.2.8 A1, A2)', () => {
-  it('opens from the sidebar Providers button and lists each provider with its status line', async () => {
+  it('opens from Settings › Providers and lists each provider with its status line', async () => {
     const { scripted, root } = await mountWithSelectedSession({
       providers: [
         buildProviderAuthentication({ provider: 'anthropic', state: 'signed_in', source: 'store', authType: 'oauth', subject: 'user@example.com' }),
@@ -99,7 +109,7 @@ describe('DesktopApp provider dialog (113.a.2.8 A1, A2)', () => {
       ]
     })
 
-    root.querySelector<HTMLButtonElement>('button[data-control="providers"]')?.click()
+    await openProvidersFromSettings({ root })
 
     await vi.waitFor(() => expect(dialogOf(root).hidden).toBe(false))
     // The dialog opens on "Loading providers…"; the rows arrive with the helper's answer.
@@ -126,7 +136,7 @@ describe('DesktopApp provider dialog (113.a.2.8 A1, A2)', () => {
       providers: [buildProviderAuthentication({ provider: 'kimi_for_coding' })]
     })
     scripted.script.models = []
-    root.querySelector<HTMLButtonElement>('button[data-control="providers"]')?.click()
+    await openProvidersFromSettings({ root })
     await vi.waitFor(() => expect(providerRowOf({ element: dialogOf(root), provider: 'kimi_for_coding' })).toBeTruthy())
 
     buttonIn({ element: providerRowOf({ element: dialogOf(root), provider: 'kimi_for_coding' }), action: 'sign-in' }).click()
@@ -163,7 +173,7 @@ describe('DesktopApp provider dialog (113.a.2.8 A1, A2)', () => {
     const { scripted, root } = await mountWithSelectedSession({
       providers: [buildProviderAuthentication({ provider: 'anthropic' })]
     })
-    root.querySelector<HTMLButtonElement>('button[data-control="providers"]')?.click()
+    await openProvidersFromSettings({ root })
     await vi.waitFor(() => expect(providerRowOf({ element: dialogOf(root), provider: 'anthropic' })).toBeTruthy())
     buttonIn({ element: providerRowOf({ element: dialogOf(root), provider: 'anthropic' }), action: 'sign-in' }).click()
     buttonIn({ element: dialogOf(root), action: 'choose-method' }).click()

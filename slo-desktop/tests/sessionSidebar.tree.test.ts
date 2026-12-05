@@ -51,30 +51,12 @@ function mountSidebar(): SidebarHarness {
     onHide: (input: SessionRef): void => {
       reported.push({ action: 'hide', input })
     },
-    onRestoreHidden: (input: { readonly sessionId: string }): void => {
-      reported.push({ action: 'restore', input })
-    },
-    onToggleHidden: (): void => {
-      reported.push({ action: 'toggle-hidden' })
-    },
     onNewSession: (): void => {
       reported.push({ action: 'new-session' })
-    },
-    onOpenProviders: (): void => {
-      reported.push({ action: 'providers' })
-    },
-    onAddNode: (): void => {
-      reported.push({ action: 'add-node' })
     },
     onOpenSettings: (): void => {
       reported.push({ action: 'settings' })
     },
-    onOpenUserSkills: (): void => {
-      reported.push({ action: 'user-skills' })
-    },
-    onConnectNode: (): void => undefined,
-    onDisconnectNode: (): void => undefined,
-    onRemoveNode: (): void => undefined,
     onResizeEnd: (): void => undefined,
     onOpenAgents: (input: SessionRef): void => {
       reported.push({ action: 'open-agents', input })
@@ -99,8 +81,6 @@ function stateWith({
     selectedSession,
     errorMessage: null,
     isStartingSession: false,
-    showHidden: false,
-    hiddenSessions: [],
     nowMs: SIDEBAR_NOW_MS
   }
 }

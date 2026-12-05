@@ -90,6 +90,8 @@ export interface BridgeScript {
   hiddenSessions: LocalSessionSummary[]
   preferences: DesktopPreferences
   hideSession: (input: SessionReferenceInput) => Promise<void>
+  /** What `unhideSession` does. Defaults to taking the session out of `hiddenSessions`, as the catalog does. */
+  unhideSession: (input: SessionReferenceInput) => Promise<void>
   startSession: () => Promise<HostStartResult>
   resumeSession: (input: SessionReferenceInput) => Promise<HostStartResult>
   sendPrompt: (input: SendPromptInput) => Promise<PromptReceipt>
@@ -360,6 +362,9 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
     hiddenSessions: [],
     preferences: { ...preferences },
     hideSession: async (): Promise<void> => undefined,
+    unhideSession: async ({ sessionId }: SessionReferenceInput): Promise<void> => {
+      script.hiddenSessions = script.hiddenSessions.filter((hidden: LocalSessionSummary): boolean => hidden.sessionId !== sessionId)
+    },
     startSession: async (): Promise<HostStartResult> => ({ outcome: 'cancelled' }),
     resumeSession: async ({ sessionId }: SessionReferenceInput): Promise<HostStartResult> => ({ outcome: 'ready', sessionId }),
     sendPrompt: async (input: SendPromptInput): Promise<PromptReceipt> => queuedReceipt(input),
@@ -532,7 +537,7 @@ export function createScriptedBridge({ sessions, preferences = DEFAULT_PREFERENC
         return { ...script.preferences }
       }),
     listHiddenSessions: () => record('listHiddenSessions', undefined, async () => [...script.hiddenSessions]),
-    unhideSession: (input) => record('unhideSession', input, async () => undefined),
+    unhideSession: (input) => record('unhideSession', input, () => script.unhideSession(input)),
     startSession: () => record('startSession', undefined, () => script.startSession()),
     resumeSession: (input) => record('resumeSession', input, () => script.resumeSession(input)),
     stopSession: (input) => record('stopSession', input, () => script.stopSession(input)),

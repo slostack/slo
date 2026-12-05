@@ -39,35 +39,11 @@ function mountSidebar(): SidebarHarness {
     onHide: (input: SessionRef): void => {
       reported.push({ action: 'hide', input })
     },
-    onRestoreHidden: (input: { readonly sessionId: string }): void => {
-      reported.push({ action: 'restore', input })
-    },
-    onToggleHidden: (): void => {
-      reported.push({ action: 'toggle-hidden' })
-    },
     onNewSession: (): void => {
       reported.push({ action: 'new-session' })
     },
-    onOpenProviders: (): void => {
-      reported.push({ action: 'providers' })
-    },
-    onAddNode: (): void => {
-      reported.push({ action: 'add-node' })
-    },
     onOpenSettings: (): void => {
       reported.push({ action: 'settings' })
-    },
-    onOpenUserSkills: (): void => {
-      reported.push({ action: 'user-skills' })
-    },
-    onConnectNode: (input: { readonly nodeId: string }): void => {
-      reported.push({ action: 'connect-node', input })
-    },
-    onDisconnectNode: (input: { readonly nodeId: string }): void => {
-      reported.push({ action: 'disconnect-node', input })
-    },
-    onRemoveNode: (input: { readonly nodeId: string }): void => {
-      reported.push({ action: 'remove-node', input })
     },
     onResizeEnd: (): void => undefined,
     onOpenAgents: (): void => undefined
@@ -79,20 +55,20 @@ function mountSidebar(): SidebarHarness {
 function stateWith({
   nodes,
   sessions = [],
-  selectedSession = null
+  selectedSession = null,
+  isStartingSession = false
 }: {
   readonly nodes: readonly NodeView[]
   readonly sessions?: readonly SidebarSession[]
   readonly selectedSession?: SessionRef | null
+  readonly isStartingSession?: boolean
 }): SessionSidebarState {
   return {
     nodes,
     sessions,
     selectedSession,
     errorMessage: null,
-    isStartingSession: false,
-    showHidden: false,
-    hiddenSessions: [],
+    isStartingSession,
     nowMs: SIDEBAR_NOW_MS
   }
 }
@@ -236,40 +212,23 @@ describe('SessionSidebar node sections (113.a.2.9 §7.1, A18)', () => {
     expect(section.querySelector('button[data-control="session"]')).toBeNull()
   })
 
-  it('WHEN each remote state is shown THEN its header offers the actions of §7.1', () => {
+  it('WHEN remote nodes are shown THEN their sidebar headers carry no node actions, because Settings › Remote nodes owns them', () => {
     const { sidebar, element } = mountSidebar()
 
-    const unreachableFailure: NodeView['failure'] = {
-      kind: 'unreachable',
-      message: 'Could not reach the node. Check the host, port and network.',
-      detail: null,
-      willRetry: false
-    }
     sidebar.render(
       stateWith({
         nodes: [
           buildLocalNodeView(),
           remoteNodeView({ nodeId: DEVBOX_NODE_ID, label: 'devbox', state: 'connected' }),
-          remoteNodeView({ nodeId: GPU_NODE_ID, label: 'gpu-box', state: 'failed', failure: unreachableFailure })
+          remoteNodeView({ nodeId: GPU_NODE_ID, label: 'gpu-box', state: 'disconnected' })
         ]
       })
     )
 
-    expect(headerButton({ element, control: 'node-disconnect', nodeId: DEVBOX_NODE_ID })?.textContent).toBe('Disconnect')
-    expect(headerButton({ element, control: 'node-remove', nodeId: DEVBOX_NODE_ID })).not.toBeNull()
-    expect(headerButton({ element, control: 'node-connect', nodeId: GPU_NODE_ID })?.textContent).toBe('Retry')
-    expect(headerButton({ element, control: 'node-remove', nodeId: GPU_NODE_ID })).not.toBeNull()
-    expect(sectionOf({ element, nodeId: LOCAL_NODE_ID }).querySelector('.node-header__actions')).toBeNull()
-  })
-
-  it('WHEN a disconnected remote node is shown THEN its header offers Connect', () => {
-    const { sidebar, element } = mountSidebar()
-
-    sidebar.render(
-      stateWith({ nodes: [buildLocalNodeView(), remoteNodeView({ nodeId: GPU_NODE_ID, label: 'gpu-box', state: 'disconnected' })] })
-    )
-
-    expect(headerButton({ element, control: 'node-connect', nodeId: GPU_NODE_ID })?.textContent).toBe('Connect')
+    expect(sectionOf({ element, nodeId: DEVBOX_NODE_ID }).querySelector('.node-header__state')?.textContent).toBe('No sessions')
+    expect(sectionOf({ element, nodeId: GPU_NODE_ID }).querySelector('.node-header__state')?.textContent).toBe('disconnected')
+    expect(element.querySelector('.node-header__actions')).toBeNull()
+    expect(headerButton({ element, control: 'node-connect', nodeId: GPU_NODE_ID })).toBeNull()
   })
 
   it('WHEN a remote node has projects THEN its project groups use node-scoped collapse keys', () => {
@@ -365,29 +324,38 @@ describe('SessionSidebar rows and actions (113.a.2.9 §7.1)', () => {
     expect(reported).toEqual([{ action: 'hide', input: { nodeId: LOCAL_NODE_ID, sessionId: SHARED_SESSION_ID } }])
   })
 
-  it('WHEN a node action is clicked THEN the sidebar reports the node reference of that action', () => {
-    const { sidebar, element, reported } = mountSidebar()
-    sidebar.render(
-      stateWith({
-        nodes: [buildLocalNodeView(), remoteNodeView({ nodeId: DEVBOX_NODE_ID, label: 'devbox', state: 'connected' })]
-      })
-    )
-
-    headerButton({ element, control: 'node-disconnect', nodeId: DEVBOX_NODE_ID })!.click()
-    headerButton({ element, control: 'node-remove', nodeId: DEVBOX_NODE_ID })!.click()
-
-    expect(reported).toEqual([
-      { action: 'disconnect-node', input: { nodeId: DEVBOX_NODE_ID } },
-      { action: 'remove-node', input: { nodeId: DEVBOX_NODE_ID } }
-    ])
-  })
-
-  it('WHEN Add remote node is clicked THEN the sidebar asks to add a node', () => {
+  it('WHEN the sidebar renders THEN the footer holds the Slo wordmark and Settings, its only button', () => {
     const { sidebar, element, reported } = mountSidebar()
     sidebar.render(stateWith({ nodes: [buildLocalNodeView()] }))
 
-    element.querySelector<HTMLButtonElement>('button[data-control="add-node"]')!.click()
+    const footerButtons: HTMLButtonElement[] = [...element.querySelectorAll<HTMLButtonElement>('.side-foot button')]
+    expect(footerButtons.map((button: HTMLButtonElement): string | undefined => button.dataset.control)).toEqual(['settings'])
+    expect(element.querySelector('.side-foot .side-foot__wordmark')?.textContent).toBe('Slo')
+    footerButtons[0].click()
+    expect(reported).toEqual([{ action: 'settings' }])
+  })
+})
 
-    expect(reported).toEqual([{ action: 'add-node' }])
+describe('SessionSidebar New session (113.a.2.4 §6.5)', () => {
+  it('WHEN New session is clicked THEN the sidebar asks for a new session', () => {
+    const { sidebar, element, reported } = mountSidebar()
+    sidebar.render(stateWith({ nodes: [buildLocalNodeView()] }))
+
+    element.querySelector<HTMLButtonElement>('.side-top button[data-control="new-session"]')!.click()
+
+    expect(reported).toEqual([{ action: 'new-session' }])
+  })
+
+  it('WHEN a session is starting THEN New session reads Starting… and is disabled until the start settles', () => {
+    const { sidebar, element } = mountSidebar()
+    const newSessionButton = (): HTMLButtonElement => element.querySelector<HTMLButtonElement>('button[data-control="new-session"]')!
+
+    sidebar.render(stateWith({ nodes: [buildLocalNodeView()], isStartingSession: true }))
+    expect(newSessionButton().textContent).toBe('Starting…')
+    expect(newSessionButton().disabled).toBe(true)
+
+    sidebar.render(stateWith({ nodes: [buildLocalNodeView()], isStartingSession: false }))
+    expect(newSessionButton().textContent).toBe('New session')
+    expect(newSessionButton().disabled).toBe(false)
   })
 })

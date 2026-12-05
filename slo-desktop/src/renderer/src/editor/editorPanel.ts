@@ -1,4 +1,5 @@
 import type { WorkspaceChangedFile, WorkspaceGitStatus } from '../../../shared/contract'
+import { TimedCopyFeedback, type CopyText } from '../chat/actions/cardCopy'
 import { buildElement } from '../dom/buildElement'
 import { ChangesList } from './changesList'
 import type { CaretReport } from './codeEditorEngine'
@@ -17,7 +18,10 @@ export const EDITOR_WIDTH_MAX_RATIO: number = 0.7
 const EDITOR_WIDTH_DEFAULT_PX: number = 560
 const MAXIMISED_CLASS: string = 'editor-panel--maximised'
 
-type PanelAction = 'maximise' | 'close' | 'wrap'
+/** The header's buttons, in the order the header shows them. */
+const PANEL_ACTIONS = ['copy-path', 'wrap', 'maximise', 'close'] as const
+type PanelAction = (typeof PANEL_ACTIONS)[number]
+const COPY_PATH_LABEL: string = 'Copy path'
 /** A button of the diff bar (114.a.6). */
 type DiffBarAction = 'layout' | 'close'
 const DIFF_LAYOUT_BUTTON_LABEL: Readonly<Record<ShownDiff['layout'], string>> = { side_by_side: 'Inline', inline: 'Side by side' }
@@ -38,6 +42,8 @@ export interface EditorPanelOptions {
   readonly onWordWrapChanged?: (input: { readonly isOn: boolean }) => void
   /** 114.b.E: a row of the Changes list was chosen; the owner shows its diff against HEAD. Absent hides the list. */
   readonly onOpenDiff?: (input: { readonly path: string }) => void
+  /** The clipboard (the bridge's `copyText`) for the header's Copy path button (113.a.2.7 §6). Absent leaves the button out. */
+  readonly copyText?: CopyText
 }
 
 /**
@@ -56,6 +62,15 @@ export class EditorPanel {
   private readonly titleElement: HTMLElement = buildElement({ tagName: 'span', className: 'editor-panel__title', text: 'Editor' })
   /** 114.b.E: the worktree's path and branch beside the title. */
   private readonly locationElement: HTMLElement = buildElement({ tagName: 'span', className: 'editor-panel__location' })
+  /** Copies the worktree path, as the chat header does; null when the owner gave no clipboard. */
+  private readonly worktreePathCopy: TimedCopyFeedback | null
+  private readonly copyPathButton: HTMLButtonElement = buildPanelButton({ action: 'copy-path', label: COPY_PATH_LABEL })
+  private readonly panelActions: Readonly<Record<PanelAction, () => void>> = {
+    'copy-path': (): void => void this.copyWorktreePath(),
+    wrap: (): void => this.toggleWordWrap(),
+    maximise: (): void => void this.element.classList.toggle(MAXIMISED_CLASS),
+    close: (): void => this.close()
+  }
   private readonly surfaceElement: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__surface' })
   private readonly explorerSlot: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__files' })
   // 114.b.E
@@ -75,6 +90,8 @@ export class EditorPanel {
 
   constructor(options: EditorPanelOptions) {
     this.options = options
+    this.worktreePathCopy =
+      options.copyText === undefined ? null : new TimedCopyFeedback({ copyText: options.copyText, onLabelChange: (): void => this.renderCopyPathButton() })
     this.tabs = new FileTabs({
       onActivate: ({ documentId }: { readonly documentId: string }): void => this.updateWorkspace({ change: (workspace: EditorWorkspace) => workspace.activate({ documentId }) }),
       onClose: ({ documentId }: { readonly documentId: string }): void => this.requestClose({ documentId })
@@ -133,6 +150,7 @@ export class EditorPanel {
       this.explorerSlot.replaceChildren(this.explorer.element)
       this.titleElement.textContent = worktreeNameOf({ key: workspace.key })
       this.titleElement.title = workspace.key
+      this.worktreePathCopy?.clear()
       void this.explorer.load().catch((): void => undefined)
       workspace.showActive()
     }
@@ -178,6 +196,7 @@ export class EditorPanel {
     const locationText: string = locationTextOf({ worktreePath: this.workspace?.worktreePath ?? null, gitStatus })
     this.locationElement.textContent = locationText
     this.locationElement.title = locationText
+    this.renderCopyPathButton()
     this.explorer?.showChanges({ changes: gitStatus?.changes ?? NO_CHANGES })
     const hasChangesList: boolean = gitStatus?.isRepository === true && this.options.onOpenDiff !== undefined
     if (!hasChangesList) this.sidebarView = 'files'
@@ -309,10 +328,14 @@ export class EditorPanel {
     }
   }
 
-  private runAction({ action }: { readonly action: PanelAction }): void {
-    if (action === 'close') this.close()
-    else if (action === 'wrap') this.toggleWordWrap()
-    else this.element.classList.toggle(MAXIMISED_CLASS)
+  /** Copy path shows while the shown worktree has a path; its label is the last copy's outcome for 1.5 s. */
+  private renderCopyPathButton(): void {
+    this.copyPathButton.hidden = (this.workspace?.worktreePath ?? null) === null
+    this.copyPathButton.textContent = this.worktreePathCopy?.labelOr({ idleLabel: COPY_PATH_LABEL }) ?? COPY_PATH_LABEL
+  }
+
+  private async copyWorktreePath(): Promise<void> {
+    await this.worktreePathCopy?.copy({ text: this.workspace?.worktreePath ?? null })
   }
 
   private toggleWordWrap(): void {
@@ -327,11 +350,18 @@ export class EditorPanel {
     const head: HTMLElement = buildElement({
       tagName: 'header',
       className: 'editor-panel__head',
-      children: [this.titleElement, this.locationElement, this.wrapButton, buildPanelButton({ action: 'maximise', label: 'Maximise' }), buildPanelButton({ action: 'close', label: 'Close' })]
+      children: [
+        this.titleElement,
+        this.locationElement,
+        ...(this.worktreePathCopy === null ? [] : [this.copyPathButton]),
+        this.wrapButton,
+        buildPanelButton({ action: 'maximise', label: 'Maximise' }),
+        buildPanelButton({ action: 'close', label: 'Close' })
+      ]
     })
     head.addEventListener('click', (event: MouseEvent): void => {
-      const button: HTMLElement | null = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-panel-action]') : null
-      if (button !== null) this.runAction({ action: button.dataset.panelAction as PanelAction })
+      const action: string | undefined = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-panel-action]')?.dataset.panelAction : undefined
+      if (isPanelAction(action)) this.panelActions[action]()
     })
     const main: HTMLElement = buildElement({ tagName: 'div', className: 'editor-panel__main', children: [this.tabs.element, this.banner.element, this.diffBar, this.surfaceElement, this.statusBar.element] })
     return buildElement({
@@ -378,6 +408,11 @@ export class EditorPanel {
   private viewportWidthPx(): number {
     return this.options.viewportWidthPx?.() ?? window.innerWidth
   }
+}
+
+/** True when a header button's `data-panel-action` names a panel action. One argument: a type predicate cannot name a destructured option. */
+function isPanelAction(action: string | undefined): action is PanelAction {
+  return PANEL_ACTIONS.some((panelAction: PanelAction): boolean => panelAction === action)
 }
 
 function buildPanelButton({ action, label }: { readonly action: PanelAction; readonly label: string }): HTMLButtonElement {

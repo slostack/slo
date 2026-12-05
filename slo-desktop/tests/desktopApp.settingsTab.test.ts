@@ -58,16 +58,18 @@ function statusText(): string {
   return root().querySelector('.settings-status')?.textContent ?? ''
 }
 
-async function openSettings({ control }: { readonly control: 'settings' | 'user-skills' }): Promise<void> {
-  click({ selector: `button[data-control="${control}"]` })
+/** Opens Settings from the sidebar footer (on Environment), then shows the named section when it is another one. */
+async function openSettings({ section = 'environment' }: { readonly section?: 'environment' | 'user_skills' } = {}): Promise<void> {
+  click({ selector: '.side-foot button[data-control="settings"]' })
   await vi.waitFor(() => expect(root().querySelector<HTMLElement>('.settings-view')?.hidden).toBe(false))
+  if (section !== 'environment') click({ selector: `button[data-settings-section="${section}"]` })
 }
 
 describe('Settings: Environment (114.b.S)', () => {
   it('saves an edited folder with the revision it read and says when it applies', async () => {
     const scripted: ScriptedDesktopBridge = mount()
 
-    await openSettings({ control: 'settings' })
+    await openSettings()
     await vi.waitFor(() => expect(settingInput({ name: 'SLO_KB_DIR' }).placeholder).toBe('$SLO_HOME/KnowledgeBase/KB'))
     typeInto({ selector: '[data-setting-name="SLO_KB_DIR"] input', text: '/kb/desk' })
     click({ selector: '[data-settings-action="save"]' })
@@ -84,7 +86,7 @@ describe('Settings: Environment (114.b.S)', () => {
     const scripted: ScriptedDesktopBridge = mount()
     await scripted.bridge.saveSloSettings({ revision: null, changes: [{ name: 'SLO_OPENROUTER_API_KEY', value: SECRET_VALUE }] })
 
-    await openSettings({ control: 'settings' })
+    await openSettings()
     await vi.waitFor(() => expect(settingInput({ name: 'SLO_OPENROUTER_API_KEY' }).placeholder).toBe('Saved (hidden)'))
     expect(settingInput({ name: 'SLO_OPENROUTER_API_KEY' }).type).toBe('password')
     expect(root().innerHTML).not.toContain(SECRET_VALUE)
@@ -100,7 +102,7 @@ describe('Settings: Environment (114.b.S)', () => {
 
   it('reloads after a conflicting change on the node and keeps the user’s edit for a second save', async () => {
     const scripted: ScriptedDesktopBridge = mount()
-    await openSettings({ control: 'settings' })
+    await openSettings()
     await vi.waitFor(() => expect(settingInput({ name: 'SLO_KB_DIR' })).toBeDefined())
     await scripted.bridge.saveSloSettings({ revision: null, changes: [{ name: 'SLO_LOG_LEVEL', value: 'DEBUG' }] })
     typeInto({ selector: '[data-setting-name="SLO_KB_DIR"] input', text: '/kb/mine' })
@@ -120,7 +122,7 @@ describe('Settings: Environment (114.b.S)', () => {
       throw new DesktopBridgeError({ code: 'unknown_operation', message: 'This helper does not serve that operation.' })
     }
 
-    await openSettings({ control: 'settings' })
+    await openSettings()
 
     await vi.waitFor(() => expect(statusText()).toBe('The Slo on Local is too old for settings. Update Slo there to use them.'))
   })
@@ -131,7 +133,7 @@ describe('Settings: User skills (114.b.S)', () => {
     const scripted: ScriptedDesktopBridge = mount()
     scripted.script.userSkillFiles = { 'review/SKILL.md': REVIEW_SKILL }
 
-    await openSettings({ control: 'user-skills' })
+    await openSettings({ section: 'user_skills' })
     await vi.waitFor(() => expect(root().querySelector('[data-skill-path="review/SKILL.md"]')?.textContent).toContain('Review code before merge.'))
     click({ selector: '[data-skill-path="review/SKILL.md"]' })
 
@@ -142,7 +144,7 @@ describe('Settings: User skills (114.b.S)', () => {
 
   it('creates a skill, edits it in the editor, saves with the version it read, and reads the edit back', async () => {
     const scripted: ScriptedDesktopBridge = mount()
-    await openSettings({ control: 'user-skills' })
+    await openSettings({ section: 'user_skills' })
     await vi.waitFor(() => expect(root().querySelector('[data-skills-action="new"]')).not.toBeNull())
 
     click({ selector: '[data-skills-action="new"]' })
@@ -166,7 +168,7 @@ describe('Settings: User skills (114.b.S)', () => {
   it('shows the helper’s refusal when the slug exists', async () => {
     const scripted: ScriptedDesktopBridge = mount()
     scripted.script.userSkillFiles = { 'review/SKILL.md': REVIEW_SKILL }
-    await openSettings({ control: 'user-skills' })
+    await openSettings({ section: 'user_skills' })
     await vi.waitFor(() => expect(root().querySelector('[data-skill-path="review/SKILL.md"]')).not.toBeNull())
 
     click({ selector: '[data-skills-action="new"]' })
@@ -181,7 +183,7 @@ describe('Settings: User skills (114.b.S)', () => {
 
 describe('Settings: SLO.md tabs (114.b.S2)', () => {
   async function openInstructions(): Promise<void> {
-    await openSettings({ control: 'settings' })
+    await openSettings()
     click({ selector: '[data-settings-section="slo_instructions"]' })
     await vi.waitFor(() => expect(root().querySelector<HTMLElement>('.instructions-section')?.hidden).toBe(false))
   }

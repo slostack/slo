@@ -9,8 +9,9 @@ import { buildElement } from '../dom/buildElement'
 import '../styles/nodes.css'
 
 /**
- * The header of one node in the sidebar (113.a.2.9 §7.1): the state glyph, the name, the target of a
- * remote node, a summary or state word, the remote actions and the failure block.
+ * The header of one node (113.a.2.9 §7.1): the state glyph, the name, the target of a remote node, a summary or
+ * state word, the remote actions and the failure block. The sidebar draws it without actions; Settings › Remote
+ * nodes draws it with them (114.b.S).
  *
  * Pure view. A button reports its intent through `data-control` and `data-node-id`; the owner handles the
  * click and calls the bridge. Every failure text is set with `textContent` (§9 item 7).
@@ -21,15 +22,38 @@ export interface BuildNodeHeaderOptions {
   readonly node: NodeView
   /** The sessions of this node. Only the summary reads them, and only while the node is connected. */
   readonly sessions: readonly SidebarSession[]
+  /**
+   * Draws a remote node's Connect, Disconnect or Retry, and Remove. Defaults to true. The sidebar passes false:
+   * Settings › Remote nodes owns those actions (114.b.S).
+   */
+  readonly showsRemoteActions?: boolean
 }
+
+/** Every `data-control` value a remote action carries. */
+const NODE_ACTION_CONTROLS = ['node-connect', 'node-disconnect', 'node-remove'] as const
+
+/** The `data-control` value of a remote action; the owner maps each one to a bridge call. */
+export type NodeActionControl = (typeof NODE_ACTION_CONTROLS)[number]
 
 /** A remote action: the `data-control` value the owner listens for, and the visible and accessible verb. */
 interface NodeActionSpec {
-  readonly control: 'node-connect' | 'node-disconnect' | 'node-remove'
+  readonly control: NodeActionControl
   readonly label: string
 }
 
 const REMOVE_ACTION: NodeActionSpec = { control: 'node-remove', label: 'Remove' }
+
+/**
+ * Tell whether a clicked control is a remote node action, so an owner can dispatch it without trusting the DOM.
+ *
+ * A type predicate cannot name a destructured option, so this one-argument guard takes the value itself.
+ *
+ * @param {string | undefined} control - The `data-control` value of the clicked button.
+ * @returns {boolean} True when the value is one of {@link NodeActionControl}.
+ */
+export function isNodeActionControl(control: string | undefined): control is NodeActionControl {
+  return NODE_ACTION_CONTROLS.some((nodeActionControl: NodeActionControl): boolean => nodeActionControl === control)
+}
 
 /**
  * The state word of a node. A failed node with a retry planned reads `retrying`, not `failed`.
@@ -75,12 +99,12 @@ export function summarizeNodeSessions({ sessions }: { readonly sessions: readonl
  * The header is a `div`, not a `summary`, because it holds buttons, and a button inside a `summary` is
  * fragile across browsers. A caller that wants a collapsible node puts the header beside its own `summary`.
  *
- * @param {BuildNodeHeaderOptions} options - The node and its sessions.
+ * @param {BuildNodeHeaderOptions} options - The node, its sessions and whether to draw the remote actions.
  * @returns {HTMLElement} A `div.node-header`. Remote actions carry `data-control` and `data-node-id`.
  */
-export function buildNodeHeader({ node, sessions }: BuildNodeHeaderOptions): HTMLElement {
+export function buildNodeHeader({ node, sessions, showsRemoteActions = true }: BuildNodeHeaderOptions): HTMLElement {
   const parts: HTMLElement[] = [buildHeaderRow({ node, sessions })]
-  if (node.kind === 'ssh') parts.push(buildActions({ node }))
+  if (showsRemoteActions && node.kind === 'ssh') parts.push(buildActions({ node }))
   if (node.failure !== null && explainsFailureInHeader({ node, failure: node.failure })) {
     parts.push(buildFailure({ node, failure: node.failure }))
   }

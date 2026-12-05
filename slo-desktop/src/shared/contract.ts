@@ -1108,7 +1108,7 @@ export interface SloDesktopBridge extends WorkspaceBridge, SettingsBridge {
   hideSession(input: SessionReferenceInput): Promise<void>
   getPreferences(): Promise<DesktopPreferences>
   savePreferences(input: PreferencesUpdate): Promise<DesktopPreferences>
-  /** Hidden, still-stopped sessions for the **Show hidden** toggle; not sidebar rows. */
+  /** Hidden, still-stopped local sessions for Settings › Sessions (114.b.S); not sidebar rows. */
   listHiddenSessions(): Promise<LocalSessionSummary[]>
   unhideSession(input: SessionReferenceInput): Promise<void>
   // 113.a.2.4

@@ -31,11 +31,13 @@
   flex: none; padding: 1px 6px; border: 1px solid var(--app-rule-soft); border-radius: 4px; background: var(--slo-bg-2);
   font: 11px var(--slo-font-mono); color: var(--app-text-muted); user-select: all;
 }
-.id-copy {
+/* The header's Copy buttons (113.a.2.7 §6): the worktree path's and the session id's look alike. */
+.id-copy, .path-copy {
   flex: none; height: 20px; padding: 0 8px; border: 1px solid var(--app-rule); border-radius: 5px; background: none;
   font: 11px var(--slo-font-mono); color: var(--app-text-dim);
 }
-.id-copy:hover { background: var(--app-hover-strong); color: var(--slo-fg); }
+.id-copy:hover, .path-copy:hover { background: var(--app-hover-strong); color: var(--slo-fg); }
+.id-copy:focus-visible, .path-copy:focus-visible { outline: 2px solid var(--app-sel-marker); outline-offset: 1px; }
 
 /* A size container, so a wide diagram can grow past the text column up to the transcript's width (diagram.css). */
 .transcript { flex: 1; min-height: 0; overflow-y: auto; container-type: inline-size; }

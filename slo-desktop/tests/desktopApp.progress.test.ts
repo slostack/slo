@@ -144,7 +144,7 @@ describe('Sidebar session rows (113.a.2.7 §5)', () => {
   })
 })
 
-describe('Header copy button (113.a.2.7 §6)', () => {
+describe('Header copy buttons (113.a.2.7 §6)', () => {
   it('sends the full session id through the bridge copyText call', async () => {
     const { scripted, root } = mountSelected()
     await vi.waitFor(() => expect(root.querySelector('.chat-head .id-chip')?.textContent).toBe(SESSION_ID))
@@ -154,5 +154,16 @@ describe('Header copy button (113.a.2.7 §6)', () => {
     await vi.waitFor(() => expect(scripted.callsTo('copyText')).toHaveLength(1))
     expect(scripted.callsTo('copyText')[0].input).toEqual({ text: SESSION_ID })
     await vi.waitFor(() => expect(root.querySelector('button[data-action="copy-session-id"]')?.textContent).toBe('Copied'))
+  })
+
+  it('copies the full worktree path from the chat header', async () => {
+    const { scripted, root } = mountSelected()
+    await vi.waitFor(() => expect(root.querySelector('.chat-head .crumbs > span')?.textContent).toBe('/work/slo'))
+
+    root.querySelector<HTMLButtonElement>('button[data-action="copy-worktree-path"]')!.click()
+
+    await vi.waitFor(() => expect(scripted.callsTo('copyText')).toHaveLength(1))
+    expect(scripted.callsTo('copyText')[0].input).toEqual({ text: '/work/slo' })
+    await vi.waitFor(() => expect(root.querySelector('button[data-action="copy-worktree-path"]')?.textContent).toBe('Copied'))
   })
 })

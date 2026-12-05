@@ -1,6 +1,6 @@
 /* ===========================================================================
- * The Settings page (114.b.S): environment settings, SLO.md tabs (114.b.S2) and user skills of one node.
- * A full-window page over the app. Colours come from tokens.css only.
+ * The Settings page (114.b.S): providers, remote nodes and hidden sessions, then the environment settings, SLO.md
+ * tabs (114.b.S2) and user skills of one node. A full-window page over the app. Colours come from tokens.css only.
  * ========================================================================= */
 
 .settings-view {
@@ -49,6 +49,24 @@
 .settings-status:empty { display: none; }
 .settings-heading { margin: 0 0 6px; font-family: var(--slo-font-display); font-size: 16px; font-weight: 640; color: var(--app-md-heading); }
 .settings-intro, .settings-file, .skills-folder { margin: 0 0 14px; font-size: 13px; color: var(--app-text-muted); overflow-wrap: anywhere; }
+
+/* Providers, Remote nodes and Sessions: one scrolling column of a heading, an intro and the section's controls. */
+.settings-panel { flex: 1; min-height: 0; overflow: auto; padding: 18px 24px 24px; }
+.settings-panel__head { display: flex; align-items: center; justify-content: space-between; gap: 12px; max-width: 820px; }
+.settings-panel__head .settings-heading { margin: 0; }
+.settings-panel .add-node { max-width: 420px; margin: 0 0 14px; }
+.settings-remote__list { display: flex; flex-direction: column; gap: 8px; max-width: 820px; }
+.settings-remote__list .node-header { padding: 6px 4px; border: 1px solid var(--app-rule); border-radius: 10px; background: var(--slo-surface); }
+/* No disclosure toggle here, so the header row does not keep room for one. */
+.settings-remote__list .node-header > .node__head { padding-left: 6px; }
+.hidden-sessions { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; max-width: 820px; }
+.hidden-sessions__empty { font-size: 13px; color: var(--app-text-dim); }
+.hidden-session {
+  display: flex; align-items: center; gap: 12px; padding: 6px 10px;
+  border-bottom: 1px solid var(--app-rule-soft); font-size: 13.5px;
+}
+.hidden-session__title { flex: 1; min-width: 0; color: var(--slo-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hidden-session__state { font: 11px var(--slo-font-mono); color: var(--app-text-dim); }
 
 /* Environment */
 .environment-section { flex: 1; min-height: 0; overflow: auto; padding: 18px 24px 24px; }

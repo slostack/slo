@@ -49,7 +49,6 @@ from src.connectors.redactor import SecretRedactor
 
 DEFAULT_REQUEST_TIMEOUT_SECONDS: Final[float] = 30.0
 DEFAULT_CLOSE_TIMEOUT_SECONDS: Final[float] = 5.0
-SESSION_LEASE_WAIT_SECONDS: Final[float] = 0.1
 MAX_AUTH_STATE_TRANSITIONS: Final[int] = 12
 MAX_LOAD_CHATS_ITERATIONS: Final[int] = 20
 MAX_EARLY_SEND_OUTCOMES: Final[int] = 256
@@ -176,17 +175,15 @@ class _HeldSessionLease:
     async def acquire(self) -> None:
         """Acquire the lease without queueing behind another owner.
 
+        The lock manager bounds the wait: slow start-up is tolerated, another owner is not.
+
         Raises:
             ConnectorBusyError: Another owner holds ``<connection_id>.session.lock``.
         """
         self._holder_task = asyncio.create_task(self._hold_session_lease_until_released())
         try:
-            async with asyncio.timeout(SESSION_LEASE_WAIT_SECONDS):
-                await asyncio.shield(self._lease_token_future)
-        except TimeoutError:
-            await self.release()
-            raise ConnectorBusyError("session_lease_busy") from None
-        except asyncio.CancelledError:
+            await asyncio.shield(self._lease_token_future)
+        except BaseException:
             await self.release()
             raise
 
@@ -201,10 +198,15 @@ class _HeldSessionLease:
         self._holder_task = None
 
     async def _hold_session_lease_until_released(self) -> None:
-        """Enter the session lease, publish its token, and exit only when release is requested."""
-        async with self._lock_manager.session_lease(connection_id=self._connection_id) as session_lease:
-            self._lease_token_future.set_result(session_lease)
-            await self._release_requested.wait()
+        """Enter the session lease, publish its token or acquisition failure, and exit only on release."""
+        try:
+            async with self._lock_manager.session_lease(connection_id=self._connection_id) as session_lease:
+                self._lease_token_future.set_result(session_lease)
+                await self._release_requested.wait()
+        except Exception as error:
+            if self._lease_token_future.done():
+                raise
+            self._lease_token_future.set_exception(error)
 
 
 class _RetainedCloseRegistry:

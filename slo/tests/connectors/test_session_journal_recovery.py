@@ -8,6 +8,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -421,6 +422,57 @@ async def test_session_journal_reconciliation_refuses_busy_native_lease(
                 lock_holder.stdin.write(b"release\n")
                 await lock_holder.stdin.drain()
             assert await asyncio.wait_for(lock_holder.wait(), timeout=10.0) == 0
+        await service.close()
+
+
+async def test_session_journal_reconciliation_acquires_uncontended_lease_when_startup_is_slow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Never report a free session lease as busy because a loaded host started its flock slowly.
+
+    A blocking caller occupies the event loop for 0.5 s just after the session lease has
+    started its ``connector-flock`` worker, as a starved CI runner does. Nobody else holds
+    ``session.lock``, so the lease must be acquired and the journal reconciled.
+    """
+    connectors_dir: Path = tmp_path / "connectors"
+    monkeypatch.setenv("SLO_CONNECTORS_DIR", str(connectors_dir))
+    service: ConnectorService = ConnectorService.build(connectors_dir=connectors_dir)
+    connection_id: str = str(uuid4())
+    session_root: Path = connectors_dir / "sessions" / "fake_session"
+    session_root.mkdir(parents=True)
+    staging_dir_name: str = f".staging-{uuid4()}"
+    staging_session_dir: Path = session_root / staging_dir_name
+    staging_session_dir.mkdir()
+    journal_path: Path = session_root / f"{connection_id}.journal.json"
+    journal_path.write_text(
+        SessionPromotionJournalDAO(
+            connection_id=connection_id,
+            provider_key="fake_session",
+            target_credential_version=1,
+            mode="fresh",
+            staging_dir=staging_dir_name,
+            created_at=datetime.now(timezone.utc),
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+    session_lock_path: Path = connectors_dir / "locks" / f"{connection_id}.session.lock"
+
+    async def occupy_event_loop_once_session_lease_starts() -> None:
+        """Block the loop for 0.5 s right after the lease opens its lock file."""
+        while not session_lock_path.exists():
+            await asyncio.sleep(0)
+        time.sleep(0.5)
+
+    occupier: asyncio.Task[None] = asyncio.create_task(occupy_event_loop_once_session_lease_starts())
+    try:
+        await service.reconcile_session_journal(connection_id=connection_id, provider_key="fake_session")
+        await occupier
+        assert not journal_path.exists()
+        assert not staging_session_dir.exists()
+    finally:
+        if not occupier.done():
+            occupier.cancel()
+            await asyncio.gather(occupier, return_exceptions=True)
         await service.close()
 
 

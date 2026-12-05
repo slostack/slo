@@ -355,8 +355,11 @@ def fake_herdr(
     import sys
 
     executable, capture, barrier = (tmp_path / name for name in ("fake-herdr", "capture.jsonl", "barrier"))
+    # The product gives every Herdr command a fixed 1.0 s deadline. ``-S`` skips
+    # ``site`` processing so the fake starts faster on a loaded runner; the fake
+    # and the code tests append to it import only the standard library.
     script = (
-        f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n"
+        f"#!{sys.executable} -S\nimport json, os, sys\nfrom pathlib import Path\n"
         f"root = Path({str(tmp_path)!r})\n"
         f"capture = Path({str(capture)!r})\n"
         "assert not capture.is_symlink() and capture.resolve().parent == root.resolve()\n"

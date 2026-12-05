@@ -14,6 +14,7 @@ from src.agents.slo_agent.sessions.usage import SessionUsageSnapshotDAO, TokenUs
 from src.agents.providers.faux import FauxChatModel
 from src.tui.app import SloTUI
 from src.tui.widgets.usage_status_bar import UsageStatusBar
+from tests.tui.authentication._painted_output import wait_for_condition
 
 
 class TestUsageStatusBar:
@@ -93,9 +94,19 @@ class TestUsageStatusBar:
             assert app._input is not None
             app._input.load_text("hello")
             await pilot.press("enter")
-            await pilot.pause()
-            while app._in_flight_task is not None:
-                await pilot.pause()
+
+            def read_usage_status_text() -> str:
+                """Read the usage status bar's current text."""
+                return str(app.query_one(UsageStatusBar).content)
+
+            # The channel poller runs the prompt and refreshes the bar when the turn
+            # ends (108.1); the app's own in-flight task stays None, so wait for the bar.
+            await wait_for_condition(
+                pilot=pilot,
+                predicate=lambda: "turn 16 tok" in read_usage_status_text(),
+                description="the usage status bar shows the completed turn's 16 tokens",
+                read_last_value=read_usage_status_text,
+            )
 
             bars: list[UsageStatusBar] = list(app.query(selector=UsageStatusBar))
             assert len(bars) == 1

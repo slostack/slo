@@ -913,3 +913,22 @@ Spec section: `/private/tmp/slo114/specs/S2-slo-md-and-sidebar.md` (to be merged
 - **Known limits:** a `~/.slo/SLO.md` that is a symlink out of `~/.slo` is refused (`path_outside_worktree`), so a
   dotfiles-managed SLO.md cannot be edited here; running sessions do not reload instructions; the window is not
   configurable; no Electron visual check of the tabs was run (jsdom + CSP smoke only).
+
+## TUI test waits on the loaded CI runner (114.c)
+
+The CI runner shares 6 vCPUs between two parallel jobs, so Pilot tests render and run background turns much more
+slowly there than locally. Timing flakes never reproduce on a laptop, even in Docker under `-n 6` load.
+
+- **Wait on the condition, never a pause count.** Use `wait_for_condition` (`slo/tests/tui/authentication/_painted_output.py`).
+  It polls until the predicate holds and fails after `TUI_CONDITION_TIMEOUT_SECONDS` = 12.0 s of wall-clock time (the
+  user's ceiling for TUI waits). Pass `read_last_value` so a CI failure shows what the screen held.
+  `pump_until` (`_scroll_settle.py`) gives up silently after about 40 cycles; do not use it for a precondition.
+- **`SloTUI._in_flight_task` is always `None` for a prompt.** Since 108.1 the channel poller runs every prompt through
+  `TuiTurnRunner`. A test that loops `while app._in_flight_task is not None` waits for nothing. Wait for the visible
+  result (the mounted answer, the usage bar) or for `poller.busy is False`.
+- **The echo of a channel prompt appears when its run starts, not when the model is called.** `invoke` applies
+  forced rows at the iteration-0 boundary before the first provider call. A test that forces a row "mid-run" must first
+  wait until the gated model has entered its call (`len(model.provider_calls) == 1`), or the forced row joins the first
+  call instead of reviving the run.
+- **`SessionProgressScreen` is pushed before its task text arrives.** `#task-description` is filled by the first
+  `apply_snapshot`; wait for the text, not only for the screen.

@@ -20,6 +20,14 @@ from tests.agents.slo_agent.herdr.test_visualizer_lifecycle import PARENT
 from tests.agents.slo_agent.herdr.test_reporter import publication
 from tests.state_isolation import FakeHerdrFixture
 
+_FAIR_WAIT_SECONDS: float = 12.0
+"""Harness bound for the fake Herdr process to start; never a timing oracle.
+
+A loaded CI runner (two six-worker jobs sharing six vCPUs) can take seconds to
+start the fake Herdr process. The product's own one-second command deadline
+still runs inside this wait and is not stretched.
+"""
+
 
 @pytest.mark.parametrize(argnames="ending", argvalues=["release", "close", "cancel", "timeout"])
 @pytest.mark.parametrize(argnames="changed_generation", argvalues=[False, True])
@@ -254,7 +262,7 @@ async def test_public_viewer_joins_already_admitted_report(
     old = asyncio.create_task(coro=owner._publish_batch(publication=first, revision=1))
     launch = None
     try:
-        async with asyncio.timeout(delay=0.5):
+        async with asyncio.timeout(delay=_FAIR_WAIT_SECONDS):
             while not fake_herdr.capture.read_text():
                 await asyncio.sleep(delay=0)
             ticket = owner._admitted_ticket

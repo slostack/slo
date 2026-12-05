@@ -47,6 +47,7 @@ export interface SettingsActions extends RemoteNodeActions {
   readonly restoreHiddenSession: (input: { readonly sessionId: string }) => Promise<void>
 }
 
+/** What `DesktopApp` gives the page: the bridge calls it makes itself, and the owner of every other choice. */
 export interface SettingsViewOptions {
   readonly bridge: SettingsViewBridge
   readonly actions: SettingsActions
@@ -156,10 +157,12 @@ export class SettingsView {
     await this.showSection({ section })
   }
 
+  /** Hides the page. A provider dialog opened from it stays open: its owner is `DesktopApp`. */
   close(): void {
     this.element.hidden = true
   }
 
+  /** Disposes the sections' file editors. The page lives as long as the window; `DesktopApp.dispose` calls it. */
   dispose(): void {
     this.userSkills.dispose()
     this.sloInstructions.dispose()

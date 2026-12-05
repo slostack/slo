@@ -11,9 +11,11 @@ import type { SettingsNode, SettingsSection } from './settingsSection'
 export interface RemoteNodeActions {
   /** Adds a node. Rejects with the helper's refusal, which the add-node panel shows in its form. */
   readonly addRemoteNode: (input: AddRemoteNodeInput) => Promise<void>
-  /** Each of these reports its own failure to the user, so none rejects. The node's status event shows the result. */
+  /** Connect, or Retry after a failure. Reports its own failure, so it never rejects; the node's status event shows the result. */
   readonly connectRemoteNode: (input: RemoteNodeReferenceInput) => Promise<void>
+  /** Disconnect. Reports its own failure, so it never rejects. */
   readonly disconnectRemoteNode: (input: RemoteNodeReferenceInput) => Promise<void>
+  /** Remove: the node leaves the roster and a selection on it is cleared. Reports its own failure, so it never rejects. */
   readonly removeRemoteNode: (input: RemoteNodeReferenceInput) => Promise<void>
 }
 
@@ -40,6 +42,12 @@ export class RemoteSection implements SettingsSection {
   /** The state last drawn, so a refresh that changed nothing keeps focus and hover. */
   private renderedSignature: string | null = null
 
+  /**
+   * Builds the section empty; {@link showRemoteNodes} fills it.
+   *
+   * @param {object} options - The section's owner.
+   * @param {RemoteNodeActions} options.actions - The owner every add and node action is reported to.
+   */
   constructor({ actions }: { readonly actions: RemoteNodeActions }) {
     this.addNodePanel = new AddNodePanel({ onSubmit: (input: AddRemoteNodeInput): Promise<void> => actions.addRemoteNode(input) })
     this.nodeActionHandlers = {

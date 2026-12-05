@@ -44,6 +44,7 @@ export async function copyThroughBridge({ text, copyText }: { readonly text: str
   }
 }
 
+/** What a {@link TimedCopyFeedback} needs from the button's owner. */
 export interface TimedCopyFeedbackOptions {
   readonly copyText: CopyText
   /** Called when the label to show changes: after a copy, and when the outcome expires. The owner redraws its button. */

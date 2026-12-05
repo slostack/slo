@@ -37,6 +37,7 @@ from src.tui.channel.adapter import TuiChannelAdapter
 from src.tui.components.chat_transcript.component import ChatTranscriptComponent
 from src.tui.components.prompt_input.component import PromptInputComponent
 from tests.tui._scroll_settle import pump_until
+from tests.tui.authentication._painted_output import wait_for_condition
 from tests.conftest import GatedFauxChatModel
 
 _RECOVERY_PAUSE_NOTICE: str = (
@@ -769,9 +770,21 @@ class TestQueueForceSlashCommandJourney:
 
                     prompt_input.text = "one"
                     await pilot.press("enter")
-                    await pump_until(
+                    # The echo of "one" appears when its run starts, before the run's
+                    # iteration-0 boundary. A row forced before that boundary joins the
+                    # first provider call instead of reviving the run, so wait until the
+                    # first provider call is entered and held at the gate.
+                    await wait_for_condition(
                         pilot=pilot,
-                        predicate=lambda: poller.busy and _user_echo_texts(app=app) == ["one"],
+                        predicate=lambda: poller.busy
+                        and _user_echo_texts(app=app) == ["one"]
+                        and len(model.provider_calls) == 1,
+                        description="row one's run is held inside its first provider call",
+                        read_last_value=lambda: (
+                            poller.busy,
+                            _user_echo_texts(app=app),
+                            len(model.provider_calls),
+                        ),
                     )
                     # The running row is held inside its first provider call, so it
                     # is not accepted yet; it is running, never a numbered queue row.
@@ -791,7 +804,14 @@ class TestQueueForceSlashCommandJourney:
 
                     prompt_input.text = "/queue force 2"
                     await pilot.press("enter")
-                    await pilot.pause()
+                    await wait_for_condition(
+                        pilot=pilot,
+                        predicate=lambda: any(
+                            "row 2 forced" in content for content, _ in _transcript_lines(app=app)
+                        ),
+                        description="/queue force 2 reports row 2 forced",
+                        read_last_value=lambda: _transcript_lines(app=app)[-3:],
+                    )
                     assert any("row 2 forced" in content for content, _ in _transcript_lines(app=app))
                     prompts: list[ChannelMessageDAO] = await _conversation_prompts()
                     assert [(row.message_contents, row.forced_at is not None) for row in prompts] == [
@@ -811,7 +831,12 @@ class TestQueueForceSlashCommandJourney:
                         )
 
                     await _wait_until_db(predicate=_all_settled)
-                    await pump_until(pilot=pilot, predicate=lambda: poller.busy is False)
+                    await wait_for_condition(
+                        pilot=pilot,
+                        predicate=lambda: poller.busy is False,
+                        description="the poller is idle after the queued rows ran",
+                        read_last_value=lambda: poller.busy,
+                    )
                     echoes: list[str] = _user_echo_texts(app=app)
                     replies: list[Optional[ChannelMessageDAO]] = [
                         await gateway.find_reply(message_id=row.id) for row in await _conversation_prompts()

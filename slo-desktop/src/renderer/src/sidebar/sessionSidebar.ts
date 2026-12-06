@@ -14,6 +14,7 @@ import { isSameSessionRef } from '../nodes/sessionRef'
 import { buildNodeHeader } from './nodeSection'
 import { SIDEBAR_ACTIVITY_WINDOW_DAYS, isRootShown } from './sessionRecency'
 import { listSidebarRoots, type SidebarRoot } from './sessionTree'
+import { SLO_MARK_URL } from '../app/sloMark'
 
 /**
  * The sidebar tree (113.a.2.1 §7.2, 113.a.2.9 §7.1): one section per node, then that node's project
@@ -165,7 +166,7 @@ export class SessionSidebar {
                 buildElement({
                   tagName: 'img',
                   className: 'slo-brand__mark',
-                  attributes: { src: '/slo-mark.svg', alt: 'Slo' }
+                  attributes: { src: SLO_MARK_URL, alt: 'Slo' }
                 })
               ]
             }),

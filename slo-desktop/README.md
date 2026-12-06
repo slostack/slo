@@ -34,4 +34,32 @@ npm run build      # Build Electron main and renderer
 npm start          # Preview the built application
 ```
 
+## Package for macOS (DMG)
+
+On a Mac, from `slo-desktop/`:
+
+```bash
+scripts/build-dmg.sh            # dist/Slo-<version>-arm64.dmg and -x64.dmg, each with a .sha256
+scripts/build-dmg.sh --publish  # also uploads them to the GitLab release of the tag at HEAD
+```
+
+The script runs `npm ci`, the typecheck and the tests, builds the app and packages it with electron-builder
+(`electron-builder.yml`). The version comes from the release tag at HEAD (`v0.36.0` gives `0.36.0`); without a tag
+it is a `-dev.<sha>` build, which cannot be published.
+
+- **Why a Mac and not CI:** the DMG format needs `hdiutil`, which only macOS has, and GitLab's hosted macOS
+  runners need a paid plan. Build and publish from a Mac after the tag pipeline has created the GitLab release.
+- **Where it goes:** each DMG is stored, versioned, in the project's generic package registry
+  (`slo-desktop/<version>/`) and linked from the release. The latest release serves it at a fixed URL, which
+  get-slo.sh/desktop links to:
+  `https://gitlab.com/core-27/slo/-/releases/permalink/latest/downloads/slo-desktop-macos-arm64.dmg` (and `-x64`).
+  A release published without DMGs breaks those links, so publish the DMGs for every release.
+- **Token:** `GITLAB_TOKEN` with the `api` scope, or the token `glab` is logged in with.
+- **Signing:** ad-hoc, not notarized (alpha). macOS blocks the first launch until the user chooses Open Anyway
+  in Privacy & Security, or runs `xattr -dr com.apple.quarantine /Applications/Slo.app`.
+- **PATH:** an app opened from Finder gets launchd's minimal PATH, so the packaged app reads PATH from the user's
+  login shell at startup (`src/main/process/loginShellPath.ts`) to find `slo`. `SLO_DESKTOP_SLO_PATH` still
+  overrides the `slo` binary.
+
+
 The renderer has no Node.js access. There is no preload bridge or Slo backend connection yet; those will be added when needed.

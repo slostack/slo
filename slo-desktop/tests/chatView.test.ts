@@ -8,6 +8,7 @@ import { createHighlightJsEngine } from '../src/renderer/src/markdown/highlighte
 import type { CodeHighlighter } from '../src/renderer/src/markdown/highlighter/types'
 import { markdownCodeHighlighter } from '../src/renderer/src/markdown/renderMarkdown'
 import type { SidebarSession } from '../src/shared/contract'
+import { SLO_MARK_URL } from '../src/renderer/src/app/sloMark'
 import { buildSidebarSession } from './fixtures/scriptedDesktopBridge'
 
 /** 113.a.2.2 §5.6 step 3-4: a pending prompt shows its state word under its bubble. */
@@ -182,7 +183,7 @@ describe('ChatView assistant branding', () => {
 
     const mark: HTMLImageElement | null = view.element.querySelector('img.slo-mark')
     expect(mark).not.toBeNull()
-    expect(mark?.getAttribute('src')).toBe('/slo-mark.svg')
+    expect(mark?.getAttribute('src')).toBe(SLO_MARK_URL)
     expect(mark?.getAttribute('alt')).toBe('Slo')
   })
 })

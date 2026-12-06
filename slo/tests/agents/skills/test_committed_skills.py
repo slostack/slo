@@ -57,6 +57,7 @@ class TestCommittedSkills:
         assert "fix-pr-review" in names
         assert "worktrees" in names
         assert "schedule-operations" in names
+        assert "self-awareness" in names
         assert "tui-scheduled-operations" not in names
         assert "tui-scheduled-workflows" not in names
 

@@ -2106,11 +2106,17 @@ with `slo schedule status` that the automatically started shared worker is
 healthy (the foreground `slo schedule worker` is for administration and
 debugging only).
 
+Another vendored CLI skill, `skills/cli/self-awareness/SKILL.md`, tells an
+agent how to talk to other Slo sessions safely (the `send_message` tool for
+agent-to-agent messages; `slo channel … --json` only for operator-approved
+scripts), how to listen for answers, and how to combine schedules with channels
+to get notified, run monitors and track long-running scripts.
+
 ### The vendored skill library
 
 Skills are vendored convention prompts that the agent reads on demand.
 
-- **Location:** `skills/<group>/<slug>/SKILL.md` — 186 skills across 14 groups:
+- **Location:** `skills/<group>/<slug>/SKILL.md` — 187 skills across 14 groups:
   `orientation/`, `design-and-analysis/`, `coding/`, `git-ops/`, `cli/`,
   `tui/`, `integration-tests/`, `frontend-vue/`, `presentation/`,
   `user-content/`, `engineering/`, `languages/`, `samples/`, and
@@ -3487,6 +3493,23 @@ send and follow operations; Telegram is the implemented external adapter in
 `src/channels/adapters/telegram/`. The TUI conforms to the protocol but runs
 in-process, not under `AdapterHost`.
 
+`slo channel agents`, `send` and `follow` accept `--json` (`agents`/`send`:
+one object; `follow`: one object per line). Every object carries
+`schema_version: 1`, full message and session IDs and UTC timestamps; `send
+--json` reports `status` `queued`, `accepted`, `replied`, `timeout`,
+`cancelled` or `error`, and `queued` never means done. Errors are one record
+with a stable `code`; exit codes are unchanged. The wire DAOs and the
+text/JSON consoles live in `src/cli/channel_wire.py`; `ChannelDispatch`
+keeps the flow, exit codes and stderr diagnostics.
+
+In JSON mode each prompt view also carries `intermediate`, a post-turn snapshot
+of the tool events history can prove belong to that prompt. It lists only
+`event_id`, `turn_id`, `sequence`, `recorded_at`, `kind`, `tool_name` and
+`tool_call_id`; tool inputs and outputs are never exported. Otherwise the
+snapshot is `unavailable` with a `reason`: this means unknown, never that no
+tools ran. `ChannelDispatch` builds `ChannelPromptObserver`
+(`src/cli/channel_observation.py`) in JSON mode only; text mode reads no history.
+
 **Workflow and scheduler delivery.** `WorkflowNotifier` sends started/phase
 updates as notes, coalesced fleet updates as notices, and terminal
 completed/failed/aborted reports as ordinary prompts to the owning session.
@@ -3599,7 +3622,7 @@ Edit with `slo schedule edit --schedule <id-or-name> ...`, read one with
 `slo schedule list [--disabled]`.
 
 **Drive a delivery now or change lifecycle.** `slo schedule trigger
---schedule <id-or-name>` queues one pending invocation immediately;
+--schedule <id-or-name> [--json]` queues one pending invocation immediately (`--json` prints the stored invocation, `status "pending"`: queued, not run; for continuous delivery its `id` becomes the channel message ID);
 `slo schedule start --schedule ...` and `slo schedule stop --schedule ...`
 re-enable or pause a schedule;
 `slo schedule delete --schedule ... --yes` soft-deletes it and frees its
@@ -4232,7 +4255,7 @@ slo/
 │   │   │   │   └── system_prompt.py   # All static string constants (ROLE_LINE, KB_BLOCK_TEMPLATE, …)
 │   │   │   ├── history/
 │   │   │   │   ├── atomic_io.py       # AtomicFileWriter — shared temp+replace durable-state writer
-│   │   │   │   ├── dao.py             # HistoryEventKind, SessionHistoryEventDAO, metadata incl. session_name/session_name_key
+│   │   │   │   ├── dao.py             # HistoryEventKind, SessionHistoryEventDAO (+ anchored_channel_message_id), CHANNEL_MESSAGE_ANCHOR_KINDS, TURN_TERMINAL_EVENT_KINDS, metadata incl. session_name/session_name_key
 │   │   │   │   ├── filesystem_store.py # FilesystemSessionHistoryStore — flat JSONL store + resume-by-name resolution
 │   │   │   │   ├── tree_store.py      # TreeBasedFileSystemSessionHistoryStore — default store
 │   │   │   │   ├── store_protocol.py  # SessionHistoryStoreProtocol
@@ -4294,6 +4317,8 @@ slo/
 │   │   └── adapters/telegram/         # Telegram external adapter
 │   ├── cli/
 │   │   ├── channel_commands.py / channel_dispatch.py # `slo channel` operator surface
+│   │   ├── channel_wire.py            # Channel JSON wire DAOs + Text/Json consoles (stdout only)
+│   │   ├── channel_observation.py     # ChannelPromptObserver — anchored, post-turn tool-event snapshot (JSON mode)
 │   │   ├── headless_channel.py        # Headless channel turn runner
 │   │   ├── app.py                     # Typer app — bare `slo` opens TUI; `--resume` accepts session id or name
 │   │   ├── typer_dispatch.py          # TyperDispatch — routes CLI subcommands + resolves session references

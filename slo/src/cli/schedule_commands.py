@@ -294,9 +294,10 @@ def schedule_status(
 @schedule_app.command(name="trigger")
 def trigger_schedule(
     schedule: str = typer.Option(..., "--schedule", help="Schedule id or name."),
+    as_json: bool = typer.Option(False, "--json", help="Print the invocation as JSON."),
 ) -> None:
     """Queue one manual invocation for one schedule, due now."""
-    asyncio.run(ScheduleDispatch.trigger(schedule=schedule))
+    asyncio.run(ScheduleDispatch.trigger(schedule=schedule, as_json=as_json))
 
 
 @schedule_app.command(name="report")

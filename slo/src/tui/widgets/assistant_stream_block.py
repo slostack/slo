@@ -9,18 +9,16 @@ from typing import Optional
 from textual.widget import Widget
 
 from textual.app import ComposeResult
-from textual.content import Content, Span
 from textual.containers import Vertical
 from textual.message import Message
-from textual.selection import Selection
 from textual.timer import Timer
-from textual.widgets import Static
 
+from src.tui.widgets.compiled_markdown_body import CompiledMarkdownBody
 from src.tui.widgets.literal_text_static import LiteralTextStatic
 from src.tui.widgets.markdown_content_compiler import (
     MarkdownContentCompiler,
     MarkdownContentDAO,
-    _resolve_semantic_spans,
+    StreamingMarkdownCompiler,
 )
 
 __all__ = ["AssistantStreamBlock"]
@@ -38,80 +36,48 @@ class FollowSnapshotDAO:
     viewport_revision: int = -1
 
 
-class AssistantAnswerBody(Static):
+class AssistantAnswerBody(CompiledMarkdownBody):
     """Answer-only body whose compiled visible Markdown remains selectable.
 
-    WHAT: Compiles owner-held raw Markdown to Textual ``Content`` and serves
-    that visible buffer to native selection. ``Content`` supplies truthful
-    per-cell offsets and native selection paint without an offset mapper.
+    WHAT: Adds the answer display policy to ``CompiledMarkdownBody``: the surface
+    is hidden while the answer has no visible text. Theme resolution and native
+    selection live in the base.
     WHO: ``AssistantStreamBlock`` owns one instance as ``_answer_body``;
     ``Screen.get_selected_text`` queries it after a mouse selection.
     WHEN: Updated at every answer render boundary; queried whenever the
     screen extracts selected text.
     """
 
-    def __init__(self, *, classes: Optional[str] = None) -> None:
-        """Initialise an empty answer surface.
+    def show_compilation(self, *, compilation: MarkdownContentDAO) -> None:
+        """Display a compiled answer, hiding the surface when it has no visible text.
+
+        WHAT: Shows the surface before painting non-empty text; paints the empty
+        visual and then hides the surface for an empty answer.
+        WHO: ``AssistantStreamBlock`` render paths and ``show_answer``.
+        WHEN: At an answer render boundary.
 
         Args:
-            classes (Optional[str]): Space-separated CSS classes.
+            compilation (MarkdownContentDAO): Compiled answer to display.
         """
-        super().__init__(content="", classes=classes)
-        self._raw_markdown: str = ""
-        self._visible_text: str = ""
+        if not compilation.visible_text:
+            super().show_compilation(compilation=compilation)
+            self.display = False
+            return
+        self.display = True
+        super().show_compilation(compilation=compilation)
 
     def show_answer(self, *, text: str) -> None:
-        """Compile and render owner-held raw Markdown through Textual Content.
+        """Compile raw Markdown in full and display it.
 
-        WHAT: Stores raw Markdown, compiles its visible buffer, then updates
-        one `Content` visual or hides the surface when visible text is empty.
-        WHO: ``AssistantStreamBlock._render_answer`` calls it after accepted
-        streamed or final text.
-        WHEN: Runs at an answer render boundary.
+        WHAT: A full-compile convenience for direct callers; the streaming block
+        uses its own compiler instead.
+        WHO: Tests and direct callers outside the streaming lifecycle.
+        WHEN: Whenever a caller wants one complete answer shown.
 
         Args:
             text (str): Raw assistant answer text.
         """
-        self._raw_markdown = text
-        compilation = MarkdownContentCompiler.compile(raw_markdown=text)
-        self._visible_text = compilation.visible_text
-        if not self._visible_text:
-            self.update("")
-            self.display = False
-            return
-        self.display = True
-        self.update(
-            Content(text=self._visible_text, spans=list(self._resolved_spans(compilation=compilation)))
-        )
-
-    def _resolved_spans(self, *, compilation: MarkdownContentDAO) -> tuple[Span, ...]:
-        """Resolve semantic spans only after this body is mounted in an app."""
-        if not self.is_mounted:
-            return compilation.spans
-        return _resolve_semantic_spans(
-            spans=compilation.spans, theme_variables=self.app.current_theme.variables
-        )
-
-    def get_selection(self, selection: Selection) -> Optional[tuple[str, str]]:
-        """Return the selected slice of the visible answer buffer.
-
-        WHAT: Serves the raw (unescaped) answer text through Textual's
-        documented custom-widget selection seam so a mouse drag over the
-        flattened answer surface yields the answer itself.
-        WHO: ``Screen.get_selected_text`` calls it for every widget captured
-        by a mouse selection.
-        WHEN: After a drag selection starts, moves, or completes.
-
-        Args:
-            selection (Selection): The selected range in content coordinates.
-
-        Returns:
-            Optional[tuple[str, str]]: Extracted visible answer text and its line
-                ending, or ``None`` when no answer text exists.
-        """
-        if not self._visible_text:
-            return None
-        return selection.extract(self._visible_text), "\n"
+        self.show_compilation(compilation=MarkdownContentCompiler.compile(raw_markdown=text))
 
 
 class AssistantStreamBlock(Vertical):
@@ -194,6 +160,7 @@ class AssistantStreamBlock(Vertical):
         *,
         title_prefix: Optional[str] = None,
         follow_snapshot: Optional[Callable[[], FollowSnapshotDAO]] = None,
+        markdown_compiler: Optional[StreamingMarkdownCompiler] = None,
     ) -> None:
         """Seed an empty assistant answer block.
 
@@ -202,8 +169,16 @@ class AssistantStreamBlock(Vertical):
                 label above the block's content using the ``sub-agent-label``
                 CSS class. ``None`` (default) produces no label and the block
                 renders identically to the pre-feature behaviour.
+            follow_snapshot (Optional[Callable[[], FollowSnapshotDAO]]): Borrowed
+                pre-mutation snapshot reader. Defaults to None.
+            markdown_compiler (Optional[StreamingMarkdownCompiler]): Streaming
+                compiler for this answer; tests inject a recording instance.
+                Defaults to a new compiler owned by this block.
         """
         super().__init__()
+        self._answer_compiler: StreamingMarkdownCompiler = (
+            markdown_compiler if markdown_compiler is not None else StreamingMarkdownCompiler()
+        )
         self._follow_snapshot = follow_snapshot
         self._title_prefix: Optional[str] = title_prefix
         self._label: Optional[LiteralTextStatic] = (
@@ -218,6 +193,8 @@ class AssistantStreamBlock(Vertical):
         self._finalized: bool = False
         self._answer_dirty: bool = False
         self._last_rendered_answer: str = ""
+        self._answer_is_final: bool = False
+        self._final_rendered_answer: Optional[str] = None
         self._flush_timer: Optional[Timer] = None
 
     def compose(self) -> ComposeResult:
@@ -269,14 +246,38 @@ class AssistantStreamBlock(Vertical):
         """Flush a changed answer and emit the shared scroll-follow message.
 
         WHAT: Retains the existing answer timer callback name while making one
-        answer-only render decision.
+        answer-only render decision. With nothing dirty it reconciles a
+        completed answer that has not had its full compile yet.
         WHO: The answer timer and terminal paths call it.
         WHEN: After answer deltas or at an answer terminal boundary.
         """
         if not self._answer_dirty:
+            self._reconcile_settled_answer()
             return
         snapshot = self._capture_follow_snapshot()
         self._flush_answer()
+        if self.is_mounted:
+            self.post_message(self.Rendered(snapshot=snapshot, source=self))
+
+    def _reconcile_settled_answer(self) -> None:
+        """Show the full compile of an already-flushed completed answer if it differs.
+
+        WHAT: Runs (or reuses) the completed-truth compile; an identical view
+        captures nothing and posts nothing, a different one (for example a
+        repaired forward reference) captures once, updates, and posts
+        ``Rendered``.
+        WHO: ``_flush_dirty_regions`` when no answer text is dirty.
+        WHEN: At ``seal`` (and any later idle flush) after the last streamed
+        frame was already painted.
+        """
+        if not self._is_final_answer_render_pending():
+            return
+        compilation: MarkdownContentDAO = self._compile_answer()
+        if self._answer_body.is_showing_compilation(compilation=compilation):
+            return
+        snapshot = self._capture_follow_snapshot()
+        self._last_rendered_answer = self._answer_text
+        self._answer_body.show_compilation(compilation=compilation)
         if self.is_mounted:
             self.post_message(self.Rendered(snapshot=snapshot, source=self))
 
@@ -290,11 +291,11 @@ class AssistantStreamBlock(Vertical):
         """Render the accumulated answer, skipping work when text is unchanged.
 
         Clears the answer dirty flag and re-renders only when the accumulated
-        text differs from the last rendered snapshot, so an idle tick or a
-        finalize matching the streamed text costs nothing.
+        text differs from the last rendered snapshot or a completed answer
+        still needs its full compile, so an idle tick costs nothing.
         """
         self._answer_dirty = False
-        if self._answer_text == self._last_rendered_answer:
+        if self._answer_text == self._last_rendered_answer and not self._is_final_answer_render_pending():
             return
         self._last_rendered_answer = self._answer_text
         self._render_answer()
@@ -347,14 +348,14 @@ class AssistantStreamBlock(Vertical):
         Returns:
             str: This block's visible answer, never a reasoning segment.
         """
-        if self._answer_text != self._answer_body._raw_markdown:
-            self._answer_body.show_answer(text=self._answer_text)
+        if self._answer_text != self._answer_body.raw_markdown:
+            self._answer_body.show_compilation(compilation=self._compile_answer())
         return self.visible_answer_text
 
     @property
     def visible_answer_text(self) -> str:
         """Return the answer body's compiler-emitted visible text."""
-        return self._answer_body._visible_text
+        return self._answer_body.visible_text
 
     def get_raw_markdown_for_copy(self) -> str:
         """Return the complete raw Markdown for the explicit raw-copy action."""
@@ -369,10 +370,16 @@ class AssistantStreamBlock(Vertical):
         if self._finalized or not delta:
             return
         self._answer_text += delta
+        self._answer_is_final = False
+        self._final_rendered_answer = None
         self._schedule_answer_render()
 
     def set_answer(self, *, content: str) -> None:
-        """Replace the visible answer text with completed truth.
+        """Replace the visible answer text with the provider's completed text.
+
+        The flush still uses the streaming compiler: ``set_answer`` is not a
+        completed-truth boundary (spec 116 decision 2, deferred); the full
+        compile happens at ``finalize``, ``seal``, abort or failure.
 
         Args:
             content (str): Completed visible answer text.
@@ -399,6 +406,7 @@ class AssistantStreamBlock(Vertical):
         self._answer_text = final_text
         self._answer_dirty = True
         self._finalized = True
+        self._answer_is_final = True
         self._stop_flush_timer()
 
     def mark_aborted(self) -> None:
@@ -422,14 +430,16 @@ class AssistantStreamBlock(Vertical):
 
         Abort and failure use one render transaction even without a dirty answer.
         Flushing the answer directly prevents the timer cleanup from recapturing
-        after the warning has already changed the viewport.
+        after the warning has already changed the viewport. The answer is
+        completed truth before that flush, so it is the final full render.
         """
         snapshot = self._capture_follow_snapshot()
         self._terminal_note_text = text
         self._terminal_note.display = True
         self._terminal_note.update(text)
-        self._flush_answer()
         self._finalized = True
+        self._answer_is_final = True
+        self._flush_answer()
         self._stop_flush_timer()
         if self.is_mounted:
             self.post_message(self.Rendered(snapshot=snapshot, source=self))
@@ -447,15 +457,37 @@ class AssistantStreamBlock(Vertical):
         if self._finalized:
             return
         self._finalized = True
+        self._answer_is_final = True
         self._stop_flush_timer()
 
     def _render_answer(self) -> None:
         """Render the current answer on the answer surface.
 
-        WHAT: Hands the accumulated raw answer text to the answer surface,
-        which renders compiler-visible ``Content`` or hides itself when no
-        answer text exists.
+        WHAT: Compiles the accumulated raw answer for this boundary and hands
+        it to the answer surface, which renders compiler-visible ``Content``
+        or hides itself when no answer text exists.
         WHO: ``_flush_answer`` calls it after accepted streamed or final text.
         WHEN: Runs at an answer render boundary.
         """
-        self._answer_body.show_answer(text=self._answer_text)
+        self._answer_body.show_compilation(compilation=self._compile_answer())
+
+    def _compile_answer(self) -> MarkdownContentDAO:
+        """Compile the answer incrementally while streaming, or in full once completed.
+
+        WHAT: Streaming text goes through ``compile_update``; completed truth
+        goes through ``compile_final`` and is recorded as rendered in full.
+        WHO: ``_render_answer``, ``_reconcile_settled_answer`` and
+        ``get_copyable_text``.
+        WHEN: At every answer render boundary.
+
+        Returns:
+            MarkdownContentDAO: The compiled answer for this boundary.
+        """
+        if not self._answer_is_final:
+            return self._answer_compiler.compile_update(raw_markdown=self._answer_text).content
+        self._final_rendered_answer = self._answer_text
+        return self._answer_compiler.compile_final(raw_markdown=self._answer_text).content
+
+    def _is_final_answer_render_pending(self) -> bool:
+        """Return whether completed answer text has not yet had its full compile shown."""
+        return self._answer_is_final and self._final_rendered_answer != self._answer_text

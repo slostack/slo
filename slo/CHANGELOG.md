@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.36.0] — 2026-12-06
+
+Minor release with the changes merged since v0.35.1: the Slo Desktop components
+(editor, diffs, sub-agent tabs, slash commands, settings), the first Slo Desktop
+macOS build, Claude bridge context windows and malformed tool input, and a TUI
+shortcut to force the first queued prompt.
+
+### Added
+
+- **Slo Desktop components.** Code snippets with file name, line numbers and
+  folding; one diff view for diff fences, `/diff` and the agent's own `edit` and
+  `write` calls, with Unified and Split layouts; sub-agents as tabs inside their
+  session, with an "N agents" badge in the sidebar; a Monaco editor for the viewed
+  session's worktree on local and SSH nodes (`/code path[:line]`, file explorer
+  with git markers, Quick Open, verified save with a conflict banner, a Changes
+  list and HEAD ↔ working-tree diffs); Markdown in user messages; slash-command
+  autocomplete from each node's own command registry; and a Settings page for the
+  `SLO_*` settings, user skills, `SLO.md` and Always-follow instructions.
+- **Saved settings.** Settings saved from the desktop go to `~/.slo/settings.json`,
+  which every Slo process now loads first; environment variables still win.
+  `~/.slo/ALWAYS_FOLLOW.md` is read last into new sessions' prompts, and blank
+  global `SLO.md` or `AGENTS.md` files are skipped.
+- **Slo Desktop for macOS (alpha).** `slo-desktop/scripts/build-dmg.sh` builds
+  ad-hoc signed DMGs for Apple silicon and Intel on a Mac; with `--publish` it
+  stores them in the project's package registry and links them from the release,
+  so the latest release always serves `slo-desktop-macos-arm64.dmg` and
+  `slo-desktop-macos-x64.dmg`. The DMGs are not notarized: macOS asks users to
+  confirm the first launch. A packaged app opened from Finder now reads PATH from
+  the user's login shell, so it finds `slo`.
+- **Force the first queued prompt.** Ctrl+Shift+F in the TUI runs `/queue force 1`
+  without submitting or clearing the current draft.
+
+### Fixed
+
+- **Claude context windows.** The Claude bridge used a 200,000-token window for
+  every model. It now uses Anthropic's documented defaults by model: 1,000,000
+  tokens for Opus 4.8 and 5.5, Sonnet 4.6 and 5.5, Haiku 5.5 and Fable; 200,000
+  for Haiku 4.5 and unrecognised identifiers. Automatic compaction on 1M models
+  now starts at about 700,000 estimated history tokens instead of 140,000.
+- **Unreadable tool input from Claude.** A tool call whose input was not valid
+  JSON ended the turn with "Malformed or unfinished Claude response". The bridge
+  now skips the call the Claude CLI already refused, so the model's retry runs.
+  Five such responses in a row still fail the turn, as `tool_input_malformed`.
+- **Settings-line race coverage.** A regression test now covers the live
+  settings poller recording a history line before preparation finishes.
+
 ## [0.35.1] — 2026-12-01
 
 Patch release with the fixes merged since v0.35.0: Claude bridge recovery,

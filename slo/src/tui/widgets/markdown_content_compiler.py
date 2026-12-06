@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Optional
 
 from markdown_it import MarkdownIt
@@ -16,7 +18,12 @@ from textual._cells import cell_len
 from textual.content import Span
 from textual.style import Style
 
-__all__ = ["MarkdownContentCompiler", "MarkdownContentDAO"]
+__all__ = [
+    "MarkdownContentCompiler",
+    "MarkdownContentDAO",
+    "MarkdownStreamFrameDAO",
+    "StreamingMarkdownCompiler",
+]
 
 _LOGGER = logging.getLogger(__name__)
 _SUPPORTED_LEXER_ALIASES: dict[str, str] = {
@@ -59,27 +66,127 @@ _DIFF_LEXER_NAMES: frozenset[str] = frozenset({"diff", "patch"})
 
 @dataclass(frozen=True)
 class MarkdownContentDAO:
-    """Hold exact raw Markdown and its independently selectable visible buffer."""
+    """Hold exact raw Markdown and its independently selectable visible buffer.
+
+    Attributes:
+        raw_markdown (str): Exact compiled source.
+        visible_text (str): Selectable text with terminal newlines trimmed.
+        spans (tuple[Span, ...]): Semantic role spans over ``visible_text``.
+    """
 
     raw_markdown: str
     visible_text: str
     spans: tuple[Span, ...]
 
+    def has_valid_spans(self) -> bool:
+        """Return whether every span lies within ``visible_text`` (0 <= start <= end <= len).
+
+        WHAT: Owns the span-bounds invariant that output must satisfy before reaching Textual.
+        WHO: ``_VisibleBufferWriter.build`` and ``StreamingMarkdownCompiler`` after a join.
+        WHEN: Once per compiled result, before it is returned.
+
+        Returns:
+            bool: True when every span is inside the visible text.
+        """
+        visible_length: int = len(self.visible_text)
+        return all(0 <= span.start <= span.end <= visible_length for span in self.spans)
+
+
+@dataclass(frozen=True)
+class MarkdownStreamFrameDAO:
+    """One streaming compile result plus the evidence of the work it took.
+
+    Attributes:
+        content (MarkdownContentDAO): The result for this render boundary.
+        compiled_characters (int): Raw characters passed to the parser in this call, summed over every
+            parse; a fallback full compile counts ``len(raw_markdown)``; ``0`` when a cached full
+            compile is reused.
+        frozen_characters (int): Length of the frozen raw prefix after the call.
+        is_full_compile (bool): True iff no frozen part contributed to ``content``.
+    """
+
+    content: MarkdownContentDAO
+    compiled_characters: int
+    frozen_characters: int
+    is_full_compile: bool
+
+
+@dataclass(frozen=True)
+class _FrozenMarkdownPartDAO:
+    """Finished top-level blocks of a streaming document, compiled once.
+
+    Attributes:
+        raw_markdown (str): Source prefix of finished blocks; ends exactly at a settled block start.
+        visible_text (str): Untrimmed compiled text of that prefix.
+        spans (tuple[Span, ...]): Spans over ``visible_text``, each chunk in its writer's order.
+        references (Mapping[str, Mapping[str, object]]): markdown-it reference definitions of the
+            prefix, read-only and detached at both mapping levels.
+    """
+
+    raw_markdown: str
+    visible_text: str
+    spans: tuple[Span, ...]
+    references: Mapping[str, Mapping[str, object]]
+
+
+@dataclass(frozen=True)
+class _BlockStartDAO:
+    """Where one top-level block starts in a compiled part's source.
+
+    Attributes:
+        line (int): ``token.map[0]``, relative to the part's source.
+        is_table (bool): Whether the block is a table, which also needs its delimiter row settled.
+    """
+
+    line: int
+    is_table: bool
+
+
+@dataclass(frozen=True)
+class _CompiledMarkdownPartDAO:
+    """One untrimmed stretch of a document compiled as a continuation.
+
+    Attributes:
+        visible_text (str): Untrimmed text emitted by this part's writer (preceding text excluded).
+        spans (tuple[Span, ...]): The writer's spans in its order, relative to this part's offset 0.
+        references (Mapping[str, Mapping[str, object]]): Carried plus newly defined references,
+            detached at both mapping levels.
+        block_starts (tuple[_BlockStartDAO, ...]): Top-level block starts in source order.
+    """
+
+    visible_text: str
+    spans: tuple[Span, ...]
+    references: Mapping[str, Mapping[str, object]]
+    block_starts: tuple[_BlockStartDAO, ...]
+
+
+_EMPTY_FROZEN_PART: _FrozenMarkdownPartDAO = _FrozenMarkdownPartDAO(
+    raw_markdown="", visible_text="", spans=(), references=MappingProxyType({})
+)
+
 
 class _VisibleBufferWriter:
     """Own the compiler's sole append-only visible text buffer and role spans."""
 
-    def __init__(self) -> None:
-        """Initialize an empty buffer."""
+    def __init__(self, *, preceding_text: str = "") -> None:
+        """Start an empty buffer, optionally continuing an earlier part of the same document.
+
+        Args:
+            preceding_text (str): Visible text an earlier part already emitted. Only its last two
+                characters are kept; it is never emitted. Defaults to "" (a new document).
+        """
         self._parts: list[str] = []
         self._spans: list[Span] = []
         self._length: int = 0
+        self._tail: str = preceding_text[-2:]
+        self._continues_text: bool = bool(preceding_text)
 
     def append_text(self, *, text: str) -> tuple[int, int]:
         """Append text and return its half-open visible range."""
         start: int = self._length
         self._parts.append(text)
         self._length += len(text)
+        self._tail = (self._tail + text)[-2:]
         return start, self._length
 
     def append_styled_text(self, *, text: str, role: str) -> tuple[int, int]:
@@ -92,18 +199,22 @@ class _VisibleBufferWriter:
         """Append compiler-owned structural text with its semantic role."""
         return self.append_styled_text(text=text, role=role)
 
+    def _has_document_text(self) -> bool:
+        """Return whether this buffer or an earlier part of the document emitted text."""
+        return self._length > 0 or self._continues_text
+
     def append_newline_if_needed(self) -> None:
         """Terminate a non-empty current line exactly once."""
-        if self._length and not self.visible_text.endswith("\n"):
+        if self._has_document_text() and not self._tail.endswith("\n"):
             self.append_text(text="\n")
 
     def append_block_separator_if_needed(self) -> None:
         """Separate non-empty adjacent blocks with exactly one blank line."""
-        if not self._length:
+        if not self._has_document_text():
             return
-        if self.visible_text.endswith("\n\n"):
+        if self._tail.endswith("\n\n"):
             return
-        if self.visible_text.endswith("\n"):
+        if self._tail.endswith("\n"):
             self.append_text(text="\n")
         else:
             self.append_text(text="\n\n")
@@ -131,17 +242,18 @@ class _VisibleBufferWriter:
             return
         self._parts = [trimmed_text]
         self._length = len(trimmed_text)
+        self._tail = trimmed_text[-2:]
         self._spans = [span for span in self._spans if span.end <= self._length]
 
     def build(self, *, raw_markdown: str) -> MarkdownContentDAO:
         """Build validated immutable output or use a safe literal fallback."""
-        visible_text: str = self.visible_text
-        if not all(0 <= span.start <= span.end <= len(visible_text) for span in self._spans):
+        content: MarkdownContentDAO = MarkdownContentDAO(
+            raw_markdown=raw_markdown, visible_text=self.visible_text, spans=tuple(self._spans)
+        )
+        if not content.has_valid_spans():
             _LOGGER.warning("markdown_compilation_invariant_failed", extra={"raw_length": len(raw_markdown)})
             return _plain_visible_fallback(raw_markdown=raw_markdown)
-        return MarkdownContentDAO(
-            raw_markdown=raw_markdown, visible_text=visible_text, spans=tuple(self._spans)
-        )
+        return content
 
 
 class MarkdownContentCompiler:
@@ -172,6 +284,219 @@ class MarkdownContentCompiler:
             return _plain_visible_fallback(raw_markdown=raw_markdown)
 
 
+class StreamingMarkdownCompiler:
+    """Compile one growing Markdown message, re-compiling only its unfinished tail.
+
+    WHAT: Keeps finished top-level blocks compiled (the frozen part) and compiles the live
+    part as a continuation, so each result equals a full compile. The one exception is a reference
+    definition that arrives after a block using it was frozen; ``compile_final`` repairs it.
+    WHO: One instance per streaming body, owned by AssistantStreamBlock (and, from 116.a.2,
+    AssistantStreamThinkingBlock).
+    WHEN: compile_update on every streaming flush; compile_final at completed truth. All calls run
+    synchronously on the Textual event loop; the instance holds no locks, threads or I/O.
+    """
+
+    def __init__(self) -> None:
+        """Start with no frozen part and no cached full compile."""
+        self._frozen_part: _FrozenMarkdownPartDAO = _EMPTY_FROZEN_PART
+        self._full_compile: Optional[MarkdownContentDAO] = None
+
+    def compile_update(self, *, raw_markdown: str) -> MarkdownStreamFrameDAO:
+        """Compile the whole current text of a streaming message, reusing its frozen blocks.
+
+        WHAT: Compiles only the text after the frozen part, freezes newly settled blocks, and joins
+            the parts. Unstreamable text (empty, whitespace-only or containing ``\\r``), a rewritten
+            prefix, an exception or an invalid join falls back to a whole compile.
+        WHO: The owning block's flush while the message is streaming.
+        WHEN: On every streaming render boundary.
+
+        Args:
+            raw_markdown (str): Whole current raw text; any string.
+
+        Returns:
+            MarkdownStreamFrameDAO: Content matching a full compile (except a frozen forward
+                reference) and the work it took. Never raises.
+        """
+        if not raw_markdown or raw_markdown.isspace() or "\r" in raw_markdown:
+            return self._compile_whole(raw_markdown=raw_markdown)
+        self._discard_state_for_other_text(raw_markdown=raw_markdown)
+        try:
+            return self._compile_incrementally(raw_markdown=raw_markdown)
+        except Exception as error:
+            _LOGGER.warning(
+                "streaming_markdown_compilation_failed",
+                extra={"exception_type": type(error).__name__, "raw_length": len(raw_markdown)},
+            )
+            return self._compile_whole(raw_markdown=raw_markdown)
+
+    def compile_final(self, *, raw_markdown: str) -> MarkdownStreamFrameDAO:
+        """Return the full compile of completed text, compiling it at most once.
+
+        WHAT: Reuses a cached full compile of the same raw text, otherwise compiles it whole and
+            drops the frozen part.
+        WHO: The owning block at completed truth (finalize, seal, abort, failure).
+        WHEN: Once per completed-truth render; repeated calls for identical text reuse the cache.
+
+        Args:
+            raw_markdown (str): Whole completed raw text.
+
+        Returns:
+            MarkdownStreamFrameDAO: A frame whose content equals ``MarkdownContentCompiler.compile``.
+        """
+        if self._full_compile is not None and self._full_compile.raw_markdown == raw_markdown:
+            return MarkdownStreamFrameDAO(
+                content=self._full_compile, compiled_characters=0, frozen_characters=0, is_full_compile=True
+            )
+        return self._compile_whole(raw_markdown=raw_markdown)
+
+    def _discard_state_for_other_text(self, *, raw_markdown: str) -> None:
+        """Drop a frozen part the text no longer starts with and a cache of different text."""
+        if not raw_markdown.startswith(self._frozen_part.raw_markdown):
+            self._frozen_part = _EMPTY_FROZEN_PART
+        if self._full_compile is not None and self._full_compile.raw_markdown != raw_markdown:
+            self._full_compile = None
+
+    def _compile_incrementally(self, *, raw_markdown: str) -> MarkdownStreamFrameDAO:
+        """Compile the live tail, freeze its settled blocks once, and join it to the frozen part.
+
+        Raises:
+            ValueError: When the joined content breaks the span-bounds invariant.
+        """
+        live_markdown: str = raw_markdown[len(self._frozen_part.raw_markdown) :]
+        live_part: _CompiledMarkdownPartDAO = self._compile_part(markdown=live_markdown)
+        compiled_characters: int = len(live_markdown)
+        freeze_offset: int = self._settled_freeze_offset(
+            markdown=live_markdown, block_starts=live_part.block_starts
+        )
+        if freeze_offset > 0:
+            self._freeze(markdown=live_markdown[:freeze_offset])
+            live_markdown = live_markdown[freeze_offset:]
+            live_part = self._compile_part(markdown=live_markdown)
+            compiled_characters += freeze_offset + len(live_markdown)
+        content: MarkdownContentDAO = self._joined_content(raw_markdown=raw_markdown, live_part=live_part)
+        if not content.has_valid_spans():
+            raise ValueError("markdown_compilation_invariant_failed")
+        is_full_compile: bool = not self._frozen_part.raw_markdown
+        self._full_compile = content if is_full_compile else None
+        return MarkdownStreamFrameDAO(
+            content=content,
+            compiled_characters=compiled_characters,
+            frozen_characters=len(self._frozen_part.raw_markdown),
+            is_full_compile=is_full_compile,
+        )
+
+    def _compile_whole(self, *, raw_markdown: str) -> MarkdownStreamFrameDAO:
+        """Compile the whole text with the pure compiler, dropping the frozen part and caching it."""
+        self._frozen_part = _EMPTY_FROZEN_PART
+        self._full_compile = MarkdownContentCompiler.compile(raw_markdown=raw_markdown)
+        return MarkdownStreamFrameDAO(
+            content=self._full_compile,
+            compiled_characters=len(raw_markdown),
+            frozen_characters=0,
+            is_full_compile=True,
+        )
+
+    def _compile_part(self, *, markdown: str) -> _CompiledMarkdownPartDAO:
+        """Compile one stretch after the frozen part as a continuation, untrimmed.
+
+        Raises:
+            TypeError: When markdown-it returns a malformed reference registry.
+        """
+        environment: dict[str, object] = {
+            "references": {label: dict(entry) for label, entry in self._frozen_part.references.items()}
+        }
+        tokens: list[MarkdownToken] = MarkdownIt("gfm-like").parse(markdown, env=environment)
+        writer: _VisibleBufferWriter = _VisibleBufferWriter(
+            preceding_text=self._frozen_part.visible_text[-2:]
+        )
+        _BlockCompiler(tokens=tokens, writer=writer).compile_part(
+            follows_earlier_blocks=bool(self._frozen_part.raw_markdown)
+        )
+        return _CompiledMarkdownPartDAO(
+            visible_text=writer.visible_text,
+            spans=tuple(writer._spans),
+            references=_detached_references(references=environment.get("references")),
+            block_starts=_top_level_block_starts(tokens=tokens),
+        )
+
+    def _freeze(self, *, markdown: str) -> None:
+        """Compile newly settled blocks once and append them to the frozen part."""
+        part: _CompiledMarkdownPartDAO = self._compile_part(markdown=markdown)
+        frozen_part: _FrozenMarkdownPartDAO = self._frozen_part
+        self._frozen_part = _FrozenMarkdownPartDAO(
+            raw_markdown=frozen_part.raw_markdown + markdown,
+            visible_text=frozen_part.visible_text + part.visible_text,
+            spans=frozen_part.spans + _shifted_spans(spans=part.spans, offset=len(frozen_part.visible_text)),
+            references=part.references,
+        )
+
+    def _joined_content(
+        self, *, raw_markdown: str, live_part: _CompiledMarkdownPartDAO
+    ) -> MarkdownContentDAO:
+        """Join frozen and live text, trim terminal newlines once, and drop spans past the end."""
+        offset: int = len(self._frozen_part.visible_text)
+        trimmed_text: str = (self._frozen_part.visible_text + live_part.visible_text).rstrip("\n")
+        live_spans: tuple[Span, ...] = _shifted_spans(spans=live_part.spans, offset=offset)
+        return MarkdownContentDAO(
+            raw_markdown=raw_markdown,
+            visible_text=trimmed_text,
+            spans=tuple(
+                span for span in self._frozen_part.spans + live_spans if span.end <= len(trimmed_text)
+            ),
+        )
+
+    @staticmethod
+    def _settled_freeze_offset(*, markdown: str, block_starts: tuple[_BlockStartDAO, ...]) -> int:
+        """Return the raw offset of the last settled top-level block start after the first, or 0.
+
+        A block start is settled when its first source line ends with a newline; a table start
+        also needs its delimiter row (the next line) to end with one. Unsettled starts can still be
+        revoked by later text on the same line (``para\\n#`` becoming ``para\\n#x``).
+        """
+        line_offsets: list[int] = [
+            0,
+            *(index + 1 for index, character in enumerate(markdown) if character == "\n"),
+        ]
+        complete_line_count: int = len(line_offsets) - 1
+        freeze_offset: int = 0
+        for block_start in block_starts[1:]:
+            settled_line_count: int = block_start.line + (2 if block_start.is_table else 1)
+            if complete_line_count < settled_line_count:
+                break
+            freeze_offset = line_offsets[block_start.line]
+        return freeze_offset
+
+
+def _top_level_block_starts(*, tokens: list[MarkdownToken]) -> tuple[_BlockStartDAO, ...]:
+    """Return the start line of every top-level block token, in source order."""
+    return tuple(
+        _BlockStartDAO(line=token.map[0], is_table=token.type == "table_open")
+        for token in tokens
+        if token.level == 0 and token.nesting != -1 and token.map is not None
+    )
+
+
+def _detached_references(*, references: object) -> Mapping[str, Mapping[str, object]]:
+    """Validate markdown-it's reference registry and copy it into read-only mappings.
+
+    Raises:
+        TypeError: When the registry is not a mapping of string labels to mapping entries.
+    """
+    if not isinstance(references, Mapping):
+        raise TypeError("markdown_references_not_a_mapping")
+    detached: dict[str, Mapping[str, object]] = {}
+    for label, entry in references.items():
+        if not isinstance(label, str) or not isinstance(entry, Mapping):
+            raise TypeError("markdown_reference_entry_malformed")
+        detached[label] = MappingProxyType(dict(entry))
+    return MappingProxyType(detached)
+
+
+def _shifted_spans(*, spans: tuple[Span, ...], offset: int) -> tuple[Span, ...]:
+    """Return ``spans`` moved right by ``offset`` visible characters."""
+    return tuple(Span(span.start + offset, span.end + offset, span.style) for span in spans)
+
+
 @dataclass(frozen=True)
 class _ListLineContext:
     """Describe a list line without deriving depth from its rendered marker."""
@@ -199,15 +524,41 @@ class _BlockCompiler:
         self._compile_until(close_type=None, quote_depth=0, list_line_context=None)
         self._trim_terminal_newlines()
 
+    def compile_part(self, *, follows_earlier_blocks: bool) -> None:
+        """Compile every top-level block of one document part without trimming.
+
+        WHAT: Writes this part exactly as a full compile would write it after earlier blocks.
+        WHO: StreamingMarkdownCompiler._compile_part.
+        WHEN: Once per live or newly frozen part on each streaming update.
+
+        Args:
+            follows_earlier_blocks (bool): Whether earlier top-level blocks precede this part, so
+                its first block is separated from them as in a full compile.
+        """
+        self._compile_until(
+            close_type=None,
+            quote_depth=0,
+            list_line_context=None,
+            first_block=not follows_earlier_blocks,
+        )
+
     def _compile_until(
         self,
         *,
         close_type: Optional[str],
         quote_depth: int,
         list_line_context: Optional[_ListLineContext],
+        first_block: bool = True,
     ) -> None:
-        """Compile tokens until a matching container close token is reached."""
-        first_block: bool = True
+        """Compile tokens until a matching container close token is reached.
+
+        Args:
+            close_type (Optional[str]): Container close token type, or None for top level.
+            quote_depth (int): Current blockquote nesting depth.
+            list_line_context (Optional[_ListLineContext]): List prefix for the next line, if any.
+            first_block (bool): Whether the next block is the first one, so no separator precedes
+                it. Defaults to True; a top-level continuation passes False.
+        """
         while self._index < len(self._tokens):
             token = self._tokens[self._index]
             token_type: str = getattr(token, "type", "")

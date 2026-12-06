@@ -6,18 +6,16 @@ from collections.abc import Callable
 from typing import Optional
 
 from textual.app import ComposeResult
-from textual.content import Content, Span
 from textual.containers import Vertical
-from textual.selection import Selection
 from textual.timer import Timer
-from textual.widgets import Static
 
 from src.agents.slo_agent.message_text import merge_reasoning_delta
 from src.tui.widgets.assistant_stream_block import AssistantStreamBlock, FollowSnapshotDAO
+from src.tui.widgets.compiled_markdown_body import CompiledMarkdownBody
 from src.tui.widgets.markdown_content_compiler import (
     MarkdownContentCompiler,
     MarkdownContentDAO,
-    _resolve_semantic_spans,
+    StreamingMarkdownCompiler,
 )
 
 __all__ = ["AssistantStreamThinkingBlock"]
@@ -26,75 +24,30 @@ _STREAM_FLUSH_INTERVAL_SECONDS: float = 1.0 / 30.0
 """Coalescing cadence for streamed thinking renders (~30 fps)."""
 
 
-class AssistantThinkingBody(Static):
+class AssistantThinkingBody(CompiledMarkdownBody):
     """Thinking-only body whose compiled visible Markdown stays selectable.
 
-    WHAT: Compiles the stabilized raw segment through Textual ``Content`` and
-    serves the visible buffer to native selection. ``Content`` supplies
-    truthful per-cell visible offsets and native selection paint.
+    WHAT: Displays the compiled stabilized reasoning through the shared
+    ``CompiledMarkdownBody``, which resolves theme spans and serves the visible
+    buffer to native selection. Visibility stays with the owning block.
     WHO: ``AssistantStreamThinkingBlock`` owns one instance as ``_body``;
     ``Screen.get_selected_text`` queries it after a mouse selection.
     WHEN: Updated at every thinking render boundary; queried whenever the
     screen extracts selected text.
     """
 
-    def __init__(self, *, classes: Optional[str] = None) -> None:
-        """Initialise an empty thinking surface.
-
-        Args:
-            classes (Optional[str]): Space-separated CSS classes.
-        """
-        super().__init__(content="", classes=classes)
-        self._raw_markdown: str = ""
-        self._visible_text: str = ""
-
     def set_source_text(self, *, text: str) -> None:
-        """Store and render the stabilized reasoning selection buffer.
+        """Show a full compile of ``text``.
 
-        WHAT: Records the same unescaped reasoning buffer that Textual
-        ``Content`` renders, so selection offsets index it directly.
-        WHO: ``AssistantStreamThinkingBlock._render_thinking`` calls it at
-        every thinking render boundary.
-        WHEN: After thinking stabilization and before visibility is updated.
+        WHAT: A full-compile convenience kept for direct callers; the streaming
+        block uses its own compiler instead.
+        WHO: Tests and direct callers outside the streaming lifecycle.
+        WHEN: Whenever a caller wants one complete reasoning text shown.
 
         Args:
             text (str): Stabilized raw Markdown to compile for the body.
         """
-        self._raw_markdown = text
-        compilation = MarkdownContentCompiler.compile(raw_markdown=text)
-        self._visible_text = compilation.visible_text
-        self.update(
-            Content(text=self._visible_text, spans=list(self._resolved_spans(compilation=compilation)))
-        )
-
-    def _resolved_spans(self, *, compilation: MarkdownContentDAO) -> tuple[Span, ...]:
-        """Resolve semantic spans only after this body is mounted in an app."""
-        if not self.is_mounted:
-            return compilation.spans
-        return _resolve_semantic_spans(
-            spans=compilation.spans, theme_variables=self.app.current_theme.variables
-        )
-
-    def get_selection(self, selection: Selection) -> Optional[tuple[str, str]]:
-        """Return the selected slice of the visible reasoning buffer.
-
-        WHAT: Serves the raw (unescaped) reasoning text through Textual's
-        documented custom-widget selection seam so a mouse drag over the
-        thinking surface yields the reasoning itself.
-        WHO: ``Screen.get_selected_text`` calls it for every widget captured
-        by a mouse selection.
-        WHEN: After a drag selection starts, moves, or completes.
-
-        Args:
-            selection (Selection): The selected range in content coordinates.
-
-        Returns:
-            Optional[tuple[str, str]]: Extracted visible reasoning text and its line
-                ending, or ``None`` when no reasoning text exists.
-        """
-        if not self._visible_text:
-            return None
-        return selection.extract(self._visible_text), "\n"
+        self.show_compilation(compilation=MarkdownContentCompiler.compile(raw_markdown=text))
 
 
 class AssistantStreamThinkingBlock(Vertical):
@@ -138,6 +91,7 @@ class AssistantStreamThinkingBlock(Vertical):
         *,
         force_expanded: Optional[bool] = None,
         follow_snapshot: Optional[Callable[[], FollowSnapshotDAO]] = None,
+        markdown_compiler: Optional[StreamingMarkdownCompiler] = None,
     ) -> None:
         """Build an empty segment with a valid body before parent mount.
 
@@ -150,8 +104,16 @@ class AssistantStreamThinkingBlock(Vertical):
             force_expanded (Optional[bool]): Initial global expansion state.
                 ``None``/``True`` show present reasoning; ``False`` retains but
                 hides it. Defaults to None.
+            follow_snapshot (Optional[Callable[[], FollowSnapshotDAO]]): Borrowed
+                pre-mutation snapshot reader. Defaults to None.
+            markdown_compiler (Optional[StreamingMarkdownCompiler]): Streaming
+                compiler for this segment; tests inject a recording instance.
+                Defaults to a new compiler owned by this block.
         """
         super().__init__()
+        self._thinking_compiler: StreamingMarkdownCompiler = (
+            markdown_compiler if markdown_compiler is not None else StreamingMarkdownCompiler()
+        )
         self._follow_snapshot = follow_snapshot
         self._expanded: bool = True if force_expanded is None else force_expanded
         self._body: AssistantThinkingBody = AssistantThinkingBody(classes="assistant-thinking-body")
@@ -160,6 +122,8 @@ class AssistantStreamThinkingBlock(Vertical):
         self._finalized: bool = False
         self._dirty: bool = False
         self._last_rendered: str = ""
+        self._thinking_is_final: bool = False
+        self._final_rendered_thinking: Optional[str] = None
         self._flush_timer: Optional[Timer] = None
 
     def compose(self) -> ComposeResult:
@@ -227,12 +191,17 @@ class AssistantStreamThinkingBlock(Vertical):
             return
         merged_text: str = merge_reasoning_delta(existing=self._thinking_text, delta=delta)
         self._thinking_text = self._stabilize_raw_thinking(text=merged_text)
+        self._thinking_is_final = False
+        self._final_rendered_thinking = None
         self._schedule_render()
 
     def set_thinking(self, *, content: str) -> None:
         """Replace partial text with completed reasoning truth.
 
-        WHAT: Renders completed reasoning for an open segment.
+        WHAT: Renders completed reasoning for an open segment. The flush still
+            uses the streaming compiler: ``set_thinking`` is not a
+            completed-truth boundary (spec 116 decision 2, deferred); the full
+            compile happens at ``seal``.
         WHO: ``TranscriptProjectionAdapter`` calls it for a matching repair
             ``thinking_end`` and for replay, in both cases before the segment
             is sealed.
@@ -252,8 +221,9 @@ class AssistantStreamThinkingBlock(Vertical):
     def seal(self) -> None:
         """Finalize this segment without losing accumulated reasoning.
 
-        WHAT: Stops future deltas and completed-text replacements, and
-            flushes the final pending frame.
+        WHAT: Stops future deltas and completed-text replacements, marks the
+            text as completed truth, and flushes the final pending frame with
+            its full compile (or reconciles an already-flushed one).
         WHO: ``TranscriptProjectionAdapter`` calls it after a completed repair, at a
             parent terminal sweep, or immediately after replay initialization.
         WHEN: Never merely because another iteration or an answer/tool event
@@ -263,6 +233,7 @@ class AssistantStreamThinkingBlock(Vertical):
         if self._finalized:
             return
         self._finalized = True
+        self._thinking_is_final = True
         self._stop_flush_timer()
 
     def set_expanded(self, *, expanded: bool) -> None:
@@ -351,18 +322,43 @@ class AssistantStreamThinkingBlock(Vertical):
     def _flush(self) -> None:
         """Render changed text and post the established follow notification.
 
-        WHAT: Performs at most one actual ``Static.update`` for a changed buffer.
+        WHAT: Performs at most one actual body update for a changed buffer or a
+        completed text still awaiting its full compile. With nothing dirty it
+        reconciles a completed segment whose last frame was already painted.
         WHO: The segment timer, eager completed-text update, and terminal paths call it.
         WHEN: At the coalescing cadence or an explicit completion/seal boundary.
         """
         if not self._dirty:
+            self._reconcile_settled_thinking()
             return
         self._dirty = False
-        if self._thinking_text == self._last_rendered:
+        if self._thinking_text == self._last_rendered and not self._is_final_thinking_render_pending():
             return
         snapshot = self._capture_follow_snapshot()
         self._last_rendered = self._thinking_text
         self._render_thinking()
+        if self.is_mounted:
+            self.post_message(AssistantStreamBlock.Rendered(snapshot=snapshot, source=self))
+
+    def _reconcile_settled_thinking(self) -> None:
+        """Show the full compile of an already-flushed completed segment if it differs.
+
+        WHAT: Runs (or reuses) the completed-truth compile; an identical view
+        captures nothing and posts nothing, a different one (for example a
+        repaired forward reference) captures once, updates, and posts
+        ``Rendered``. ``display`` is unchanged because the text is unchanged.
+        WHO: ``_flush`` when no thinking text is dirty.
+        WHEN: At ``seal`` (and any later idle flush) after the last streamed
+        frame was already painted.
+        """
+        if not self._is_final_thinking_render_pending():
+            return
+        compilation: MarkdownContentDAO = self._compile_thinking()
+        if self._body.is_showing_compilation(compilation=compilation):
+            return
+        snapshot = self._capture_follow_snapshot()
+        self._last_rendered = self._thinking_text
+        self._body.show_compilation(compilation=compilation)
         if self.is_mounted:
             self.post_message(AssistantStreamBlock.Rendered(snapshot=snapshot, source=self))
 
@@ -382,13 +378,29 @@ class AssistantStreamThinkingBlock(Vertical):
         WHO: ``_flush`` and ``set_expanded`` call it.
         WHEN: After a changed buffer flush or expansion-state transition.
         """
-        if not self._thinking_text.strip():
-            self._body.set_source_text(text="")
-            self._body.update("")
-            self._body.display = False
-            return
-        self._body.set_source_text(text=self._thinking_text)
-        self._body.display = self._expanded
+        self._body.show_compilation(compilation=self._compile_thinking())
+        self._body.display = self._expanded and bool(self._thinking_text.strip())
+
+    def _compile_thinking(self) -> MarkdownContentDAO:
+        """Compile the reasoning incrementally while streaming, or in full once sealed.
+
+        WHAT: Streaming text goes through ``compile_update``; completed truth
+        goes through ``compile_final`` (cached, so a repeated render compiles
+        nothing) and is recorded as rendered in full.
+        WHO: ``_render_thinking`` and ``_reconcile_settled_thinking``.
+        WHEN: At every thinking render boundary.
+
+        Returns:
+            MarkdownContentDAO: The compiled reasoning for this boundary.
+        """
+        if not self._thinking_is_final:
+            return self._thinking_compiler.compile_update(raw_markdown=self._thinking_text).content
+        self._final_rendered_thinking = self._thinking_text
+        return self._thinking_compiler.compile_final(raw_markdown=self._thinking_text).content
+
+    def _is_final_thinking_render_pending(self) -> bool:
+        """Return whether completed reasoning has not yet had its full compile shown."""
+        return self._thinking_is_final and self._final_rendered_thinking != self._thinking_text
 
     @classmethod
     def _stabilize_raw_thinking(cls, *, text: str) -> str:

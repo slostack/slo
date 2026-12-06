@@ -49,6 +49,7 @@ from src.tui.slodiff.model import FileStateKind
 from src.tui.slash_suggestion_engine import SlashSuggestionStateDAO
 from src.tui.thinking_spinner import _BRAILLE_FRAMES, ThinkingSpinner
 from tests.tui._scroll_settle import pump_until
+from tests.tui.authentication._painted_output import wait_for_condition
 from src.tui.widgets.assistant_stream_block import AssistantStreamBlock
 from src.tui.widgets.assistant_stream_thinking_block import AssistantStreamThinkingBlock
 from src.tui.widgets.literal_text_static import LiteralTextStatic
@@ -1405,13 +1406,24 @@ class TestSloTUISessionLease:
 
                 app._input.load_text("hello")
                 await pilot.press("enter")
-                await _await_idle(app=app, pilot=pilot)
 
-                error_entries: list[tuple[str, str]] = [
-                    entry
-                    for entry in _require_adapter_lines(app=app)
-                    if entry[0].startswith("(configuration error:") and entry[1] == "tool-result"
-                ]
+                def _configuration_errors() -> list[tuple[str, str]]:
+                    return [
+                        entry
+                        for entry in _require_adapter_lines(app=app)
+                        if entry[0].startswith("(configuration error:") and entry[1] == "tool-result"
+                    ]
+
+                # The channel poller starts the run later; an idle poller before
+                # that start is not a finished run (RESEARCH.md 114.h).
+                await wait_for_condition(
+                    pilot=pilot,
+                    predicate=lambda: bool(_configuration_errors()) and not app._channel_poller_busy(),
+                    description="the configuration error line is mounted and the run has ended",
+                    read_last_value=lambda: (_require_adapter_lines(app=app)[-3:], app._channel_poller_busy()),
+                )
+
+                error_entries: list[tuple[str, str]] = _configuration_errors()
                 assert len(error_entries) == 1
                 assert "SLO_OPENAI_API_KEY" in error_entries[0][0]
                 # The TUI did not exit; the in-flight task was cleared.

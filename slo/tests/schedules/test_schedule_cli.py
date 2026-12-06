@@ -1,11 +1,13 @@
 """CLI journey acceptance tests for `slo schedule` (111.a.1 A1, A2, A3, A13, A14)."""
 
+import asyncio
 import json
 import sqlite3
 import stat
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import pytest
 import typer
@@ -13,6 +15,12 @@ from typer.testing import CliRunner
 
 from src.cli.app import app
 from src.cli.schedule_commands import schedule_app
+from src.schedules.dao import IntervalTriggerDAO, NewScheduleDAO, ScheduleDAO, ScheduleInvocationDAO
+from src.schedules.database import ScheduleDatabase
+from src.schedules.invocation_repository import ScheduleInvocationRepository
+from src.schedules.repository import ScheduleRepository
+from src.schedules.service import ScheduleService
+from tests.schedules.worker_processes import live_worker_pids
 
 runner: CliRunner = CliRunner()
 
@@ -22,6 +30,21 @@ def _set_schedules_dir(*, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Pa
     db_dir: Path = tmp_path / "schedules"
     monkeypatch.setenv("SLO_SCHEDULES_DIR", str(db_dir))
     return db_dir / "schedules.db"
+
+
+async def _create_schedule(*, db_path: Path, new_schedule: NewScheduleDAO, now: datetime) -> ScheduleDAO:
+    """Create a schedule in a disposable store without starting a worker."""
+    database: ScheduleDatabase = ScheduleDatabase(db_path=db_path)
+    service: ScheduleService = ScheduleService(
+        database=database,
+        schedules=ScheduleRepository(),
+        invocations=ScheduleInvocationRepository(),
+        session_history=None,
+    )
+    try:
+        return await service.create(new_schedule=new_schedule, now=now)
+    finally:
+        await database.close()
 
 
 def _invoke(*arguments: str) -> Any:
@@ -556,6 +579,88 @@ def test_trigger_queues_one_invocation_and_prints_its_id(
 
     missing = _invoke("schedule", "trigger", "--schedule", "ghost")
     assert missing.exit_code == 1, missing.output
+
+
+def test_trigger_json_prints_the_queued_invocation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A1: JSON prints committed pending rows, not a claim of execution."""
+    db_path: Path = _set_schedules_dir(monkeypatch=monkeypatch, tmp_path=tmp_path)
+    schedule: ScheduleDAO = asyncio.run(
+        _create_schedule(
+            db_path=db_path,
+            new_schedule=NewScheduleDAO(
+                name="JSON Trigger", prompt="Summarise", trigger=IntervalTriggerDAO(every_seconds=86400)
+            ),
+            now=_utc_now(),
+        )
+    )
+    invocations: list[ScheduleInvocationDAO] = []
+    for _ in range(2):
+        response = _invoke("schedule", "trigger", "--schedule", str(schedule.id), "--json")
+        assert response.exit_code == 0, response.output
+        assert len(response.stdout.splitlines()) == 1
+        invocation: ScheduleInvocationDAO = ScheduleInvocationDAO.model_validate_json(response.stdout)
+        assert invocation.status == "pending"
+        database: ScheduleDatabase = ScheduleDatabase(db_path=db_path)
+        try:
+
+            async def read_invocation() -> ScheduleInvocationDAO | None:
+                """Read the committed invocation using a fresh real connection."""
+                async with database.transaction() as transaction:
+                    return await ScheduleInvocationRepository().get(
+                        invocation_id=invocation.id, transaction=transaction
+                    )
+
+            assert asyncio.run(read_invocation()) == invocation
+        finally:
+            asyncio.run(database.close())
+        invocations.append(invocation)
+    assert invocations[0].id != invocations[1].id
+    connection: sqlite3.Connection = sqlite3.connect(db_path)
+    try:
+        assert connection.execute("SELECT count(*) FROM schedule_invocations").fetchone()[0] == 2
+    finally:
+        connection.close()
+    assert live_worker_pids(schedules_dir=db_path.parent) == []
+
+
+def test_trigger_json_failures_print_no_json_and_text_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A2: unknown and disabled references fail without rows; text retains its ID line."""
+    db_path: Path = _set_schedules_dir(monkeypatch=monkeypatch, tmp_path=tmp_path)
+    for name in ("Paused", "Live"):
+        asyncio.run(
+            _create_schedule(
+                db_path=db_path,
+                new_schedule=NewScheduleDAO(
+                    name=name, prompt="Summarise", trigger=IntervalTriggerDAO(every_seconds=86400)
+                ),
+                now=_utc_now(),
+            )
+        )
+    missing = _invoke("schedule", "trigger", "--schedule", "ghost", "--json")
+    assert missing.exit_code == 1
+    assert missing.stdout == ""
+    assert "ghost" in missing.stderr
+    stopped = _invoke("schedule", "stop", "--schedule", "Paused")
+    assert stopped.exit_code == 0, stopped.output
+    paused = _invoke("schedule", "trigger", "--schedule", "Paused", "--json")
+    assert paused.exit_code == 1
+    assert paused.stdout == ""
+    assert "disabled" in paused.stderr.lower()
+    shown = _show_json(schedule="Paused")
+    assert shown["enabled"] is False
+    live = _invoke("schedule", "trigger", "--schedule", "Live")
+    assert live.exit_code == 0, live.output
+    assert len(live.stdout.splitlines()) == 1
+    invocation_id: UUID = UUID(live.stdout.strip())
+    connection: sqlite3.Connection = sqlite3.connect(db_path)
+    try:
+        ids: list[str] = [row[0] for row in connection.execute("SELECT id FROM schedule_invocations")]
+    finally:
+        connection.close()
+    assert ids == [str(invocation_id)]
+    assert live_worker_pids(schedules_dir=db_path.parent) == []
 
 
 def test_worker_command_is_registered_on_the_schedule_group(

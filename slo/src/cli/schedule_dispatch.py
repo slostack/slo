@@ -22,7 +22,7 @@ from src.schedules.dao import (
     ScheduleSummaryDAO,
     TriggerDAO,
 )
-from src.schedules.database import ScheduleDatabase, default_database_path
+from src.schedules.database import ScheduleDatabase, default_database_path, format_instant, parse_instant
 from src.schedules.exceptions import (
     ScheduleInvalidError,
     ScheduleNameTakenError,
@@ -531,20 +531,26 @@ class ScheduleDispatch:
             raise typer.Exit(code=1) from error
 
     @classmethod
-    async def trigger(cls, *, schedule: str) -> None:
-        """Queue one manual invocation and print its id.
+    async def trigger(cls, *, schedule: str, as_json: bool = False) -> None:
+        """Queue one manual invocation and print its stored JSON or its id.
 
         Args:
             schedule (str): The ``--schedule`` reference.
+            as_json (bool, optional): Print the committed invocation instead of its id. Defaults to False.
         """
         service: ScheduleService = cls._build_service()
         try:
-            invocation: ScheduleInvocationDAO = await service.trigger_now(reference=schedule, now=cls._now())
+            # The store commits timestamps at millisecond precision; print the same committed value.
+            now: datetime = parse_instant(text=format_instant(value=cls._now()))
+            invocation: ScheduleInvocationDAO = await service.trigger_now(reference=schedule, now=now)
         except (ScheduleNotFoundError, ScheduleInvalidError) as error:
             cls._fail(error=error)
             return
         finally:
             await service.close()
+        if as_json:
+            typer.echo(invocation.model_dump_json())
+            return
         typer.echo(str(invocation.id))
 
     @classmethod

@@ -32,7 +32,7 @@ kind: skill
 | `show` | `--schedule` | yes | 0 · 1 |
 | `list` | (none; `--disabled` optional) | yes | 0 |
 | `status` | (none; `--schedule` optional) | yes | 0 · 1 |
-| `trigger` | `--schedule` | no | 0 · 1 |
+| `trigger` | `--schedule`, `--json` | yes | 0 · 1 |
 | `start` | `--schedule` | yes | 0 · 1 |
 | `stop` | `--schedule` | yes | 0 · 1 |
 | `delete` | `--schedule`, `--yes` | yes | 0 · 1 · 2 |

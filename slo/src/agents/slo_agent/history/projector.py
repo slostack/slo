@@ -27,15 +27,17 @@ from langchain_core.messages import (
 )
 
 from src.agents.providers.message_extension import PROVIDER_MESSAGE_EXTENSION_KEY
-from src.agents.slo_agent.history.dao import SessionHistoryEventDAO, SessionHistoryEventPayloadDAO
+from src.agents.slo_agent.history.dao import (
+    TURN_TERMINAL_EVENT_KINDS,
+    SessionHistoryEventDAO,
+    SessionHistoryEventPayloadDAO,
+)
 from src.agents.slo_agent.history.message_contract_reconciler import (
     MessageContractReconciler,
 )
 
 __all__ = ["SessionHistoryProjector"]
 
-
-_TERMINAL_KINDS: frozenset[str] = frozenset({"run_completed", "run_aborted", "run_failed"})
 
 _SELF_TERMINAL_KINDS: frozenset[str] = frozenset({"workflow_update"})
 """Kinds whose turn is a synthetic completed turn — terminal by construction.
@@ -284,7 +286,7 @@ class SessionHistoryProjector:
         Returns:
             bool: ``True`` when the event is a confirmed steering delivery.
         """
-        return event.kind == "steering_message" and "channel_message_id" in event.payload.metadata
+        return event.kind == "steering_message" and event.anchored_channel_message_id() is not None
 
     @classmethod
     def _completed_turn_ids(
@@ -302,7 +304,7 @@ class SessionHistoryProjector:
         for event in events:
             if event.turn_id is None:
                 continue
-            if event.kind in _TERMINAL_KINDS or event.kind in _SELF_TERMINAL_KINDS:
+            if event.kind in TURN_TERMINAL_EVENT_KINDS or event.kind in _SELF_TERMINAL_KINDS:
                 completed.add(event.turn_id)
         return completed
 

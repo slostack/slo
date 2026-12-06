@@ -22,6 +22,8 @@ from src.agents.providers.message_extension import ProviderMessageExtensionDAO
 
 __all__ = [
     "HistoryEventKind",
+    "CHANNEL_MESSAGE_ANCHOR_KINDS",
+    "TURN_TERMINAL_EVENT_KINDS",
     "HISTORY_OBSERVATION_MAX_BYTES",
     "HISTORY_OBSERVATION_MAX_EVENTS",
     "HistoryObservationAvailability",
@@ -76,6 +78,14 @@ HistoryEventKind = Literal[
     # metadata carries {"workflow_id": …, "inbox_message_id": …} (idempotency key).
     "workflow_update",
 ]
+
+
+CHANNEL_MESSAGE_ANCHOR_KINDS: frozenset[HistoryEventKind] = frozenset(
+    {"user_message", "steering_message", "slash_command"}
+)
+TURN_TERMINAL_EVENT_KINDS: frozenset[HistoryEventKind] = frozenset(
+    {"run_completed", "run_aborted", "run_failed"}
+)
 
 
 class SessionHistoryEventPayloadDAO(BaseModel):
@@ -141,6 +151,13 @@ class SessionHistoryEventDAO(BaseModel):
     iteration: int = 0
     recorded_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     payload: SessionHistoryEventPayloadDAO = Field(default_factory=SessionHistoryEventPayloadDAO)
+
+    def anchored_channel_message_id(self) -> Optional[str]:
+        """Return a nonempty channel ID only for an anchoring event kind."""
+        if self.kind not in CHANNEL_MESSAGE_ANCHOR_KINDS:
+            return None
+        value: object = self.payload.metadata.get("channel_message_id")
+        return value if isinstance(value, str) and bool(value) else None
 
 
 class SessionHistoryMetadataDAO(BaseModel):

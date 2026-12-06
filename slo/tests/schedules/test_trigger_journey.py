@@ -1,15 +1,26 @@
 """Trigger journey tests (111.a.2 A5, T2.4) on real SQLite."""
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field
+from typer.testing import CliRunner
 
-from src.schedules.dao import IntervalTriggerDAO, NewScheduleDAO, ScheduleInvocationDAO
+from src.cli.app import app
+from src.cli.channel_wire import ChannelFollowMessageLineDAO
+
+from src.schedules.dao import (
+    IntervalTriggerDAO,
+    NewScheduleDAO,
+    ScheduleDAO,
+    ScheduleInvocationDAO,
+    ScheduleReportDAO,
+)
 from src.schedules.database import ScheduleDatabase
 from src.schedules.deliver_app_service import DeliverScheduleInvocationAppService
 from src.schedules.exceptions import ScheduleInvalidError, ScheduleNotFoundError
@@ -18,9 +29,13 @@ from src.schedules.invocation_repository import ScheduleInvocationRepository
 from src.schedules.repository import ScheduleRepository
 from src.schedules.service import ScheduleService
 from src.schedules.channel_delivery import ScheduleChannelSender
+from src.schedules.outcome_reconciler import InvocationOutcomeReconciler
+from src.schedules.tick_app_service import ScheduleTickAppService
 from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_for_session
 from src.channels.gateway import ChannelGateway
 from src.channels.repository import ChannelRepository
+from tests.channel_responder import AgentResponder
+from tests.schedules.worker_processes import live_worker_pids
 
 
 class ScriptedFreshRunner:
@@ -64,6 +79,21 @@ def _interval_input(name: str = "Daily Summary") -> NewScheduleDAO:
         prompt="Summarise the repo",
         trigger=IntervalTriggerDAO(every_seconds=60),
     )
+
+
+async def _create_schedule(*, db_path: Path, new_schedule: NewScheduleDAO, now: datetime) -> ScheduleDAO:
+    """Create a test schedule in the real store without starting a worker."""
+    database: ScheduleDatabase = ScheduleDatabase(db_path=db_path)
+    service: ScheduleService = ScheduleService(
+        database=database,
+        schedules=ScheduleRepository(),
+        invocations=ScheduleInvocationRepository(),
+        session_history=None,
+    )
+    try:
+        return await service.create(new_schedule=new_schedule, now=now)
+    finally:
+        await service.close()
 
 
 class RecordingInvocationQueue:
@@ -248,6 +278,126 @@ async def test_trigger_works_without_the_engine(
 
     assert isinstance(result.id, UUID)
     assert result.status == "pending"
+
+
+async def test_trigger_json_to_channel_follow_and_report_share_one_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_slo_home: Path
+) -> None:
+    """A3: correlate a queued invocation with its delivered prompt, reply and report."""
+    schedules_dir: Path = tmp_path / "schedules"
+    schedules_dir.mkdir()
+    monkeypatch.setenv("SLO_SCHEDULES_DIR", str(schedules_dir))
+    db_path: Path = schedules_dir / "schedules.db"
+    agent_id: UUID = uuid4()
+    gateway: ChannelGateway = ChannelGateway.at_default_path()
+    await gateway.open()
+    await gateway.register_agent(session_id=agent_id, name="watch target", durable_inbox=True)
+    schedule: ScheduleDAO = await _create_schedule(
+        db_path=db_path,
+        new_schedule=NewScheduleDAO(
+            name="Journey Watch",
+            prompt="Summarise the repo",
+            trigger=IntervalTriggerDAO(every_seconds=86400),
+            session_mode="continuous",
+            session_reference=str(agent_id),
+        ),
+        now=datetime.now(timezone.utc),
+    )
+    cli: CliRunner = CliRunner()
+    try:
+        triggered = await asyncio.to_thread(
+            cli.invoke, app, ["schedule", "trigger", "--schedule", str(schedule.id), "--json"]
+        )
+        assert triggered.exit_code == 0, triggered.output
+        invocation: ScheduleInvocationDAO = ScheduleInvocationDAO.model_validate_json(triggered.stdout)
+        assert invocation.status == "pending"
+        database: ScheduleDatabase = ScheduleDatabase(db_path=db_path)
+        invocations: ScheduleInvocationRepository = ScheduleInvocationRepository()
+        schedules: ScheduleRepository = ScheduleRepository()
+        service: ScheduleService = ScheduleService(
+            database=database, schedules=schedules, invocations=invocations, session_history=None
+        )
+        queue: RecordingInvocationQueue = RecordingInvocationQueue()
+        try:
+            tick: ScheduleTickAppService = ScheduleTickAppService(
+                database=database,
+                schedules=schedules,
+                schedule_service=service,
+                invocations=invocations,
+                queue=queue,
+                reconciler=InvocationOutcomeReconciler(
+                    database=database, gateway=gateway, invocations=invocations
+                ),
+            )
+            tick_result = await tick.invoke(now=invocation.due_at, batch_limit=10)
+            assert tick_result.created_count == 0
+            assert queue.calls == [(invocation.id, schedule.id)]
+            delivery: DeliverScheduleInvocationAppService = DeliverScheduleInvocationAppService(
+                database=database,
+                schedules=service,
+                invocations=invocations,
+                sender=ScheduleChannelSender(gateway=gateway),
+                fresh_runs=ScriptedFreshRunner(),
+                now_provider=_utc,
+            )
+            for queued_invocation_id, _ in queue.calls:
+                delivered: ScheduleInvocationDAO = await delivery.invoke(
+                    invocation_id=queued_invocation_id, now=invocation.due_at
+                )
+                assert delivered.channel_message_id == invocation.id
+            with AgentResponder(agent_id=agent_id) as responder:
+                async with asyncio.timeout(10):
+                    while not responder.handled:
+                        await asyncio.sleep(0.05)
+                    while True:
+                        conversation = await gateway.list_conversation_messages(agent_session_id=agent_id)
+                        if any(message.in_reply_to_id == invocation.id for message in conversation):
+                            break
+                        await asyncio.sleep(0.05)
+            await InvocationOutcomeReconciler(
+                database=database, gateway=gateway, invocations=invocations
+            ).reconcile(now=datetime.now(timezone.utc), limit=10)
+            await gateway.close_agent(session_id=agent_id, reason="session_closed")
+            followed = await asyncio.to_thread(
+                cli.invoke,
+                app,
+                ["channel", "follow", "--json", "--to", str(agent_id), "--history", "5"],
+            )
+            assert followed.exit_code == 0, followed.output
+            lines: list[dict[str, object]] = [json.loads(line) for line in followed.stdout.splitlines()]
+            messages: list[ChannelFollowMessageLineDAO] = [
+                ChannelFollowMessageLineDAO.model_validate(line)
+                for line in lines
+                if line["kind"] == "message"
+            ]
+            prompts = [message.message for message in messages if message.message.message_id == invocation.id]
+            assert len(prompts) == 1
+            assert prompts[0].message_type == "prompt"
+            assert prompts[0].sender_name == "scheduler Journey Watch"
+            replies = [
+                message.message for message in messages if message.message.in_reply_to_id == invocation.id
+            ]
+            assert len(replies) == 1
+            assert replies[0].message_type == "reply"
+            assert lines[-1]["kind"] == "agent_closed"
+            report_response = await asyncio.to_thread(
+                cli.invoke,
+                app,
+                ["schedule", "report", "--schedule", "Journey Watch", "--days", "1", "--json"],
+            )
+            assert report_response.exit_code == 0, report_response.output
+            report: ScheduleReportDAO = ScheduleReportDAO.model_validate_json(report_response.stdout)
+            reported = next(entry for entry in report.recent_invocations if entry.id == invocation.id)
+            assert reported.status == "delivered"
+            assert reported.channel_message_id == invocation.id
+            assert reported.reply_message_id == replies[0].message_id
+            assert reported.cancelled_at is None
+            assert reported.channel_row_gone_at is None
+        finally:
+            await database.close()
+    finally:
+        await gateway.close()
+    assert live_worker_pids(schedules_dir=schedules_dir) == []
 
 
 async def test_trigger_then_tick_delivers_exactly_once(

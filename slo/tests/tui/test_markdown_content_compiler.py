@@ -5,8 +5,9 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import pytest
+from textual.content import Span
 
-from src.tui.widgets.markdown_content_compiler import MarkdownContentCompiler
+from src.tui.widgets.markdown_content_compiler import MarkdownContentCompiler, MarkdownContentDAO
 
 
 def _roles(*, source: str) -> list[str]:
@@ -386,3 +387,31 @@ value = 1
         assert all(isinstance(span.style, str) and span.style in allowed_roles for span in compiled.spans)
         assert all(0 <= span.start <= span.end <= len(compiled.visible_text) for span in compiled.spans)
         assert not hasattr(compiled, "visible_to_raw_offsets")
+
+
+class TestMarkdownContentSpanBounds:
+    """``MarkdownContentDAO.has_valid_spans`` owns the span-bounds rule (spec 116.a.1 §4.1)."""
+
+    @pytest.mark.parametrize(
+        ("spans", "expected"),
+        [
+            ((), True),
+            ((Span(0, 3, "markdown-strong"), Span(1, 1, "markdown-code")), True),
+            ((Span(2, 4, "markdown-strong"),), False),
+            ((Span(-1, 1, "markdown-strong"),), False),
+            ((Span(2, 1, "markdown-strong"),), False),
+        ],
+    )
+    def test_reports_whether_every_span_lies_within_visible_text(
+        self, spans: tuple[Span, ...], expected: bool
+    ) -> None:
+        """Every span must satisfy ``0 <= start <= end <= len(visible_text)``."""
+        content = MarkdownContentDAO(raw_markdown="**abc**", visible_text="abc", spans=spans)
+        assert content.has_valid_spans() is expected
+
+    def test_compiled_output_always_has_valid_spans(self) -> None:
+        """Compiler output satisfies its own bounds rule."""
+        compiled = MarkdownContentCompiler.compile(
+            raw_markdown="# H\n\n| a | b |\n|---|---|\n| **1** | 2 |\n"
+        )
+        assert compiled.has_valid_spans() is True

@@ -1,0 +1,185 @@
+{
+  "label": "baseline",
+  "git_sha": "b731083",
+  "worktree_dirty": true,
+  "python": "3.11.7",
+  "platform": "Linux-6.17.0-20-generic-x86_64-with-glibc2.39",
+  "delta_size": 13,
+  "delta_interval_ms": 10.0,
+  "key_interval_ms": 50.0,
+  "flush_interval_ms": 33.333,
+  "terminal_size": [
+    120,
+    40
+  ],
+  "results": [
+    {
+      "size": 2000,
+      "stream_wall_ms": 3037.082,
+      "flush_count": 62,
+      "flush_compile_ms": {
+        "count": 62,
+        "p50": 3.254,
+        "p95": 8.143,
+        "max": 67.704
+      },
+      "flush_theme_ms": {
+        "count": 62,
+        "p50": 0.168,
+        "p95": 0.385,
+        "max": 0.509
+      },
+      "flush_update_through_paint_ms": {
+        "count": 62,
+        "p50": 17.525,
+        "p95": 170.073,
+        "max": 188.282
+      },
+      "flush_compiled_characters": {
+        "count": 0,
+        "p50": null,
+        "p95": null,
+        "max": null
+      },
+      "key_count": 41,
+      "key_to_paint_ms": {
+        "count": 41,
+        "p50": 30.814,
+        "p95": 62.507,
+        "max": 181.571
+      },
+      "completed_truth_finalize_ms": 0.062,
+      "completed_truth_finalize_compile_ms": 0.0,
+      "completed_truth_full_compile_ms": {
+        "count": 5,
+        "p50": 5.943,
+        "p95": 176.558,
+        "max": 176.558
+      },
+      "replay_set_answer_mark_aborted_ms": {
+        "count": 5,
+        "p50": 6.593,
+        "p95": 12.449,
+        "max": 12.449
+      },
+      "replay_set_answer_mark_aborted_compile_ms": {
+        "count": 5,
+        "p50": 5.942,
+        "p95": 9.968,
+        "max": 9.968
+      }
+    },
+    {
+      "size": 9000,
+      "stream_wall_ms": 24509.499,
+      "flush_count": 307,
+      "flush_compile_ms": {
+        "count": 307,
+        "p50": 12.825,
+        "p95": 36.028,
+        "max": 234.715
+      },
+      "flush_theme_ms": {
+        "count": 307,
+        "p50": 0.677,
+        "p95": 1.371,
+        "max": 9.291
+      },
+      "flush_update_through_paint_ms": {
+        "count": 307,
+        "p50": 32.118,
+        "p95": 203.853,
+        "max": 258.465
+      },
+      "flush_compiled_characters": {
+        "count": 0,
+        "p50": null,
+        "p95": null,
+        "max": null
+      },
+      "key_count": 253,
+      "key_to_paint_ms": {
+        "count": 253,
+        "p50": 38.966,
+        "p95": 271.003,
+        "max": 351.366
+      },
+      "completed_truth_finalize_ms": 0.103,
+      "completed_truth_finalize_compile_ms": 0.0,
+      "completed_truth_full_compile_ms": {
+        "count": 5,
+        "p50": 34.06,
+        "p95": 40.325,
+        "max": 40.325
+      },
+      "replay_set_answer_mark_aborted_ms": {
+        "count": 5,
+        "p50": 45.447,
+        "p95": 59.796,
+        "max": 59.796
+      },
+      "replay_set_answer_mark_aborted_compile_ms": {
+        "count": 5,
+        "p50": 43.161,
+        "p95": 56.674,
+        "max": 56.674
+      }
+    },
+    {
+      "size": 27000,
+      "stream_wall_ms": 222527.661,
+      "flush_count": 1043,
+      "flush_compile_ms": {
+        "count": 1043,
+        "p50": 69.666,
+        "p95": 278.568,
+        "max": 518.785
+      },
+      "flush_theme_ms": {
+        "count": 1043,
+        "p50": 2.168,
+        "p95": 4.288,
+        "max": 235.776
+      },
+      "flush_update_through_paint_ms": {
+        "count": 1043,
+        "p50": 67.677,
+        "p95": 306.487,
+        "max": 458.664
+      },
+      "flush_compiled_characters": {
+        "count": 0,
+        "p50": null,
+        "p95": null,
+        "max": null
+      },
+      "key_count": 956,
+      "key_to_paint_ms": {
+        "count": 956,
+        "p50": 301.321,
+        "p95": 864.847,
+        "max": 1228.835
+      },
+      "completed_truth_finalize_ms": 0.096,
+      "completed_truth_finalize_compile_ms": 0.0,
+      "completed_truth_full_compile_ms": {
+        "count": 5,
+        "p50": 226.336,
+        "p95": 255.944,
+        "max": 255.944
+      },
+      "replay_set_answer_mark_aborted_ms": {
+        "count": 5,
+        "p50": 246.885,
+        "p95": 461.189,
+        "max": 461.189
+      },
+      "replay_set_answer_mark_aborted_compile_ms": {
+        "count": 5,
+        "p50": 240.249,
+        "p95": 455.36,
+        "max": 455.36
+      }
+    }
+  ]
+}

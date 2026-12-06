@@ -54,19 +54,13 @@ def test_v0351_release_notes_follow_the_v0350_tag() -> None:
     assert "pending release follow-up" not in v0350_notes
 
 
-def test_runner_defaults_cover_inherited_jobs_and_preserve_macos() -> None:
-    """Require both runner tags, including jobs supplied by GitLab's include."""
+def test_every_job_runs_on_shared_runners_only() -> None:
+    """Every job, including those GitLab's include supplies, inherits the single `shared` tag."""
     pipeline = yaml.safe_load((APP_ROOT.parent / ".gitlab-ci.yml").read_text())
-    required = {"mgr-01", "shared"}
-    assert set(pipeline["default"]["tags"]) == required
-    assert set(pipeline["macos-installer-smoke"]["tags"]) == required | {"macos"}
+    assert pipeline["default"]["tags"] == ["shared"]
     assert pipeline["include"] == [{"template": "Security/Secret-Detection.gitlab-ci.yml"}]
     for name, job in pipeline.items():
         if not isinstance(job, dict) or name in {"default", "variables"}:
             continue
-        if "trigger" in job:
-            assert "tags" not in job, name
-            continue
-        if "tags" in job:
-            assert required <= set(job["tags"]), name
+        assert "tags" not in job, name
         assert job.get("inherit", {}).get("default", True) is not False, name

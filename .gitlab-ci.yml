@@ -5,11 +5,10 @@
 # Container Scanning customization: https://docs.gitlab.com/user/application_security/container_scanning/#customizing-analyzer-behavior
 # Note that environment variables can be set in several places
 # See https://docs.gitlab.com/ci/variables/#cicd-variable-precedence
-# Runner tags are conjunctive. Included runnable jobs inherit this requirement;
-# explicit capability tags must repeat both tags (GitLab does not merge arrays).
+# Every job, including the ones GitLab's include supplies, runs on a runner tagged
+# `shared`. Jobs inherit this default; none sets its own tags.
 default:
   tags:
-  - mgr-01
   - shared
 
 stages:
@@ -264,10 +263,6 @@ macos-installer-smoke:
   needs:
   - job: publish-installer
   image: null
-  tags:
-  - mgr-01
-  - shared
-  - macos
   variables:
     SLO_HOSTED_INSTALL_E2E: '1'
     SLO_PLATFORM_SMOKE: macos

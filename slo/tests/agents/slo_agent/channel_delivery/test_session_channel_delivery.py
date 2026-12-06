@@ -22,7 +22,11 @@ from src.agents.slo_agent.boundary_inbox import BoundaryInbox, MemoryBoundaryInb
 from src.agents.slo_agent.channel_delivery.boundary_inbox import ChannelBoundaryInbox
 from src.agents.slo_agent.channel_delivery.poller import ChannelPoller
 from src.agents.slo_agent.channel_delivery.turn_runner import TurnOutcomeDAO
-from src.agents.slo_agent.history.dao import SessionHistoryEventDAO, SessionHistoryEventPayloadDAO
+from src.agents.slo_agent.history.dao import (
+    HistoryEventKind,
+    SessionHistoryEventDAO,
+    SessionHistoryEventPayloadDAO,
+)
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.sessions.service import SloAgentSession
 from src.channels.dao import ChannelMessageDAO, NewMessageDAO
@@ -72,6 +76,35 @@ class TestInvokeChannelMessageId:
         user_events = [event for event in events if event.kind == "user_message"]
         assert len(user_events) == 1
         assert "channel_message_id" not in user_events[0].payload.metadata
+
+    async def test_channel_message_ids_in_history_uses_the_shared_anchor_predicate(
+        self, tmp_path: Path
+    ) -> None:
+        from src.agents.slo_agent.history.dao import SessionHistoryEventDAO, SessionHistoryEventPayloadDAO
+
+        session = _build_session(tmp_path=tmp_path, responses=[])
+        store = session.history_store
+        assert store is not None
+        await store.ensure_session(session_id=session.session_id, workdir=tmp_path, model_name=None)
+        cases: tuple[tuple[HistoryEventKind, Optional[str]], ...] = (
+            ("user_message", "m1"),
+            ("steering_message", "m2"),
+            ("slash_command", "m3"),
+            ("steering_message", None),
+            ("user_message", ""),
+        )
+        for kind, value in cases:
+            await store.append_event(
+                event=SessionHistoryEventDAO(
+                    session_id=session.session_id,
+                    turn_id="t1",
+                    kind=kind,
+                    payload=SessionHistoryEventPayloadDAO(
+                        metadata={"channel_message_id": value} if value is not None else {},
+                    ),
+                )
+            )
+        assert await session.channel_message_ids_in_history() == {"m1", "m2", "m3"}
 
     async def test_channel_message_ids_in_history_reads_persisted_ids(self, tmp_path: Path) -> None:
         session: SloAgentSession = _build_session(

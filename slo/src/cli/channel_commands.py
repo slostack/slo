@@ -25,9 +25,11 @@ channel_app: typer.Typer = typer.Typer(
 
 
 @channel_app.command(name="agents")
-def agents_command() -> None:
+def agents_command(
+    as_json: bool = typer.Option(False, "--json", help="Print JSON (one object)."),
+) -> None:
     """List open agents: id prefix, name, last seen."""
-    raise typer.Exit(code=ChannelDispatch.agents())
+    raise typer.Exit(code=ChannelDispatch.agents(as_json=as_json))
 
 
 @channel_app.command(name="send")
@@ -41,18 +43,22 @@ def send_command(
     timeout: Optional[float] = typer.Option(
         None, "--timeout", min=0.0, help="Seconds --wait waits (default 300). Exit 124 on timeout."
     ),
+    as_json: bool = typer.Option(False, "--json", help="Print JSON (one object)."),
 ) -> None:
     """Send TEXT as `$USER (cli)`. Exit 0 sent/replied · 3 closed · 5 unknown · 124 timeout."""
-    raise typer.Exit(code=ChannelDispatch.send(to=to, text=text, force=force, wait=wait, timeout=timeout))
+    raise typer.Exit(
+        code=ChannelDispatch.send(to=to, text=text, force=force, wait=wait, timeout=timeout, as_json=as_json)
+    )
 
 
 @channel_app.command(name="follow")
 def follow_command(
     to: str = typer.Option(..., "--to", help="Agent id prefix, as shown by `slo channel agents`."),
     history: int = typer.Option(20, "--history", min=0, help="Earlier messages to show first."),
+    as_json: bool = typer.Option(False, "--json", help="Print JSON (one object per line)."),
 ) -> None:
     """Stream an agent's conversation until it finishes (Ctrl+C to stop)."""
-    raise typer.Exit(code=ChannelDispatch.follow(to=to, history=history))
+    raise typer.Exit(code=ChannelDispatch.follow(to=to, history=history, as_json=as_json))
 
 
 @channel_app.command(name="run")

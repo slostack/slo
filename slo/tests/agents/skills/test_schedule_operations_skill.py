@@ -16,6 +16,7 @@ import pytest
 from typer.testing import CliRunner
 
 from src.cli.app import app
+from tests.agents.skills.skill_examples import assert_registered_command, fenced_cli_commands
 from tests.schedules.worker_processes import retire_workers_under
 
 _SKILL_PATH: Path = Path("skills") / "cli" / "schedule-operations" / "SKILL.md"
@@ -39,34 +40,6 @@ def _skill_text() -> str:
     """Read the skill file or raise AssertionError when it is missing."""
     assert _SKILL_PATH.exists(), f"skill file missing: {_SKILL_PATH}"
     return _SKILL_PATH.read_text(encoding="utf-8")
-
-
-def _fenced_schedule_commands(text: str) -> list[str]:
-    """Return every ``slo schedule`` command line in the fenced shell blocks.
-
-    Continuation lines (a trailing backslash) are joined into one command.
-
-    Args:
-        text (str): The full skill text.
-
-    Returns:
-        list[str]: One string per command, in document order.
-    """
-    commands: list[str] = []
-    for block in re.findall(r"```sh\n(.*?)```", text, flags=re.DOTALL):
-        joined: list[str] = []
-        pending: str = ""
-        for raw_line in block.splitlines():
-            line = raw_line.rstrip()
-            if line.endswith("\\"):
-                pending += line[:-1].rstrip() + " "
-                continue
-            joined.append(pending + line)
-            pending = ""
-        if pending:
-            joined.append(pending)
-        commands.extend(line for line in joined if line.startswith("slo schedule"))
-    return commands
 
 
 def test_loader_finds_schedule_operations_and_drops_scheduled_tui_skills() -> None:
@@ -94,18 +67,13 @@ def test_skill_names_only_registered_commands_and_flags() -> None:
     registered verb and only flags the real CLI accepts; no retired verb and
     no promised-but-missing option appears."""
     text: str = _skill_text()
-    runner = CliRunner()
-    documented_commands: list[str] = _fenced_schedule_commands(text)
+    documented_commands: list[str] = fenced_cli_commands(text=text, command_prefix="slo schedule")
     assert documented_commands, "the skill must contain runnable examples"
     for command in documented_commands:
         tokens = shlex.split(command)
         verb = tokens[2]
         assert verb not in _RETIRED_VERBS, command
-        result = runner.invoke(app, ["schedule", verb, "--help"])
-        assert result.exit_code == 0, f"{verb} is not registered: {command}"
-        for token in tokens[3:]:
-            if token.startswith("--"):
-                assert token in result.output, f"{verb} does not accept {token}: {command}"
+        assert_registered_command(argv=tokens[1:])
     for verb in _RETIRED_VERBS:
         assert not re.search(rf"schedule {verb}\b", text), f"retired verb in skill: {verb}"
 
@@ -129,7 +97,7 @@ def test_examples_run_against_temporary_store(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setenv("SLO_SCHEDULES_DIR", str(tmp_path / "schedules"))
     (tmp_path / "schedules").mkdir()
     runner = CliRunner()
-    for command in _fenced_schedule_commands(_skill_text()):
+    for command in fenced_cli_commands(text=_skill_text(), command_prefix="slo schedule"):
         result = runner.invoke(app, shlex.split(command)[1:])
         assert result.exit_code == 0, f"{command} failed: {result.output}"
 
@@ -173,7 +141,9 @@ def test_skill_creates_operational_schedules_and_verifies_health() -> None:
     block, success is defined as operational/healthy, and the manual worker
     is never a prerequisite."""
     text: str = _skill_text()
-    create_commands: list[str] = _fenced_schedule_commands(_section(text=text, heading="Create a schedule"))
+    create_commands: list[str] = fenced_cli_commands(
+        text=_section(text=text, heading="Create a schedule"), command_prefix="slo schedule"
+    )
     verbs: list[str] = [shlex.split(command)[2] for command in create_commands]
     assert verbs.index("status") > verbs.index("add"), "the example verifies health after creating"
     operational: str = _section(text=text, heading="How schedules become operational")
@@ -181,7 +151,7 @@ def test_skill_creates_operational_schedules_and_verifies_health() -> None:
     assert "detached" in operational and "closes" in operational
     assert "Never tell the user to run `slo schedule worker`" in text
     assert "administration and debugging only" in _section(text=text, heading="Guidance")
-    assert "slo schedule worker" not in "".join(_fenced_schedule_commands(text))
+    assert "slo schedule worker" not in "".join(fenced_cli_commands(text=text, command_prefix="slo schedule"))
     for state in ("healthy", "starting", "stopped", "unresponsive", "blocked"):
         assert f"`{state}`" in _section(text=text, heading="Verify health")
     assert "does not prove" in _section(text=text, heading="Verify health")
@@ -217,7 +187,9 @@ def test_documented_status_example_reports_a_healthy_worker(
     monkeypatch.setenv("SLO_SCHEDULES_DIR", str(tmp_path / "schedules"))
     runner = CliRunner()
     outputs: list[str] = []
-    for command in _fenced_schedule_commands(_section(text=_skill_text(), heading="Create a schedule")):
+    for command in fenced_cli_commands(
+        text=_section(text=_skill_text(), heading="Create a schedule"), command_prefix="slo schedule"
+    ):
         result = runner.invoke(app, shlex.split(command)[1:])
         assert result.exit_code == 0, f"{command} failed: {result.output}"
         outputs.append(result.stdout)

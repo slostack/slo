@@ -32,6 +32,44 @@ class TestBuildMessageHistory:
     """Reconstruct ``list[BaseMessage]`` from canonical events."""
 
     @pytest.mark.asyncio
+    async def test_keeps_only_confirmed_steering_from_an_excluded_turn(self) -> None:
+        events = [
+            _event(
+                kind="user_message",
+                turn_id="t-drop",
+                payload=SessionHistoryEventPayloadDAO(content="drop me"),
+            ),
+            _event(
+                kind="steering_message",
+                turn_id="t-drop",
+                payload=SessionHistoryEventPayloadDAO(
+                    content="steer me",
+                    metadata={"channel_message_id": "m1"},
+                ),
+            ),
+            _event(
+                kind="steering_message",
+                turn_id="t-drop",
+                payload=SessionHistoryEventPayloadDAO(content="unconfirmed"),
+            ),
+            _event(
+                kind="steering_message",
+                turn_id="t-drop",
+                payload=SessionHistoryEventPayloadDAO(
+                    content="empty id",
+                    metadata={"channel_message_id": ""},
+                ),
+            ),
+            _event(kind="run_failed", turn_id="t-drop"),
+        ]
+        messages = await SessionHistoryProjector.build_message_history(
+            events=events,
+            excluded_turn_ids={"t-drop"},
+        )
+        contents = [message.content for message in messages]
+        assert contents == ["steer me"]
+
+    @pytest.mark.asyncio
     async def test_reconstructs_user_ai_and_tool_messages(self) -> None:
         events = [
             _event(

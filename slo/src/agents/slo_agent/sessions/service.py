@@ -1982,10 +1982,7 @@ class SloAgentSession:
             session_id=self._session_id
         )
         return {
-            str(event.payload.metadata["channel_message_id"])
-            for event in events
-            if event.kind in ("user_message", "steering_message", "slash_command")
-            and "channel_message_id" in event.payload.metadata
+            message_id for event in events if (message_id := event.anchored_channel_message_id()) is not None
         }
 
     @property

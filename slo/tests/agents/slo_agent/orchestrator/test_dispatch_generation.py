@@ -127,7 +127,8 @@ async def _until(predicate: Callable[[], bool]) -> None:
         while not predicate():
             await asyncio.sleep(0)
 
-    await asyncio.wait_for(poll(), timeout=2.0)
+    # A fair bound: starting the first child of a dispatch took over 2 s on the loaded CI runner.
+    await asyncio.wait_for(poll(), timeout=10.0)
 
 
 def _snapshot_sessions(pool: SubAgentPool) -> list[str]:

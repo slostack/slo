@@ -599,13 +599,9 @@ def test_reaped_launcher_transfers_append_lease_until_old_writer_final_drain(tmp
     os.close(ready_write_fd)
     os.close(release_fd)
     try:
-        for _ in range(100):
-            if parent.poll() is not None:
-                break
-            import time
-
-            time.sleep(0.01)
-        assert parent.returncode == 0
+        # A fair bound: the launcher starts Python and imports Slo, which took over 1 s on a loaded CI runner.
+        # wait(), not communicate(): the launcher's child keeps the stderr pipe open until it is released.
+        assert parent.wait(timeout=10) == 0
         assert os.read(ready_fd, 1) == b"r"
         replacement_opened = threading.Event()
         replacement_done = threading.Event()

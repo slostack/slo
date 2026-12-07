@@ -932,27 +932,32 @@ class TestPublicationOwnership:
         session.apply_reasoning_level(reasoning_level="low")
         gateway.hold = True
         publisher = asyncio.create_task(applier.record_if_changed())
+        # Fair bounds: each step below writes SQLite rows and fsynced history, which took
+        # over 1 s on the loaded CI runner. "Immediate" is proved by the reply arriving while
+        # preparation is still gated (asserted below), not by the wall-clock cap: a frozen
+        # reply never arrives, because the gate opens only in ``finally``.
+        fair_wait_seconds: float = 10.0
         try:
-            await asyncio.wait_for(gateway.entered.wait(), timeout=2)
+            await asyncio.wait_for(gateway.entered.wait(), timeout=fair_wait_seconds)
             await desk.prompt(text=f"/model {_OTHER_MODEL}")
-            await asyncio.wait_for(waiting.wait(), timeout=2)
+            await asyncio.wait_for(waiting.wait(), timeout=fair_wait_seconds)
             await asyncio.wait_for(applier.record_if_changed(), timeout=0.5)
             gateway.release.set()
-            await asyncio.wait_for(publisher, timeout=2)
-            await asyncio.wait_for(session.preparation_started.wait(), timeout=2)
+            await asyncio.wait_for(publisher, timeout=fair_wait_seconds)
+            await asyncio.wait_for(session.preparation_started.wait(), timeout=fair_wait_seconds)
             abort = await desk.prompt(text="/abort")
 
             async def abort_replied() -> bool:
                 """Observe the durable reply, not merely task admission."""
                 return any(row.in_reply_to_id == abort.id for row in await desk.rows())
 
-            await _wait_until(predicate=abort_replied, timeout_seconds=1)
+            await _wait_until(predicate=abort_replied, timeout_seconds=fair_wait_seconds)
             assert not session.preparation_release.is_set()
         finally:
             gateway.release.set()
             session.preparation_release.set()
-            await asyncio.wait_for(publisher, timeout=2)
-            await asyncio.wait_for(poller.stop(reason="test_done"), timeout=3)
+            await asyncio.wait_for(publisher, timeout=fair_wait_seconds)
+            await asyncio.wait_for(poller.stop(reason="test_done"), timeout=fair_wait_seconds)
             await gateway.close()
 
     async def test_next_command_is_refused_until_pending_write_recovers(

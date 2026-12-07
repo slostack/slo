@@ -868,7 +868,8 @@ async def _until(predicate) -> None:  # type: ignore[no-untyped-def]
         while not predicate():
             await asyncio.sleep(0)
 
-    await asyncio.wait_for(poll(), timeout=2.0)
+    # A fair bound: reaching a child's "running" state took over 2 s on the loaded CI runner.
+    await asyncio.wait_for(poll(), timeout=10.0)
 
 
 class TestSubAgentPoolIdentityComposition:

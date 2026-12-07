@@ -31,8 +31,16 @@ from typing import AsyncIterator
 import pytest
 
 from src.agents.model_catalog.service import ModelCatalogService
+from src.agents.slo_agent.orchestrator import spawn_env
 from src.agents.slo_agent.orchestrator.spawn_env import _CapturePipe, open_capture_file_append
 from tests.agents.slo_agent.orchestrator.capture_test_safety import CaptureLaunchContainment
+
+# Production allows a capture writer 1.0 s to acknowledge startup. The contained
+# test writer first imports the safety helpers and installs its audits, and on
+# the loaded CI runner that overran 1.0 s: the launch failed before spawn, so
+# argv stayed empty and the unhanded writer's PID was left unmatched at
+# teardown. Give the writer a fair 10 s to send the acknowledgement spawn needs.
+_CONTAINED_WRITER_STARTUP_TIMEOUT_SECONDS: float = 10.0
 
 
 @pytest.fixture
@@ -47,6 +55,9 @@ async def managed_launch_root(
     root = isolated_slo_home.resolve(strict=True)
     monkeypatch.delenv(name="SLO_PARENT_PID", raising=False)
     monkeypatch.setenv(name="SLO_PLUGINS_DISABLED", value="1")
+    monkeypatch.setattr(
+        spawn_env, "_CAPTURE_WRITER_STARTUP_TIMEOUT_SECONDS", _CONTAINED_WRITER_STARTUP_TIMEOUT_SECONDS
+    )
     for name in (
         "SLO_OPENAI_API_KEY",
         "OPENAI_API_KEY",

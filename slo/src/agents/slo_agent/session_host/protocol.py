@@ -4,8 +4,9 @@ One JSON object per line. The host writes ``ready``, ``owned_elsewhere``, ``fail
 ``stopped`` to its stdout; the desktop writes ``shutdown`` to its stdin. Every frame carries
 ``protocol_version`` and ``frame``, and fields are snake_case on the wire.
 
-The Electron side reads this shape in ``slo-desktop/src/main/sessionHost/hostContract.ts``.
-A change here must change that file in the same commit.
+The Electron side reads this shape in ``src/main/sessionHost/hostContract.ts`` of the
+Slo Desktop repository (https://gitlab.com/slostack/slo-desktop). A change here needs the
+matching change there, released together.
 """
 
 from __future__ import annotations

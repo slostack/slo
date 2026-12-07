@@ -22,6 +22,18 @@ Source: `Specifications/projects/slo/specifications/114-claude-bridge-bug/overvi
 - Diagnosing a generic "Malformed or unfinished Claude response": read the raw native transcript
   in `~/.claude/projects/<cwd>/<native-session>.jsonl`; Slo history does not hold native blocks.
 
+## Slo Desktop moved to slostack/slo-desktop (2026-12-07)
+
+- The Electron app left this repository: it lives at https://gitlab.com/slostack/slo-desktop with its
+  history, its own `vX.Y.Z` tags and GitLab releases, its own CI and its own RESEARCH.md. It moved because
+  desktop work kept conflicting with the other workstreams here.
+- What stays here: `slo desktop-helper` (`slo/src/desktop/`), the session host
+  (`slo/src/agents/slo_agent/session_host/`) and their wire protocols. The desktop's
+  `src/main/helper/helperContract.ts` and `src/main/sessionHost/hostContract.ts` mirror them, so a protocol
+  change needs a matching MR in slo-desktop, released together.
+- The desktop notes below stay because they explain the helper and host contracts. A path `slo-desktop/X`
+  in them now means `X` in slostack/slo-desktop.
+
 ## Slo Desktop (spec family 113)
 
 Source: `Specifications/projects/slo/specifications/113-desktop/` (overview + 113.a.2.1–4).
@@ -1071,23 +1083,6 @@ started it (branch `114h-settings-navigation`); the review fixed ownership and f
 
 ## Packaging Slo Desktop as a macOS DMG
 
-- **Built on a Mac, not in CI.** electron-builder's DMG target shells out to `hdiutil`, which exists only on
-  macOS, and GitLab's hosted macOS runners need a paid plan (the core-27 group is on Free). The project's only
-  runner, mgr-01, is Linux. `slo-desktop/scripts/build-dmg.sh` therefore runs on a developer Mac after a tag.
-  The pipeline has no DMG job; adding one needs a registered macOS runner first.
-- **Versioned storage.** `--publish` uploads each DMG and its `.sha256` to the generic package registry at
-  `slo-desktop/<version>/` and links them from the GitLab release of the tag with a fixed `direct_asset_path`
-  (`/slo-desktop-macos-arm64.dmg`, `/slo-desktop-macos-x64.dmg`). The release must already exist: the tag
-  pipeline's `create-gitlab-release` job creates it. Reruns replace the link rather than adding a second one.
-- **The website depends on every release having DMGs.** get-slo.sh/desktop links to
-  `/-/releases/permalink/latest/downloads/slo-desktop-macos-<arch>.dmg`. A newer release without DMGs makes
-  those links 404 until they are published.
-- **Ad-hoc signing needs `hardenedRuntime: false`.** With hardened runtime, library validation rejects
-  Electron's own pre-signed frameworks under an ad-hoc signature, and the app fails to launch.
-- **Only `zod` is a runtime dependency.** The renderer's libraries are bundled by Vite and live in
-  `devDependencies`, so electron-builder ships `out/` plus `zod` (externalized by the main process) instead of
-  Monaco and Mermaid twice.
-- **Finder's PATH.** An app opened from Finder or the Dock inherits launchd's PATH
-  (`/usr/bin:/bin:/usr/sbin:/sbin`), which lacks `~/.local/bin` where pipx installs `slo`. The packaged app adopts
-  the login shell's PATH at startup (`loginShellPath.ts`: `$SHELL -ilc`, marker-delimited, 3 s cap; any failure
-  keeps the inherited PATH). `npm run dev` runs from a terminal and skips it.
+- Moved with the app: see RESEARCH.md in https://gitlab.com/slostack/slo-desktop. The DMGs are published to
+  that project's releases, at `https://gitlab.com/slostack/slo-desktop/-/releases/permalink/latest/downloads/slo-desktop-macos-<arch>.dmg`,
+  not to Slo's.

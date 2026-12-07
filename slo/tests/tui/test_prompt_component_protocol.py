@@ -549,15 +549,25 @@ async def test_enter_clears_prompt_and_persists_real_turn(tmp_path: Path) -> Non
         await component.handle(command=ClearSubmissionDAO())
         assert prompt.text == ""  # Applied without a paint barrier.
         await pilot.press("h", "i", "enter")
-        async with asyncio.timeout(5):
-            while app._in_flight_task is not None:
+        assert session.history_store is not None
+
+        async def run_completed() -> bool:
+            events = await session.history_store.load_events(session_id=session.session_id)
+            return any(event.kind == "run_completed" for event in events)
+
+        # The channel poller starts the run later, so an empty in-flight slot before that start
+        # is not a finished run (RESEARCH.md 114.h). Wait for the persisted completion and an
+        # idle poller, with the fair 12 s TUI bound.
+        async with asyncio.timeout(12):
+            while not (
+                await run_completed() and app._in_flight_task is None and not app._channel_poller_busy()
+            ):
                 await pilot.pause()
         await pilot.pause()
         assert prompt.text == ""
         assert app.focused is prompt
         await pilot.press("x", "shift+enter", "y")
         assert prompt.text == "x\ny"
-        assert session.history_store is not None
         events = await session.history_store.load_events(session_id=session.session_id)
         assert [event.payload.content for event in events if event.kind == "user_message"] == ["hi"]
         assert [event.payload.content for event in events if event.kind == "assistant_message"] == [

@@ -402,6 +402,26 @@ class TestReleaseAutomation:
         assert "make lint" not in content
         assert "- job: pytest" in publish_job
 
+    def test_release_description_uses_only_the_tagged_changelog_section(self, tmp_path: Path) -> None:
+        """Exercise the job offline; capture the file curl would submit to GitLab."""
+        script = yaml.safe_load(GITLAB_CI.read_text())["create-gitlab-release"]["script"][-1]
+        notes = (REPOSITORY_ROOT / "CHANGELOG.md").read_text()
+        (tmp_path / "slo").mkdir()
+        (tmp_path / "slo" / "CHANGELOG.md").write_text(notes)
+        capture = 'curl() { for arg do case "$arg" in description@*) cat "${arg#description@}";; esac; done; }\n'
+        for tag in ("v0.36.1", "v0.36.0", "v99.99.99"):
+            result = subprocess.run(
+                ["sh", "-c", capture + script], cwd=tmp_path, env={"CI_COMMIT_TAG": tag},
+                text=True, capture_output=True, check=False,
+            )
+            if tag == "v99.99.99":
+                assert result.returncode != 0
+                assert not result.stdout
+            else:
+                section = notes.split(f"## [{tag[1:]}] — ", 1)[1].split("\n", 1)[1].split("\n## [", 1)[0]
+                assert result.returncode == 0, result.stderr
+                assert result.stdout.strip() == section.strip()
+
     def test_release_guidance_keeps_receipts_external_and_requires_real_release_proof(self) -> None:
         """Portable guidance requires actual release results, not a local template or KB mount."""
         readme: str = (REPOSITORY_ROOT / "README.md").read_text(encoding="utf-8")

@@ -2,11 +2,16 @@
 # The shell holds a pipe open while the foreground check runs. The check and
 # its descendants don't inherit the writer, so cancellation also delivers EOF.
 report_progress() {
-    until IFS= read -r -t "${INSTALLER_HEARTBEAT_SECONDS:-60}"; do
-        # Bash read returns >128 on timeout, 1 on EOF.
-        (( $? > 128 )) || return 0
-        printf '%s\n' 'Installer verification still running.' >&2
-    done
+    exec python3 -c '
+import select
+import sys
+
+interval = float(sys.argv[1])
+# Nothing writes to this pipe: readability means EOF, not a heartbeat.
+while interval > 0 and not select.select([sys.stdin], [], [], interval)[0]:
+    print("Installer verification still running.", file=sys.stderr, flush=True)
+' "${INSTALLER_HEARTBEAT_SECONDS:-60}"
 }
 
-{ "$@" 3>&-; } 3> >(report_progress)
+exec 3> >(report_progress)
+"$@" 3>&-

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import select
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -55,6 +57,26 @@ class TestReleaseAutomation:
         assert len(lines) >= 2
         assert set(lines) == {"Installer verification still running."}
         assert result.stdout == ""
+
+    def test_terminating_wrapper_stops_installer_heartbeat(self) -> None:
+        """The reporter closes the log even when only the wrapper receives SIGTERM."""
+        with subprocess.Popen(
+            ["bash", "scripts/installer_heartbeat.sh", "sh", "-c", "exec sleep 30 2>/dev/null"],
+            cwd=REPOSITORY_ROOT,
+            env={**os.environ, "INSTALLER_HEARTBEAT_SECONDS": "0.2"},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as wrapper:
+            try:
+                assert wrapper.stderr is not None
+                assert select.select([wrapper.stderr], [], [], 5)[0]
+                assert wrapper.stderr.readline() == b"Installer verification still running.\n"
+                wrapper.terminate()
+                wrapper.communicate(timeout=5)  # Requires EOF from the reporter, not just wrapper exit.
+                assert wrapper.returncode == -signal.SIGTERM
+            finally:
+                os.killpg(wrapper.pid, signal.SIGKILL)  # Clean up the surviving foreground command.
 
     def test_release_only_creates_and_pushes_a_strict_semver_tag_for_the_gitlab_pipeline(self) -> None:
         """A release dry run accepts an immutable tag and leaves publication to GitLab."""

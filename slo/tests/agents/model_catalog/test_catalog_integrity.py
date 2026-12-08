@@ -23,12 +23,24 @@ def test_gpt6_source_registration_once() -> None:
         for keyword in node.keywords
         if keyword.arg == "model_name" and isinstance(keyword.value, ast.Constant)
     ]
-    for name in ("gpt-6-luna", "gpt-6.1-sol", "gpt-6-sol"):
+    for name in (
+        "gpt-6-luna",
+        "gpt-6.1-sol",
+        "gpt-6-sol",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+    ):
         assert names.count(name) == 1
     assert "jev-router" not in source
     from src.agents.model_catalog.discovery import ProviderModelDiscoveryService
 
-    for name in ("gpt-6-future", "gpt-6-luna-2099", "openrouter:typesafe/jev-router"):
+    for name in (
+        "gpt-6-future",
+        "gpt-6.2-future",
+        "gpt-6-luna-2099",
+        "openrouter:typesafe/jev-router",
+    ):
         assert (
             ProviderModelDiscoveryService._matching_template(
                 model_name=name, templates=SeedModelCatalog.load().templates

@@ -32,16 +32,28 @@ from typing import Any, Optional
 
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
+from typing import Protocol, runtime_checkable
 
 from src.agents.providers.openai_responses_sequencing import SequencedChatOpenAI
 from src.agents.reasoning_capabilities import ResolvedReasoningConfigDAO
-from src.auth.credential_dao import CredentialDAO
+from src.auth.credential_dao import AuthType, CredentialDAO
 
 __all__ = [
+    "BuiltOpenAICredentialLane",
     "build_chatgpt_backed_chat_openai",
+    "chatgpt_backend_client_fields",
     "extract_chatgpt_account_id",
     "openai_reasoning_payload",
 ]
+
+
+@runtime_checkable
+class BuiltOpenAICredentialLane(Protocol):
+    """An OpenAI chat model that knows which credential lane it was built on."""
+
+    @property
+    def built_auth_type(self) -> AuthType:
+        """Credential lane pinned at construction for this client's lifetime."""
 
 
 _CHATGPT_BACKEND_BASE_URL: str = "https://chatgpt.com/backend-api/codex"
@@ -179,27 +191,83 @@ def build_chatgpt_backed_chat_openai(
         ChatOpenAI: A ready-to-bind chat model configured for the
             ChatGPT-backend Responses lane.
     """
-    account_id: str = extract_chatgpt_account_id(access_token=cred.access_token)
     return SequencedChatOpenAI(
-        model=model_name,
-        api_key=SecretStr(cred.access_token),
-        base_url=_CHATGPT_BACKEND_BASE_URL,
-        default_headers={
+        **chatgpt_backend_client_fields(
+            model_name=model_name,
+            cred=cred,
+            session_id=session_id,
+            temperature=temperature,
+            reasoning=reasoning,
+            model_kwargs=model_kwargs,
+            streaming=streaming,
+            max_retries=max_retries,
+            http_async_client=http_async_client,
+        )
+    )
+
+
+def chatgpt_backend_client_fields(
+    *,
+    model_name: str,
+    cred: CredentialDAO,
+    session_id: str,
+    temperature: Optional[float] = None,
+    reasoning: Optional[ResolvedReasoningConfigDAO] = None,
+    model_kwargs: Optional[dict[str, Any]] = None,
+    streaming: bool = True,
+    max_retries: int = 3,
+    http_async_client: Optional[Any] = None,
+) -> dict[str, Any]:
+    """Assemble the exact SDK constructor fields for the ChatGPT backend lane.
+
+    Single owner of the Codex base URL, identity headers and Responses body
+    switches. ``build_chatgpt_backed_chat_openai`` and the protected adapter
+    builder in ``openai_codex_policy`` both consume this mapping, so the two
+    lanes cannot drift apart.
+
+    Args:
+        model_name (str): The OpenAI model identifier (e.g. ``gpt-5``).
+        cred (CredentialDAO): The persisted OAuth credential. Its
+            ``access_token`` is decoded once to extract the
+            ``chatgpt-account-id`` header.
+        session_id (str): Active ``SloAgentSession.session_id``,
+            threaded into the ``session-id`` and ``x-client-request-id``
+            headers so backend prompt caching is attributable.
+        temperature (Optional[float]): Forwarded to the SDK constructor.
+        reasoning (Optional[ResolvedReasoningConfigDAO]): Resolved
+            provider-ready reasoning config.
+        model_kwargs (Optional[dict[str, Any]]): Optional caller-supplied
+            extra request kwargs. Copied before forwarding; the builder never
+            mutates the caller's mapping.
+        streaming (bool): Streaming flag.
+        max_retries (int): SDK retries after the initial request.
+        http_async_client (Optional[Any]): Optional pre-built
+            ``httpx.AsyncClient`` so tests can inject a ``MockTransport``.
+
+    Returns:
+        dict[str, Any]: Keyword arguments for a ``ChatOpenAI`` subclass.
+    """
+    account_id: str = extract_chatgpt_account_id(access_token=cred.access_token)
+    return {
+        "model": model_name,
+        "api_key": SecretStr(cred.access_token),
+        "base_url": _CHATGPT_BACKEND_BASE_URL,
+        "default_headers": {
             "chatgpt-account-id": account_id,
             "originator": _ORIGINATOR,
             "OpenAI-Beta": "responses=experimental",
             "session-id": session_id,
             "x-client-request-id": session_id,
         },
-        use_responses_api=True,
-        output_version="responses/v1",
-        store=False,
-        include=["reasoning.encrypted_content"],
-        reasoning=openai_reasoning_payload(reasoning=reasoning),
-        temperature=temperature,
-        model_kwargs=dict(model_kwargs or {}),
-        streaming=streaming,
-        max_retries=max_retries,
-        extra_body={"prompt_cache_key": session_id},
-        http_async_client=http_async_client,
-    )
+        "use_responses_api": True,
+        "output_version": "responses/v1",
+        "store": False,
+        "include": ["reasoning.encrypted_content"],
+        "reasoning": openai_reasoning_payload(reasoning=reasoning),
+        "temperature": temperature,
+        "model_kwargs": dict(model_kwargs or {}),
+        "streaming": streaming,
+        "max_retries": max_retries,
+        "extra_body": {"prompt_cache_key": session_id},
+        "http_async_client": http_async_client,
+    }

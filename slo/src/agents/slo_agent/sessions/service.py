@@ -69,7 +69,12 @@ from src.agents.providers.credit_exhaustion_policy import (
     ProviderErrorSignalDAO,
     ProviderLimitObservationDAO,
 )
-from src.agents.providers.model_pool import ModelPoolDAO, ModelPoolEntryDAO, RouteSwitchRecordDAO
+from src.agents.providers.model_pool import (
+    ModelPool,
+    ModelPoolDAO,
+    ModelPoolEntryDAO,
+    RouteSwitchRecordDAO,
+)
 from src.agents.slo_agent.herdr.sequence_store import HerdrFileLease
 from src.agents.slo_agent.herdr.visualizer import HerdrVisualizerLauncher
 from src.agents.slo_agent.herdr.editor import HerdrEditorLauncher
@@ -161,18 +166,19 @@ from src.agents.slo_agent.sessions.usage import (
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
 from src.agents.reasoning_capabilities import (
     ReasoningLevel,
+    ResolvedReasoningConfigDAO,
     clamp_reasoning_level,
     default_reasoning_level_for_model,
     resolve_reasoning_config,
     supported_reasoning_levels_for_model,
 )
-from src.agents.slo_agent.graph.service import default_tools_for_model
+from src.agents.slo_agent.graph.service import default_tools_for_model, find_built_openai_auth_type
 from src.agents.tools.bundles import create_extended_tools
-from src.auth.credential_dao import CredentialDAO, ProviderName
+from src.auth.credential_dao import AuthType, CredentialDAO, ProviderName
 from src.integrations.openrouter.dao import credential_fingerprint
 from src.auth.credential_refresher import refresh_if_stale
 from src.auth.credential_resolver import CredentialResolver
-from src.auth.credential_store import CredentialStore
+from src.auth.credential_store import CredentialStore, CredentialStoreCorruptError
 from src.auth.provider_for_model import provider_for_model
 
 if TYPE_CHECKING:
@@ -1465,9 +1471,9 @@ class SloAgentSession:
         snapshot = snapshot or self.catalog_snapshot
         reasoning_level = reasoning_level or self.active_reasoning_level
         routed_model_name: str = self._resolve_active_model_name() or self.active_model_name
-        resolved_reasoning = resolve_reasoning_config(
+        resolved_reasoning = self.resolve_effective_reasoning(
             model_name=routed_model_name,
-            requested_level=reasoning_level,
+            reasoning_level=reasoning_level,
             snapshot=snapshot,
         )
         model_defaults: dict[str, object] = dict(
@@ -1710,6 +1716,106 @@ class SloAgentSession:
         if self._agent is None:
             self._agent = self._build_agent()
         return self._agent
+
+    def resolve_effective_reasoning(
+        self,
+        *,
+        model_name: Optional[str] = None,
+        reasoning_level: Optional[ReasoningLevel] = None,
+        snapshot: Optional[ModelCatalogSnapshotDAO] = None,
+    ) -> ResolvedReasoningConfigDAO:
+        """Resolve the reasoning the next request for this model will send.
+
+        Presentation asks this one question instead of resolving credentials
+        itself (tell, don't ask). When a client for the model is already
+        built (single model or pool member), the result uses that client's
+        pinned credential lane, so the display stays truthful after ``/auth``.
+        When nothing is built, it predicts the next build from the current
+        OpenAI credential. Non-OpenAI, unknown, absent, expired or unreadable
+        credentials resolve model-only (today's behaviour); no request can be
+        sent in those states.
+
+        Args:
+            model_name (Optional[str]): Model to resolve for; defaults to the
+                active model.
+            reasoning_level (Optional[ReasoningLevel]): Level to resolve;
+                defaults to the active level.
+            snapshot (Optional[ModelCatalogSnapshotDAO]): Pinned catalog view;
+                defaults to the session's admitted view.
+
+        Returns:
+            ResolvedReasoningConfigDAO: Resolver result for the effective lane.
+
+        Raises:
+            ValueError: The model is unknown to the catalog (resolver contract).
+        """
+        model = model_name or self.active_model_name
+        level = reasoning_level or self.active_reasoning_level
+        view = snapshot or self.catalog_snapshot
+        auth_type = self._find_presentation_auth_type(model_name=model, snapshot=view)
+        return resolve_reasoning_config(
+            model_name=model,
+            requested_level=level,
+            snapshot=view,
+            auth_type=auth_type,
+        )
+
+    def _find_presentation_auth_type(
+        self, *, model_name: str, snapshot: Optional[ModelCatalogSnapshotDAO]
+    ) -> Optional[AuthType]:
+        """Return the lane the next build for this model will use, if knowable.
+
+        Args:
+            model_name (str): Canonical model being presented.
+            snapshot (Optional[ModelCatalogSnapshotDAO]): Pinned catalog view.
+
+        Returns:
+            Optional[AuthType]: Built client's lane, else the current OpenAI
+            credential's type; ``None`` for non-OpenAI or unknown models.
+        """
+        try:
+            entry = ModelCatalogService.entry_for_model(model_name=model_name, snapshot=snapshot)
+        except ValueError:
+            return None
+        if entry.provider is not ProviderName.OPENAI:
+            return None
+        member = self._find_built_member_llm(model_name=model_name)
+        if member is not None:
+            return find_built_openai_auth_type(llm=member)
+        return self._find_current_openai_auth_type()
+
+    def _find_built_member_llm(self, *, model_name: str) -> Optional[BaseChatModel]:
+        """Return the built client for ``model_name``, or ``None`` when unbuilt.
+
+        Args:
+            model_name (str): Canonical model being presented.
+
+        Returns:
+            Optional[BaseChatModel]: The pool member of that name, or the
+            single built client when it matches the active model.
+        """
+        if self._agent is None or self._agent.llm is None:
+            return None
+        llm = self._agent.llm
+        if isinstance(llm, ModelPool):
+            return llm.find_member_llm(model_name=model_name)
+        if model_name == self.active_model_name:
+            return llm
+        return None
+
+    def _find_current_openai_auth_type(self) -> Optional[AuthType]:
+        """Return the current OpenAI credential type for unbuilt prediction.
+
+        Returns:
+            Optional[AuthType]: Credential type, or ``None`` when no usable
+            credential exists or the store cannot be read.
+        """
+        try:
+            credential = CredentialResolver.resolve(provider=ProviderName.OPENAI)
+        except CredentialStoreCorruptError:
+            log_warning(msg="openai_credential_store_unreadable_reasoning_display")
+            return None
+        return credential.auth_type if credential is not None else None
 
     @property
     def active_model_name(self) -> str:

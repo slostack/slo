@@ -9,6 +9,7 @@ from pydantic import PrivateAttr
 from src.agents.providers.openai_codex import openai_reasoning_payload
 from src.agents.providers.openai_responses_sequencing import SequencedChatOpenAI
 from src.agents.reasoning_capabilities import ResolvedReasoningConfigDAO
+from src.auth.credential_dao import AuthType
 
 
 class OpenAIRequestPolicy:
@@ -176,6 +177,11 @@ class OpenAIPlatformChatOpenAI(SequencedChatOpenAI):
     _policy_model_name: Optional[str] = PrivateAttr(default=None)
     _policy_reasoning: Optional[ResolvedReasoningConfigDAO] = PrivateAttr(default=None)
     _policy_forbid_sampling: bool = PrivateAttr(default=False)
+
+    @property
+    def built_auth_type(self) -> AuthType:
+        """Report the Platform API-key lane this client was pinned to at construction."""
+        return AuthType.API_KEY
 
     def configure_request_policy(
         self, *, model_name: str, reasoning: ResolvedReasoningConfigDAO, forbid_sampling: bool

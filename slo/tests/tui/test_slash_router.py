@@ -42,6 +42,11 @@ def _build_session_stub(*, workdir: Path = Path("/tmp/slo-fake")) -> MagicMock:
     session.prepare_model_selection = AsyncMock()
     session.refresh_model_catalog = AsyncMock()
     session.switch_reasoning_level = MagicMock(return_value="high")
+    from src.agents.reasoning_capabilities import ResolvedReasoningConfigDAO
+
+    session.resolve_effective_reasoning = MagicMock(
+        return_value=ResolvedReasoningConfigDAO(enabled=False, requested_level="off", active_level="off")
+    )
     return session
 
 
@@ -663,10 +668,14 @@ class TestSlashReasoningHandler:
 
         from src.agents.reasoning_capabilities import ResolvedReasoningConfigDAO
 
+        session.resolve_effective_reasoning = MagicMock(
+            return_value=ResolvedReasoningConfigDAO(enabled=False, requested_level="off", active_level="off")
+        )
         with (
             patch.object(SlashRouter, "_provider_default_reasoning_note", return_value=""),
             patch(
                 "src.tui.slash_router.resolve_reasoning_config",
+                create=True,
                 return_value=ResolvedReasoningConfigDAO(
                     enabled=False, requested_level="off", active_level="off"
                 ),

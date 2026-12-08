@@ -54,17 +54,49 @@ def test_required_responses_override_controls(control: str) -> None:
 
 
 @pytest.mark.parametrize("level", ["off", "minimal", "low", "medium", "high", "xhigh", "max"])
-def test_required_responses_default_only_override_passes(level: str) -> None:
+@pytest.mark.parametrize("model_name", ["gpt-6-luna", "gpt-6.1-terra"])
+def test_required_responses_default_only_override_passes(level: str, model_name: str) -> None:
     """Operators may choose any supported default without changing fixed controls."""
     snapshot = SeedModelCatalog.load()
-    profile = snapshot.entries["gpt-6-luna"].reasoning_profile.model_copy(update={"default_level": level})
+    profile = snapshot.entries[model_name].reasoning_profile.model_copy(update={"default_level": level})
     result = ModelCatalogOverrideService.apply_overrides(
         snapshot=snapshot,
-        overrides=[ModelCatalogOverrideDAO(model_name="gpt-6-luna", reasoning_profile=profile)],
+        overrides=[ModelCatalogOverrideDAO(model_name=model_name, reasoning_profile=profile)],
     )
-    assert result.entries["gpt-6-luna"].reasoning_profile.default_level == level
-    assert result.entries["gpt-6-luna"].requires_responses_api is True
-    assert result.entries["gpt-6-luna"].supports_chatgpt_codex is True
+    entry = result.entries[model_name]
+    assert entry.reasoning_profile.default_level == level
+    assert entry.requires_responses_api is True
+    assert entry.supports_chatgpt_codex is True
+    assert entry.reasoning_profile.chatgpt_codex_off_effort == (
+        "low" if model_name == "gpt-6.1-terra" else None
+    )
+
+
+@pytest.mark.parametrize("replacement", [None, "medium"])
+def test_terra_override_cannot_change_chatgpt_codex_off_effort(replacement: str | None) -> None:
+    """Overrides cannot change Terra's Codex off effort on a required-Responses record."""
+    snapshot = SeedModelCatalog.load()
+    data = snapshot.entries["gpt-6.1-terra"].reasoning_profile.model_dump()
+    data["chatgpt_codex_off_effort"] = replacement
+    candidate = ModelReasoningProfileDAO.model_validate(data)
+    override = ModelCatalogOverrideDAO(model_name="gpt-6.1-terra", reasoning_profile=candidate)
+    with pytest.raises(
+        ValueError,
+        match=r"^Model catalog overrides cannot change required Responses reasoning controls\.$",
+    ):
+        ModelCatalogOverrideService.apply_overrides(snapshot=snapshot, overrides=[override])
+
+
+def test_terra_override_with_invalid_codex_off_effort_fails_parse_before_guard() -> None:
+    """An invalid field value raises ValidationError during override parsing, never the guard."""
+    from pydantic import ValidationError
+
+    data = SeedModelCatalog.load().entries["gpt-6.1-terra"].reasoning_profile.model_dump()
+    data["chatgpt_codex_off_effort"] = "none"
+    with patch.object(ModelCatalogEntryDAO, "require_reasoning_override_compatibility") as guard:
+        with pytest.raises(ValidationError, match="must name an enabled provider effort"):
+            ModelCatalogOverrideDAO.model_validate({"model_name": "gpt-6.1-terra", "reasoning_profile": data})
+    guard.assert_not_called()
 
 
 @pytest.mark.parametrize("invalid", ["missing", "outside", "both"])

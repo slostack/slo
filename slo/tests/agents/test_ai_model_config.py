@@ -17,7 +17,10 @@ from src.auth.credential_dao import ProviderName
 import pytest
 
 
-@pytest.mark.parametrize("model_name", ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-sol"])
+@pytest.mark.parametrize(
+    "model_name",
+    ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"],
+)
 def test_gpt6_defaults_are_catalog_projection(model_name: str) -> None:
     """Pinned projection includes every runtime field and restores seed after removal."""
     from unittest.mock import patch
@@ -75,13 +78,27 @@ class TestLatestModelDefaults:
         """``claude-fable`` uses the 64K output ceiling."""
         assert MODEL_DEFAULTS["claude-fable"]["max_tokens"] == 64_000
 
-    def test_kimi_k3_context_window_is_262144(self) -> None:
-        """``kimi-k3`` carries the 262K context window."""
-        assert MODEL_DEFAULTS["kimi-k3"]["context_window"] == 262_144
+    def test_kimi_k3_context_window_is_1_048_576(self) -> None:
+        """``kimi-k3`` carries the operator-supplied 1M context window (117.a.1 A1)."""
+        assert MODEL_DEFAULTS["kimi-k3"]["context_window"] == 1_048_576
+        assert MODEL_DEFAULTS["kimi-k3"]["max_tokens"] == 32_768
+        assert MODEL_DEFAULTS["kimi-k3"]["temperature"] == 1
+
+    def test_kimi_k2_models_keep_262144_context_window(self) -> None:
+        """K2 models stay at 262,144; highspeed keeps its 40 RPM (117.a.1 A2)."""
+        assert MODEL_DEFAULTS["kimi-for-coding"]["context_window"] == 262_144
+        assert MODEL_DEFAULTS["kimi-for-coding-highspeed"]["context_window"] == 262_144
+        assert MODEL_DEFAULTS["kimi-for-coding-highspeed"]["requests_per_minute"] == 40
 
     def test_kimi_for_coding_highspeed_requests_per_minute_is_40(self) -> None:
         """``kimi-for-coding-highspeed`` has a higher RPM ceiling."""
         assert MODEL_DEFAULTS["kimi-for-coding-highspeed"]["requests_per_minute"] == 40
+
+    def test_kimi_k2_alias_resolves_to_262144(self) -> None:
+        """The ``moonshot-k2`` alias keeps the K2 window (117.a.1 A2)."""
+        from src.agents.slo_agent.compaction.compaction_checker import _get_context_window
+
+        assert _get_context_window(model_name="moonshot-k2") == 262_144
 
 
 class TestClaude48ModelDefaults:

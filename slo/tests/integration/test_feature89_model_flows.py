@@ -35,6 +35,20 @@ from tests.agents.providers.feature89_responses import answer_frames, tool_frame
 from tests.conftest import isolated_catalog
 from tests.agents.model_catalog.test_feature89_jev_lifecycle import ROUTE, jev_transport
 
+_REQUIRED_REASONING_MODELS: frozenset[str] = frozenset({"gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"})
+
+_CHATGPT_CODEX_LOW_OFF_MODELS: frozenset[str] = frozenset({"gpt-6.1-terra"})
+
+
+def _expected_openai_reasoning(*, model_name: str, level: str, oauth: bool) -> dict[str, str]:
+    """Return the exact reasoning payload Slo must send for one model, level and credential path."""
+    effort = {"off": "none", "minimal": "low"}.get(level, level)
+    if level == "off" and (
+        model_name in _REQUIRED_REASONING_MODELS or (oauth and model_name in _CHATGPT_CODEX_LOW_OFF_MODELS)
+    ):
+        effort = "low"
+    return {"effort": "none"} if effort == "none" else {"effort": effort, "summary": "auto"}
+
 
 def jev_frames(*, tool: bool, answer: str = "complete-89") -> bytes:
     """Supply full Chat Completions chunks to the real SDK during composed tests."""
@@ -98,7 +112,10 @@ async def _await_channel_run(*, app: "SloTUI") -> None:
             await asyncio.sleep(0.01)
 
 
-@pytest.mark.parametrize("model_name", ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-sol", ROUTE])
+@pytest.mark.parametrize(
+    "model_name",
+    ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", ROUTE],
+)
 @pytest.mark.parametrize("oauth", [False, True])
 @pytest.mark.parametrize("entry", ["default", "explicit", "preference", "child"])
 async def test_feature89_headless_routes_use_shared_admission(
@@ -217,13 +234,10 @@ async def test_feature89_headless_routes_use_shared_admission(
         assert request.headers["authorization"] == f"Bearer {direct_token if direct else 'fixture-jev-A'}"
         assert json.loads(request.content)["model"] == (model_name if direct else "typesafe/jev-router")
         if direct:
-            effort = {"default": "medium", "explicit": "max", "preference": "low", "child": "none"}[entry]
-            if entry == "child" and model_name == "gpt-6.1-sol":
-                effort = "low"
-            expected = {"effort": effort}
-            if effort != "none":
-                expected["summary"] = "auto"
-            assert json.loads(request.content)["reasoning"] == expected
+            level = {"default": "medium", "explicit": "max", "preference": "low", "child": "off"}[entry]
+            assert json.loads(request.content)["reasoning"] == _expected_openai_reasoning(
+                model_name=model_name, level=level, oauth=oauth
+            )
     for artifact in (root / "history").rglob("*"):
         if artifact.is_file():
             assert artifact.resolve().is_relative_to(root)
@@ -237,7 +251,10 @@ async def test_feature89_headless_routes_use_shared_admission(
     assert runner._operation_credential is None
 
 
-@pytest.mark.parametrize("model_name", ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-sol", ROUTE])
+@pytest.mark.parametrize(
+    "model_name",
+    ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", ROUTE],
+)
 async def test_feature89_headless_rejection_precedes_inference(
     isolated_catalog: CredentialStore,
     jev_transport: list[httpx.Request],
@@ -1025,7 +1042,10 @@ async def test_mounted_prepared_jev_tool_cycle_and_resume(
                 assert "private-jev89" not in text
 
 
-@pytest.mark.parametrize("model_name", ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-sol"])
+@pytest.mark.parametrize(
+    "model_name",
+    ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"],
+)
 @pytest.mark.parametrize("level", ["off", "medium"])
 @pytest.mark.parametrize("oauth", [False, True])
 async def test_mounted_gpt6_tool_cycle_and_resume(
@@ -1120,9 +1140,9 @@ async def test_mounted_gpt6_tool_cycle_and_resume(
     assert len(requests) == 3
     for request in requests:
         assert request["model"] == model_name and request["stream"] is True
-        effort = "low" if level == "off" and model_name == "gpt-6.1-sol" else level
-        expected = {"effort": "none"} if effort == "off" else {"effort": effort, "summary": "auto"}
-        assert request["reasoning"] == expected
+        assert request["reasoning"] == _expected_openai_reasoning(
+            model_name=model_name, level=level, oauth=oauth
+        )
         assert request.get("max_output_tokens") == (None if oauth else 128000)
         if oauth:
             assert request["store"] is False
@@ -1169,3 +1189,113 @@ async def test_mounted_gpt6_tool_cycle_and_resume(
         model_name,
         model_name,
     ]
+
+
+@pytest.mark.parametrize(
+    "first,second", [("gpt-6.2-astra", "gpt-6.2-sol"), ("gpt-6.2-astra", "gpt-6.1-terra")]
+)
+@pytest.mark.parametrize("oauth", [False, True])
+async def test_direct_gpt6_pool_falls_back_on_rate_limit(
+    isolated_catalog: CredentialStore,
+    tmp_path: Path,
+    first: str,
+    second: str,
+    oauth: bool,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A real 429 wall on the first direct GPT-6 member routes to the second member."""
+    root = tmp_path.resolve()
+    assert isolated_catalog.path.resolve().is_relative_to(root)
+    from tests.agents.providers.test_openai_codex import _build_jwt, _oauth_cred
+
+    token = _build_jwt(claims={"https://api.openai.com/auth": {"chatgpt_account_id": "fixture-account-89"}})
+    isolated_catalog.persist(
+        cred=(
+            _oauth_cred(access_token=token)
+            if oauth
+            else CredentialDAO(
+                provider=ProviderName.OPENAI, auth_type=AuthType.API_KEY, access_token="fixture-openai-89"
+            )
+        )
+    )
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """Key the finite script by the canonical model on the request body."""
+        requests.append(request)
+        routed = json.loads(request.content)["model"]
+        if routed == first:
+            return httpx.Response(
+                status_code=429,
+                headers={"retry-after-ms": "1"},
+                json={"error": {"message": "rate limit", "type": "rate_limit"}},
+            )
+        if routed == second and requests.index(request) >= 4:
+            frames = (
+                tool_frames(model_name=second) if len(requests) == 5 else answer_frames(model_name=second)
+            )
+            return httpx.Response(
+                status_code=200, headers={"content-type": "text/event-stream"}, content=frames
+            )
+        return httpx.Response(status_code=400, json={"error": {"message": "finite script exhausted"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        original = cast(Callable[..., LLMBuildResult], LLMFactory.create)
+        with (
+            patch.object(
+                LLMFactory,
+                "create",
+                side_effect=lambda **kwargs: original(**{**kwargs, "http_async_client": client}),
+            ),
+            patch.object(EchoTool, "invoke", wraps=EchoTool.invoke) as echo,
+        ):
+            pool = ModelPoolDAO(
+                entries=[
+                    ModelPoolEntryDAO(model_name=first, priority=0, provider=ProviderName.OPENAI),
+                    ModelPoolEntryDAO(model_name=second, priority=1, provider=ProviderName.OPENAI),
+                ]
+            )
+            session = await SloAgentSession.prepare(
+                config=SessionConfigDAO(
+                    workdir=root,
+                    model_pool_dao=pool,
+                    reasoning_level="off",
+                    history_root=root / "history",
+                    session_id="directgpt6-pool-89",
+                    extra_tools=[echo_tool],
+                )
+            )
+            events = [event async for event in session.invoke(text="run echo-89")]
+            echo.assert_called_once()
+    routed_order = [json.loads(request.content)["model"] for request in requests]
+    assert routed_order == [first] * 4 + [second, second]
+    assert session.active_model_name == first
+    assert session.usage_snapshot().active_model_name == second
+    assert [event.content for event in events if event.kind == "run_completed"] == ["complete-89"]
+    assert [event.iteration for event in events if event.kind == "run_completed"] == [1]
+    assert not any(event.kind in {"run_failed", "run_retrying", "run_recovering"} for event in events)
+    expected_url = (
+        "https://chatgpt.com/backend-api/codex/responses" if oauth else "https://api.openai.com/v1/responses"
+    )
+    for request in requests:
+        assert request.method == "POST" and str(request.url) == expected_url
+        assert request.headers["authorization"] == f"Bearer {token if oauth else 'fixture-openai-89'}"
+        body = json.loads(request.content)
+        routed = body["model"]
+        assert body["reasoning"] == _expected_openai_reasoning(model_name=routed, level="off", oauth=oauth)
+        assert body.get("max_output_tokens") == (None if oauth else 128000)
+        assert not {"max_tokens", "max_completion_tokens"}.intersection(body)
+        if routed == "gpt-6.1-terra":
+            assert body.get("temperature") == (None if oauth else 0.1)
+    public = "\n".join(event.model_dump_json() for event in events)
+    captured = capsys.readouterr()
+    public += captured.out + captured.err + caplog.text
+    artifacts = list((root / "history").rglob("*"))
+    assert any(artifact.name == "events.jsonl" for artifact in artifacts)
+    for artifact in artifacts:
+        assert artifact.resolve().is_relative_to(root)
+        if artifact.is_file():
+            public += artifact.read_text(encoding="utf-8")
+    for sentinel in (token, "rt-test", "fixture-account-89", "fixture-openai-89"):
+        assert sentinel not in public

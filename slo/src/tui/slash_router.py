@@ -31,7 +31,6 @@ from src.agents.reasoning_capabilities import (
     default_reasoning_level_for_model,
     highest_supported_reasoning_level,
     parse_reasoning_level,
-    resolve_reasoning_config,
 )
 from src.tui.model_catalog import (
     ModelSuggestionEntryDAO,
@@ -1220,11 +1219,7 @@ class SlashRouter:
         Returns:
             No-op feedback including effective provider semantics.
         """
-        note = cls._effective_reasoning_note(
-            model_name=session.active_model_name,
-            active_level=session.active_reasoning_level,
-            snapshot=snapshot,
-        )
+        note = cls._effective_reasoning_note(session=session, snapshot=snapshot)
         return SlashCommandResultDAO(
             rendered="\n".join(filter(None, (f"reasoning already {session.active_reasoning_level}", note)))
         )
@@ -1262,7 +1257,7 @@ class SlashRouter:
             requested_level=requested,
             active_level=active_level,
             requested_token=requested_token,
-            model_name=session.active_model_name,
+            session=session,
             snapshot=snapshot,
         )
 
@@ -1305,7 +1300,7 @@ class SlashRouter:
         requested_level: ReasoningLevel,
         active_level: ReasoningLevel,
         requested_token: str,
-        model_name: str,
+        session: SloAgentSession,
         snapshot: Optional[ModelCatalogSnapshotDAO] = None,
     ) -> SlashCommandResultDAO:
         """Build the result for a reasoning-level change.
@@ -1315,7 +1310,7 @@ class SlashRouter:
             requested_level (ReasoningLevel): Requested canonical level.
             active_level (ReasoningLevel): Final active level after clamping.
             requested_token (str): User-facing requested token.
-            model_name (str): Active model name.
+            session: Session whose model and level changed.
             snapshot: Session view used for validation and mutation.
 
         Returns:
@@ -1323,10 +1318,8 @@ class SlashRouter:
         """
         text = f"reasoning changed {previous_level} -> {active_level}"
         if active_level != requested_level:
-            text += f" (requested {requested_token}; clamped for {model_name})"
-        note = cls._effective_reasoning_note(
-            model_name=model_name, active_level=active_level, snapshot=snapshot
-        )
+            text += f" (requested {requested_token}; clamped for {session.active_model_name})"
+        note = cls._effective_reasoning_note(session=session, snapshot=snapshot)
         return SlashCommandResultDAO(rendered="\n".join(filter(None, (text, note))), refresh_title=True)
 
     @classmethod
@@ -1386,25 +1379,21 @@ class SlashRouter:
     @staticmethod
     def _effective_reasoning_note(
         *,
-        model_name: str,
-        active_level: ReasoningLevel,
+        session: SloAgentSession,
         snapshot: Optional[ModelCatalogSnapshotDAO] = None,
     ) -> str:
-        """Explain explicit off using session policy, not a newer publication.
+        """Explain explicit off using the effort the next request will send.
 
         Args:
-            model_name: Active canonical model.
-            active_level: Operator-selected level.
+            session: Session that owns the built client and selection.
             snapshot: Pinned session view.
 
         Returns:
             Effective effort note, or empty for ordinary enabled/legacy states.
         """
-        if active_level != "off":
+        if session.active_reasoning_level != "off":
             return ""
-        resolved = resolve_reasoning_config(
-            model_name=model_name, requested_level=active_level, snapshot=snapshot
-        )
+        resolved = session.resolve_effective_reasoning(snapshot=snapshot)
         if resolved.provider_effort is None:
             return ""
         label = "reasoning required" if resolved.enabled else "disabled"
@@ -1428,8 +1417,7 @@ class SlashRouter:
             model_name=session.active_model_name, snapshot=session.catalog_snapshot
         ) or cls._render_supported_reasoning_levels(capability=capability)
         note = cls._effective_reasoning_note(
-            model_name=session.active_model_name,
-            active_level=session.active_reasoning_level,
+            session=session,
             snapshot=session.catalog_snapshot,
         )
         text = (

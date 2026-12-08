@@ -294,7 +294,13 @@ class ModelCatalogStore:
                 exclude={
                     "provider_slices": {
                         "__all__": {
-                            "entries": {"__all__": {"supports_chatgpt_codex", "requires_responses_api"}}
+                            "entries": {
+                                "__all__": {
+                                    "supports_chatgpt_codex": True,
+                                    "requires_responses_api": True,
+                                    "reasoning_profile": {"chatgpt_codex_off_effort": True},
+                                }
+                            }
                         }
                     }
                 },

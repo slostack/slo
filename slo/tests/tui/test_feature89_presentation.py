@@ -123,11 +123,12 @@ async def test_startup_uses_admitted_snapshot_across_global_publication(
         ),
         catalog_snapshot=pinned_snapshot,
     )
+    real_resolve_effective = session.resolve_effective_reasoning
 
     def resolve(
         *,
-        model_name: str,
-        requested_level: ReasoningLevel,
+        model_name: str | None = None,
+        reasoning_level: ReasoningLevel | None = None,
         snapshot: ModelCatalogSnapshotDAO | None = None,
     ) -> ResolvedReasoningConfigDAO:
         """Delegate while forbidding an unpinned startup lookup."""
@@ -135,8 +136,8 @@ async def test_startup_uses_admitted_snapshot_across_global_publication(
         with patch(
             "src.agents.model_catalog.service.ModelCatalogService.load", side_effect=AssertionError("global")
         ):
-            return resolve_reasoning_config(
-                model_name=model_name, requested_level=requested_level, snapshot=snapshot
+            return real_resolve_effective(
+                model_name=model_name, reasoning_level=reasoning_level, snapshot=snapshot
             )
 
     entered, release = asyncio.Event(), asyncio.Event()
@@ -186,7 +187,7 @@ async def test_startup_uses_admitted_snapshot_across_global_publication(
         release.set()
 
     with (
-        patch("src.tui.app.resolve_reasoning_config", side_effect=resolve) as resolver,
+        patch.object(session, "resolve_effective_reasoning", side_effect=resolve) as resolver,
         patch.object(session, "should_show_startup_notice", side_effect=eligibility),
         patch.object(session, "mark_startup_notice_shown", wraps=session.mark_startup_notice_shown) as mark,
         patch.object(ModelCatalogService, "_snapshot", pinned_snapshot),
@@ -210,7 +211,11 @@ async def test_startup_uses_admitted_snapshot_across_global_publication(
                 assert any(f"Initialized model: {name}." in content for content in startup_lines)
                 await app._maybe_render_startup_notice()
                 assert painted.count("Tip:use/help") == 1
-                assert resolver.call_count == mark.await_count == 1
+                # One resolution paints the notice; the usage refresh after
+                # marking resolves once more against the same pinned view.
+                assert resolver.call_count == 2
+                assert mark.await_count == 1
+                assert all(call.kwargs["snapshot"] is pinned_snapshot for call in resolver.call_args_list)
                 marker = isolated_slo_home / "history" / session.session_id / "session.json"
                 assert marker.resolve().is_relative_to(isolated_slo_home.resolve())
                 assert json.loads(marker.read_text())["startup_notice_shown_at"] is not None
@@ -250,7 +255,9 @@ async def test_startup_pending_and_already_shown_do_not_resolve(
         patch.object(
             session, "mark_startup_notice_shown", side_effect=AssertionError("marked again")
         ) as mark,
-        patch("src.tui.app.resolve_reasoning_config", side_effect=AssertionError("resolved")) as resolve,
+        patch.object(
+            session, "resolve_effective_reasoning", side_effect=AssertionError("resolved")
+        ) as resolve,
     ):
         await SloTUI(session=session)._maybe_render_startup_notice()
     assert eligible.await_count == (0 if pending else 1)
@@ -387,7 +394,14 @@ def test_picker_auth_policy_is_lifecycle_bound(auth_type: AuthType | None) -> No
     with patch("src.tui.model_catalog.CredentialResolver.resolve", side_effect=AssertionError("typing IO")):
         rows = ModelSuggestionProjection.rows(snapshot=snapshot, active_model_name="gpt-5.4")
         assert rows == ModelSuggestionProjection.rows(snapshot=snapshot, active_model_name="gpt-5.4")
-    for name in ("gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol"):
+    for name in (
+        "gpt-6-luna",
+        "gpt-6-sol",
+        "gpt-6.1-sol",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+    ):
         matching = [row for row in rows if row.model_name == name]
         assert len(matching) == 1
         assert matching[0].requires_auth == (auth_type is None)

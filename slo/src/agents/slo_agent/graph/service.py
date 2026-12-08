@@ -47,8 +47,10 @@ from src.agents.slo_agent.tool_execution import (
     ToolExecutionMode,
     plan_tool_batch,
 )
+from src.agents.providers.openai_codex import BuiltOpenAICredentialLane
 from src.agents.reasoning_capabilities import ReasoningLevel
 from src.agents.tools.bundles import create_extended_tools, create_local_tools
+from src.auth.credential_dao import AuthType
 from src.agents.slo_agent.graph.dao import SloAgentBuildResult, SloAgentStateDAO
 
 __all__ = [
@@ -67,6 +69,7 @@ __all__ = [
     "adapt_chatgpt_backend_request",
     "build_slo_agent",
     "default_tools_for_model",
+    "find_built_openai_auth_type",
 ]
 
 
@@ -353,6 +356,36 @@ def _uses_chatgpt_backend_responses(*, llm: Any) -> bool:
     if not base_url:
         return False
     return base_url.startswith(_CHATGPT_BACKEND_BASE_URL_PREFIX)
+
+
+def find_built_openai_auth_type(*, llm: Any) -> Optional[AuthType]:
+    """Return the credential lane a built OpenAI client was pinned to, if any.
+
+    Unwraps ``RunnableBinding.bound`` only (never ``active_llm``: the caller
+    has already chosen the member). A lane is reported only when the unwrapped
+    model satisfies ``BuiltOpenAICredentialLane`` and its ``built_auth_type``
+    is a real ``AuthType`` member, so auto-attribute test doubles resolve to
+    ``None`` instead of fabricating a lane.
+
+    Args:
+        llm (Any): A raw chat model or a bound runnable wrapping one.
+
+    Returns:
+        Optional[AuthType]: The pinned lane, or ``None`` when the client does
+        not report one.
+    """
+    current: Any = llm
+    for _ in range(_MAX_UNWRAP_DEPTH):
+        bound: Any = getattr(current, "bound", None)
+        if bound is None or bound is current:
+            break
+        current = bound
+    if not isinstance(current, BuiltOpenAICredentialLane):
+        return None
+    value: Any = current.built_auth_type
+    if not isinstance(value, AuthType):
+        return None
+    return value
 
 
 def _split_system_messages(*, messages: list[BaseMessage]) -> tuple[str, list[BaseMessage]]:

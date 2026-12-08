@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
+
 import pytest
 
 from src.agents.slo_agent.compaction.compaction_checker import (
@@ -9,6 +11,7 @@ from src.agents.slo_agent.compaction.compaction_checker import (
     _get_context_window,
 )
 from src.agents.model_catalog.dao import (
+    ModelAliasDAO,
     ModelCatalogEntryDAO,
     ModelCatalogSnapshotDAO,
     ModelReasoningProfileDAO,
@@ -97,6 +100,10 @@ class TestGetContextWindow:
         window: int = _get_context_window(model_name="gpt-99-turbo-preview")
 
         assert window == 200_000
+
+    def test_kimi_k3_resolves_operator_supplied_1m_window(self) -> None:
+        """K3 resolves its operator-supplied 1,048,576 window (117.a.1)."""
+        assert _get_context_window(model_name="kimi-k3") == 1_048_576
 
     def test_alias_resolves_catalog_capacity(self) -> None:
         """A compatibility alias resolves through the canonical catalog entry."""
@@ -199,6 +206,183 @@ class TestShouldCompactThresholdArithmetic:
         )
 
         assert result is False
+
+
+# ---------------------------------------------------------------------------
+# should_compact — canonical-model trigger-fraction policy (117.a.1)
+# ---------------------------------------------------------------------------
+
+
+class TestCompactionTriggerFractionPolicy:
+    """K3 alone triggers at 45%; every other canonical model keeps 70%.
+
+    The fraction is chosen from the canonical model name resolved through the
+    supplied snapshot — never from a ``kimi-`` prefix, which would also change
+    the K2 models.
+    """
+
+    @staticmethod
+    def _snapshot() -> "ModelCatalogSnapshotDAO":
+        """Build a minimal pinned snapshot with a K3 and a K2 entry."""
+        runtime = ModelRuntimeProfileDAO(
+            max_tokens=100,
+            context_window=1_000_000,
+            streaming=True,
+            requests_per_minute=1,
+            tokens_per_minute=1,
+            automatic_retry_attempts=0,
+            local_retry_wait_cap_seconds=1,
+        )
+        profile = ModelReasoningProfileDAO(supported_levels=("off",), default_level="off")
+        entries = {
+            name: ModelCatalogEntryDAO(
+                model_name=name,
+                display_name=name,
+                provider=ProviderName.KIMI_FOR_CODING,
+                support_tier="first_class",
+                visible_in_picker=True,
+                runtime_profile=runtime,
+                reasoning_profile=profile,
+            )
+            for name in ("kimi-k3", "kimi-for-coding")
+        }
+        return ModelCatalogSnapshotDAO(
+            generated_at="2026-12-07T00:00:00+00:00",
+            entries=entries,
+            aliases={},
+            templates=(),
+        )
+
+    async def test_kimi_k3_triggers_at_45_percent_of_pinned_window(self) -> None:
+        """Pinned 1,000,000-token K3 window compacts at 450,000, not one below."""
+        threshold = int(1_000_000 * 0.45)
+        results = [
+            await CompactionChecker.should_compact(
+                events=_events_totalling(tokens=tokens),
+                model_name="kimi-k3",
+                snapshot=self._snapshot(),
+            )
+            for tokens in (threshold, threshold - 1)
+        ]
+
+        assert results == [True, False]
+
+    async def test_kimi_k2_keeps_70_percent_fraction(self) -> None:
+        """A ``kimi-`` sibling keeps the default 70% trigger."""
+        threshold = int(1_000_000 * 0.70)
+        results = [
+            await CompactionChecker.should_compact(
+                events=_events_totalling(tokens=tokens),
+                model_name="kimi-for-coding",
+                snapshot=self._snapshot(),
+            )
+            for tokens in (threshold, threshold - 1)
+        ]
+
+        assert results == [True, False]
+
+    async def test_unknown_model_keeps_70_percent_fraction(self) -> None:
+        """An unknown model uses the default fraction over its fallback window."""
+        threshold = int(200_000 * 0.70)
+        results = [
+            await CompactionChecker.should_compact(
+                events=_events_totalling(tokens=tokens),
+                model_name="unlisted-model",
+                snapshot=self._snapshot(),
+            )
+            for tokens in (threshold, threshold - 1)
+        ]
+
+        assert results == [True, False]
+
+    async def test_explicit_window_override_keeps_canonical_fraction(self) -> None:
+        """A caller-supplied window overrides capacity, never the K3 fraction."""
+        threshold = int(20_000 * 0.45)
+        results = [
+            await CompactionChecker.should_compact(
+                events=_events_totalling(tokens=tokens),
+                model_name="kimi-k3",
+                context_window=20_000,
+                snapshot=self._snapshot(),
+            )
+            for tokens in (threshold, threshold - 1)
+        ]
+
+        assert results == [True, False]
+
+    async def test_explicit_window_override_keeps_default_fraction_for_other_models(self) -> None:
+        """A caller-supplied window on a non-K3 model still triggers at 70%."""
+        threshold = int(20_000 * 0.70)
+        results = [
+            await CompactionChecker.should_compact(
+                events=_events_totalling(tokens=tokens),
+                model_name="kimi-for-coding",
+                context_window=20_000,
+                snapshot=self._snapshot(),
+            )
+            for tokens in (threshold, threshold - 1)
+        ]
+
+        assert results == [True, False]
+
+    async def test_pinned_alias_to_kimi_k3_triggers_at_45_percent(self) -> None:
+        """An alias known only to the pinned snapshot resolves to K3 and its 45% fraction.
+
+        The live catalog has no such alias, so live resolution would fall back
+        to 70% of 200,000 and compact at 449,999 tokens as well.
+        """
+        snapshot = self._snapshot().model_copy(
+            update={
+                "aliases": MappingProxyType(
+                    {
+                        "pinned-k3-alias": ModelAliasDAO(
+                            alias="pinned-k3-alias",
+                            canonical_model_name="kimi-k3",
+                            support_tier="compatibility_only",
+                        )
+                    }
+                )
+            }
+        )
+        threshold = int(1_000_000 * 0.45)
+        results = [
+            await CompactionChecker.should_compact(
+                events=_events_totalling(tokens=tokens),
+                model_name="pinned-k3-alias",
+                snapshot=snapshot,
+            )
+            for tokens in (threshold, threshold - 1)
+        ]
+
+        assert "pinned-k3-alias" not in ModelCatalogService.load().aliases
+        assert results == [True, False]
+
+    async def test_pinned_snapshot_without_kimi_k3_uses_default_fraction(self) -> None:
+        """When the pinned snapshot lacks K3, ``kimi-k3`` is unknown there: 70% of 200,000.
+
+        The live catalog still has K3 (1,048,576 at 45%, threshold 471,859), so
+        live resolution would not compact at 140,000 tokens.
+        """
+        full = self._snapshot()
+        snapshot = full.model_copy(
+            update={
+                "entries": MappingProxyType(
+                    {name: entry for name, entry in full.entries.items() if name != "kimi-k3"}
+                )
+            }
+        )
+        threshold = int(200_000 * 0.70)
+        results = [
+            await CompactionChecker.should_compact(
+                events=_events_totalling(tokens=tokens),
+                model_name="kimi-k3",
+                snapshot=snapshot,
+            )
+            for tokens in (threshold, threshold - 1)
+        ]
+
+        assert "kimi-k3" in ModelCatalogService.load().entries
+        assert results == [True, False]
 
 
 # ---------------------------------------------------------------------------

@@ -24,16 +24,16 @@ def test_release_candidate_version_and_notes_agree() -> None:
     assert "8,192" in v0350_notes
 
 
-def test_v0351_release_metadata_and_notes_cover_connector_workflows() -> None:
-    """Align v0.35.1 package metadata and release notes without changing launcher contracts."""
+def test_v0360_release_metadata_and_notes_cover_models_and_cli() -> None:
+    """Align v0.36.0 package metadata and release notes without changing launcher contracts."""
     project: dict[str, object] = tomllib.loads((APP_ROOT / "pyproject.toml").read_text())["project"]
     release_notes: str = (APP_ROOT / "CHANGELOG.md").read_text()
 
-    assert project["version"] == "0.35.1"
+    assert project["version"] == "0.36.0"
     assert project["scripts"] == {"slo": "src.cli:main", "slo-entry": "src.cli:main"}
-    assert "## [0.35.1] — " in release_notes
-    for capability in ("Gmail", "Google Drive", "Telegram Bot", "MCP"):
-        assert capability in release_notes
+    current = release_notes.split("## [0.36.0] — ", 1)[1].split("\n## [", 1)[0]
+    for capability in ("gpt-6.1-terra", "Kimi K3", "JSON", "Ctrl+Shift+F"):
+        assert capability in current
 
 
 def test_v0351_release_notes_follow_the_v0350_tag() -> None:
@@ -43,7 +43,8 @@ def test_v0351_release_notes_follow_the_v0350_tag() -> None:
     v0350_notes: str = release_notes.split("## [0.35.0] — ", 1)[1].split("\n## [", 1)[0]
     headings: list[str] = [line for line in release_notes.splitlines() if line.startswith("## [")]
 
-    assert headings[:4] == [
+    assert headings[:5] == [
+        "## [0.36.0] — 2026-12-08",
         "## [0.35.1] — 2026-12-01",
         "## [0.35.0] — 2026-11-30",
         "## [0.34.0] — 2026-11-26",

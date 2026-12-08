@@ -136,11 +136,12 @@ class CleanupRecordingRunner:
 
 
 class RefusingRenewalLease:
-    """Honker lock double whose first renewal reports the lease lost."""
+    """Honker lock double that loses the lease only after the fresh run starts."""
 
-    def __init__(self) -> None:
-        """Start unacquired with no renewals or releases recorded."""
-        self.renew_calls: int = 0
+    def __init__(self, *, runner_started: asyncio.Event) -> None:
+        """Keep the lease healthy during delivery setup."""
+        self._runner_started: asyncio.Event = runner_started
+        self.fault_calls: int = 0
         self.release_calls: int = 0
 
     def __enter__(self) -> "RefusingRenewalLease":
@@ -154,9 +155,15 @@ class RefusingRenewalLease:
             ttl (Optional[int]): Unused; matches the honker signature.
 
         Returns:
-            bool: False — another owner took the lease.
+            bool: True during setup; False once another owner takes the lease.
         """
-        self.renew_calls += 1
+        if not self._runner_started.is_set():
+            return True
+        self.fault_calls += 1
+        return self._renew_running_delivery()
+
+    def _renew_running_delivery(self) -> bool:
+        """Refuse renewal while the delivery has a child to clean up."""
         return False
 
     def __exit__(self, exc_type: object, exc: object, traceback: object) -> Literal[False]:
@@ -168,19 +175,8 @@ class RefusingRenewalLease:
 class FailingRenewalLease(RefusingRenewalLease):
     """Honker lock double whose renewal transaction raises."""
 
-    def renew(self, ttl: Optional[int] = None) -> bool:
-        """Fail like a renewal whose storage write cannot commit.
-
-        Args:
-            ttl (Optional[int]): Unused; matches the honker signature.
-
-        Returns:
-            bool: Never returns.
-
-        Raises:
-            OSError: The renewal transaction failed.
-        """
-        self.renew_calls += 1
+    def _renew_running_delivery(self) -> bool:
+        """Raise the storage error once the runner is cancellable."""
         raise OSError("renewal storage failed")
 
 
@@ -353,7 +349,7 @@ async def test_lease_refusal_joins_the_delivery_cleanup_before_retrying(tmp_path
     the lease, then asks the worker to retry."""
     pending = await _create_pending_delivery(tmp_path=tmp_path, name="Refused lease")
     runner = CleanupRecordingRunner(cleanup_seconds=0.3)
-    lease = RefusingRenewalLease()
+    lease = RefusingRenewalLease(runner_started=runner.started)
     engine = _engine(tmp_path=tmp_path, fresh_runs=runner, lease=lease)
     engine.open()
     try:
@@ -376,7 +372,7 @@ async def test_renewal_error_joins_the_delivery_and_chains_the_error(tmp_path: P
     and surfaces a retry whose cause is the renewal error."""
     pending = await _create_pending_delivery(tmp_path=tmp_path, name="Failing renewal")
     runner = CleanupRecordingRunner(cleanup_seconds=0.3)
-    lease = FailingRenewalLease()
+    lease = FailingRenewalLease(runner_started=runner.started)
     engine = _engine(tmp_path=tmp_path, fresh_runs=runner, lease=lease)
     engine.open()
     try:
@@ -389,7 +385,7 @@ async def test_renewal_error_joins_the_delivery_and_chains_the_error(tmp_path: P
             )
         assert isinstance(raised.value.__cause__, OSError)
         assert runner.cleanup_finished
-        assert lease.renew_calls == 1
+        assert lease.fault_calls == 1
         assert lease.release_calls == 1
     finally:
         engine.close()
@@ -400,7 +396,7 @@ async def test_lease_refusal_retries_even_when_the_delivery_swallows_cancellatio
     the engine reports the lost lease instead of a silent success."""
     pending = await _create_pending_delivery(tmp_path=tmp_path, name="Swallowing delivery")
     runner = CleanupRecordingRunner(cleanup_seconds=0.1, on_cancel="swallow")
-    lease = RefusingRenewalLease()
+    lease = RefusingRenewalLease(runner_started=runner.started)
     engine = _engine(tmp_path=tmp_path, fresh_runs=runner, lease=lease)
     engine.open()
     try:
@@ -421,7 +417,7 @@ async def test_release_runs_when_the_delivery_cleanup_raises(tmp_path: Path) -> 
     lease exactly once; the retry carries the renewal error."""
     pending = await _create_pending_delivery(tmp_path=tmp_path, name="Failing cleanup")
     runner = CleanupRecordingRunner(cleanup_seconds=0.05, on_cancel="fail")
-    lease = FailingRenewalLease()
+    lease = FailingRenewalLease(runner_started=runner.started)
     engine = _engine(tmp_path=tmp_path, fresh_runs=runner, lease=lease)
     engine.open()
     try:
@@ -446,7 +442,7 @@ async def test_cancellation_during_lease_loss_cleanup_finishes_cleanup_and_propa
     the lease is released and the cancellation propagates."""
     pending = await _create_pending_delivery(tmp_path=tmp_path, name="Stop during lease cleanup")
     runner = CleanupRecordingRunner(cleanup_seconds=0.5)
-    lease = RefusingRenewalLease()
+    lease = RefusingRenewalLease(runner_started=runner.started)
     engine = _engine(tmp_path=tmp_path, fresh_runs=runner, lease=lease)
     engine.open()
     try:

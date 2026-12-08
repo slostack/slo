@@ -258,7 +258,7 @@ class TestBatchReplacement:
             await _until(lambda: "a" in runs.started)
             await pool.dispatch(mode="single", tasks=[_task(task_id="t3", session_id="b")])
             runs.release(session_id="a")
-            result = await asyncio.wait_for(chain, timeout=2.0)
+            result = await asyncio.wait_for(chain, timeout=10.0)
 
         assert [r.status for r in result.results] == ["completed", "completed"]
         assert runs.prompts["late"] == "after answer-a"

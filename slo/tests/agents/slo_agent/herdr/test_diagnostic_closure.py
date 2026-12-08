@@ -45,7 +45,11 @@ def build_transport(*, fake: FakeHerdrFixture, root: Path) -> HerdrCliTransport:
     """Build an inert owner whose actual spawn must pass the fixture capability guard."""
     return HerdrCliTransport(
         config=HerdrReporterConfigDAO(
-            pane_id="p", binary_path=fake.executable, state_root=root, metadata_profile="compact"
+            pane_id="p",
+            binary_path=fake.executable,
+            state_root=root,
+            metadata_profile="compact",
+            command_timeout_seconds=fake.command_timeout_seconds,
         ),
         environment={},
     )

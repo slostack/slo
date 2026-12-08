@@ -1651,15 +1651,36 @@ def test_generated_wrapper_retains_pending_owner(tmp_path: Path, fault: str) -> 
     import json
     import subprocess
     import sys
+    import time
     from tests.integration.herdr_restore_process_bootstrap import OwnedProcessRun, RetainedResourceError
 
-    owner = OwnedProcessRun(root=tmp_path)
+    pending = tmp_path / "pending"
+    drain_count = tmp_path / "drain-count"
+
+    class PendingOwnerRun(OwnedProcessRun):
+        """Align the enclosing wait with the retained descendant, not interpreter startup."""
+
+        post_readiness_timeout: subprocess.TimeoutExpired | None = None
+
+        def wait_supervisor(self, *, process: subprocess.Popen[str], timeout: float) -> None:
+            """Exercise the enclosing timeout only after the wrapper enters its retained loop."""
+            deadline = time.monotonic() + timeout
+            while not pending.exists():
+                assert process.poll() is None and time.monotonic() < deadline, "wrapper never retained"
+                time.sleep(0.01)
+            try:
+                super().wait_supervisor(process=process, timeout=0.1)
+            except subprocess.TimeoutExpired as exc:
+                self.post_readiness_timeout = exc
+                raise
+
+    owner = PendingOwnerRun(root=tmp_path)
     leader, child, barrier = [tmp_path / name for name in ("leader.py", "child.py", "release")]
-    for path in (leader, child, barrier):
+    for path in (leader, child, barrier, pending, drain_count):
         owner.safety.contained(path=path)
     child.write_text(
         "import time\nfrom pathlib import Path\n"
-        f"stop=Path({str(barrier)!r})\ndeadline=time.monotonic()+20\n"
+        f"stop=Path({str(barrier)!r})\ndeadline=time.monotonic()+90\n"
         "while not stop.exists() and time.monotonic()<deadline: time.sleep(.01)\n"
     )
     leader.write_text(
@@ -1684,8 +1705,9 @@ def test_generated_wrapper_retains_pending_owner(tmp_path: Path, fault: str) -> 
         " assert held[0] is self\n"
         " if not resources: resources.append(self.retained)\n"
         " assert resources[0] is self.retained\n"
-        " assert attempts<160, 'local drain busy spin'\n"
+        f" if attempts==2: Path({str(pending)!r}).touch()\n"
         " if not barrier.exists(): raise OSError('private-payload-never-print')\n"
+        f" Path({str(drain_count)!r}).write_text(str(attempts))\n"
         " return real_drain(self,**kw)\n"
         "def cleanup():\n"
         " barrier.touch()\n"
@@ -1713,7 +1735,10 @@ def test_generated_wrapper_retains_pending_owner(tmp_path: Path, fault: str) -> 
     try:
         with patch.object(Path, "write_text", new=instrument):
             with pytest.raises(RetainedResourceError) as caught:
-                owner.run_supervised(args=[sys.executable, "-I", "-B", str(leader)], env={}, timeout=0.2)
+                owner.run_supervised(args=[sys.executable, "-I", "-B", str(leader)], env={}, timeout=20)
+        assert pending.exists()
+        assert isinstance(caught.value.first_error, subprocess.TimeoutExpired)
+        assert caught.value.first_error is owner.post_readiness_timeout
         resource = caught.value.resource
         assert caught.value.owner is owner and owner.retained is resource
         assert resource.process is not None and resource.process.poll() is None
@@ -1727,13 +1752,15 @@ def test_generated_wrapper_retains_pending_owner(tmp_path: Path, fault: str) -> 
             caught.value.release(timeout=0.1)
         assert owner.retained is resource and resource.directory.exists()
         barrier.touch()
-        caught.value.release(timeout=5)
+        caught.value.release(timeout=20)
+        # Check spin after the join so a failing diagnostic cannot trap a live wrapper.
+        assert int(drain_count.read_text()) < 160, "local drain busy spin"
         assert resource.process.returncode == 125
         assert owner.retained is None and not resource.directory.exists()
         assert len(json.loads((tmp_path / "reaped.json").read_text())) == 2
     finally:
         barrier.touch()
-        owner.drain_supervisor(timeout=10)
+        owner.drain_supervisor(timeout=30)
         sentinel.wait(timeout=10)
     with pytest.raises(ChildProcessError):
         os.waitpid(sentinel.pid, os.WNOHANG)

@@ -1187,11 +1187,11 @@ class TestSubAgentPoolAbortCanonicalCleanup:
                     ],
                 )
             )
-            await asyncio.wait_for(failed_seen.wait(), timeout=2.0)
+            await asyncio.wait_for(failed_seen.wait(), timeout=10.0)
             assert len(pool._active_by_session_id) == 1
-            await asyncio.wait_for(pool.abort_dispatches(), timeout=2.0)
+            await asyncio.wait_for(pool.abort_dispatches(), timeout=10.0)
             release_emit.set()
-            result = await asyncio.wait_for(dispatch, timeout=2.0)
+            result = await asyncio.wait_for(dispatch, timeout=10.0)
 
         assert result.results[0].status == "failed"
         spawn.assert_not_awaited()

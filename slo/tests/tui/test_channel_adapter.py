@@ -1466,10 +1466,10 @@ class TestQueueForceShortcutJourney:
 
                     prompt_input.text = "one"
                     await pilot.press("enter")
-                    await pump_until(
-                        pilot=pilot,
-                        predicate=lambda: poller.busy and _user_echo_texts(app=app) == ["one"],
-                    )
+                    # Before the first provider call, forcing can join that call instead of steering the next one.
+                    async with asyncio.timeout(20):
+                        while not (poller.busy and _user_echo_texts(app=app) == ["one"] and model.provider_calls):
+                            await pilot.pause()
 
                     for text in ("two", "three"):
                         prompt_input.text = text
@@ -1485,9 +1485,10 @@ class TestQueueForceShortcutJourney:
 
                     prompt_input.text = "unsent draft"
                     await pilot.press("ctrl+shift+f")
-                    await pilot.pause()
+                    async with asyncio.timeout(20):
+                        while not any("row 1 forced" in content for content, _ in _transcript_lines(app=app)):
+                            await pilot.pause()
                     assert prompt_input.text == "unsent draft"
-                    assert any("row 1 forced" in content for content, _ in _transcript_lines(app=app))
                     prompts: list[ChannelMessageDAO] = await _conversation_prompts()
                     assert [(row.message_contents, row.forced_at is not None) for row in prompts] == [
                         ("one", False),
@@ -1499,10 +1500,14 @@ class TestQueueForceShortcutJourney:
 
                     async def _all_settled() -> bool:
                         rows: list[ChannelMessageDAO] = await _conversation_prompts()
-                        return all(row.accepted_at is not None for row in rows)
+                        return (
+                            len(rows) == 3
+                            and all(row.accepted_at is not None for row in rows)
+                            and await gateway.find_reply(message_id=prompts[2].id) is not None
+                            and not poller.busy
+                        )
 
                     await _wait_until_db(predicate=_all_settled)
-                    await pump_until(pilot=pilot, predicate=lambda: poller.busy is False)
                 finally:
                     release_first_run.set()
         finally:

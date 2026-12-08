@@ -71,19 +71,22 @@ def _hosted_smoke_environment(*, root: Path) -> dict[str, str]:
     return environment
 
 
-def _run(*, argv: list[str], environment: dict[str, str], cwd: Path) -> subprocess.CompletedProcess[str]:
+def _run(
+    *, argv: list[str], environment: dict[str, str], cwd: Path, timeout: int = 120
+) -> subprocess.CompletedProcess[str]:
     """Run one smoke command and preserve its output for an assertion failure.
 
     Args:
         argv: Exact executable argument vector.
         environment: Disposable process environment.
         cwd: Temporary current directory.
+        timeout: Command deadline in seconds; only package installs need longer.
 
     Returns:
         subprocess.CompletedProcess[str]: Completed command result.
     """
     return subprocess.run(
-        argv, cwd=cwd, env=environment, capture_output=True, text=True, check=False, timeout=1800
+        argv, cwd=cwd, env=environment, capture_output=True, text=True, check=False, timeout=timeout
     )
 
 
@@ -92,6 +95,8 @@ def _run(*, argv: list[str], environment: dict[str, str], cwd: Path) -> subproce
     os.environ.get("SLO_DIRECT_PIPX_RECOVERY_E2E") != "1",
     reason="opt-in only: set SLO_DIRECT_PIPX_RECOVERY_E2E=1 for a disposable local-wheel recovery proof",
 )
+# Each backend installs twice, then queries, finalizes and invokes the launcher.
+@pytest.mark.timeout(70 * 60)
 @pytest.mark.parametrize("backend", ["pip", "uv"])
 def test_direct_pipx_regeneration_recovers_through_packaged_finalizer(tmp_path: Path, backend: str) -> None:
     """Recover real wheel scripts for each backend without modifying the owned entry.
@@ -113,7 +118,7 @@ def test_direct_pipx_regeneration_recovers_through_packaged_finalizer(tmp_path: 
     environment: dict[str, str] = _hosted_smoke_environment(root=root)
     environment["PIPX_DEFAULT_BACKEND"] = backend
     install: subprocess.CompletedProcess[str] = _run(
-        argv=[pipx, "install", "--force", str(wheel)], environment=environment, cwd=root
+        argv=[pipx, "install", "--force", str(wheel)], environment=environment, cwd=root, timeout=1800
     )
     assert install.returncode == 0, install.stderr
 
@@ -121,7 +126,7 @@ def test_direct_pipx_regeneration_recovers_through_packaged_finalizer(tmp_path: 
     wrapper: Path = venv_bin / "slo"
     assert b"slo isolated launcher" not in wrapper.read_bytes()
     regenerate: subprocess.CompletedProcess[str] = _run(
-        argv=[pipx, "reinstall", "slo"], environment=environment, cwd=root
+        argv=[pipx, "reinstall", "slo"], environment=environment, cwd=root, timeout=1800
     )
     assert regenerate.returncode == 0, regenerate.stderr
     assert b"slo isolated launcher" not in wrapper.read_bytes()
@@ -165,6 +170,8 @@ def test_direct_pipx_regeneration_recovers_through_packaged_finalizer(tmp_path: 
     os.environ.get("SLO_HOSTED_INSTALL_E2E") != "1",
     reason="opt-in only: set SLO_HOSTED_INSTALL_E2E=1 after tagged publication",
 )
+# Download and hostile invocation bracket one cold package installation.
+@pytest.mark.timeout(40 * 60)
 def test_hosted_installer_installs_and_runs_the_tagged_product(tmp_path: Path) -> None:
     """Download, install, finalize, and execute the hosted tagged product in disposable roots.
 
@@ -190,7 +197,7 @@ def test_hosted_installer_installs_and_runs_the_tagged_product(tmp_path: Path) -
     assert f'SLO_REF="${{SLO_REF:-{config.release_tag}}}"'.encode() in script_bytes
 
     install: subprocess.CompletedProcess[str] = _run(
-        argv=["bash", str(fetched_script)], environment=environment, cwd=root
+        argv=["bash", str(fetched_script)], environment=environment, cwd=root, timeout=1800
     )
     assert install.returncode == 0, install.stderr
 

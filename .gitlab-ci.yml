@@ -171,14 +171,17 @@ publish-installer:
   - pipx --version
   - export SLO_LOCAL_WHEEL="$(find "$CI_PROJECT_DIR/slo/dist" -maxdepth 1 -name 'slo-*.whl' -type f -print -quit)"
   - test -n "$SLO_LOCAL_WHEEL"
-  - poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py::test_direct_pipx_regeneration_recovers_through_packaged_finalizer -m e2e -v
+  - echo "Runner job timeout (seconds) ${CI_JOB_TIMEOUT:-unknown}"
+  - bash scripts/installer_heartbeat.sh poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py::test_direct_pipx_regeneration_recovers_through_packaged_finalizer -m e2e -v
   rules:
   - if: $CI_COMMIT_TAG
 
 release-pipx-recovery:
+  timeout: 165 minutes
   extends: .release-e2e
 
 release-docker-installer-matrix:
+  timeout: 90 minutes
   extends: .release-e2e
   # Explicitly repeat the Debian-based image: this job uses apt to provision
   # its Docker client and must never pair an Alpine-only apk bootstrap with the
@@ -221,7 +224,8 @@ release-docker-installer-matrix:
   - docker info
   - export SLO_LOCAL_WHEEL="$(find "$CI_PROJECT_DIR/slo/dist" -maxdepth 1 -name 'slo-*.whl' -type f -print -quit)"
   - test -n "$SLO_LOCAL_WHEEL"
-  - poetry run pytest -o addopts='' tests/cli/test_install_smoke.py -m e2e -v
+  - echo "Runner job timeout (seconds) ${CI_JOB_TIMEOUT:-unknown}"
+  - bash scripts/installer_heartbeat.sh poetry run pytest -o addopts='' tests/cli/test_install_smoke.py -m e2e -v
 
 .hosted-installer-smoke:
   stage: release-verify
@@ -248,14 +252,17 @@ release-docker-installer-matrix:
   - export PATH="$CI_PROJECT_DIR/.ci-pipx/bin:$PATH"
   - command -v pipx
   - pipx --version
-  - poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py -m e2e -v
+  - echo "Runner job timeout (seconds) ${CI_JOB_TIMEOUT:-unknown}"
+  - bash scripts/installer_heartbeat.sh poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py -m e2e -v
   rules:
   - if: $CI_COMMIT_TAG
 
 hosted-installer-smoke:
+  timeout: 60 minutes
   extends: .hosted-installer-smoke
 
 macos-installer-smoke:
+  timeout: 60 minutes
   extends: .hosted-installer-smoke
   # Operator-authorized release repair: skip ONLY macOS, whose runner is unavailable.
   # Linux recovery, all four Docker images and hosted Linux remain mandatory.
@@ -288,7 +295,8 @@ macos-installer-smoke:
   - export PATH="$(python3.11 -c 'import site; print(site.USER_BASE)')/bin:$PATH"
   - command -v pipx
   - pipx --version
-  - poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py -m e2e -v
+  - echo "Runner job timeout (seconds) ${CI_JOB_TIMEOUT:-unknown}"
+  - bash scripts/installer_heartbeat.sh poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py -m e2e -v
 
 # GitLab is the sole release authority. This API call starts only after all
 # mandatory Linux evidence succeeds in the same protected tag pipeline.
@@ -304,10 +312,16 @@ create-gitlab-release:
   script:
   - test -n "$CI_JOB_TOKEN" || { echo "CI_JOB_TOKEN is empty." >&2; exit 1; }
   - |
+      awk -v heading="[${CI_COMMIT_TAG#v}]" '
+        /^## \[/ { selected = ($2 == heading); next }
+        selected { print; if (NF) has_notes = 1 }
+        END { if (!has_notes) exit 1 }
+      ' slo/CHANGELOG.md > release-notes.md || { echo "Missing notes for $CI_COMMIT_TAG" >&2; exit 1; }
       curl -fsS -X POST \
         --header "JOB-TOKEN: $CI_JOB_TOKEN" \
-        --header "Content-Type: application/json" \
-        --data "{\"name\":\"$CI_COMMIT_TAG\",\"tag_name\":\"$CI_COMMIT_TAG\",\"description\":\"Release $CI_COMMIT_TAG\"}" \
+        --data-urlencode "name=$CI_COMMIT_TAG" \
+        --data-urlencode "tag_name=$CI_COMMIT_TAG" \
+        --data-urlencode "description@release-notes.md" \
         "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases"
   rules:
   - if: $CI_COMMIT_TAG

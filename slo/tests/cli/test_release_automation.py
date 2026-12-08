@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import select
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -33,6 +35,48 @@ def _dry_run_make(*, target: str, variables: dict[str, str]) -> subprocess.Compl
 
 class TestReleaseAutomation:
     """The existing Make targets own the release publication chain."""
+
+    def test_silent_installer_check_reports_progress_and_preserves_failure(self) -> None:
+        """A quiet failing command emits only generic heartbeats on the outer job log."""
+        result: subprocess.CompletedProcess[str] = subprocess.run(
+            args=[
+                "bash",
+                "scripts/installer_heartbeat.sh",
+                sys.executable,
+                "-c",
+                "import time; time.sleep(2.5); raise SystemExit(37)",
+            ],
+            cwd=REPOSITORY_ROOT,
+            env={**os.environ, "INSTALLER_HEARTBEAT_SECONDS": "1"},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 37
+        lines = result.stderr.splitlines()
+        assert len(lines) >= 2
+        assert set(lines) == {"Installer verification still running."}
+        assert result.stdout == ""
+
+    def test_terminating_wrapper_stops_installer_heartbeat(self) -> None:
+        """The reporter closes the log even when only the wrapper receives SIGTERM."""
+        with subprocess.Popen(
+            ["bash", "scripts/installer_heartbeat.sh", "sh", "-c", "exec sleep 30 2>/dev/null"],
+            cwd=REPOSITORY_ROOT,
+            env={**os.environ, "INSTALLER_HEARTBEAT_SECONDS": "0.2"},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as wrapper:
+            try:
+                assert wrapper.stderr is not None
+                assert select.select([wrapper.stderr], [], [], 5)[0]
+                assert wrapper.stderr.readline() == b"Installer verification still running.\n"
+                wrapper.terminate()
+                wrapper.communicate(timeout=5)  # Requires EOF from the reporter, not just wrapper exit.
+                assert wrapper.returncode == -signal.SIGTERM
+            finally:
+                os.killpg(wrapper.pid, signal.SIGKILL)  # Clean up the surviving foreground command.
 
     def test_release_only_creates_and_pushes_a_strict_semver_tag_for_the_gitlab_pipeline(self) -> None:
         """A release dry run accepts an immutable tag and leaves publication to GitLab."""
@@ -203,6 +247,7 @@ class TestReleaseAutomation:
         hosted_job: dict[str, object] = pipeline["hosted-installer-smoke"]  # type: ignore[assignment]
         macos_job: dict[str, object] = pipeline["macos-installer-smoke"]  # type: ignore[assignment]
         expected_command: str = (
+            "bash scripts/installer_heartbeat.sh "
             "poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py -m e2e -v"
         )
 
@@ -308,6 +353,8 @@ class TestReleaseAutomation:
         }
         recovery_script: list[str] = template["script"]  # type: ignore[assignment]
         docker_script: list[str] = docker_job["script"]  # type: ignore[assignment]
+        for script in (recovery_script, docker_script):
+            assert script[-1].startswith("bash scripts/installer_heartbeat.sh poetry run pytest ")
         assert "poetry build --format wheel" in recovery_script
         assert "-o addopts=''" in recovery_script[-1]
         assert "test_direct_pipx_regeneration_recovers_through_packaged_finalizer" in recovery_script[-1]
@@ -401,6 +448,26 @@ class TestReleaseAutomation:
         assert "poetry run black --check" not in content
         assert "make lint" not in content
         assert "- job: pytest" in publish_job
+
+    def test_release_description_uses_only_the_tagged_changelog_section(self, tmp_path: Path) -> None:
+        """Exercise the job offline; capture the file curl would submit to GitLab."""
+        script = yaml.safe_load(GITLAB_CI.read_text())["create-gitlab-release"]["script"][-1]
+        notes = (REPOSITORY_ROOT / "CHANGELOG.md").read_text()
+        (tmp_path / "slo").mkdir()
+        (tmp_path / "slo" / "CHANGELOG.md").write_text(notes)
+        capture = 'curl() { for arg do case "$arg" in description@*) cat "${arg#description@}";; esac; done; }\n'
+        for tag in ("v0.36.1", "v0.36.0", "v99.99.99"):
+            result = subprocess.run(
+                ["sh", "-c", capture + script], cwd=tmp_path, env={"CI_COMMIT_TAG": tag},
+                text=True, capture_output=True, check=False,
+            )
+            if tag == "v99.99.99":
+                assert result.returncode != 0
+                assert not result.stdout
+            else:
+                section = notes.split(f"## [{tag[1:]}] — ", 1)[1].split("\n", 1)[1].split("\n## [", 1)[0]
+                assert result.returncode == 0, result.stderr
+                assert result.stdout.strip() == section.strip()
 
     def test_release_guidance_keeps_receipts_external_and_requires_real_release_proof(self) -> None:
         """Portable guidance requires actual release results, not a local template or KB mount."""

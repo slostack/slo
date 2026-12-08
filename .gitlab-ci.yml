@@ -172,7 +172,7 @@ publish-installer:
   - export SLO_LOCAL_WHEEL="$(find "$CI_PROJECT_DIR/slo/dist" -maxdepth 1 -name 'slo-*.whl' -type f -print -quit)"
   - test -n "$SLO_LOCAL_WHEEL"
   - echo "Runner job timeout (seconds) ${CI_JOB_TIMEOUT:-unknown}"
-  - poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py::test_direct_pipx_regeneration_recovers_through_packaged_finalizer -m e2e -v
+  - bash scripts/installer_heartbeat.sh poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py::test_direct_pipx_regeneration_recovers_through_packaged_finalizer -m e2e -v
   rules:
   - if: $CI_COMMIT_TAG
 
@@ -225,7 +225,7 @@ release-docker-installer-matrix:
   - export SLO_LOCAL_WHEEL="$(find "$CI_PROJECT_DIR/slo/dist" -maxdepth 1 -name 'slo-*.whl' -type f -print -quit)"
   - test -n "$SLO_LOCAL_WHEEL"
   - echo "Runner job timeout (seconds) ${CI_JOB_TIMEOUT:-unknown}"
-  - poetry run pytest -o addopts='' tests/cli/test_install_smoke.py -m e2e -v
+  - bash scripts/installer_heartbeat.sh poetry run pytest -o addopts='' tests/cli/test_install_smoke.py -m e2e -v
 
 .hosted-installer-smoke:
   stage: release-verify
@@ -253,7 +253,7 @@ release-docker-installer-matrix:
   - command -v pipx
   - pipx --version
   - echo "Runner job timeout (seconds) ${CI_JOB_TIMEOUT:-unknown}"
-  - poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py -m e2e -v
+  - bash scripts/installer_heartbeat.sh poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py -m e2e -v
   rules:
   - if: $CI_COMMIT_TAG
 
@@ -296,7 +296,7 @@ macos-installer-smoke:
   - command -v pipx
   - pipx --version
   - echo "Runner job timeout (seconds) ${CI_JOB_TIMEOUT:-unknown}"
-  - poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py -m e2e -v
+  - bash scripts/installer_heartbeat.sh poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py -m e2e -v
 
 # GitLab is the sole release authority. This API call starts only after all
 # mandatory Linux evidence succeeds in the same protected tag pipeline.

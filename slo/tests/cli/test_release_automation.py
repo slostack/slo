@@ -34,6 +34,28 @@ def _dry_run_make(*, target: str, variables: dict[str, str]) -> subprocess.Compl
 class TestReleaseAutomation:
     """The existing Make targets own the release publication chain."""
 
+    def test_silent_installer_check_reports_progress_and_preserves_failure(self) -> None:
+        """A quiet failing command emits only generic heartbeats on the outer job log."""
+        result: subprocess.CompletedProcess[str] = subprocess.run(
+            args=[
+                "bash",
+                "scripts/installer_heartbeat.sh",
+                sys.executable,
+                "-c",
+                "import time; time.sleep(2.5); raise SystemExit(37)",
+            ],
+            cwd=REPOSITORY_ROOT,
+            env={**os.environ, "INSTALLER_HEARTBEAT_SECONDS": "1"},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 37
+        lines = result.stderr.splitlines()
+        assert len(lines) >= 2
+        assert set(lines) == {"Installer verification still running."}
+        assert result.stdout == ""
+
     def test_release_only_creates_and_pushes_a_strict_semver_tag_for_the_gitlab_pipeline(self) -> None:
         """A release dry run accepts an immutable tag and leaves publication to GitLab."""
         result: subprocess.CompletedProcess[str] = _dry_run_make(
@@ -203,6 +225,7 @@ class TestReleaseAutomation:
         hosted_job: dict[str, object] = pipeline["hosted-installer-smoke"]  # type: ignore[assignment]
         macos_job: dict[str, object] = pipeline["macos-installer-smoke"]  # type: ignore[assignment]
         expected_command: str = (
+            "bash scripts/installer_heartbeat.sh "
             "poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py -m e2e -v"
         )
 
@@ -308,6 +331,8 @@ class TestReleaseAutomation:
         }
         recovery_script: list[str] = template["script"]  # type: ignore[assignment]
         docker_script: list[str] = docker_job["script"]  # type: ignore[assignment]
+        for script in (recovery_script, docker_script):
+            assert script[-1].startswith("bash scripts/installer_heartbeat.sh poetry run pytest ")
         assert "poetry build --format wheel" in recovery_script
         assert "-o addopts=''" in recovery_script[-1]
         assert "test_direct_pipx_regeneration_recovers_through_packaged_finalizer" in recovery_script[-1]

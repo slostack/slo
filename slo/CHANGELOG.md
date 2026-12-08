@@ -40,8 +40,8 @@ features prepared for v0.36.0 and a fix for installer verification on cold runne
 
 - Streaming answers and reasoning are rendered incrementally instead of recompiling
   the entire response on each update. Ctrl+Shift+F runs `/queue force 1` without
-  submitting or clearing the current draft. A settings change now appears under
-  its own history row even when preparation and polling overlap.
+  submitting or clearing the current draft. A regression test covers the settings poller
+  recording a history line before preparation finishes.
 - Channel and schedule commands gained JSON interfaces for scripts. The bundled
   self-awareness skill explains how to message other sessions, listen for replies,
   and pair channels with schedules for notifications.

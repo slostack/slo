@@ -353,7 +353,9 @@ def test_feature_85_closeout_source_review_finds_no_prohibited_structures() -> N
     assert "compaction_failed" not in get_args(HistoryEventKind)
     assert "compaction_advised" in get_args(StreamEventKind)
     checker = Path("src/agents/slo_agent/compaction/compaction_checker.py").read_text(encoding="utf-8")
-    assert "int(effective_window * 0.70)" in checker
+    assert "int(effective_window * fraction)" in checker
+    assert "_DEFAULT_TRIGGER_FRACTION: float = 0.70" in checker
+    assert "_KIMI_K3_TRIGGER_FRACTION: float = 0.45" in checker
 
 
 class TestSafeCompactionFailureMessage:

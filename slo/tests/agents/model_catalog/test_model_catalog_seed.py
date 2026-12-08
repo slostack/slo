@@ -9,14 +9,19 @@ from src.auth.credential_dao import ProviderName
 
 
 @pytest.mark.parametrize(
-    "model_name,label,required",
+    "model_name,label,required,codex_off_effort",
     [
-        ("gpt-6-luna", "GPT-6 Luna", False),
-        ("gpt-6.1-sol", "GPT-6.1 Sol", True),
-        ("gpt-6-sol", "GPT-6 Sol", False),
+        ("gpt-6-luna", "GPT-6 Luna", False, None),
+        ("gpt-6.1-sol", "GPT-6.1 Sol", True, None),
+        ("gpt-6-sol", "GPT-6 Sol", False, None),
+        ("gpt-6.2-astra", "GPT-6.2 Astra", True, None),
+        ("gpt-6.2-sol", "GPT-6.2 Sol", True, None),
+        ("gpt-6.1-terra", "GPT-6.1 Terra", False, "low"),
     ],
 )
-def test_gpt6_exact_seed_contract(model_name: str, label: str, required: bool) -> None:
+def test_gpt6_exact_seed_contract(
+    model_name: str, label: str, required: bool, codex_off_effort: str | None
+) -> None:
     """Three distinct dual-lane OpenAI entries carry exact local policy."""
     snapshot = SeedModelCatalog.load()
     entry = snapshot.entries[model_name]
@@ -54,6 +59,7 @@ def test_gpt6_exact_seed_contract(model_name: str, label: str, required: bool) -
         "provider_budget_map": {},
         "provider_reasoning_required": required,
         "forbid_sampling_parameters_when_enabled": True,
+        "chatgpt_codex_off_effort": codex_off_effort,
     }
     assert "openrouter:typesafe/jev-router" not in snapshot.entries
     assert snapshot.entries["gpt-6-astra"].supports_chatgpt_codex is True
@@ -114,6 +120,28 @@ class TestSeedCatalog:
             "high": "high",
             "xhigh": "max",
         }
+
+    def test_kimi_k3_runtime_profile_changes_only_context_window(self) -> None:
+        """K3's runtime profile is the family shape with only the window raised (117.a.1 A3)."""
+        snapshot = SeedModelCatalog.load()
+
+        assert snapshot.entries["kimi-k3"].runtime_profile.model_dump() == {
+            "max_tokens": 32_768,
+            "context_window": 1_048_576,
+            "streaming": True,
+            "requests_per_minute": 20,
+            "tokens_per_minute": 200_000,
+            "automatic_retry_attempts": 3,
+            "local_retry_wait_cap_seconds": 30,
+        }
+
+    def test_kimi_template_keeps_family_runtime_profile(self) -> None:
+        """The ``kimi-`` discovery template keeps the shared 262,144 family window (117.a.1 A3)."""
+        snapshot = SeedModelCatalog.load()
+
+        template = next(t for t in snapshot.templates if "kimi-" in t.family_patterns)
+        assert template.runtime_profile.context_window == 262_144
+        assert template.runtime_profile.requests_per_minute == 20
 
     @pytest.mark.parametrize("model_name", ["kimi-for-coding", "kimi-for-coding-highspeed"])
     def test_k2_models_remain_off_only(self, model_name: str) -> None:
@@ -394,10 +422,19 @@ class TestAstraSeedEntry:
         snapshot = SeedModelCatalog.load()
 
         for model_name, entry in snapshot.entries.items():
-            if model_name in {"gpt-6-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-6-sol"}:
+            if model_name in {
+                "gpt-6-astra",
+                "gpt-6-luna",
+                "gpt-6.1-sol",
+                "gpt-6-sol",
+                "gpt-6.2-astra",
+                "gpt-6.2-sol",
+                "gpt-6.1-terra",
+            }:
                 continue
             assert entry.reasoning_profile.provider_reasoning_required is False, model_name
             assert entry.reasoning_profile.forbid_sampling_parameters_when_enabled is False, model_name
+            assert entry.reasoning_profile.chatgpt_codex_off_effort is None, model_name
 
     def test_openai_provider_default_remains_gpt_5_4(self) -> None:
         """Adding Astra does not promote it to the OpenAI provider default."""

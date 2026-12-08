@@ -37,6 +37,7 @@ from src.agents.slo_agent.graph.service import (  # noqa: F401
     _uses_chatgpt_backend_responses,
     adapt_chatgpt_backend_request,
     build_slo_agent,
+    find_built_openai_auth_type,
 )
 
 __all__ = [

@@ -179,6 +179,28 @@ def _kimi_k3_reasoning_profile() -> ModelReasoningProfileDAO:
     )
 
 
+def _kimi_k3_runtime_profile() -> ModelRuntimeProfileDAO:
+    """Return K3's operator-supplied runtime profile.
+
+    Only the first-class ``kimi-k3`` catalog entry uses this profile. The
+    1,048,576-token context window is an operator requirement (spec 117.a.1);
+    every other value mirrors the Kimi family profile at RPM 20, which the
+    K2 models and the ``kimi-`` discovery template continue to use.
+
+    Returns:
+        ModelRuntimeProfileDAO: K3 runtime limits.
+    """
+    return ModelRuntimeProfileDAO(
+        max_tokens=32_768,
+        context_window=1_048_576,
+        streaming=True,
+        requests_per_minute=20,
+        tokens_per_minute=200_000,
+        automatic_retry_attempts=3,
+        local_retry_wait_cap_seconds=30,
+    )
+
+
 def _kimi_family_runtime_profile(
     *,
     requests_per_minute: int,
@@ -222,11 +244,16 @@ class SeedModelCatalog:
         )
 
     @classmethod
-    def _gpt6_reasoning_profile(cls, *, provider_reasoning_required: bool) -> ModelReasoningProfileDAO:
+    def _gpt6_reasoning_profile(
+        cls, *, provider_reasoning_required: bool, chatgpt_codex_off_effort: Optional[str] = None
+    ) -> ModelReasoningProfileDAO:
         """Build the seven-level seed policy with explicit off semantics.
 
         Args:
             provider_reasoning_required: Whether selected off must still enable low.
+            chatgpt_codex_off_effort: Enabled effort sent for a selected off on
+                the ChatGPT/Codex OAuth lane; None keeps the mapped off effort
+                on every credential path.
 
         Returns:
             Immutable reasoning profile consumed by the shared resolver.
@@ -246,6 +273,7 @@ class SeedModelCatalog:
             provider_budget_map={},
             provider_reasoning_required=provider_reasoning_required,
             forbid_sampling_parameters_when_enabled=True,
+            chatgpt_codex_off_effort=chatgpt_codex_off_effort,
         )
 
     @classmethod
@@ -263,7 +291,12 @@ class SeedModelCatalog:
 
     @classmethod
     def _gpt6_entry(
-        cls, *, model_name: str, display_name: str, provider_reasoning_required: bool
+        cls,
+        *,
+        model_name: str,
+        display_name: str,
+        provider_reasoning_required: bool,
+        chatgpt_codex_off_effort: Optional[str] = None,
     ) -> ModelCatalogEntryDAO:
         """Build an explicitly registered dual-lane entry, never a discovery template.
 
@@ -271,6 +304,8 @@ class SeedModelCatalog:
             model_name: Exact canonical and remote identifier.
             display_name: Picker label.
             provider_reasoning_required: Whether selected off still enables low.
+            chatgpt_codex_off_effort: Enabled off effort on the Codex lane,
+                forwarded into the reasoning profile.
 
         Returns:
             First-class dual-lane OpenAI record with required Responses transport.
@@ -283,7 +318,8 @@ class SeedModelCatalog:
             visible_in_picker=True,
             runtime_profile=cls._gpt6_runtime_profile(),
             reasoning_profile=cls._gpt6_reasoning_profile(
-                provider_reasoning_required=provider_reasoning_required
+                provider_reasoning_required=provider_reasoning_required,
+                chatgpt_codex_off_effort=chatgpt_codex_off_effort,
             ),
             aliases=(),
             api_model_name=None,
@@ -342,6 +378,22 @@ class SeedModelCatalog:
             ),
             cls._gpt6_entry(
                 model_name="gpt-6-sol", display_name="GPT-6 Sol", provider_reasoning_required=False
+            ),
+            cls._gpt6_entry(
+                model_name="gpt-6.2-astra",
+                display_name="GPT-6.2 Astra",
+                provider_reasoning_required=True,
+            ),
+            cls._gpt6_entry(
+                model_name="gpt-6.2-sol",
+                display_name="GPT-6.2 Sol",
+                provider_reasoning_required=True,
+            ),
+            cls._gpt6_entry(
+                model_name="gpt-6.1-terra",
+                display_name="GPT-6.1 Terra",
+                provider_reasoning_required=False,
+                chatgpt_codex_off_effort="low",
             ),
             # OpenAI gpt-6-astra (feature 83): canonical identity equals API ID
             ModelCatalogEntryDAO(
@@ -479,9 +531,7 @@ class SeedModelCatalog:
                 provider=ProviderName.KIMI_FOR_CODING,
                 support_tier="first_class",
                 visible_in_picker=True,
-                runtime_profile=_kimi_family_runtime_profile(
-                    requests_per_minute=20,
-                ),
+                runtime_profile=_kimi_k3_runtime_profile(),
                 reasoning_profile=_kimi_k3_reasoning_profile(),
             ),
             ModelCatalogEntryDAO(

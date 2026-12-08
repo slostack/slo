@@ -879,3 +879,30 @@ class TestModelPoolCompactionRequestAdapter:
         assert secondary.received_kwargs == {"instructions": "You are a conversation compactor"}
         assert secondary.received_messages is not None
         assert all(not isinstance(m, SystemMessage) for m in secondary.received_messages)
+
+
+def test_find_member_llm_is_read_only() -> None:
+    """117.d.1 A8: the member accessor never routes, cools or logs."""
+    from src.agents.tools.echo import echo_tool
+
+    pool: ModelPool = _pool_with_two_entries()
+    pool._cooldowns["gpt-fallback"] = time.monotonic() + 9999
+    cooldowns_before: dict[str, float] = dict(pool._cooldowns)
+    log_before: list[RouteSwitchRecordDAO] = list(pool._route_switch_log)
+    active_before: str = pool.active_model_name
+
+    primary = pool.find_member_llm(model_name="claude-primary")
+    fallback = pool.find_member_llm(model_name="gpt-fallback")
+    assert primary is pool._models["claude-primary"]
+    assert fallback is pool._models["gpt-fallback"]
+    assert pool.find_member_llm(model_name="unknown-model") is None
+
+    bound: ModelPool = pool.bind_tools(tools=[echo_tool])
+    bound_member = bound.find_member_llm(model_name="claude-primary")
+    assert bound_member is bound._models["claude-primary"]
+    assert bound_member is not primary
+    assert bound.find_member_llm(model_name="unknown-model") is None
+
+    assert dict(pool._cooldowns) == cooldowns_before
+    assert pool._route_switch_log == log_before
+    assert pool.active_model_name == active_before

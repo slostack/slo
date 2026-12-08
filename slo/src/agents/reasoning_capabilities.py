@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from src.agents.model_catalog.dao import CANONICAL_REASONING_LEVEL_ORDER, ReasoningLevel
 from src.agents.model_catalog.service import ModelCatalogService
-from src.auth.credential_dao import ProviderName
+from src.auth.credential_dao import AuthType, ProviderName
 
 __all__ = [
     "MODEL_REASONING_CAPABILITIES",
@@ -78,6 +78,10 @@ class ModelReasoningCapabilityDAO(BaseModel):
     forbid_sampling_parameters_when_enabled: bool = False
     reasoning_controls_available: bool = False
     reasoning_disable_available: bool = False
+    chatgpt_codex_off_effort: Optional[str] = Field(
+        default=None,
+        description="Projected profile chatgpt_codex_off_effort; read by resolve_reasoning_config only.",
+    )
 
 
 class ResolvedReasoningConfigDAO(BaseModel):
@@ -178,6 +182,7 @@ def _catalog_entry_to_capability(
         forbid_sampling_parameters_when_enabled=profile.forbid_sampling_parameters_when_enabled,
         reasoning_controls_available=reasoning_controls_available,
         reasoning_disable_available=reasoning_disable_available,
+        chatgpt_codex_off_effort=profile.chatgpt_codex_off_effort,
     )
 
 
@@ -331,12 +336,18 @@ def resolve_reasoning_config(
     model_name: str,
     requested_level: ReasoningLevel,
     snapshot: Optional[ModelCatalogSnapshotDAO] = None,
+    auth_type: Optional[AuthType] = None,
 ) -> ResolvedReasoningConfigDAO:
     """Resolve one provider-ready reasoning configuration.
 
     Args:
         model_name (str): Supported interactive model name.
         requested_level (ReasoningLevel): Requested canonical level.
+        snapshot (Optional[ModelCatalogSnapshotDAO]): Pinned catalog view;
+            ``None`` loads the current publication.
+        auth_type (Optional[AuthType]): Type of the effective OpenAI
+            credential. ``None`` reproduces the model-only result exactly.
+            Only a profile's ``chatgpt_codex_off_effort`` depends on it.
 
     Returns:
         ResolvedReasoningConfigDAO: Final clamped provider-ready config.
@@ -360,6 +371,12 @@ def resolve_reasoning_config(
         )
 
     provider_reasoning_enabled: bool = active_level != "off" or capability.provider_reasoning_required
+    if (
+        not provider_reasoning_enabled
+        and auth_type is AuthType.OAUTH
+        and capability.chatgpt_codex_off_effort is not None
+    ):
+        return _build_chatgpt_codex_off_config(capability=capability, requested_level=requested_level)
     if not provider_reasoning_enabled:
         return ResolvedReasoningConfigDAO(
             enabled=False,
@@ -373,6 +390,32 @@ def resolve_reasoning_config(
         model_name=model_name,
         requested_level=requested_level,
         active_level=active_level,
+    )
+
+
+def _build_chatgpt_codex_off_config(
+    *, capability: ModelReasoningCapabilityDAO, requested_level: ReasoningLevel
+) -> ResolvedReasoningConfigDAO:
+    """Build the enabled off result for the ChatGPT/Codex OAuth lane.
+
+    Called only from ``resolve_reasoning_config`` step 4, which guarantees
+    ``capability.chatgpt_codex_off_effort is not None``; the canonical
+    selection stays ``off`` while the wire carries the enabled Codex effort.
+
+    Args:
+        capability (ModelReasoningCapabilityDAO): Capability record for the model.
+        requested_level (ReasoningLevel): Requested canonical level.
+
+    Returns:
+        ResolvedReasoningConfigDAO: Enabled off result with the Codex effort.
+    """
+    return ResolvedReasoningConfigDAO(
+        enabled=True,
+        requested_level=requested_level,
+        active_level="off",
+        provider_effort=capability.chatgpt_codex_off_effort,
+        provider_budget_tokens=None,
+        provider_summary_mode=capability.provider_summary_mode,
     )
 
 

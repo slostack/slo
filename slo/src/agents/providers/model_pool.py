@@ -242,6 +242,22 @@ class ModelPool(BaseChatModel):
         """
         return self._models[self.active_model_name]
 
+    def find_member_llm(self, *, model_name: str) -> Optional[BaseChatModel]:
+        """Return the pool's member for ``model_name`` without routing.
+
+        Read-only lookup used by session presentation to inspect the lane a
+        member was built on. When called on a tool-bound clone, the returned
+        member is that clone's bound member. It never routes, cools or logs.
+
+        Args:
+            model_name (str): Canonical member name to look up.
+
+        Returns:
+            Optional[BaseChatModel]: The member, or ``None`` when the pool
+            has no member with that name.
+        """
+        return self._models.get(model_name)
+
     @property
     def active_provider(self) -> ProviderName:
         """Return the provider of the member the pool would route to next.

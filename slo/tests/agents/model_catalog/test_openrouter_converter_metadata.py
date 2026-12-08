@@ -43,6 +43,7 @@ def test_jev_unknown_output_and_reasoning_projection() -> None:
         "provider_budget_map": {},
         "provider_reasoning_required": False,
         "forbid_sampling_parameters_when_enabled": False,
+        "chatgpt_codex_off_effort": None,
     }
     assert entry.capabilities is not None
     assert entry.capabilities.reported_output_ceiling is None

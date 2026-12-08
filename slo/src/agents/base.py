@@ -566,6 +566,7 @@ class LLMFactory:
         resolved_reasoning: ResolvedReasoningConfigDAO = resolve_reasoning_config(
             model_name=model_name,
             requested_level=resolved["reasoning_level"],
+            auth_type=cred.auth_type,
             **({"snapshot": resolved["snapshot"]} if resolved.get("snapshot") is not None else {}),
         )
         sanitized_temperature, sanitized_model_kwargs = cls._resolve_openai_request_policy(
@@ -637,6 +638,24 @@ class LLMFactory:
             Configured stock, Codex or protected Platform client.
         """
         if cred.auth_type == AuthType.OAUTH:
+            if entry.requires_responses_api:
+                from src.agents.providers.openai_codex_policy import (
+                    build_protected_chatgpt_codex_chat_openai,
+                )
+
+                return build_protected_chatgpt_codex_chat_openai(
+                    model_name=api_model_name,
+                    cred=cred,
+                    session_id=resolved["session_id"] or model_name,
+                    temperature=sanitized_temperature,
+                    reasoning=resolved_reasoning,
+                    model_kwargs=sanitized_model_kwargs,
+                    streaming=resolved["streaming"],
+                    max_retries=resolved["max_retries"],
+                    http_async_client=resolved["http_async_client"],
+                    forbid_sampling=resolved_reasoning.enabled
+                    and entry.reasoning_profile.forbid_sampling_parameters_when_enabled,
+                )
             return build_chatgpt_backed_chat_openai(
                 model_name=api_model_name,
                 cred=cred,

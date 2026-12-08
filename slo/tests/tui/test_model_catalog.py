@@ -275,3 +275,50 @@ class TestAstraPickerProjection:
         assert astra_entries[0].reasoning_summary == "off, minimal, low, medium, high, xhigh, max"
         assert astra_entries[0].provider is ProviderName.OPENAI
         assert astra_entries[0].is_active is True
+
+
+class TestGpt62PickerProjection:
+    """117.b.1 A3: GPT-6.2 Astra and Sol appear once under OpenAI with seven levels."""
+
+    @pytest.mark.parametrize(
+        "model_name,display_name",
+        [("gpt-6.2-astra", "GPT-6.2 Astra"), ("gpt-6.2-sol", "GPT-6.2 Sol")],
+    )
+    def test_gpt62_models_appear_once_under_openai_with_seven_levels(
+        self, model_name: str, display_name: str
+    ) -> None:
+        """Each new row appears exactly once under OpenAI and nowhere else."""
+        by_provider = supported_models_by_provider()
+        assert by_provider[ProviderName.OPENAI].count(model_name) == 1
+        for provider, names in by_provider.items():
+            if provider is not ProviderName.OPENAI:
+                assert model_name not in names
+
+        entries = model_suggestion_entries(active_model_name=model_name)
+        matching = [entry for entry in entries if entry.model_name == model_name]
+        assert len(matching) == 1
+        assert matching[0].display_name == display_name
+        assert matching[0].provider is ProviderName.OPENAI
+        assert matching[0].reasoning_summary == "off, minimal, low, medium, high, xhigh, max"
+        assert matching[0].context_window == 1_050_000
+
+
+class TestGpt61TerraPickerProjection:
+    """117.c.1 A5: GPT-6.1 Terra appears once under OpenAI with seven levels."""
+
+    def test_terra_appears_once_under_openai_with_seven_levels(self) -> None:
+        """The picker projection lists gpt-6.1-terra exactly once under OpenAI."""
+        model_name = "gpt-6.1-terra"
+        by_provider = supported_models_by_provider()
+        assert by_provider[ProviderName.OPENAI].count(model_name) == 1
+        for provider, names in by_provider.items():
+            if provider is not ProviderName.OPENAI:
+                assert model_name not in names
+
+        entries = model_suggestion_entries(active_model_name=model_name)
+        matching = [entry for entry in entries if entry.model_name == model_name]
+        assert len(matching) == 1
+        assert matching[0].display_name == "GPT-6.1 Terra"
+        assert matching[0].provider is ProviderName.OPENAI
+        assert matching[0].reasoning_summary == "off, minimal, low, medium, high, xhigh, max"
+        assert matching[0].context_window == 1_050_000

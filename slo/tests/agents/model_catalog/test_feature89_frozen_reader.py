@@ -37,10 +37,11 @@ def test_pre_feature_reader_accepts_actual_writer_bytes(tmp_path: Path) -> None:
             assert (target / member.name).resolve().is_relative_to(target.resolve())
             assert member.isfile() or member.isdir()
         bundle.extractall(path=target, filter="data")
-    entry = SeedModelCatalog.load().entries["gpt-6-luna"]
+    seed = SeedModelCatalog.load()
+    cache_entries = [seed.entries["gpt-6-luna"], seed.entries["gpt-6.1-terra"]]
     cache = ModelCatalogCacheDAO(
         provider_slices=[
-            ProviderCatalogCacheDAO(provider=provider, entries=[entry]) for provider in ProviderName
+            ProviderCatalogCacheDAO(provider=provider, entries=cache_entries) for provider in ProviderName
         ]
     )
     path = tmp_path / "model_catalog_cache.v2.json"
@@ -63,7 +64,10 @@ print(json.dumps({'schema_version': cache.schema_version,
         extra_env={"COMPAT_CACHE_PATH": str(path)},
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.result == {"schema_version": "2", "entries": [["gpt-6-luna"] for _ in ProviderName]}
+    assert result.result == {
+        "schema_version": "2",
+        "entries": [["gpt-6-luna", "gpt-6.1-terra"] for _ in ProviderName],
+    }
     assert "ValidationError" not in result.stdout + result.stderr
     legacy = run_released_slo(
         source=target / "slo",
@@ -80,6 +84,24 @@ print(json.dumps(SeedModelCatalog.load().model_dump(mode='json')))
     assert isinstance(old_entries, dict)
     for name, old_entry in old_entries.items():
         new_entry = current["entries"][name]
+        # 117.c.1 §5.5: the new profile key never ships to released readers;
+        # it is always None on pre-Terra records, so the dump difference is
+        # named and removed before any comparison.
+        assert new_entry["reasoning_profile"].pop("chatgpt_codex_off_effort") is None
+        # 117.a.1 §5.3: kimi-k3's runtime_profile.context_window is the single
+        # permitted difference against the released seed (262,144 → 1,048,576).
+        if name == "kimi-k3":
+            assert new_entry["runtime_profile"]["context_window"] == 1_048_576
+            assert old_entry["runtime_profile"]["context_window"] == 262_144
+            new_runtime = {
+                key: value for key, value in new_entry["runtime_profile"].items() if key != "context_window"
+            }
+            old_runtime = {
+                key: value for key, value in old_entry["runtime_profile"].items() if key != "context_window"
+            }
+            assert new_runtime == old_runtime
+            new_entry = {**new_entry, "runtime_profile": new_runtime}
+            old_entry = {**old_entry, "runtime_profile": old_runtime}
         assert {
             key: value
             for key, value in new_entry.items()
@@ -88,7 +110,11 @@ print(json.dumps(SeedModelCatalog.load().model_dump(mode='json')))
         assert new_entry["supports_chatgpt_codex"] is True
         assert new_entry["requires_responses_api"] is False
     assert current["aliases"] == legacy.result["aliases"]
-    assert current["templates"] == legacy.result["templates"]
+    current_templates = current["templates"]
+    assert isinstance(current_templates, list)
+    for template in current_templates:
+        assert template["reasoning_profile"].pop("chatgpt_codex_off_effort") is None
+    assert current_templates == legacy.result["templates"]
     reasoning = run_released_slo(
         source=target / "slo",
         slo_home=tmp_path.resolve(),
@@ -158,5 +184,7 @@ asyncio.run(main())
     }
     raw = json.loads(path.read_text())
     for part in raw["provider_slices"]:
-        assert "supports_chatgpt_codex" not in part["entries"][0]
-        assert "requires_responses_api" not in part["entries"][0]
+        for cached_entry in part["entries"]:
+            assert "supports_chatgpt_codex" not in cached_entry
+            assert "requires_responses_api" not in cached_entry
+            assert "chatgpt_codex_off_effort" not in cached_entry["reasoning_profile"]

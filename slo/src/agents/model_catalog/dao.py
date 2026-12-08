@@ -113,6 +113,13 @@ class ModelReasoningProfileDAO(FrozenCatalogDAO):
     ] = Field(default_factory=lambda: MappingProxyType({}))
     provider_reasoning_required: bool = False
     forbid_sampling_parameters_when_enabled: bool = False
+    chatgpt_codex_off_effort: Optional[str] = Field(
+        default=None,
+        description=(
+            "Enabled provider effort sent for a selected 'off' on the ChatGPT/Codex OAuth backend; "
+            "None keeps provider_effort_map['off'] semantics on every credential path."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_reasoning_profile_consistency(self) -> "ModelReasoningProfileDAO":
@@ -132,6 +139,7 @@ class ModelReasoningProfileDAO(FrozenCatalogDAO):
         self._validate_translation_key_membership()
         self._validate_enabled_level_translations()
         self._validate_provider_reasoning_required_off_entry()
+        self._validate_chatgpt_codex_off_effort()
         return self
 
     def _validate_supported_levels_shape(self) -> None:
@@ -185,6 +193,29 @@ class ModelReasoningProfileDAO(FrozenCatalogDAO):
             raise ValueError("provider_reasoning_required=True requires 'off' in supported_levels.")
         if "off" not in self.provider_effort_map:
             raise ValueError("provider_reasoning_required=True requires an 'off' provider_effort_map entry.")
+
+    def _validate_chatgpt_codex_off_effort(self) -> None:
+        """Require the Codex off effort to be one exact mapped enabled OpenAI effort.
+
+        Raises:
+            ValueError: The field is set without ``off`` support, on a required
+                profile, names ``none`` or an empty value, or does not exactly
+                match one lowercase enabled effort mapped by this profile.
+        """
+        value = self.chatgpt_codex_off_effort
+        if value is None:
+            return
+        if "off" not in self.supported_levels:
+            raise ValueError("chatgpt_codex_off_effort requires 'off' in supported_levels.")
+        if self.provider_reasoning_required:
+            raise ValueError("chatgpt_codex_off_effort is redundant when provider_reasoning_required=True.")
+        if not value.strip() or value.strip().lower() == "none":
+            raise ValueError("chatgpt_codex_off_effort must name an enabled provider effort, not 'none'.")
+        mapped_enabled_efforts = {
+            effort for level, effort in self.provider_effort_map.items() if level != "off"
+        }
+        if value not in {"low", "medium", "high", "xhigh", "max"} or value not in mapped_enabled_efforts:
+            raise ValueError("chatgpt_codex_off_effort must be a mapped enabled OpenAI effort.")
 
 
 class ModelCapabilitiesDAO(FrozenCatalogDAO):
@@ -264,6 +295,34 @@ class ModelCatalogEntryDAO(FrozenCatalogDAO):
         strict=True,
         description="Requires Responses transport; credential type independently selects Platform or Codex.",
     )
+
+    @model_validator(mode="after")
+    def _require_chatgpt_codex_off_effort_backend(self) -> "ModelCatalogEntryDAO":
+        """Keep lane-dependent records on protected, lane-identifying adapters.
+
+        A non-null ``chatgpt_codex_off_effort`` is meaningful only when every
+        build of the record runs on one of the two protected OpenAI adapters,
+        so the record must be an OpenAI record with ``supports_chatgpt_codex``
+        and ``requires_responses_api``.
+
+        Returns:
+            ModelCatalogEntryDAO: Self after validation.
+
+        Raises:
+            ValueError: The field is set on any other record shape.
+        """
+        if self.reasoning_profile.chatgpt_codex_off_effort is None:
+            return self
+        if (
+            self.provider is not ProviderName.OPENAI
+            or self.supports_chatgpt_codex is not True
+            or self.requires_responses_api is not True
+        ):
+            raise ValueError(
+                "chatgpt_codex_off_effort requires an OpenAI record with "
+                "supports_chatgpt_codex and requires_responses_api."
+            )
+        return self
 
     def require_reasoning_override_compatibility(
         self, *, reasoning_profile: ModelReasoningProfileDAO

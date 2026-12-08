@@ -2445,11 +2445,50 @@ default `900`) and `SLO_OAUTH_DEVICE_TIMEOUT_SECONDS` (device attempt, default `
 
 Concrete provider configuration (endpoints, client_id, scopes) lives
 in `src/auth/providers/anthropic_provider.py` and
-`src/auth/providers/openai_codex_provider.py`. **The `client_id` values
-in these files are placeholders with `# TODO: verify` markers** — a
-human must confirm them against the canonical Anthropic and OpenAI
-Codex CLI source before the OAuth path actually works against the live
-providers. Until then the paste-an-API-key path is the working entry.
+`src/auth/providers/openai_codex_provider.py`. Both files carry concrete
+`_CLIENT_ID` values (no `TODO` markers); the Codex module documents the
+official-CLI rationale for its client id. OAuth is a supported,
+account-dependent sign-in path alongside the paste-an-API-key entry.
+
+#### OpenAI GPT-6.x models on the two credential paths
+
+`gpt-6.1-terra`, `gpt-6.2-astra` and `gpt-6.2-sol` are catalog entries
+under the OpenAI provider with a 1,050,000-token context window and a
+default `medium` reasoning level. They use the Responses API on both
+credential paths: `https://api.openai.com/v1/responses` with an API key,
+and `https://chatgpt.com/backend-api/codex/responses` with ChatGPT/Codex
+OAuth.
+
+| Model | Context | Default level | API-key wire | OAuth wire |
+|---|---|---|---|---|
+| `gpt-6.1-terra` | 1,050,000 | `medium` | `/v1/responses` | `/backend-api/codex/responses` |
+| `gpt-6.2-astra` | 1,050,000 | `medium` | `/v1/responses` | `/backend-api/codex/responses` |
+| `gpt-6.2-sol` | 1,050,000 | `medium` | `/v1/responses` | `/backend-api/codex/responses` |
+
+The off rule follows the credential path. Astra and Sol 6.2 require
+provider reasoning, so `/reasoning off` still sends `low`. Terra's off
+sends `none` with an API key and `low` with OAuth (until `none` is
+verified on Codex); the profile field `chatgpt_codex_off_effort` carries
+that OAuth value, and the cache excludes it.
+
+`max_output_tokens: 128000` is sent only with an API key. The OAuth path
+sends no output cap — call-time and bound caps are removed — and the
+backend applies its own limit. Required-Responses OAuth clients run on
+`ChatGPTCodexChatOpenAI`, which removes sampling options at every merge
+surface while reasoning is enabled and rejects protected identity keys.
+
+Displayed effort follows the built client. After `/auth`, an
+already-built client keeps its credential lane until the model, the
+reasoning level or the catalog changes, so the startup notice, the
+`/reasoning` note and the status bar keep showing the lane the next
+request will actually use.
+
+Codex may apply a smaller default context than the catalog's 1,050,000
+(per learn.chatgpt.com, 272,000 for Astra and 500,000 for Sol 6.2). Slo
+compacts at 70% of the catalog window; overflow compaction is attempted
+but may not recover. `ultra` is a Codex product mode, not a Slo level or
+API effort. Publication is not entitlement: availability depends on the
+account.
 
 ### 6.5 Adding a New Provider
 
@@ -2544,6 +2583,11 @@ reasoning adds the top-level `reasoning_effort` field. The K2 coding pair
 (`kimi-for-coding` and `kimi-for-coding-highspeed`) remains off-only and does
 not send a reasoning field. The Kimi builder never emits `thinking`, OpenAI
 `reasoning`, `use_responses_api`, or `output_version`.
+
+`kimi-k3` carries a 1,048,576-token context window (operator-supplied), and
+its automatic compaction triggers at 45% of that window — 471,859 persisted
+tokens — instead of the default 70%; the K2 coding pair keeps its 262,144-token
+window with the 70% trigger (183,500 tokens).
 
 This command selects the canonical `low` level; Slo maps it to K3's native
 provider effort internally:

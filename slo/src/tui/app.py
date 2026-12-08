@@ -36,7 +36,6 @@ from src.agents.slo_agent.sessions.ownership import (
 from src.agents.slo_agent.sessions.service import SloAgentSession
 from src.agents.slo_agent.sessions.dao import SessionConfigDAO
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
-from src.agents.reasoning_capabilities import resolve_reasoning_config
 from src.auth.browser_host import BrowserHost
 from src.auth.credential_dao import CredentialDAO, ProviderName
 from src.auth.credential_resolver import CredentialResolver
@@ -651,9 +650,9 @@ class SloTUI(App):
                         classes="tool-result",
                     )
                 )
-        resolved_reasoning = resolve_reasoning_config(
+        resolved_reasoning = session.resolve_effective_reasoning(
             model_name=session.active_model_name,
-            requested_level=session.active_reasoning_level,
+            reasoning_level=session.active_reasoning_level,
             snapshot=session.catalog_snapshot,
         )
         reasoning_detail: str = self._reasoning_detail_text(

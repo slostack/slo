@@ -6,6 +6,7 @@ Multi-turn behaviour (iteration cap, recovery across turns) lives in
 ``test_agent.py`` because the loop now lives in ``SloAgent``.
 """
 
+import httpx
 import pytest
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
@@ -603,3 +604,78 @@ class TestPostConstructionToolBinding:
 
         assert bound_models == ["bound"]
         assert result.llm is not None
+
+
+def test_find_built_openai_auth_type_unwraps_bindings_only() -> None:
+    """117.d.1 A8: lane identity unwraps .bound and rejects non-lane doubles."""
+    from src.agents.providers.openai_codex import chatgpt_backend_client_fields
+    from src.agents.providers.openai_codex_policy import (
+        ChatGPTCodexChatOpenAI,
+        build_protected_chatgpt_codex_chat_openai,
+    )
+    from src.agents.providers.openai_platform import OpenAIPlatformChatOpenAI
+    from src.agents.providers.openai_responses_sequencing import SequencedChatOpenAI
+    from src.agents.reasoning_capabilities import ResolvedReasoningConfigDAO
+    from src.agents.slo_agent.graph.service import find_built_openai_auth_type
+    from src.agents.tools.echo import echo_tool
+    from src.auth.credential_dao import AuthType, CredentialDAO, ProviderName
+    from tests.agents.providers.test_openai_codex import _build_jwt, _oauth_cred
+
+    reasoning = ResolvedReasoningConfigDAO(
+        enabled=False,
+        requested_level="off",
+        active_level="off",
+        provider_effort="none",
+    )
+    cred = _oauth_cred(
+        access_token=_build_jwt(
+            claims={"https://api.openai.com/auth": {"chatgpt_account_id": "fixture-graph-117"}}
+        )
+    )
+    codex = build_protected_chatgpt_codex_chat_openai(
+        model_name="gpt-6.1-terra",
+        cred=cred,
+        session_id="fixture-graph-117",
+        temperature=0.1,
+        reasoning=reasoning,
+        model_kwargs=None,
+        streaming=False,
+        max_retries=3,
+        http_async_client=None,
+        forbid_sampling=False,
+    )
+    platform = OpenAIPlatformChatOpenAI(
+        model="gpt-6.1-terra",
+        api_key=SecretStr("fixture-openai-117"),
+        base_url="https://api.openai.com/v1",
+        use_responses_api=True,
+        output_version="responses/v1",
+        max_completion_tokens=128000,
+        streaming=False,
+    )
+    platform.configure_request_policy(model_name="gpt-6.1-terra", reasoning=reasoning, forbid_sampling=False)
+    assert find_built_openai_auth_type(llm=codex) is AuthType.OAUTH
+    assert find_built_openai_auth_type(llm=platform) is AuthType.API_KEY
+    assert find_built_openai_auth_type(llm=codex.bind_tools(tools=[echo_tool])) is AuthType.OAUTH
+    assert find_built_openai_auth_type(llm=platform.bind_tools(tools=[echo_tool])) is AuthType.API_KEY
+    nested = codex.bind_tools(tools=[echo_tool]).bind(stream=True)
+    assert find_built_openai_auth_type(llm=nested) is AuthType.OAUTH
+    legacy = SequencedChatOpenAI(
+        model="gpt-5.4",
+        api_key=SecretStr("fixture-openai-117"),
+        http_async_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(status_code=200, json={}))
+        ),
+    )
+    assert find_built_openai_auth_type(llm=legacy) is None
+    assert find_built_openai_auth_type(llm=MagicMock()) is None
+
+    class SelfBound:
+        """Self-referential double that must not be walked without end."""
+
+        @property
+        def bound(self) -> "SelfBound":
+            """Loop back to self."""
+            return self
+
+    assert find_built_openai_auth_type(llm=SelfBound()) is None

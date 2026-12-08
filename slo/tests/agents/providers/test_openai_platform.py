@@ -475,7 +475,10 @@ async def test_factory_luna_off_completes_locked_sdk_response(
     assert requests[0].headers["authorization"] == "Bearer fixture-openai-89"
 
 
-@pytest.mark.parametrize("model_name", ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-sol"])
+@pytest.mark.parametrize(
+    "model_name",
+    ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"],
+)
 @pytest.mark.parametrize(
     "level,effort",
     [
@@ -542,7 +545,7 @@ async def test_factory_stream_parses_complete_tool_response(
             model_name=model_name, reasoning_level=level, streaming=streaming, http_async_client=client
         )
         bound = result.llm.bind_tools(tools=[echo_tool])
-        if not oauth and (level != "off" or model_name == "gpt-6.1-sol"):
+        if not oauth and (level != "off" or model_name in _REQUIRED_REASONING_MODELS):
             bound = bound.bind(
                 temperature=0.6,
                 top_p=0.7,
@@ -556,6 +559,15 @@ async def test_factory_stream_parses_complete_tool_response(
                     "logprobs": True,
                     "include": ["reasoning.encrypted_content", "message.output_text.logprobs"],
                 },
+            )
+        expected = _expected_openai_reasoning(model_name=model_name, level=level, oauth=oauth)
+        if oauth and (expected["effort"] != "none" or level != "off"):
+            bound = bound.bind(
+                temperature=0.6,
+                top_p=0.7,
+                top_logprobs=2,
+                extra_body={"temperature": 0.9, "top_p": 0.8},
+                max_output_tokens=777,
             )
         prompt = HumanMessage(content="hello")
         messages, options = adapt_chatgpt_backend_request(
@@ -585,16 +597,12 @@ async def test_factory_stream_parses_complete_tool_response(
             final = await bound.ainvoke(input=[*messages, answer, tool_result], **options)
     assert "complete-89" in str(final.content)
     assert len(requests) == 2
-    expected_effort = "low" if model_name == "gpt-6.1-sol" and level == "off" else effort
+    expected_effort = expected["effort"]
     for request in requests:
         body = json.loads(request.content)
         assert body["stream"] is streaming
         assert body["model"] == model_name
-        assert body["reasoning"] == (
-            {"effort": "none"}
-            if expected_effort == "none"
-            else {"effort": expected_effort, "summary": "auto"}
-        )
+        assert body["reasoning"] == expected
         assert body.get("max_output_tokens") == (None if oauth else 128000)
         if oauth:
             assert body["instructions"] == "fixture instructions"
@@ -801,10 +809,27 @@ PROTECTED = (
 )
 
 
+_REQUIRED_REASONING_MODELS: frozenset[str] = frozenset({"gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"})
+
+_CHATGPT_CODEX_LOW_OFF_MODELS: frozenset[str] = frozenset({"gpt-6.1-terra"})
+
+
+def _expected_openai_reasoning(*, model_name: str, level: str, oauth: bool) -> dict[str, str]:
+    """Return the exact reasoning payload Slo must send for one model, level and credential path."""
+    effort = {"off": "none", "minimal": "low"}.get(level, level)
+    if level == "off" and (
+        model_name in _REQUIRED_REASONING_MODELS or (oauth and model_name in _CHATGPT_CODEX_LOW_OFF_MODELS)
+    ):
+        effort = "low"
+    return {"effort": "none"} if effort == "none" else {"effort": effort, "summary": "auto"}
+
+
+@pytest.mark.parametrize("model_name", ["gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"])
 @pytest.mark.parametrize("key", PROTECTED)
 @pytest.mark.parametrize("surface", ["constructor", "call", "extra"])
 async def test_public_factory_rejects_protected_merge_surfaces(
     monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
     key: str,
     surface: str,
 ) -> None:
@@ -829,7 +854,7 @@ async def test_public_factory_rejects_protected_merge_surfaces(
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler=reject)) as client:
         with pytest.raises(ValueError, match=r"^OpenAI request options conflict with catalog policy\.$"):
             result = LLMFactory.create(
-                model_name="gpt-6-luna",
+                model_name=model_name,
                 reasoning_level="off",
                 streaming=False,
                 model_kwargs=options if surface == "constructor" else {},
@@ -978,7 +1003,7 @@ def test_valid_include_and_empty_extra(value: object) -> None:
     }
 
 
-@pytest.mark.parametrize("model_name", ["gpt-6-luna", "gpt-6-sol"])
+@pytest.mark.parametrize("model_name", ["gpt-6-luna", "gpt-6-sol", "gpt-6.1-terra"])
 async def test_optional_off_sampling_survives_actual_late_merge(
     monkeypatch: pytest.MonkeyPatch, model_name: str
 ) -> None:

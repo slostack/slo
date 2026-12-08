@@ -14,13 +14,52 @@ from __future__ import annotations
 
 from typing import Optional
 
-from src.agents.model_catalog.dao import ModelCatalogSnapshotDAO
+from src.agents.model_catalog.dao import ModelCatalogEntryDAO, ModelCatalogSnapshotDAO
 from config.ai_model_config import defaults_for_model
 from src.agents.model_catalog.service import ModelCatalogService
 from src.agents.slo_agent.compaction.constants import DEFAULT_CONTEXT_WINDOW
 from src.agents.slo_agent.history.dao import SessionHistoryEventDAO
 
 __all__ = ["CompactionChecker"]
+
+_KIMI_K3_MODEL_NAME: str = "kimi-k3"
+"""Canonical catalog name that receives the narrower 45% trigger (spec 117.a.1)."""
+
+_DEFAULT_TRIGGER_FRACTION: float = 0.70
+"""Automatic compaction triggers at 70% of the resolved context window."""
+
+_KIMI_K3_TRIGGER_FRACTION: float = 0.45
+"""K3 triggers at 45% of its operator-supplied 1,048,576-token window."""
+
+
+def _resolve_trigger_fraction(
+    *, model_name: str, snapshot: Optional[ModelCatalogSnapshotDAO] = None
+) -> float:
+    """Return the auto-compaction trigger fraction for the canonical model.
+
+    Resolves ``model_name`` (name or alias) to a catalog entry in the supplied
+    snapshot and returns 45% only when that entry is exactly ``kimi-k3`` —
+    never a ``kimi-`` prefix rule, which would also narrow the K2 models.
+    A name the snapshot does not know keeps the default 70% fraction, even
+    when the literal name is ``kimi-k3``.
+
+    Args:
+        model_name (str): Routed model name, alias, or unknown identifier.
+        snapshot (Optional[ModelCatalogSnapshotDAO]): Pinned catalog view;
+            the fraction follows this snapshot, not the live catalog.
+
+    Returns:
+        float: Trigger fraction in the inclusive range (0, 1].
+    """
+    try:
+        entry: ModelCatalogEntryDAO = ModelCatalogService.entry_for_model(
+            model_name=model_name, snapshot=snapshot
+        )
+    except ValueError:
+        return _DEFAULT_TRIGGER_FRACTION
+    if entry.model_name == _KIMI_K3_MODEL_NAME:
+        return _KIMI_K3_TRIGGER_FRACTION
+    return _DEFAULT_TRIGGER_FRACTION
 
 
 def _get_context_window(*, model_name: str, snapshot: Optional[ModelCatalogSnapshotDAO] = None) -> int:
@@ -76,6 +115,8 @@ class CompactionChecker:
             context_window (Optional[int]): Override catalog resolution. Pass
                 an explicit value in tests or when the caller already knows
                 the window size. Defaults to ``None`` (resolve the catalog).
+                The override replaces capacity only; the trigger fraction
+                still follows the canonical model from ``snapshot``.
 
         Returns:
             bool: ``True`` when total token usage exceeds the threshold
@@ -89,6 +130,7 @@ class CompactionChecker:
             else _get_context_window(model_name=model_name, snapshot=snapshot)
         )
 
-        threshold: int = int(effective_window * 0.70)
+        fraction: float = _resolve_trigger_fraction(model_name=model_name, snapshot=snapshot)
+        threshold: int = int(effective_window * fraction)
 
         return total_tokens >= threshold

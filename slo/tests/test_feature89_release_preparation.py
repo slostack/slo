@@ -34,6 +34,8 @@ def test_v0360_release_metadata_and_notes_cover_desktop_and_bridge_changes() -> 
     assert project["scripts"] == {"slo": "src.cli:main", "slo-entry": "src.cli:main"}
     for change in ("Slo Desktop", "build-dmg.sh", "1,000,000", "tool_input_malformed", "Ctrl+Shift+F"):
         assert change in current_notes
+    for change in ("gpt-6.1-terra", "Kimi K3", "JSON", "slostack/slo-desktop"):
+        assert change in current_notes
     for capability in ("Gmail", "Google Drive", "Telegram Bot", "MCP"):
         assert capability in release_notes
 
@@ -45,8 +47,9 @@ def test_v0360_release_notes_follow_the_v0351_tag() -> None:
     v0351_notes: str = release_notes.split("## [0.35.1] — ", 1)[1].split("\n## [", 1)[0]
     headings: list[str] = [line for line in release_notes.splitlines() if line.startswith("## [")]
 
+    assert sum(line.startswith("## [0.36.0]") for line in headings) == 1
     assert headings[:5] == [
-        "## [0.36.0] — 2026-12-06",
+        "## [0.36.0] — 2026-12-08",
         "## [0.35.1] — 2026-12-01",
         "## [0.35.0] — 2026-11-30",
         "## [0.34.0] — 2026-11-26",

@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import queue
+import select
 import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from unittest.mock import AsyncMock
 
 import pytest
@@ -499,7 +501,76 @@ async def test_relaunch_appends_redacted_real_fd_output(
         assert (session / name).read_bytes() == b"previous safe diagnostic\nnext:[REDACTED]:end"
 
 
-def test_resume_append_waits_for_old_writer_tail_before_new_first_byte(tmp_path: Path) -> None:
+@pytest.fixture
+def contended_append_lease(monkeypatch: pytest.MonkeyPatch) -> queue.Queue[bool]:
+    """Signal an actual refused flock; writer scheduling speed is not the contract."""
+    import fcntl
+
+    from src.agents.slo_agent.orchestrator import spawn_env
+
+    contended: queue.Queue[bool] = queue.Queue()
+    flock = fcntl.flock
+
+    def observe_flock(fd: int, operation: int) -> None:
+        try:
+            flock(fd, operation)
+        except BlockingIOError:
+            contended.put(True)
+            raise
+
+    monkeypatch.setattr(fcntl, "flock", observe_flock)
+    monkeypatch.setattr(spawn_env, "_CAPTURE_WRITER_STARTUP_TIMEOUT_SECONDS", 10.0)
+    monkeypatch.setattr(spawn_env, "_CAPTURE_WRITER_CLOSE_WAIT_SECONDS", 10.0)
+    return contended
+
+
+def _append_after_contention(
+    *, root: Path, session_id: str, contended: queue.Queue[bool], release_old: Callable[[], object]
+) -> None:
+    """Release the old writer only after the replacement is observed waiting on its lease."""
+    from src.agents.slo_agent.orchestrator.spawn_env import _CapturePipe
+
+    opened = threading.Event()
+    failures: list[BaseException] = []
+
+    def write_replacement() -> None:
+        try:
+            with open_capture_file_append(
+                history_root=root, session_id=session_id, name="stdout.jsonl", credential="synthetic-new-key"
+            ) as capture:
+                opened.set()
+                capture.write(b"new-first-byte")
+            assert isinstance(capture, _CapturePipe)
+            assert capture._process.wait(timeout=10) == 0
+        except BaseException as exc:
+            failures.append(exc)
+        finally:
+            contended.put(False)  # Wake the waiter even if opening failed before flock.
+
+    replacement = threading.Thread(target=write_replacement)
+    replacement.start()
+    try:
+        try:
+            saw_contention = contended.get(timeout=10)
+        except queue.Empty:
+            saw_contention = False
+        opened_before_release = opened.is_set()
+    finally:
+        try:
+            release_old()
+        finally:
+            replacement.join(timeout=35)
+            assert not replacement.is_alive()
+    if failures:
+        raise failures[0]
+    assert saw_contention, "replacement never encountered a refused flock"
+    assert not opened_before_release
+    assert opened.is_set()
+
+
+def test_resume_append_waits_for_old_writer_tail_before_new_first_byte(
+    tmp_path: Path, contended_append_lease: queue.Queue[bool]
+) -> None:
     """A replacement capture cannot append until the prior writer releases its tail lease.
 
     The old and replacement captures are real independent writer processes. Thread
@@ -517,43 +588,15 @@ def test_resume_append_waits_for_old_writer_tail_before_new_first_byte(tmp_path:
         credential="synthetic-old-key",
     )
     old_capture.write(b"old-tail")
-    replacement_opened = threading.Event()
-    release_replacement = threading.Event()
-    replacement_closed = threading.Event()
-    failures: list[BaseException] = []
-
-    def open_and_write_replacement() -> None:
-        """Open the replacement only after the old capture lease drains."""
-        try:
-            replacement = open_capture_file_append(
-                history_root=root,
-                session_id=session_id,
-                name="stdout.jsonl",
-                credential="synthetic-new-key",
-            )
-            replacement_opened.set()
-            assert release_replacement.wait(timeout=5)
-            replacement.write(b"new-first-byte")
-            replacement.close()
-            replacement_closed.set()
-        except BaseException as exc:
-            failures.append(exc)
-            replacement_opened.set()
-
-    replacement_thread = threading.Thread(target=open_and_write_replacement)
-    replacement_thread.start()
-    assert not replacement_opened.wait(timeout=0.2)
-    old_capture.close()
-    assert replacement_opened.wait(timeout=5)
-    release_replacement.set()
-    assert replacement_closed.wait(timeout=5)
-    replacement_thread.join(timeout=5)
-    assert not replacement_thread.is_alive()
-    assert failures == []
+    _append_after_contention(
+        root=root, session_id=session_id, contended=contended_append_lease, release_old=old_capture.close
+    )
     assert capture_path.read_bytes() == b"old-tailnew-first-byte"
 
 
-def test_reaped_launcher_transfers_append_lease_until_old_writer_final_drain(tmp_path: Path) -> None:
+def test_reaped_launcher_transfers_append_lease_until_old_writer_final_drain(
+    tmp_path: Path, contended_append_lease: queue.Queue[bool]
+) -> None:
     """Block a replacement until an orphaned writer commits its held tail exactly once.
 
     A finite intermediary opens the production capture, emits a prefix, leaves a
@@ -570,9 +613,10 @@ def test_reaped_launcher_transfers_append_lease_until_old_writer_final_drain(tmp
         "import os,subprocess,sys\n"
         f"sys.path.insert(0, {str(source)!r})\n"
         "from pathlib import Path\n"
-        "from src.agents.slo_agent.orchestrator.spawn_env import open_capture_file_append\n"
+        "from src.agents.slo_agent.orchestrator import spawn_env\n"
+        "spawn_env._CAPTURE_WRITER_STARTUP_TIMEOUT_SECONDS=10.0\n"
         f"root=Path({str(root)!r}).resolve()\n"
-        "capture=open_capture_file_append(history_root=root,session_id='reaped-tail',name='stdout.jsonl',credential='synthetic-old')\n"
+        "capture=spawn_env.open_capture_file_append(history_root=root,session_id='reaped-tail',name='stdout.jsonl',credential='synthetic-old')\n"
         "capture.write(b'old-prefix'); capture.flush()\n"
         'child=("import os; os.write('
         + str(ready_write_fd)
@@ -602,37 +646,14 @@ def test_reaped_launcher_transfers_append_lease_until_old_writer_final_drain(tmp
         # A fair bound: the launcher starts Python and imports Slo, which took over 1 s on a loaded CI runner.
         # wait(), not communicate(): the launcher's child keeps the stderr pipe open until it is released.
         assert parent.wait(timeout=10) == 0
+        assert select.select([ready_fd], [], [], 10)[0] == [ready_fd]
         assert os.read(ready_fd, 1) == b"r"
-        replacement_opened = threading.Event()
-        replacement_done = threading.Event()
-        failure: list[BaseException] = []
-
-        def write_replacement() -> None:
-            """Open only after the old orphan writer releases its inherited lease."""
-            try:
-                capture = open_capture_file_append(
-                    history_root=root,
-                    session_id=session_id,
-                    name="stdout.jsonl",
-                    credential="synthetic-new",
-                )
-                replacement_opened.set()
-                capture.write(b"new-first-byte")
-                capture.close()
-                replacement_done.set()
-            except BaseException as exc:
-                failure.append(exc)
-                replacement_opened.set()
-
-        replacement = threading.Thread(target=write_replacement)
-        replacement.start()
-        assert not replacement_opened.wait(timeout=0.2)
-        os.write(release_write_fd, b"x")
-        assert replacement_opened.wait(timeout=10)
-        assert replacement_done.wait(timeout=10)
-        replacement.join(timeout=10)
-        assert not replacement.is_alive()
-        assert failure == []
+        _append_after_contention(
+            root=root,
+            session_id=session_id,
+            contended=contended_append_lease,
+            release_old=lambda: os.write(release_write_fd, b"x"),
+        )
         assert capture_path.read_bytes() == b"old-prefixold-tailnew-first-byte"
     finally:
         os.close(ready_fd)

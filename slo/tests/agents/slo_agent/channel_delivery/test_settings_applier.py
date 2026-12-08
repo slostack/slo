@@ -272,10 +272,17 @@ class TestSettingsRequests:
         """A6: WHEN an idle session gets a request for another signed-in model THEN it applies and the record answers it."""
         session: SloAgentSession = desk.build_session()
         notified: list[str] = []
+        notification_received = asyncio.Event()
+
+        def on_settings_changed() -> None:
+            """Record the actual callback, which follows settlement and history I/O."""
+            notified.append(session.active_model_name)
+            notification_received.set()
+
         await desk.start_delivery(
             session=session,
             runner=RecordingTurnRunner(session=session),
-            on_settings_changed=lambda: notified.append(session.active_model_name),
+            on_settings_changed=on_settings_changed,
         )
 
         request: ChannelMessageDAO = await desk.request(model_name=_OTHER_MODEL)
@@ -288,7 +295,7 @@ class TestSettingsRequests:
         records: list[ChannelMessageDAO] = await desk.settings_records()
         assert records[-1].in_reply_to_id == request.id
         assert SessionSettingsDAO.from_message(message=records[-1]).model_name == _OTHER_MODEL
-        await _settle_ticks()
+        await asyncio.wait_for(notification_received.wait(), timeout=15.0)
         assert len(await desk.settings_records()) == 2, "start record plus the one answering the request"
         assert notified == [_OTHER_MODEL]
 

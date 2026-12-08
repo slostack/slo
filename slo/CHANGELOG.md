@@ -1,39 +1,21 @@
 # Changelog
 
-## [0.36.0] — 2026-12-06
+## [0.36.0] — 2026-12-08
 
-Minor release with the changes merged since v0.35.1: the Slo Desktop components
-(editor, diffs, sub-agent tabs, slash commands, settings), the first Slo Desktop
-macOS build, Claude bridge context windows and malformed tool input, and a TUI
-shortcut to force the first queued prompt.
+Changes since v0.35.1. This release expands model support, makes long streaming
+answers cheaper to render, and adds machine-readable channel and schedule commands.
 
-### Added
+### Models and context
 
-- **Slo Desktop components.** Code snippets with file name, line numbers and
-  folding; one diff view for diff fences, `/diff` and the agent's own `edit` and
-  `write` calls, with Unified and Split layouts; sub-agents as tabs inside their
-  session, with an "N agents" badge in the sidebar; a Monaco editor for the viewed
-  session's worktree on local and SSH nodes (`/code path[:line]`, file explorer
-  with git markers, Quick Open, verified save with a conflict banner, a Changes
-  list and HEAD ↔ working-tree diffs); Markdown in user messages; slash-command
-  autocomplete from each node's own command registry; and a Settings page for the
-  `SLO_*` settings, user skills, `SLO.md` and Always-follow instructions.
-- **Saved settings.** Settings saved from the desktop go to `~/.slo/settings.json`,
-  which every Slo process now loads first; environment variables still win.
-  `~/.slo/ALWAYS_FOLLOW.md` is read last into new sessions' prompts, and blank
-  global `SLO.md` or `AGENTS.md` files are skipped.
-- **Slo Desktop for macOS (alpha).** `slo-desktop/scripts/build-dmg.sh` builds
-  ad-hoc signed DMGs for Apple silicon and Intel on a Mac; with `--publish` it
-  stores them in the project's package registry and links them from the release,
-  so the latest release always serves `slo-desktop-macos-arm64.dmg` and
-  `slo-desktop-macos-x64.dmg`. The DMGs are not notarized: macOS asks users to
-  confirm the first launch. A packaged app opened from Finder now reads PATH from
-  the user's login shell, so it finds `slo`.
-- **Force the first queued prompt.** Ctrl+Shift+F in the TUI runs `/queue force 1`
-  without submitting or clearing the current draft.
-
-### Fixed
-
+- Select `gpt-6.1-terra`, `gpt-6.2-astra`, or `gpt-6.2-sol` on the OpenAI API-key
+  or Codex OAuth path. All three advertise a 1,050,000-token catalog window and
+  default to medium reasoning. With reasoning off, Terra sends `none` with an API
+  key and `low` with OAuth; Astra and Sol send `low` on both paths. The TUI shows
+  the effort the built client will actually use, even after an auth change.
+- Codex OAuth requests omit unsupported output caps and protect model and reasoning
+  settings from call-time overrides. API-key requests retain their output limit.
+- Kimi K3 now uses a 1,048,576-token window and compacts at 471,859 persisted
+  tokens (45%). The smaller K2 models keep their previous 70% threshold.
 - **Claude context windows.** The Claude bridge used a 200,000-token window for
   every model. It now uses Anthropic's documented defaults by model: 1,000,000
   tokens for Opus 4.8 and 5.5, Sonnet 4.6 and 5.5, Haiku 5.5 and Fable; 200,000
@@ -43,8 +25,38 @@ shortcut to force the first queued prompt.
   JSON ended the turn with "Malformed or unfinished Claude response". The bridge
   now skips the call the Claude CLI already refused, so the model's retry runs.
   Five such responses in a row still fail the turn, as `tool_input_malformed`.
-- **Settings-line race coverage.** A regression test now covers the live
-  settings poller recording a history line before preparation finishes.
+
+### Terminal, channels and configuration
+
+- Streaming answers and reasoning are rendered incrementally instead of recompiling
+  the entire response on each update. Ctrl+Shift+F runs `/queue force 1` without
+  submitting or clearing the current draft. A regression test covers the settings poller
+  recording a history line before preparation finishes.
+- Channel and schedule commands gained JSON interfaces for scripts. The bundled
+  self-awareness skill explains how to message other sessions, listen for replies,
+  and pair channels with schedules for notifications.
+- Settings saved in `~/.slo/settings.json` apply across processes on the same
+  node; environment variables still win. Blank global instruction files are skipped. Put persistent user
+  instructions in `~/.slo/ALWAYS_FOLLOW.md` to include them last in every prompt.
+
+### Desktop and reliability
+
+- Slo Desktop moved to its own repository, `slostack/slo-desktop`. This release
+  retains the Python helper operations for worktree reads, verified atomic saves,
+  Git status and HEAD comparisons, slash commands, settings and skills. The
+  Electron app and its macOS DMGs are released separately from the CLI.
+- Before the split, Desktop gained foldable code snippets, Unified and Split diffs,
+  sub-agent tabs, Markdown prompts, per-node slash autocomplete and a Settings page.
+  Its Monaco editor opens local and SSH worktrees with Quick Open, Git change
+  markers, HEAD comparisons and a conflict banner when a save would overwrite changes.
+  Desktop’s `build-dmg.sh` packages ad-hoc signed Apple silicon and Intel builds.
+  Those DMGs were not notarized, so macOS asked users to confirm the first launch.
+  The app reads the login shell’s PATH when launched from Finder.
+- Connector session leases now distinguish slow startup from actual lock contention:
+  cold starts get up to 10 seconds, while a held lock still fails fast. Herdr's
+  command deadline is configurable from 1 to 12 seconds.
+- CI serializes full pytest runs across pipelines. Timing-sensitive tests now wait
+  for observable state changes rather than assuming a loaded runner is idle.
 
 ## [0.35.1] — 2026-12-01
 

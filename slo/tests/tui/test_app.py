@@ -1511,13 +1511,17 @@ class TestSloTUISessionLease:
 
                 app._input.load_text("hello")
                 await pilot.press("enter")
-                await _await_idle(app=app, pilot=pilot)
-
-                error_entries: list[tuple[str, str]] = [
-                    entry
-                    for entry in _require_adapter_lines(app=app)
-                    if entry[0].startswith("(error:") and entry[1] == "assistant-aborted"
-                ]
+                # An idle poller before delivery has not rendered the failure yet.
+                async with asyncio.timeout(15):
+                    while True:
+                        error_entries = [
+                            entry
+                            for entry in _require_adapter_lines(app=app)
+                            if entry[0].startswith("(error:") and entry[1] == "assistant-aborted"
+                        ]
+                        if error_entries and not app._channel_poller_busy() and app._in_flight_task is None:
+                            break
+                        await pilot.pause()
                 assert len(error_entries) == 1
                 rendered: str = error_entries[0][0]
                 # The friendly OpenAI message is rendered verbatim;

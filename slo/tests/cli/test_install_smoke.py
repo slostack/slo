@@ -106,6 +106,8 @@ def test_requested_e2e_fails_when_docker_is_unavailable(monkeypatch: pytest.Monk
     os.environ.get("SLO_INSTALL_E2E") != "1",
     reason="opt-in only: set SLO_INSTALL_E2E=1",
 )
+# The container has its own 60-minute deadline; let it report failure first.
+@pytest.mark.timeout(65 * 60)
 @pytest.mark.parametrize("image", _selected_images())
 def test_installer_bootstraps_and_finalises_shell_environment(image: str) -> None:
     """Run the hermetic container smoke for one base image.

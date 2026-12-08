@@ -2,6 +2,23 @@
 
 Distilled, durable project knowledge. Not an activity log.
 
+## Release installer timeouts
+
+The 120-second pytest thread watchdog applies even while Python waits on a longer
+subprocess timeout. Keep the default for ordinary tests. Give only the real release
+installer scenarios enough time for their sequential commands, then budget the
+GitLab job for all cases it runs plus dependency setup and wheel building:
+
+| Job | Pytest budget per case | Job ceiling |
+| --- | --- | --- |
+| Docker matrix | 65 min (60 min container) | 90 min per image |
+| Hosted Linux / macOS | 40 min (30 min install plus download and launch) | 60 min |
+| Direct pipx recovery | 70 min (two 30 min installs plus probes) | 165 min for pip and uv together |
+
+A runner maximum can truncate these YAML timeouts. Check `CI_JOB_TIMEOUT` (seconds)
+printed before pytest on a tagged run; if lower, check the assigned runner's maximum
+rather than weakening the installer assertions. macOS remains disabled by its job rule.
+
 ## Claude bridge: refused tool calls (spec 114)
 
 Source: `Specifications/projects/slo/specifications/114-claude-bridge-bug/overview.md`.

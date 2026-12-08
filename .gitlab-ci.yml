@@ -171,14 +171,17 @@ publish-installer:
   - pipx --version
   - export SLO_LOCAL_WHEEL="$(find "$CI_PROJECT_DIR/slo/dist" -maxdepth 1 -name 'slo-*.whl' -type f -print -quit)"
   - test -n "$SLO_LOCAL_WHEEL"
+  - echo "Runner job timeout (seconds) ${CI_JOB_TIMEOUT:-unknown}"
   - poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py::test_direct_pipx_regeneration_recovers_through_packaged_finalizer -m e2e -v
   rules:
   - if: $CI_COMMIT_TAG
 
 release-pipx-recovery:
+  timeout: 165 minutes
   extends: .release-e2e
 
 release-docker-installer-matrix:
+  timeout: 90 minutes
   extends: .release-e2e
   # Explicitly repeat the Debian-based image: this job uses apt to provision
   # its Docker client and must never pair an Alpine-only apk bootstrap with the
@@ -221,6 +224,7 @@ release-docker-installer-matrix:
   - docker info
   - export SLO_LOCAL_WHEEL="$(find "$CI_PROJECT_DIR/slo/dist" -maxdepth 1 -name 'slo-*.whl' -type f -print -quit)"
   - test -n "$SLO_LOCAL_WHEEL"
+  - echo "Runner job timeout (seconds) ${CI_JOB_TIMEOUT:-unknown}"
   - poetry run pytest -o addopts='' tests/cli/test_install_smoke.py -m e2e -v
 
 .hosted-installer-smoke:
@@ -248,14 +252,17 @@ release-docker-installer-matrix:
   - export PATH="$CI_PROJECT_DIR/.ci-pipx/bin:$PATH"
   - command -v pipx
   - pipx --version
+  - echo "Runner job timeout (seconds) ${CI_JOB_TIMEOUT:-unknown}"
   - poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py -m e2e -v
   rules:
   - if: $CI_COMMIT_TAG
 
 hosted-installer-smoke:
+  timeout: 60 minutes
   extends: .hosted-installer-smoke
 
 macos-installer-smoke:
+  timeout: 60 minutes
   extends: .hosted-installer-smoke
   # Operator-authorized release repair: skip ONLY macOS, whose runner is unavailable.
   # Linux recovery, all four Docker images and hosted Linux remain mandatory.
@@ -288,6 +295,7 @@ macos-installer-smoke:
   - export PATH="$(python3.11 -c 'import site; print(site.USER_BASE)')/bin:$PATH"
   - command -v pipx
   - pipx --version
+  - echo "Runner job timeout (seconds) ${CI_JOB_TIMEOUT:-unknown}"
   - poetry run pytest -o addopts='' tests/cli/test_hosted_installer_smoke.py -m e2e -v
 
 # GitLab is the sole release authority. This API call starts only after all

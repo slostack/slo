@@ -173,10 +173,10 @@ class WorkspaceFileService:
         while the stamp is unchanged, so every chunk of an unchanged file carries the same version.
 
         Args:
-            payload (WorkspaceReadPayloadDAO): Session, path, offset and chunk size.
+            payload (WorkspaceReadPayloadDAO): Session, path, offset, chunk size and binary opt-in.
 
         Returns:
-            WorkspaceReadResultDAO: The chunk.
+            WorkspaceReadResultDAO: The chunk; empty and last for a binary file unless it opts in.
 
         Raises:
             DesktopRequestError: A confinement code, or ``not_a_file`` for a folder.
@@ -386,10 +386,10 @@ class WorkspaceFileService:
 
         Args:
             confinement (WorktreeConfinement): The worktree's confinement.
-            payload (WorkspaceReadPayloadDAO): Session, path, offset and chunk size.
+            payload (WorkspaceReadPayloadDAO): Session, path, offset, chunk size and binary opt-in.
 
         Returns:
-            WorkspaceReadResultDAO: The chunk.
+            WorkspaceReadResultDAO: The chunk; empty and last for a binary file unless it opts in.
 
         Raises:
             DesktopRequestError: A confinement code, or ``not_a_file``.
@@ -408,8 +408,9 @@ class WorkspaceFileService:
             )
             is_binary: bool = b"\x00" in head[:BINARY_SNIFF_BYTES]
             readable_bytes: int = min(stamp.size_bytes, OPEN_MAX_BYTES)
+            omit_binary: bool = is_binary and not payload.include_binary
             chunk_size: int = (
-                0 if is_binary else max(0, min(payload.max_bytes, readable_bytes - payload.offset_bytes))
+                0 if omit_binary else max(0, min(payload.max_bytes, readable_bytes - payload.offset_bytes))
             )
             file.seek(payload.offset_bytes)
             chunk: bytes = file.read(chunk_size)
@@ -419,7 +420,7 @@ class WorkspaceFileService:
             total_bytes=stamp.size_bytes,
             offset_bytes=payload.offset_bytes,
             chunk_base64=base64.b64encode(chunk).decode("ascii"),
-            is_last=is_binary or payload.offset_bytes + len(chunk) >= readable_bytes,
+            is_last=omit_binary or payload.offset_bytes + len(chunk) >= readable_bytes,
             is_binary=is_binary,
             read_only_reason=_read_only_reason(is_binary=is_binary, size_bytes=stamp.size_bytes),
             line_ending="none" if is_binary else _line_ending_of(head=head),

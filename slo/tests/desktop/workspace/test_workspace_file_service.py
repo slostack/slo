@@ -354,6 +354,73 @@ class TestReadChunk:
         assert (chunk.is_binary, chunk.chunk_base64, chunk.is_last) == (True, "", True)
         assert chunk.read_only_reason == "binary"
 
+    async def test_binary_file_returns_two_chunks_when_requested(
+        self, session_history_store: FilesystemSessionHistoryStore, tmp_path: Path
+    ) -> None:
+        """Binary chunks preserve bytes, offsets and binary metadata when explicitly requested."""
+        workspace: WorkspaceUnderTest = await build_workspace(
+            history_store=session_history_store, root=tmp_path / "w"
+        )
+        content: bytes = b"\x89PNG\r\n\x1a\n\x00abcdefghijk"
+        workspace.write(relative="logo.png", content=content)
+        first: WorkspaceReadResultDAO = await workspace.service.read_chunk(
+            payload=WorkspaceReadPayloadDAO(
+                session_id=workspace.session_id, path="logo.png", max_bytes=10, include_binary=True
+            )
+        )
+        second: WorkspaceReadResultDAO = await workspace.service.read_chunk(
+            payload=WorkspaceReadPayloadDAO(
+                session_id=workspace.session_id,
+                path="logo.png",
+                offset_bytes=10,
+                max_bytes=10,
+                include_binary=True,
+            )
+        )
+
+        assert base64.b64decode(first.chunk_base64) + base64.b64decode(second.chunk_base64) == content
+        assert [first.is_last, second.is_last] == [False, True]
+        assert [first.offset_bytes, second.offset_bytes] == [0, 10]
+        assert all(
+            chunk.is_binary and chunk.read_only_reason == "binary" and chunk.line_ending == "none"
+            for chunk in (first, second)
+        )
+        assert first.version == second.version
+
+    async def test_png_sends_no_bytes_when_binary_is_not_requested(
+        self, session_history_store: FilesystemSessionHistoryStore, tmp_path: Path
+    ) -> None:
+        """The default preserves the empty binary response for the same PNG bytes."""
+        workspace: WorkspaceUnderTest = await build_workspace(
+            history_store=session_history_store, root=tmp_path / "w"
+        )
+        workspace.write(relative="logo.png", content=b"\x89PNG\r\n\x1a\n\x00abcdefghijk")
+
+        chunk: WorkspaceReadResultDAO = await workspace.service.read_chunk(
+            payload=WorkspaceReadPayloadDAO(session_id=workspace.session_id, path="logo.png")
+        )
+
+        assert (chunk.chunk_base64, chunk.is_last, chunk.is_binary) == ("", True, True)
+        assert (chunk.read_only_reason, chunk.line_ending) == ("binary", "none")
+
+    async def test_binary_read_refuses_path_outside_worktree(
+        self, session_history_store: FilesystemSessionHistoryStore, tmp_path: Path
+    ) -> None:
+        """Opting into binary reads does not bypass worktree confinement."""
+        workspace: WorkspaceUnderTest = await build_workspace(
+            history_store=session_history_store, root=tmp_path / "w"
+        )
+        (tmp_path / "outside.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00")
+
+        with pytest.raises(DesktopRequestError) as refusal:
+            await workspace.service.read_chunk(
+                payload=WorkspaceReadPayloadDAO(
+                    session_id=workspace.session_id, path="../outside.png", include_binary=True
+                )
+            )
+
+        assert refusal.value.error.code == "path_outside_worktree"
+
     async def test_file_over_the_open_limit_is_cut_at_five_mebibytes(
         self, session_history_store: FilesystemSessionHistoryStore, tmp_path: Path
     ) -> None:

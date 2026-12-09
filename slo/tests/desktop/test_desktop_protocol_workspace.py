@@ -32,6 +32,18 @@ class TestWorkspacePayloads:
 
         assert (payload.offset_bytes, payload.max_bytes) == (0, 786_432)
 
+    def test_read_accepts_binary_opt_in_and_refuses_unknown_keys(self) -> None:
+        """Binary opt-in is optional; unrelated fields remain invalid."""
+        payload: WorkspaceReadPayloadDAO = WorkspaceReadPayloadDAO(
+            session_id=SESSION_ID, path="logo.png", include_binary=True
+        )
+        assert payload.include_binary is True
+        assert WorkspaceReadPayloadDAO(session_id=SESSION_ID, path="logo.png").include_binary is False
+        with pytest.raises(ValidationError):
+            WorkspaceReadPayloadDAO.model_validate(
+                {"session_id": SESSION_ID, "path": "logo.png", "include_binary": True, "unknown": True}
+            )
+
     @pytest.mark.parametrize("max_bytes", [0, 786_433])
     def test_read_chunk_size_is_bounded(self, max_bytes: int) -> None:
         """A chunk is 1..786,432 bytes, so its base64 fits well inside one 2 MiB frame."""

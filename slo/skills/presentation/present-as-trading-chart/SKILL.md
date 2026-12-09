@@ -12,6 +12,14 @@ kind: skill
 
 Answer with a short prose summary that retains the numbers requested, plus a chart when it helps. Use supplied data; do not invent market data. Slo Desktop draws the chart; the TUI shows the JSON code.
 
+## Guidance
+
+Use the supplied financial data to write a short prose summary retaining the
+requested numbers. Add a `slo-chart` fence when a chart helps; do not invent
+data. Follow the v1 format, limits and type rules below. Slo Desktop draws the
+chart, while the TUI shows the JSON code. If the desktop refuses it, fix the
+named field and answer again.
+
 ## When to chart
 
 | Question shape | `intent` | `axis` |

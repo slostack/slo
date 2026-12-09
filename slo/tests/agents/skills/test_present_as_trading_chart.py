@@ -39,7 +39,7 @@ def test_skill_states_the_fence_contract() -> None:
         "kind": "skill",
     }
     headings: list[str] = re.findall(r"^## (.+)$", body, flags=re.MULTILINE)
-    assert headings == ["Skill summary", "When to chart", "Fence format", "Spec v1", "What the desktop chooses", "If the desktop refuses", "Examples"]
+    assert headings == ["Skill summary", "Guidance", "When to chart", "Fence format", "Spec v1", "What the desktop chooses", "If the desktop refuses", "Examples"]
     for term in ("slo-chart", "version", "intent", "axis", "256 KiB"):
         assert term in body
     spec_section: str = body.split("## Spec v1\n", 1)[1].split("\n## ", 1)[0]

@@ -1,0 +1,1 @@
+{"version":1,"title":"Yield curve","axis":"maturity","panes":[{"series":[{"name":"Yield","intent":"yield","unit":"%","data":[{"x":0,"value":3},{"x":12,"value":4}]}]}]}

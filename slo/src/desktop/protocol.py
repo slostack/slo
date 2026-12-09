@@ -449,6 +449,10 @@ class WorkspaceReadPayloadDAO(BaseModel):
     session_id: str = Field(description="Session whose workdir confines the path.")
     path: str = Field(description="Relative to the workdir, or absolute inside it.")
     offset_bytes: int = Field(default=0, ge=0, description="First byte of the chunk.")
+    include_binary: bool = Field(
+        default=False,
+        description="True returns a binary file's bytes like a text file's.",
+    )
     max_bytes: int = Field(
         default=READ_CHUNK_MAX_BYTES,
         ge=1,

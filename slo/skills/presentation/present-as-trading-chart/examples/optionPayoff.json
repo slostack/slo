@@ -1,0 +1,1 @@
+{"version":1,"title":"Option payoff","axis":"price","panes":[{"series":[{"name":"Payoff","intent":"payoff","data":[{"x":90,"value":-10},{"x":110,"value":10}]}]}]}

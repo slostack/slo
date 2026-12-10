@@ -190,3 +190,36 @@ async def test_post_mkdir_unverified_is_never_ready(tmp_path: Path) -> None:
         assert (desktop / "workspaces" / "project" / "target").is_dir()
     finally:
         await service.close()
+
+
+async def test_slow_project_home_check_is_bounded_by_the_reserve_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hung project-home filesystem never holds the serial request loop past the reserve budget."""
+    from src.desktop.project_folders import service as service_module
+    from src.desktop.protocol import DesktopRequestError
+
+    project = tmp_path / "project"
+    project.mkdir()
+    release = threading.Event()
+
+    def hung_inspection(**_: object) -> None:
+        release.wait(timeout=5)
+        raise AssertionError("the budget should have answered first")
+
+    monkeypatch.setattr(service_module, "PROJECT_FOLDER_RESERVE_BUDGET_SECONDS", 0.1)
+    monkeypatch.setattr(service_module.ProjectFolderService, "_inspect_project_home", staticmethod(hung_inspection))
+    service = ProjectFolderService.create(desktop_home=tmp_path / "desktop")
+    request_id = uuid4()
+    try:
+        async with asyncio.timeout(1):
+            with pytest.raises(DesktopRequestError) as refused:
+                await service.create_folder(payload=CreateProjectFolderPayloadDAO(
+                    request_id=request_id, kind="workspace", project_home=str(project), name="notes"
+                ))
+        assert refused.value.error.code == "project_folder_unavailable"
+        assert refused.value.error.message == "The project folder did not answer in time. Try again."
+        assert (await service.get_folder(payload=GetProjectFolderPayloadDAO(folder_id=request_id))).folder is None
+    finally:
+        release.set()
+        await service.close()

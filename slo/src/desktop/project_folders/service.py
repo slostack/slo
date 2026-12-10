@@ -27,6 +27,9 @@ from src.desktop.project_folders.provisioner import (
 from src.desktop.project_folders.registry import ProjectFolderRegistry, ProjectFolderRegistryUnavailable, ProjectFolderSnapshotChanged
 from src.desktop.protocol import DesktopRequestError
 
+PROJECT_FOLDER_RESERVE_BUDGET_SECONDS: float = 2.0
+"""Upper bound on the reserve-time project-home check, so a hung filesystem never holds the serial request loop."""
+
 
 def default_desktop_home() -> Path:
     """Return the current user's default desktop home."""
@@ -130,9 +133,14 @@ class ProjectFolderService:
                 )
             return ProjectFolderDAO.from_folder(folder=existing)
         try:
-            project = await asyncio.to_thread(Path(home_text).resolve, strict=True)
-            if not await asyncio.to_thread(project.is_dir):
-                raise OSError("not a directory")
+            project, destination, destination_exists = await asyncio.wait_for(
+                asyncio.to_thread(self._inspect_project_home, home_text=home_text, kind=payload.kind, name=name),
+                timeout=PROJECT_FOLDER_RESERVE_BUDGET_SECONDS,
+            )
+        except TimeoutError:
+            raise DesktopRequestError(
+                code="project_folder_unavailable", message="The project folder did not answer in time. Try again."
+            ) from None
         except (OSError, ValueError):
             raise DesktopRequestError(
                 code="project_folder_unavailable",
@@ -147,8 +155,7 @@ class ProjectFolderService:
             raise DesktopRequestError(
                 code="invalid_request", message="This project folder's name cannot be used as a folder name."
             )
-        destination = self._home / ("worktrees" if payload.kind == "worktree" else "workspaces") / project.name / name
-        if await asyncio.to_thread(os.path.lexists, destination):
+        if destination_exists:
             raise DesktopRequestError(
                 code="project_folder_conflict",
                 message="That name is already used for this project on this node. Choose another name.",
@@ -183,6 +190,26 @@ class ProjectFolderService:
             return ProjectFolderDAO.from_folder(folder=stored)
         self._provisioner.enqueue(folder=folder)
         return ProjectFolderDAO.from_folder(folder=folder)
+
+    def _inspect_project_home(self, *, home_text: str, kind: str, name: str) -> tuple[Path, Path, bool]:
+        """Resolve the home strictly and probe its destination; runs in a thread under the reserve budget.
+
+        Args:
+            home_text: Normalized absolute project-home input.
+            kind: Folder kind, which selects the managed parent directory.
+            name: Normalized folder name.
+
+        Returns:
+            tuple[Path, Path, bool]: Canonical home, destination, and whether the destination already exists.
+
+        Raises:
+            OSError: The home is missing, unreadable or not a directory.
+        """
+        project = Path(home_text).resolve(strict=True)
+        if not project.is_dir():
+            raise NotADirectoryError("project home is not a directory")
+        destination = self._home / ("worktrees" if kind == "worktree" else "workspaces") / project.name / name
+        return project, destination, os.path.lexists(destination)
 
     @staticmethod
     def _valid_segment(*, name: str) -> bool:

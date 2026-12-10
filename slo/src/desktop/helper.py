@@ -371,6 +371,12 @@ class DesktopHelper:
                         payload=_payload_of(model=GetProjectFolderPayloadDAO, request=request)
                     )
                 ).model_dump(mode="json")
+            case "project_folder_get_startable":
+                return (
+                    await self._project_folders.get_startable_folder(
+                        payload=_payload_of(model=GetProjectFolderPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
             case "project_folder_list":
                 return (
                     await self._project_folders.list_page(

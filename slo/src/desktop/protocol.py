@@ -72,6 +72,7 @@ JSON values, and each operation validates its own payload DAO before any value i
 DesktopOperation = Literal[
     "project_folder_create",
     "project_folder_get",
+    "project_folder_get_startable",
     "project_folder_list",
     "list_sessions",
     "read_session_history",

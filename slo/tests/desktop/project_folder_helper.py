@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from src.cli.desktop_commands import run_default_helper
+from src.desktop.project_folders.git import ProjectWorktreeGit
 from src.desktop.project_folders.provisioner import WorkspaceDirectoryTarget, make_workspace_directory
 from src.desktop.project_folders.service import ProjectFolderService
 
@@ -34,13 +35,15 @@ async def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--desktop-home", type=Path, required=True)
     parser.add_argument("--gate-file", type=Path)
+    parser.add_argument("--git", type=Path)
     parser.add_argument("--lane-capacity", type=int, default=8)
     parser.add_argument("--workspace-deadline", type=float, default=10.0)
+    parser.add_argument("--worktree-deadline", type=float, default=180.0)
     args = parser.parse_args()
     maker = (
         GatedWorkspaceDirectoryMaker(gate_file=args.gate_file) if args.gate_file else make_workspace_directory
     )
-    service = ProjectFolderService.create(desktop_home=args.desktop_home, make_workspace_directory=maker, lane_capacity=args.lane_capacity, workspace_deadline_seconds=args.workspace_deadline)
+    service = ProjectFolderService.create(desktop_home=args.desktop_home, make_workspace_directory=maker, lane_capacity=args.lane_capacity, workspace_deadline_seconds=args.workspace_deadline, worktree_git=ProjectWorktreeGit(git_executable=args.git), worktree_deadline_seconds=args.worktree_deadline)
     return await run_default_helper(project_folders=service)
 
 

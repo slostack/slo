@@ -149,15 +149,15 @@ async def test_replay_busy_kind_and_restart_recovery(tmp_path: Path) -> None:
             "--lane-capacity", "1", "--gate-file", str(gate))
     first = {"request_id": str(uuid4()), "kind": "workspace", "project_home": str(project), "name": "First"}
     second = {**first, "request_id": str(uuid4()), "name": "Second"}
-    unsupported = {**first, "request_id": str(uuid4()), "kind": "worktree"}
+    worktree = {**first, "request_id": str(uuid4()), "kind": "worktree", "name": "feature"}
     async with desktop_helper_process(argv=argv, stderr_path=tmp_path / "a3.stderr") as helper:
         assert (await helper.request(operation="project_folder_create", payload=first))["payload"]["state"] == "creating"
         changed = await helper.request(operation="project_folder_create", payload={**first, "name": "Changed"})
         assert changed["error"]["code"] == "idempotency_conflict"
         busy = await helper.request(operation="project_folder_create", payload=second)
         assert busy["error"]["code"] == "project_folder_busy"
-        refused = await helper.request(operation="project_folder_create", payload=unsupported)
-        assert refused["error"]["code"] == "project_folder_kind_unsupported"
+        refused = await helper.request(operation="project_folder_create", payload=worktree)
+        assert refused["error"]["code"] == "project_folder_busy"
         helper.close_stdin()
         assert await helper.wait() == 0
     with sqlite3.connect(desktop / "project-folders.db") as db:

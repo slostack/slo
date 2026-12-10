@@ -170,13 +170,13 @@ class ProjectFolderRegistry:
 
         return await self._run(action=insert, write=True)
 
-    async def finish(self, *, folder_id: UUID, state: str, problem: str | None = None) -> None:
+    async def finish(self, *, folder_id: UUID, state: str, problem: str | None = None, base_commit: str | None = None) -> None:
         """Transition a creating reservation once and advance the revision."""
 
         def update(connection: sqlite3.Connection) -> None:
             result = connection.execute(
-                "UPDATE project_folders SET state=?, problem=? WHERE folder_id=? AND state='creating'",
-                (state, problem, str(folder_id)),
+                "UPDATE project_folders SET state=?, problem=?, base_commit=? WHERE folder_id=? AND state='creating'",
+                (state, problem, base_commit, str(folder_id)),
             )
             if result.rowcount != 1:
                 raise RuntimeError("folder is not creating")

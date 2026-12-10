@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 import unicodedata
 from functools import wraps
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ from src.desktop.project_folders.dao import (
     ProjectFolderLookupDAO,
     ProjectFolderPageDAO,
 )
+from src.desktop.project_folders.git import ProjectWorktreeGit, WorktreeCheckoutRefused, WORKTREE_GIT_DEADLINE_SECONDS
 from src.desktop.project_folders.model import ProjectFolder
 from src.desktop.project_folders.provisioner import (
     ProjectFolderProvisioner,
@@ -57,6 +59,7 @@ class ProjectFolderService:
         desktop_home: Path,
         clock: Callable[[], datetime],
         home_available: bool = True,
+        worktree_git: ProjectWorktreeGit,
     ) -> None:
         """Bind one registry and one lane to the resolved desktop home."""
         self._registry = registry
@@ -65,6 +68,7 @@ class ProjectFolderService:
         self._clock = clock
         self._recovered = False
         self._home_available = home_available
+        self._worktree_git = worktree_git
 
     @classmethod
     def create(
@@ -74,16 +78,19 @@ class ProjectFolderService:
         make_workspace_directory: WorkspaceDirectoryMaker = make_workspace_directory,
         lane_capacity: int = 8,
         workspace_deadline_seconds: float = 10.0,
+        worktree_git: ProjectWorktreeGit | None = None,
+        worktree_deadline_seconds: float = WORKTREE_GIT_DEADLINE_SECONDS,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> "ProjectFolderService":
         """Compose the lazy registry and background lane."""
         home_available = not desktop_home.is_symlink()
         home = Path(os.path.realpath(desktop_home))
         registry = ProjectFolderRegistry(desktop_home=home)
+        git = worktree_git or ProjectWorktreeGit()
         provisioner = ProjectFolderProvisioner(
-            registry=registry, desktop_home=home, make_directory=make_workspace_directory, lane_capacity=lane_capacity, workspace_deadline_seconds=workspace_deadline_seconds
+            registry=registry, desktop_home=home, make_directory=make_workspace_directory, lane_capacity=lane_capacity, workspace_deadline_seconds=workspace_deadline_seconds, worktree_git=git, worktree_deadline_seconds=worktree_deadline_seconds
         )
-        return cls(registry=registry, provisioner=provisioner, desktop_home=home, clock=clock, home_available=home_available)
+        return cls(registry=registry, provisioner=provisioner, desktop_home=home, clock=clock, home_available=home_available, worktree_git=git)
 
     @registry_errors
     async def create_folder(self, *, payload: CreateProjectFolderPayloadDAO) -> ProjectFolderDAO:
@@ -91,7 +98,11 @@ class ProjectFolderService:
         home_text = payload.project_home.strip()
         raw_name = unicodedata.normalize("NFC", payload.name)
         name = " ".join(raw_name.split())
-        if any(unicodedata.category(char) == "Cc" for char in raw_name) or not self._valid_segment(name=name):
+        if payload.kind == "worktree":
+            name = raw_name
+            if len(name) > 48 or re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) is None:
+                raise DesktopRequestError(code="invalid_request", message="Use 1–48 lowercase letters, digits and single hyphens, for example chart-legend.")
+        elif any(unicodedata.category(char) == "Cc" for char in raw_name) or not self._valid_segment(name=name):
             raise DesktopRequestError(
                 code="invalid_request",
                 message='Use 1–80 characters. Do not start with a dot, end with a dot or space, or use / \\ : * ? " < > |.',
@@ -105,8 +116,6 @@ class ProjectFolderService:
                 code="invalid_request",
                 message="Enter the full path of an existing folder, starting with /. ~ is not expanded.",
             )
-        if payload.kind == "worktree":
-            raise DesktopRequestError(code="project_folder_kind_unsupported", message="Slo on this node cannot create worktrees yet. Update Slo on this node.")
         await self._recover()
         existing = await self._registry.find(folder_id=payload.request_id)
         if existing is not None:
@@ -138,7 +147,7 @@ class ProjectFolderService:
             raise DesktopRequestError(
                 code="invalid_request", message="This project folder's name cannot be used as a folder name."
             )
-        destination = self._home / "workspaces" / project.name / name
+        destination = self._home / ("worktrees" if payload.kind == "worktree" else "workspaces") / project.name / name
         if await asyncio.to_thread(os.path.lexists, destination):
             raise DesktopRequestError(
                 code="project_folder_conflict",
@@ -156,6 +165,7 @@ class ProjectFolderService:
             destination_key=unicodedata.normalize("NFC", str(destination)).casefold(),
             created_at=self._clock(),
             state="creating",
+            branch=f"slo/{name}" if payload.kind == "worktree" else None,
         )
         outcome, stored = await self._registry.reserve(folder=folder)
         if outcome == "request_conflict":
@@ -200,6 +210,25 @@ class ProjectFolderService:
         await self._recover()
         folder = await self._registry.find(folder_id=payload.folder_id)
         return ProjectFolderLookupDAO(folder=ProjectFolderDAO.from_folder(folder=folder) if folder else None)
+
+    @registry_errors
+    async def get_startable_folder(self, *, payload: GetProjectFolderPayloadDAO) -> ProjectFolderDAO:
+        """Recheck a ready folder on the owning node before starting a session."""
+        await self._recover()
+        folder = await self._registry.find(folder_id=payload.folder_id)
+        try:
+            if folder is None or folder.state != "ready":
+                raise ValueError("folder not ready")
+            path = folder.folder_path
+            if path.is_symlink() or not path.is_dir() or path.resolve() != path or path.stat().st_uid != os.getuid():
+                raise ValueError("folder unavailable")
+            if folder.kind == "worktree":
+                deadline = asyncio.get_running_loop().time() + 10.0
+                if not await self._worktree_git.is_startable_worktree(worktree=folder, deadline=deadline):
+                    raise ValueError("worktree unavailable")
+        except (OSError, TimeoutError, ValueError, WorktreeCheckoutRefused):
+            raise DesktopRequestError(code="project_folder_unavailable", message="That project folder is unavailable on this node.") from None
+        return ProjectFolderDAO.from_folder(folder=folder)
 
     @registry_errors
     async def list_page(self, *, payload: ListProjectFoldersPayloadDAO) -> ProjectFolderPageDAO:

@@ -9,6 +9,7 @@ from typing import Callable
 
 from pydantic import BaseModel, ConfigDict
 
+from src.desktop.project_folders.git import ProjectWorktreeGit, WorktreeCheckoutRefused
 from src.desktop.project_folders.model import ProjectFolder
 from src.desktop.project_folders.registry import ProjectFolderRegistry
 
@@ -63,7 +64,7 @@ class ProjectFolderProvisioner:
     """Run queued workspace effects serially outside the request loop."""
 
     def __init__(
-        self, *, registry: ProjectFolderRegistry, desktop_home: Path, make_directory: WorkspaceDirectoryMaker, lane_capacity: int = 8, workspace_deadline_seconds: float = 10.0
+        self, *, registry: ProjectFolderRegistry, desktop_home: Path, make_directory: WorkspaceDirectoryMaker, worktree_git: ProjectWorktreeGit, worktree_deadline_seconds: float, lane_capacity: int = 8, workspace_deadline_seconds: float = 10.0
     ) -> None:
         """Bind the effect and registry to this helper's lifetime."""
         self._registry = registry
@@ -73,6 +74,8 @@ class ProjectFolderProvisioner:
         self._task: asyncio.Task[None] | None = None
         self._capacity = lane_capacity
         self._deadline = workspace_deadline_seconds
+        self._worktree_git = worktree_git
+        self._worktree_deadline = worktree_deadline_seconds
         self._pending = 0
         self._recovery_ids: set[str] = set()
 
@@ -100,10 +103,16 @@ class ProjectFolderProvisioner:
             try:
                 if str(folder.folder_id) in self._recovery_ids:
                     self._recovery_ids.discard(str(folder.folder_id))
-                    exists = await asyncio.to_thread(os.path.lexists, folder.folder_path)
-                    await self._registry.finish(folder_id=folder.folder_id,
-                                                state="needs_attention" if exists else "failed",
-                                                problem="helper_restarted")
+                    if folder.kind == "worktree":
+                        await self._finish_unverified_worktree(folder=folder, problem="helper_restarted")
+                    else:
+                        exists = await asyncio.to_thread(os.path.lexists, folder.folder_path)
+                        await self._registry.finish(folder_id=folder.folder_id,
+                                                    state="needs_attention" if exists else "failed",
+                                                    problem="helper_restarted")
+                    continue
+                if folder.kind == "worktree":
+                    await self._create_worktree(folder=folder)
                     continue
                 try:
                     target = WorkspaceDirectoryTarget(
@@ -135,6 +144,65 @@ class ProjectFolderProvisioner:
             finally:
                 self._pending -= 1
                 self._queue.task_done()
+
+    async def _create_worktree(self, *, folder: ProjectFolder) -> None:
+        """Run the Git job in the lane and persist its outcome."""
+        deadline = asyncio.get_running_loop().time() + self._worktree_deadline
+        try:
+            checkout = await self._worktree_git.read_primary_checkout(project_home=folder.project_home, deadline=deadline)
+            assert folder.branch is not None
+            if await self._worktree_git.has_branch(project_home=folder.project_home, branch=folder.branch, deadline=deadline):
+                raise WorktreeCheckoutRefused(problem="branch_exists")
+            await asyncio.to_thread(self._prepare_worktree_parents, folder=folder)
+            if os.path.lexists(folder.folder_path):
+                raise WorktreeCheckoutRefused(problem="destination_occupied")
+            code = await self._worktree_git.add_linked_worktree(worktree=folder, base_commit=checkout.head_commit, deadline=deadline)
+            verified = code == 0 and await self._worktree_git.verify_linked_worktree(worktree=folder, checkout=checkout, deadline=deadline)
+            if not verified:
+                await self._finish_unverified_worktree(folder=folder, problem="git_failed" if code else "effect_unverified")
+                return
+            await self._registry.finish(folder_id=folder.folder_id, state="ready", base_commit=checkout.head_commit)
+        except WorktreeCheckoutRefused as error:
+            await self._registry.finish(folder_id=folder.folder_id, state="failed", problem=error.problem)
+        except TimeoutError:
+            await self._finish_unverified_worktree(folder=folder, problem="deadline_exceeded")
+        except OSError:
+            await self._registry.finish(folder_id=folder.folder_id, state="failed", problem="desktop_home_unavailable")
+
+    async def _finish_unverified_worktree(self, *, folder: ProjectFolder, problem: str) -> None:
+        """Inspect all possible Git effects before classifying an incomplete job."""
+        try:
+            deadline = asyncio.get_running_loop().time() + 10.0
+            assert folder.branch is not None
+            target_exists = await asyncio.to_thread(os.path.lexists, folder.folder_path)
+            branch_exists = await self._worktree_git.has_branch(project_home=folder.project_home, branch=folder.branch, deadline=deadline)
+            registered = await self._worktree_git.is_registered_worktree(project_home=folder.project_home, folder_path=folder.folder_path, deadline=deadline)
+            effects_present = target_exists or branch_exists or registered
+        except (OSError, TimeoutError, WorktreeCheckoutRefused):
+            effects_present = True
+        state = "needs_attention" if effects_present else "failed"
+        if effects_present and problem == "git_failed":
+            problem = "effect_unverified"
+        await self._registry.finish(folder_id=folder.folder_id, state=state, problem=problem)
+
+    def _prepare_worktree_parents(self, *, folder: ProjectFolder) -> None:
+        """Create managed parents without following links or crossing owners."""
+        fd = os.open(self._home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if os.fstat(fd).st_uid != os.getuid():
+                raise PermissionError("desktop home has another owner")
+            for segment in ("worktrees", folder.project_name):
+                try:
+                    os.mkdir(segment, mode=0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                child = os.open(segment, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                if os.fstat(fd).st_uid != os.getuid():
+                    raise PermissionError("managed directory has another owner")
+        finally:
+            os.close(fd)
 
     async def close(self) -> None:
         """Cancel and join the lane, leaving unfinished rows for recovery."""

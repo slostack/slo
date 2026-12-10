@@ -12,6 +12,23 @@ from src.desktop.project_folders.model import ProjectFolder
 
 T = TypeVar("T")
 
+_FOLDER_TABLE = """CREATE TABLE project_folders (
+    folder_id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL,
+    project_home TEXT NOT NULL, requested_project_home TEXT NOT NULL,
+    folder_path TEXT NOT NULL, destination_key TEXT NOT NULL, created_at TEXT NOT NULL,
+    state TEXT NOT NULL, problem TEXT, branch TEXT, base_commit TEXT,
+    CONSTRAINT project_folder_contract CHECK (
+        kind IN ('workspace', 'worktree') AND
+        state IN ('creating', 'ready', 'needs_attention', 'failed') AND
+        ((state IN ('failed', 'needs_attention') AND problem IS NOT NULL) OR
+         (state IN ('creating', 'ready') AND problem IS NULL)) AND
+        ((kind = 'workspace' AND branch IS NULL AND base_commit IS NULL) OR
+         (kind = 'worktree' AND branch IS NOT NULL AND
+          ((state = 'ready' AND base_commit IS NOT NULL) OR
+           (state <> 'ready' AND base_commit IS NULL))))
+    )
+)"""
+
 
 class ProjectFolderRegistryUnavailable(Exception):
     """A registry cannot be opened or used safely."""
@@ -54,22 +71,7 @@ class ProjectFolderRegistry:
             connection.row_factory = sqlite3.Row
             if connection.execute("PRAGMA user_version").fetchone()[0] > 1:
                 raise ProjectFolderRegistryUnavailable(reason="unavailable")
-            connection.executescript("""
-                BEGIN IMMEDIATE;
-                CREATE TABLE IF NOT EXISTS project_folders (
-                    folder_id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL,
-                    project_home TEXT NOT NULL, requested_project_home TEXT NOT NULL,
-                    folder_path TEXT NOT NULL, destination_key TEXT NOT NULL, created_at TEXT NOT NULL,
-                    state TEXT NOT NULL, problem TEXT, branch TEXT, base_commit TEXT
-                );
-                CREATE UNIQUE INDEX IF NOT EXISTS project_folders_destination ON project_folders(destination_key) WHERE state <> 'failed';
-                CREATE INDEX IF NOT EXISTS project_folders_state ON project_folders(state);
-                CREATE TABLE IF NOT EXISTS folder_registry_revision (epoch TEXT NOT NULL, counter INTEGER NOT NULL);
-                PRAGMA user_version = 1;
-                COMMIT;
-            """)
-            if connection.execute("SELECT count(*) FROM folder_registry_revision").fetchone()[0] == 0:
-                connection.execute("INSERT INTO folder_registry_revision VALUES (?, 0)", (str(uuid4()),))
+            self._migrate(connection=connection)
         except BaseException:
             try:
                 if connection is not None:
@@ -79,6 +81,37 @@ class ProjectFolderRegistry:
             raise
         self._lock, self._connection = lock, connection
         return connection
+
+    @staticmethod
+    def _migrate(*, connection: sqlite3.Connection) -> None:
+        """Install the v1 contract atomically without changing its twelve-column layout."""
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            table = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='project_folders'"
+            ).fetchone()
+            if table is None:
+                connection.execute(_FOLDER_TABLE)
+            elif 'project_folder_contract' not in table[0]:
+                indexes = connection.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='project_folders' AND sql IS NOT NULL"
+                ).fetchall()
+                connection.execute("ALTER TABLE project_folders RENAME TO project_folders_legacy")
+                connection.execute(_FOLDER_TABLE)
+                connection.execute("INSERT INTO project_folders SELECT * FROM project_folders_legacy")
+                connection.execute("DROP TABLE project_folders_legacy")
+                for index in indexes:
+                    connection.execute(index[0])
+            connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS project_folders_destination ON project_folders(destination_key) WHERE state <> 'failed'")
+            connection.execute("CREATE INDEX IF NOT EXISTS project_folders_state ON project_folders(state)")
+            connection.execute("CREATE TABLE IF NOT EXISTS folder_registry_revision (epoch TEXT NOT NULL, counter INTEGER NOT NULL)")
+            if connection.execute("SELECT count(*) FROM folder_registry_revision").fetchone()[0] == 0:
+                connection.execute("INSERT INTO folder_registry_revision VALUES (?, 0)", (str(uuid4()),))
+            connection.execute("PRAGMA user_version = 1")
+            connection.execute("COMMIT")
+        except BaseException:
+            connection.execute("ROLLBACK")
+            raise
 
     async def _run(self, *, action: Callable[[sqlite3.Connection], T], write: bool = False) -> T:
         """Run one transaction in a worker, with no concurrent connection use."""

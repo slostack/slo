@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.37.0] — 2026-12-10
+
+Changes since v0.36.1. This release teaches agents to draw trading charts and lets
+Slo Desktop show images from a worktree.
+
+### Skills
+
+- New `present-as-trading-chart` presentation skill. It describes the chart
+  contract the Slo Desktop renderer accepts and ships five fixture-backed examples:
+  candles with volume, an equity curve, an option payoff, a P&L baseline and a
+  yield curve. The skill is listed in the skill index and the README count.
+
+### Desktop
+
+- The desktop helper's `workspace_read` accepts `include_binary` (MR !202). When
+  true, it returns the bytes of binary files, so Slo Desktop can display worktree
+  images. It defaults to false, so existing callers are unchanged.
+
 ## [0.36.1] — 2026-12-08
 
 Cumulative changes since v0.35.1, the last published release. This includes the

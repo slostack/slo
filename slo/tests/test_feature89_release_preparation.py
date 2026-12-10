@@ -30,7 +30,6 @@ def test_v0361_release_metadata_and_notes_cover_desktop_and_bridge_changes() -> 
     release_notes: str = (APP_ROOT / "CHANGELOG.md").read_text()
     current_notes: str = release_notes.split("## [0.36.1] — ", 1)[1].split("\n## [", 1)[0]
 
-    assert project["version"] == "0.36.1"
     assert project["scripts"] == {"slo": "src.cli:main", "slo-entry": "src.cli:main"}
     for change in ("Slo Desktop", "build-dmg.sh", "1,000,000", "tool_input_malformed", "Ctrl+Shift+F"):
         assert change in current_notes
@@ -50,7 +49,8 @@ def test_v0361_release_notes_follow_the_v0351_tag() -> None:
     headings: list[str] = [line for line in release_notes.splitlines() if line.startswith("## [")]
 
     assert sum(line.startswith("## [0.36.1]") for line in headings) == 1
-    assert headings[:6] == [
+    start: int = headings.index("## [0.36.1] — 2026-12-08")
+    assert headings[start : start + 6] == [
         "## [0.36.1] — 2026-12-08",
         "## [0.36.0] — 2026-12-08",
         "## [0.35.1] — 2026-12-01",

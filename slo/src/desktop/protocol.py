@@ -70,6 +70,10 @@ JsonObject = dict[str, Any]
 JSON values, and each operation validates its own payload DAO before any value is used."""
 
 DesktopOperation = Literal[
+    "project_folder_create",
+    "project_folder_get",
+    "project_folder_get_startable",
+    "project_folder_list",
     "list_sessions",
     "read_session_history",
     "follow_session_history",
@@ -118,6 +122,8 @@ DesktopOperation = Literal[
 DesktopErrorCode = Literal[
     "invalid_request",
     "unsupported_version",
+    "project_folder_busy",
+    "project_folder_kind_unsupported",
     "unknown_operation",
     "frame_too_large",
     "session_not_found",
@@ -127,6 +133,9 @@ DesktopErrorCode = Literal[
     "invalid_prompt",
     "session_unavailable",
     "idempotency_conflict",
+    "project_folder_conflict",
+    "project_folder_snapshot_changed",
+    "project_folder_unavailable",
     "prompt_not_found",
     "model_unavailable",
     "reasoning_unsupported",

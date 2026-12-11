@@ -40,6 +40,9 @@ __all__ = ["LIVE_PARTICIPANT_FRESHNESS_SECONDS", "MAX_LISTED_SESSIONS", "LiveSes
 LIVE_PARTICIPANT_FRESHNESS_SECONDS: float = 15.0
 """An agent participant must have heartbeated within this window: three poller heartbeats of 5 s."""
 
+FIRST_MESSAGE_SCAN_MAX_BYTES: int = 65_536
+FIRST_MESSAGE_READS_PER_LISTING: int = 16
+
 MAX_LISTED_SESSIONS: int = 200
 """Upper bound on the sessions one list_sessions response carries."""
 
@@ -85,6 +88,7 @@ class LiveSessionFinder:
         self._history_reader: SessionHistoryReader = history_reader
         self._process_probe: type[ProcessProbe] = process_probe
         self._clock: Callable[[], datetime] = clock
+        self._first_message_memo: dict[str, tuple[int, Optional[str]]] = {}
 
     async def list_sessions(self) -> list[LocalSessionSummaryDAO]:
         """Return the newest local sessions, each with its state, newest first.
@@ -106,7 +110,17 @@ class LiveSessionFinder:
         )
         legacy_parent_by_child_id: dict[str, str] = await self._legacy_parent_by_child_id()
         summaries: list[LocalSessionSummaryDAO] = []
-        for metadata in self._listable_metadata(metadata_items=metadata_items):
+        listable = self._listable_metadata(metadata_items=metadata_items)
+        listed_ids = {str(item.session_id) for item in listable}
+        self._first_message_memo = {key: value for key, value in self._first_message_memo.items() if key in listed_ids}
+        reads_remaining = FIRST_MESSAGE_READS_PER_LISTING
+        for metadata in listable:
+            session_id = str(metadata.session_id)
+            memo = self._first_message_memo.get(session_id)
+            if not metadata.session_name and not metadata.topic_name and reads_remaining and (memo is None or (memo[1] is None and memo[0] != metadata.latest_sequence)):
+                text = await self._history_store.find_first_user_message_text(session_id=session_id, max_bytes=FIRST_MESSAGE_SCAN_MAX_BYTES)
+                self._first_message_memo[session_id] = (metadata.latest_sequence, text)
+                reads_remaining -= 1
             session_id: str = str(metadata.session_id)
             live_lease: Optional[SessionOwnershipLeaseDAO] = live_leases_by_session_id.get(session_id)
             availability: SessionAvailability = await self._availability_for(
@@ -161,6 +175,14 @@ class LiveSessionFinder:
         )
         if metadata is None:
             return None
+        memo = self._first_message_memo.get(session_id)
+        if not metadata.session_name and not metadata.topic_name and (
+            memo is None or (memo[1] is None and memo[0] != metadata.latest_sequence)
+        ):
+            text = await self._history_store.find_first_user_message_text(
+                session_id=session_id, max_bytes=FIRST_MESSAGE_SCAN_MAX_BYTES
+            )
+            self._first_message_memo[session_id] = (metadata.latest_sequence, text)
         return await self._summary_for(
             metadata=metadata,
             availability=availability,
@@ -316,6 +338,7 @@ class LiveSessionFinder:
             activity=activity,
             owner_kind=owner_kind,
             lineage=lineage,
+            first_user_message_line=self._first_message_memo.get(session_id, (0, None))[1],
         )
 
     async def _legacy_parent_by_child_id(self) -> dict[str, str]:

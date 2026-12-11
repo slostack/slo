@@ -52,6 +52,7 @@ class LocalSessionSummaryDAO(BaseModel):
         min_length=1,
         description="Session name, else generated topic, else 'Session ' plus the first 8 id characters.",
     )
+    label_source: Literal["name", "topic", "first_message", "untitled"] = "untitled"
     topic_name: Optional[str] = Field(
         default=None, description="Generated short topic (113.a.2.7); None until the first answer."
     )
@@ -130,6 +131,7 @@ class LocalSessionSummaryDAO(BaseModel):
         activity: SessionActivity,
         owner_kind: Optional[OwnerKind],
         lineage: SessionLineageDAO,
+        first_user_message_line: Optional[str] = None,
     ) -> LocalSessionSummaryDAO:
         """Build the summary of a session from its persisted metadata.
 
@@ -145,13 +147,15 @@ class LocalSessionSummaryDAO(BaseModel):
         """
         session_id: str = str(metadata.session_id)
         project_path: str = str(metadata.workdir)
+        line: str = " ".join((first_user_message_line or "").partition("\n")[0].split())
+        if len(line) > 80:
+            line = line[:79] + "…"
+        label = metadata.session_name or metadata.topic_name or line or "Untitled discussion"
+        source = "name" if metadata.session_name else "topic" if metadata.topic_name else "first_message" if line else "untitled"
         return cls(
             session_id=session_id,
-            label=(
-                metadata.session_name
-                or metadata.topic_name
-                or f"Session {session_id[:_SESSION_LABEL_ID_CHARACTERS]}"
-            ),
+            label=label,
+            label_source=source,
             topic_name=metadata.topic_name,
             short_id=session_id[:_SESSION_LABEL_ID_CHARACTERS],
             project_path=project_path,

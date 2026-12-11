@@ -522,6 +522,37 @@ class FilesystemSessionHistoryStore:
                 session_id=session_id,
             )
 
+    async def find_first_user_message_text(self, *, session_id: str, max_bytes: int) -> Optional[str]:
+        """Read the first user message from the bounded active log without taking the writer lock."""
+        self._validate_observation_identity(session_id=session_id)
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be positive")
+        return await asyncio.to_thread(
+            self._find_first_user_message_text_sync, session_id=session_id, max_bytes=max_bytes
+        )
+
+    def _find_first_user_message_text_sync(self, *, session_id: str, max_bytes: int) -> Optional[str]:
+        """Read complete JSONL records from the beginning of the no-follow active log."""
+        try:
+            with _ObservedEventsFile.open(root=self.root, session_id=session_id) as observed:
+                if observed is None:
+                    return None
+                data = observed.stream.read(max_bytes)
+                if not observed.path_matches():
+                    return None
+        except OSError:
+            return None
+        for line in data.splitlines(keepends=True):
+            if not line.endswith(b"\n"):
+                continue
+            try:
+                event = SessionHistoryEventDAO.model_validate_json(line)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if event.kind == "user_message" and event.payload.content:
+                return event.payload.content
+        return None
+
     async def load_observation_window(
         self,
         *,

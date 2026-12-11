@@ -27,6 +27,7 @@ from src.desktop.instance_lock import (
     DesktopHelperInstanceLock,
     DesktopHelperLockUnavailableError,
 )
+from src.desktop.project_folders.service import ProjectFolderService
 from src.desktop.prompts.sender import DesktopPromptSender
 from src.desktop.protocol import MAX_FRAME_BYTES
 from src.desktop.sessions.finder import LiveSessionFinder
@@ -106,7 +107,11 @@ def default_desktop_helper_lock_path() -> Path:
     return slo_home / "run" / "desktop-helper.lock"
 
 
-async def run_default_helper(*, finder_class: type[LiveSessionFinder] = LiveSessionFinder) -> int:
+async def run_default_helper(
+    *,
+    finder_class: type[LiveSessionFinder] = LiveSessionFinder,
+    project_folders: ProjectFolderService | None = None,
+) -> int:
     """Build the helper over the default stores and serve this process's stdin and stdout.
 
     The stdout reservation happens first, so nothing that runs afterwards can write a
@@ -145,6 +150,7 @@ async def run_default_helper(*, finder_class: type[LiveSessionFinder] = LiveSess
         os_user=getpass.getuser(),
     )
     helper: DesktopHelper = DesktopHelper(
+        project_folders=project_folders,
         finder=finder,
         reader=history_reader,
         gateway=gateway,

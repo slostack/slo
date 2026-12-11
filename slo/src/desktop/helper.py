@@ -26,6 +26,12 @@ from src.desktop.auth.dao import SignInUpdateDAO
 from src.desktop.auth.service import DesktopAuthenticationService
 from src.desktop.history.dao import HistoryFollowUpdateDAO, HistoryPageDAO
 from src.desktop.history.reader import SessionHistoryReader
+from src.desktop.project_folders.dao import (
+    CreateProjectFolderPayloadDAO,
+    GetProjectFolderPayloadDAO,
+    ListProjectFoldersPayloadDAO,
+)
+from src.desktop.project_folders.service import ProjectFolderService, default_desktop_home
 from src.desktop.prompts.dao import PromptReceiptDAO
 from src.desktop.prompts.sender import DesktopPromptSender
 from src.desktop.protocol import (
@@ -168,6 +174,7 @@ class DesktopHelper:
         user_skill_files: Optional[WorkspaceFileService] = None,
         slo_instructions: Optional[SloInstructionsFolder] = None,
         slo_instruction_files: Optional[WorkspaceFileService] = None,
+        project_folders: Optional[ProjectFolderService] = None,
     ) -> None:
         """Compose the helper from its collaborators.
 
@@ -218,6 +225,9 @@ class DesktopHelper:
         self._slo_instruction_files: WorkspaceFileService = slo_instruction_files or WorkspaceFileService(
             workdirs=self._slo_instructions
         )
+        self._project_folders: ProjectFolderService = project_folders or ProjectFolderService.create(
+            desktop_home=default_desktop_home()
+        )
         self._subscriptions: _FollowSubscriptions = _FollowSubscriptions()
         # Tasks that cancel an attempt whose event could not be written. Held so they are not collected early.
         self._sign_in_teardowns: set[asyncio.Task[None]] = set()
@@ -243,6 +253,7 @@ class DesktopHelper:
                 await self._send_response(response=response, writer=writer)
         finally:
             await self._subscriptions.cancel_all()
+            await self._project_folders.close()
             await self._authentication.close()
             await _cancel_and_join(task=reply_sweep)
             await self._prompts.close()
@@ -348,6 +359,30 @@ class DesktopHelper:
                 return await self._get_prompt_receipt(
                     payload=_payload_of(model=GetPromptReceiptPayloadDAO, request=request)
                 )
+            case "project_folder_create":
+                return (
+                    await self._project_folders.create_folder(
+                        payload=_payload_of(model=CreateProjectFolderPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "project_folder_get":
+                return (
+                    await self._project_folders.get_folder(
+                        payload=_payload_of(model=GetProjectFolderPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "project_folder_get_startable":
+                return (
+                    await self._project_folders.get_startable_folder(
+                        payload=_payload_of(model=GetProjectFolderPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "project_folder_list":
+                return (
+                    await self._project_folders.list_page(
+                        payload=_payload_of(model=ListProjectFoldersPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
             case "list_models":
                 return self._models.list_models().model_dump(mode="json")
             case "get_session_settings":

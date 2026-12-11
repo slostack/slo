@@ -244,7 +244,8 @@ class TestLiveSessionFinder:
         summary: LocalSessionSummaryDAO | None = await finder.find_live_session(session_id=session_id)
 
         assert summary is not None
-        assert summary.label == f"Session {session_id[:8]}"
+        assert summary.label == "Untitled discussion"
+        assert summary.label_source == "untitled"
         assert summary.project_path == str(tmp_path.resolve())
         assert summary.project_name == tmp_path.name
 
@@ -384,3 +385,140 @@ class TestLiveSessionFinder:
             ticker.cancel()
 
         assert len(ticks) >= MIN_TICKS_DURING_SCAN
+
+
+async def test_label_uses_first_message_line_within_read_budget(
+    session_history_store: FilesystemSessionHistoryStore,
+    lease_store: SessionOwnershipLeaseStore,
+    channel_gateway: ChannelGateway,
+    tmp_path: Path,
+) -> None:
+    """First messages supply labels and unchanged misses are not read again."""
+    class CountingStore(FilesystemSessionHistoryStore):
+        reads: int = 0
+        read_ids: list[str]
+
+        def __init__(self, *, root: Path) -> None:
+            super().__init__(root=root)
+            self.read_ids = []
+
+        async def find_first_user_message_text(self, *, session_id: str, max_bytes: int) -> str | None:
+            self.reads += 1
+            self.read_ids.append(session_id)
+            return await super().find_first_user_message_text(session_id=session_id, max_bytes=max_bytes)
+
+    store = CountingStore(root=session_history_store.root)
+    message_id = str(uuid4())
+    await register_session_metadata(history_store=store, session_id=message_id, workdir=tmp_path)
+    await append_history_event(history_store=store, session_id=message_id, kind="user_message",
+                               payload=SessionHistoryEventPayloadDAO(role="user", content="  Hello   world \nsecond line"))
+    for _ in range(199):
+        await register_session_metadata(history_store=store, session_id=str(uuid4()), workdir=tmp_path)
+    finder = build_finder(history_store=store, lease_store=lease_store, gateway=channel_gateway)
+    first = await finder.list_sessions()
+    assert store.reads == 16
+    # Each poll spends its budget on previously unread sessions, never repeated misses.
+    for _ in range(12):
+        await finder.list_sessions()
+    assert len(store.read_ids) == len(set(store.read_ids))
+    before = store.reads
+    second = await finder.list_sessions()
+    assert store.reads == before
+    summary = next(item for item in second if item.session_id == message_id)
+    assert summary.label == "Hello world"
+    assert summary.label_source == "first_message"
+    assert all(item.label_source == "untitled" for item in first if item.session_id != message_id)
+
+
+async def test_first_message_read_is_bounded_and_skips_torn_records(
+    session_history_store: FilesystemSessionHistoryStore, tmp_path: Path
+) -> None:
+    """Read only complete records inside the supplied byte budget from the real active log."""
+    session_id = str(uuid4())
+    await register_session_metadata(history_store=session_history_store, session_id=session_id, workdir=tmp_path)
+    await append_history_event(
+        history_store=session_history_store, session_id=session_id, kind="user_message",
+        payload=SessionHistoryEventPayloadDAO(role="user", content="first message"),
+    )
+    path = session_history_store.root / session_id / "events.jsonl"
+    record = path.read_bytes()
+    assert await session_history_store.find_first_user_message_text(session_id=session_id, max_bytes=len(record) - 1) is None
+    assert await session_history_store.find_first_user_message_text(session_id=session_id, max_bytes=len(record)) == "first message"
+    path.write_bytes(b'{"broken"\n' + record + record[:-1])
+    assert await session_history_store.find_first_user_message_text(session_id=session_id, max_bytes=65536) == "first message"
+    path.write_bytes(record[:-1])
+    assert await session_history_store.find_first_user_message_text(session_id=session_id, max_bytes=65536) is None
+
+
+async def test_first_message_read_rejects_symlink_and_missing_log(
+    session_history_store: FilesystemSessionHistoryStore, tmp_path: Path
+) -> None:
+    """Missing and symlinked logs do not disclose another file's contents."""
+    session_id = str(uuid4())
+    await register_session_metadata(history_store=session_history_store, session_id=session_id, workdir=tmp_path)
+    path = session_history_store.root / session_id / "events.jsonl"
+    path.unlink(missing_ok=True)
+    assert await session_history_store.find_first_user_message_text(session_id=session_id, max_bytes=65536) is None
+    target = tmp_path / "target.jsonl"
+    target.write_text('secret\n', encoding="utf-8")
+    path.symlink_to(target)
+    assert await session_history_store.find_first_user_message_text(session_id=session_id, max_bytes=65536) is None
+
+
+async def test_first_message_read_does_not_wait_for_writer_lock(
+    session_history_store: FilesystemSessionHistoryStore, tmp_path: Path
+) -> None:
+    """A bounded observation completes while the same store's writer lock is held."""
+    session_id = str(uuid4())
+    await register_session_metadata(history_store=session_history_store, session_id=session_id, workdir=tmp_path)
+    await append_history_event(
+        history_store=session_history_store, session_id=session_id, kind="user_message",
+        payload=SessionHistoryEventPayloadDAO(role="user", content="available"),
+    )
+    async with session_history_store._lock:
+        result = await asyncio.wait_for(
+            session_history_store.find_first_user_message_text(session_id=session_id, max_bytes=65536),
+            timeout=2.0,
+        )
+    assert result == "available"
+
+
+async def test_labels_choose_name_then_topic_then_truncated_message(
+    session_history_store: FilesystemSessionHistoryStore, lease_store: SessionOwnershipLeaseStore,
+    channel_gateway: ChannelGateway, tmp_path: Path,
+) -> None:
+    """Names and topics take precedence; only the first message line is normalized and truncated."""
+    ids = [str(uuid4()) for _ in range(4)]
+    for session_id in ids:
+        await register_session_metadata(history_store=session_history_store, session_id=session_id, workdir=tmp_path)
+    for session_id in ids[:3]:
+        await append_history_event(
+            history_store=session_history_store, session_id=session_id, kind="user_message",
+            payload=SessionHistoryEventPayloadDAO(role="user", content="  " + "x" * 81 + "\nignored"),
+        )
+    await session_history_store.update_session_metadata(session_id=ids[0], topic_name="Topic")
+    await session_history_store.rename_session(session_id=ids[0], session_name="Name")
+    await session_history_store.update_session_metadata(session_id=ids[1], topic_name="Topic")
+    finder = build_finder(history_store=session_history_store, lease_store=lease_store, gateway=channel_gateway)
+    summaries = {item.session_id: item for item in await finder.list_sessions()}
+    assert [(summaries[i].label, summaries[i].label_source) for i in ids] == [
+        ("Name", "name"), ("Topic", "topic"), ("x" * 79 + "…", "first_message"),
+        ("Untitled discussion", "untitled"),
+    ]
+
+
+async def test_memoized_miss_is_retried_when_sequence_advances(
+    session_history_store: FilesystemSessionHistoryStore, lease_store: SessionOwnershipLeaseStore,
+    channel_gateway: ChannelGateway, tmp_path: Path,
+) -> None:
+    """A later message replaces the cached untitled result when its history sequence advances."""
+    session_id = str(uuid4())
+    await register_session_metadata(history_store=session_history_store, session_id=session_id, workdir=tmp_path)
+    finder = build_finder(history_store=session_history_store, lease_store=lease_store, gateway=channel_gateway)
+    assert (await finder.list_sessions())[0].label_source == "untitled"
+    await append_history_event(
+        history_store=session_history_store, session_id=session_id, kind="user_message",
+        payload=SessionHistoryEventPayloadDAO(role="user", content="New title"),
+    )
+    summary = (await finder.list_sessions())[0]
+    assert (summary.label, summary.label_source) == ("New title", "first_message")

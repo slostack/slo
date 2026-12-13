@@ -14,7 +14,8 @@ import asyncio
 import json
 from collections.abc import Coroutine
 from contextlib import aclosing
-from typing import Any, Optional, TypeVar
+from pathlib import Path
+from typing import Any, Optional, TypeVar, cast
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ValidationError
@@ -22,11 +23,13 @@ from pydantic import BaseModel, ValidationError
 from config.logger import log_error
 from src.channels.dao import SessionSettingsChangeDAO
 from src.channels.gateway import ChannelGateway
+from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.desktop.auth.dao import SignInUpdateDAO
 from src.desktop.auth.service import DesktopAuthenticationService
 from src.desktop.history.dao import HistoryFollowUpdateDAO, HistoryPageDAO
 from src.desktop.history.reader import SessionHistoryReader
 from src.desktop.project_folders.dao import (
+    CheckProjectFolderPayloadDAO,
     CreateProjectFolderPayloadDAO,
     GetProjectFolderPayloadDAO,
     ListProjectFoldersPayloadDAO,
@@ -50,9 +53,13 @@ from src.desktop.protocol import (
     GetSessionSettingsPayloadDAO,
     GetSettingsReceiptPayloadDAO,
     JsonObject,
+    ProjectFolderDeletePayloadDAO,
+    ProjectFolderDeletePreviewPayloadDAO,
     ReadSessionHistoryPayloadDAO,
     RequestSessionSettingsPayloadDAO,
     SendPromptPayloadDAO,
+    SessionDeletePayloadDAO,
+    SessionHostShutdownPayloadDAO,
     SessionListDAO,
     StartProviderSignInPayloadDAO,
     StopFollowingPayloadDAO,
@@ -61,10 +68,14 @@ from src.desktop.protocol import (
     WorkspaceHeadTextPayloadDAO,
     WorkspaceListFilesPayloadDAO,
     WorkspaceListPayloadDAO,
+    WorkspaceCreateFolderPayloadDAO,
+    WorkspaceDeletePayloadDAO,
+    WorkspaceRenamePayloadDAO,
     WorkspaceReadPayloadDAO,
     WorkspaceStatPayloadDAO,
 )
 from src.desktop.sessions.dao import LocalSessionSummaryDAO
+from src.desktop.sessions.deleter import SessionDeleter
 from src.desktop.sessions.finder import LiveSessionFinder
 from src.desktop.commands.catalog import DesktopSlashCommandCatalog
 from src.desktop.settings.catalog import DesktopModelCatalog
@@ -78,6 +89,7 @@ from src.desktop.slo_instructions.dao import (
 from src.desktop.slo_instructions.folder import SloInstructionsFolder
 from src.desktop.slo_settings.dao import SloSettingRevealPayloadDAO, SloSettingsWritePayloadDAO
 from src.desktop.slo_settings.service import SloSettingsService
+from src.desktop.stop_forwarder import SessionStopForwarder
 from src.desktop.user_skills.catalog import UserSkillCatalog
 from src.desktop.user_skills.dao import (
     UserSkillCreatePayloadDAO,
@@ -88,6 +100,7 @@ from src.desktop.user_skills.dao import (
     UserSkillsWritePayloadDAO,
 )
 from src.desktop.user_skills.folder import UserSkillsFolder
+from src.desktop.workspace.dao import WorkspaceCreateFilePayloadDAO
 from src.desktop.workspace.dao import WorkspaceWritePayloadDAO
 from src.desktop.workspace.service import WorkspaceFileService
 from src.utils.json_line_stdio import FrameLineReader, FrameWriter, JsonLineTooLargeError
@@ -175,6 +188,9 @@ class DesktopHelper:
         slo_instructions: Optional[SloInstructionsFolder] = None,
         slo_instruction_files: Optional[WorkspaceFileService] = None,
         project_folders: Optional[ProjectFolderService] = None,
+        stop_forwarder: Optional[SessionStopForwarder] = None,
+        session_deleter: Optional[SessionDeleter] = None,
+        history_store: Optional[FilesystemSessionHistoryStore] = None,
     ) -> None:
         """Compose the helper from its collaborators.
 
@@ -186,7 +202,7 @@ class DesktopHelper:
                 reply sweep, and is closed when the helper stops.
             settings (DesktopSettingsSender): Serves get_session_settings, request_session_settings
                 and get_settings_receipt.
-            models (DesktopModelCatalog): Serves list_models.
+            models (DesktopModelCatalog): Serves list_models. Required.
             authentication (DesktopAuthenticationService): Serves the provider sign-in operations,
                 and cancels its running attempt when the helper stops.
             workspace (WorkspaceFileService): Serves the workspace operations (114.a.4 reads, 114.a.5 writes,
@@ -204,6 +220,14 @@ class DesktopHelper:
             slo_instruction_files (Optional[WorkspaceFileService]): Serves the SLO.md tabs' file operations,
                 confined to that folder; their payloads allow only the two instruction files. Defaults to a
                 workspace service over ``slo_instructions``.
+            stop_forwarder (Optional[SessionStopForwarder]): Forwards shutdown to detached hosts.
+            project_folders (Optional[ProjectFolderService]): Serves the project folder operations,
+                deletion included. Defaults to a service over the default desktop home, with this
+                helper's session deleter when none is injected.
+            session_deleter (Optional[SessionDeleter]): Serves ``session_delete`` and backs folder
+                deletion. Defaults to a deleter over this helper's finder and history store.
+            history_store (Optional[FilesystemSessionHistoryStore]): Store the default session deleter
+                deletes from. Required when ``session_deleter`` is not injected.
         """
         self._finder: LiveSessionFinder = finder
         self._reader: SessionHistoryReader = reader
@@ -225,8 +249,20 @@ class DesktopHelper:
         self._slo_instruction_files: WorkspaceFileService = slo_instruction_files or WorkspaceFileService(
             workdirs=self._slo_instructions
         )
+        if session_deleter is None and history_store is None:
+            raise ValueError("DesktopHelper needs history_store when no session_deleter is injected")
+        self._session_deleter: SessionDeleter = (
+            session_deleter
+            if session_deleter is not None
+            else SessionDeleter(
+                finder=finder, history_store=cast(FilesystemSessionHistoryStore, history_store)
+            )
+        )
         self._project_folders: ProjectFolderService = project_folders or ProjectFolderService.create(
-            desktop_home=default_desktop_home()
+            desktop_home=default_desktop_home(), session_deleter=self._session_deleter
+        )
+        self._stop_forwarder: SessionStopForwarder = stop_forwarder or SessionStopForwarder(
+            finder=finder, launch_root=Path.home() / ".slo" / "session-hosts"
         )
         self._subscriptions: _FollowSubscriptions = _FollowSubscriptions()
         # Tasks that cancel an attempt whose event could not be written. Held so they are not collected early.
@@ -338,6 +374,10 @@ class DesktopHelper:
         match request.operation:
             case "list_sessions":
                 return await self._list_sessions()
+            case "session_delete":
+                return await self._session_delete(
+                    payload=_payload_of(model=SessionDeletePayloadDAO, request=request)
+                )
             case "read_session_history":
                 return await self._read_session_history(
                     payload=_payload_of(model=ReadSessionHistoryPayloadDAO, request=request)
@@ -359,6 +399,17 @@ class DesktopHelper:
                 return await self._get_prompt_receipt(
                     payload=_payload_of(model=GetPromptReceiptPayloadDAO, request=request)
                 )
+            case "session_host_shutdown":
+                await self._stop_forwarder.forward_shutdown(
+                    payload=_payload_of(model=SessionHostShutdownPayloadDAO, request=request)
+                )
+                return {}
+            case "project_folder_check":
+                return (
+                    await self._project_folders.check_folder(
+                        payload=_payload_of(model=CheckProjectFolderPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
             case "project_folder_create":
                 return (
                     await self._project_folders.create_folder(
@@ -383,6 +434,20 @@ class DesktopHelper:
                         payload=_payload_of(model=ListProjectFoldersPayloadDAO, request=request)
                     )
                 ).model_dump(mode="json")
+            case "project_folder_delete_preview":
+                return (
+                    await self._project_folders.delete_folder_preview(
+                        payload=GetProjectFolderPayloadDAO(
+                            folder_id=_payload_of(
+                                model=ProjectFolderDeletePreviewPayloadDAO, request=request
+                            ).folder_id
+                        )
+                    )
+                ).model_dump(mode="json")
+            case "project_folder_delete":
+                return await self._project_folder_delete(
+                    payload=_payload_of(model=ProjectFolderDeletePayloadDAO, request=request)
+                )
             case "list_models":
                 return self._models.list_models().model_dump(mode="json")
             case "get_session_settings":
@@ -434,6 +499,30 @@ class DesktopHelper:
                 return (
                     await self._workspace.read_chunk(
                         payload=_payload_of(model=WorkspaceReadPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "workspace_create_file":
+                return (
+                    await self._workspace.create_file(
+                        payload=_payload_of(model=WorkspaceCreateFilePayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "workspace_create_folder":
+                return (
+                    await self._workspace.create_folder(
+                        payload=_payload_of(model=WorkspaceCreateFolderPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "workspace_rename":
+                return (
+                    await self._workspace.rename_entry(
+                        payload=_payload_of(model=WorkspaceRenamePayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "workspace_delete":
+                return (
+                    await self._workspace.delete_entry(
+                        payload=_payload_of(model=WorkspaceDeletePayloadDAO, request=request)
                     )
                 ).model_dump(mode="json")
             case "workspace_write":
@@ -545,6 +634,33 @@ class DesktopHelper:
         return SessionListDAO(sessions=[session.model_dump(mode="json") for session in sessions]).model_dump(
             mode="json"
         )
+
+    async def _session_delete(self, *, payload: SessionDeletePayloadDAO) -> JsonObject:
+        """Serve session_delete through the session deleter.
+
+        Args:
+            payload (SessionDeletePayloadDAO): Session to delete, descendants included.
+
+        Returns:
+            JsonObject: ``{ deleted_session_ids }`` with the root last.
+        """
+        deleted_ids: list[str] = await self._session_deleter.delete_session(session_id=payload.session_id)
+        return {"deleted_session_ids": deleted_ids}
+
+    async def _project_folder_delete(self, *, payload: ProjectFolderDeletePayloadDAO) -> JsonObject:
+        """Serve project_folder_delete through the project folder service.
+
+        Args:
+            payload (ProjectFolderDeletePayloadDAO): Folder to delete and the sessions choice.
+
+        Returns:
+            JsonObject: The ProjectFolderDeletionDAO as JSON.
+        """
+        deletion = await self._project_folders.delete_folder(
+            payload=GetProjectFolderPayloadDAO(folder_id=payload.folder_id),
+            delete_sessions=payload.delete_sessions,
+        )
+        return deletion.model_dump(mode="json")
 
     async def _read_session_history(self, *, payload: ReadSessionHistoryPayloadDAO) -> JsonObject:
         """Serve read_session_history with one page.

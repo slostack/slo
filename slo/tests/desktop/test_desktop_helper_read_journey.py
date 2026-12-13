@@ -30,6 +30,22 @@ from tests.desktop.conftest import (
 )
 from tests.desktop.noisy_helper import NOISY_HELPER_ARGV
 
+
+async def test_1_a37_an_unserved_operation_answers_the_legacy_frame(
+    *, desktop_helper: DesktopHelperProcess
+) -> None:
+    """An unserved operation still returns the full frame recorded at 26a58496."""
+    request_id = "00000000-0000-4000-8000-000000000036"
+    await desktop_helper.send_request(operation="teleport_session", request_id=request_id)
+    assert await desktop_helper.read_frame() == {
+        "protocol_version": 1,
+        "request_id": request_id,
+        "outcome": "error",
+        "payload": None,
+        "error": {"code": "unknown_operation", "message": "This helper does not serve that operation."},
+    }
+
+
 _WORKDIR_NAME: str = "parser-project"
 _FOLLOW_SETTLE_SECONDS: float = 1.0
 """About four follow poll ticks: a follow that was not stopped would have written an appended event by now."""

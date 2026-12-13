@@ -6,7 +6,9 @@ from typing import Literal, Optional, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
 
-from src.desktop.protocol import DesktopErrorDAO
+from src.desktop.protocol import DesktopErrorDAO, EntryDisposal
+from src.desktop.workspace.limits import EDIT_MAX_BYTES
+from src.desktop.workspace.worktree_entry import RenameOutcome
 
 __all__ = [
     "FileStampDAO",
@@ -24,6 +26,10 @@ __all__ = [
     "WorkspaceReadResultDAO",
     "WorkspaceStatItemDAO",
     "WorkspaceStatResultDAO",
+    "WorkspaceCreateFilePayloadDAO",
+    "WorkspaceDeleteResultDAO",
+    "WorkspaceEntryPathResultDAO",
+    "WorkspaceRenameResultDAO",
     "WorkspaceWritePayloadDAO",
     "WorkspaceWriteResultDAO",
     "WritePrecondition",
@@ -183,6 +189,51 @@ class WorkspaceWritePayloadDAO(BaseModel):
         if self.precondition == "version_matches" and self.expected_version is None:
             raise ValueError("version_matches needs expected_version.")
         return self
+
+
+class WorkspaceCreateFilePayloadDAO(BaseModel):
+    """A create-only request carrying the new file's UTF-8 text."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    session_id: str
+    path: str
+    content: str = Field(max_length=EDIT_MAX_BYTES)
+    encoding: Literal["utf-8"]
+
+
+class WorkspaceEntryPathResultDAO(BaseModel):
+    """The normalized worktree path of the affected entry."""
+
+    model_config = ConfigDict(frozen=True)
+    path: str
+
+
+class WorkspaceRenameResultDAO(WorkspaceEntryPathResultDAO):
+    """The requested destination and, if restoration failed, the actual recovery path."""
+
+    new_path: str
+    outcome: RenameOutcome
+    recovery_path: str | None = None
+
+    @model_validator(mode="after")
+    def require_recovery_path_only_when_stopped(self) -> Self:
+        """Keep the outcome and its recovery path consistent on the wire.
+
+        Returns:
+            Self: This result when consistent.
+
+        Raises:
+            ValueError: A recovery path is present without ``stopped_halfway``, or absent with it.
+        """
+        if (self.outcome == "stopped_halfway") != (self.recovery_path is not None):
+            raise ValueError("Only a stopped rename has a recovery path.")
+        return self
+
+
+class WorkspaceDeleteResultDAO(WorkspaceEntryPathResultDAO):
+    """The path removed and the disposal method that was committed."""
+
+    disposal: EntryDisposal
 
 
 class WorkspaceWriteResultDAO(BaseModel):

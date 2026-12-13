@@ -534,6 +534,7 @@ async def build_helper(*, authentication: DesktopAuthenticationService) -> Deskt
         models=catalog,
         authentication=authentication,
         workspace=WorkspaceFileService(workdirs=SessionWorkdirResolver(history_store=history_store)),
+        history_store=history_store,
     )
 
 

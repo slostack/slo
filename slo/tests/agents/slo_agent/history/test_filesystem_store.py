@@ -389,3 +389,61 @@ class TestMetadataAtomicity:
             (store.root / session_id).glob("session.json.tmp"),
         )
         assert tmp_files == []
+
+
+class TestDeleteSession:
+    """``delete_session`` — the store removes one session's whole directory and nothing else."""
+
+    async def test_delete_session_removes_the_directory_and_keeps_its_neighbours(
+        self, tmp_path: Path
+    ) -> None:
+        store = _build_store(tmp_path=tmp_path)
+        doomed_id: str = str(uuid4())
+        kept_id: str = str(uuid4())
+        await store.ensure_session(session_id=doomed_id, workdir=tmp_path, model_name=None)
+        await store.ensure_session(session_id=kept_id, workdir=tmp_path, model_name=None)
+        (store.root / doomed_id / "children" / "legacy-child").mkdir(parents=True)
+
+        await store.delete_session(session_id=doomed_id)
+
+        assert not (store.root / doomed_id).exists()
+        assert (store.root / kept_id / "session.json").is_file()
+
+    async def test_delete_session_of_a_missing_directory_is_a_no_op(self, tmp_path: Path) -> None:
+        store = _build_store(tmp_path=tmp_path)
+        store.root.mkdir(parents=True)
+
+        await store.delete_session(session_id=str(uuid4()))
+
+        assert store.root.is_dir()
+
+    @pytest.mark.parametrize("unsafe_id", ["", ".", "..", "../outside", "a/b"])
+    async def test_delete_session_refuses_an_id_that_is_not_one_path_component(
+        self, tmp_path: Path, unsafe_id: str
+    ) -> None:
+        store = _build_store(tmp_path=tmp_path)
+        outside: Path = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("untouched", encoding="utf-8")
+        store.root.mkdir(parents=True)
+
+        with pytest.raises(ValueError):
+            await store.delete_session(session_id=unsafe_id)
+
+        assert (outside / "keep.txt").read_text(encoding="utf-8") == "untouched"
+        assert store.root.is_dir()
+
+    async def test_delete_session_refuses_a_symlinked_session_directory(self, tmp_path: Path) -> None:
+        store = _build_store(tmp_path=tmp_path)
+        outside: Path = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("untouched", encoding="utf-8")
+        store.root.mkdir(parents=True)
+        planted_id: str = str(uuid4())
+        (store.root / planted_id).symlink_to(outside, target_is_directory=True)
+
+        with pytest.raises(OSError):
+            await store.delete_session(session_id=planted_id)
+
+        assert (store.root / planted_id).is_symlink()
+        assert (outside / "keep.txt").read_text(encoding="utf-8") == "untouched"

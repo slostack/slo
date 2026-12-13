@@ -30,6 +30,7 @@ from src.desktop.instance_lock import (
 from src.desktop.project_folders.service import ProjectFolderService
 from src.desktop.prompts.sender import DesktopPromptSender
 from src.desktop.protocol import MAX_FRAME_BYTES
+from src.desktop.sessions.deleter import SessionDeleter
 from src.desktop.sessions.finder import LiveSessionFinder
 from src.desktop.settings.catalog import DesktopModelCatalog
 from src.desktop.settings.sender import DesktopSettingsSender
@@ -111,6 +112,7 @@ async def run_default_helper(
     *,
     finder_class: type[LiveSessionFinder] = LiveSessionFinder,
     project_folders: ProjectFolderService | None = None,
+    session_deleter: SessionDeleter | None = None,
 ) -> int:
     """Build the helper over the default stores and serve this process's stdin and stdout.
 
@@ -120,6 +122,10 @@ async def run_default_helper(
     Args:
         finder_class (type[LiveSessionFinder], optional): Finder implementation to compose.
             Defaults to LiveSessionFinder; tests pass a subclass to prove stdout isolation.
+        project_folders (ProjectFolderService | None, optional): Folder service to serve.
+            Defaults to the default-desktop-home service the helper composes.
+        session_deleter (SessionDeleter | None, optional): Deleter to serve. Defaults to a
+            deleter over this process's finder and history store.
 
     Returns:
         int: 0 when stdin closes.
@@ -159,5 +165,7 @@ async def run_default_helper(
         models=model_catalog,
         authentication=DesktopAuthenticationService.create_default(),
         workspace=WorkspaceFileService(workdirs=SessionWorkdirResolver(history_store=history_store)),
+        session_deleter=session_deleter,
+        history_store=history_store,
     )
     return await helper.serve(reader=await connect_stdin(), writer=writer)

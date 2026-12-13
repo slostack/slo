@@ -6,6 +6,8 @@ function's own seams, to simulate a failed rename and to see that the bytes were
 
 from __future__ import annotations
 
+import errno
+import inspect
 import os
 import stat
 from pathlib import Path
@@ -14,6 +16,7 @@ import pytest
 
 from src.desktop.protocol import DesktopRequestError
 from src.desktop.workspace.atomic_write import write_text_atomically
+from src.utils.directory_handle import DirectoryHandle
 
 _TEMP_PREFIX: str = ".slo-save-"
 
@@ -169,3 +172,94 @@ class TestFailsSafe:
         assert refusal.value.error.code == "file_changed"
         assert target.read_bytes() == b"agent edit\n"
         assert temp_files_in(folder=tmp_path) == []
+
+
+@pytest.mark.parametrize("disposition", ["taken", "link", "link_unsupported"])
+def test_1_a24_create_only_commit_refuses_a_taken_name(tmp_path: Path, disposition: str) -> None:
+    """Use hard-link exclusion only when rename is unsupported, without a replacing fallback."""
+    assert "commit" in inspect.signature(write_text_atomically).parameters
+    from src.desktop.workspace.no_replace_rename import NoReplaceRenamer, NoReplaceRenameUnsupportedError
+
+    root = tmp_path.resolve()
+    target = root / "a.md"
+    data = b"mine"
+    if disposition == "taken":
+        target.symlink_to(root / "missing")
+
+    def unsupported_call(*, source_fd: int, source_name: bytes, target_fd: int, target_name: bytes) -> int:
+        """Optionally let a real directory replace the temp before the hard-link attempt."""
+        if disposition == "link_unsupported":
+            os.unlink(source_name, dir_fd=source_fd)
+            os.mkdir(source_name, dir_fd=source_fd)
+        return errno.ENOTSUP
+
+    with DirectoryHandle.open_walked(path=root) as directory:
+
+        def create() -> os.stat_result | None:
+            """Run the create-only commit with an unavailable rename primitive."""
+            return write_text_atomically(
+                target=target,
+                data=data,
+                mode=None,
+                before_replace=no_check,
+                commit="create_only",
+                directory=directory,
+                renamer=NoReplaceRenamer(call=unsupported_call),
+            )
+
+        if disposition == "taken":
+            with pytest.raises(FileExistsError):
+                create()
+            assert target.is_symlink()
+            assert not (root / "missing").exists()
+        elif disposition == "link_unsupported":
+            with pytest.raises(NoReplaceRenameUnsupportedError):
+                create()
+            assert not target.exists()
+        else:
+            status = create()
+            assert status is not None and status.st_ino == target.stat().st_ino
+            assert target.read_bytes() == data
+            assert mode_of(path=target) == 0o644
+    if disposition != "link_unsupported":
+        assert temp_files_in(folder=root) == []
+
+
+def test_1_a40_create_only_cleanup_failure_after_commit_is_done(tmp_path: Path) -> None:
+    """A later directory at the vacated temp name cannot turn success into refusal."""
+    assert "commit" in inspect.signature(write_text_atomically).parameters
+    from src.desktop.workspace.no_replace_rename import NoReplaceRenamer
+
+    class RenameThenReuseTemp(NoReplaceRenamer):
+        def rename(
+            self,
+            *,
+            source_directory: DirectoryHandle,
+            source_name: str,
+            target_directory: DirectoryHandle,
+            target_name: str,
+        ) -> None:
+            """Commit through the real kernel, then occupy the old temp name."""
+            super().rename(
+                source_directory=source_directory,
+                source_name=source_name,
+                target_directory=target_directory,
+                target_name=target_name,
+            )
+            source_directory.make_directory(name=source_name)
+
+    target = tmp_path / "a.md"
+    with DirectoryHandle.open_walked(path=tmp_path.resolve()) as directory:
+        result = write_text_atomically(
+            target=target,
+            data=b"mine",
+            mode=None,
+            before_replace=no_check,
+            commit="create_only",
+            directory=directory,
+            renamer=RenameThenReuseTemp(),
+        )
+    assert result is not None and result.st_ino == target.stat().st_ino
+    assert target.read_bytes() == b"mine"
+    (temp,) = tmp_path.glob(".slo-save-*")
+    assert temp.is_dir()

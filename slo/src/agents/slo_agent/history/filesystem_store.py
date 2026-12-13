@@ -31,6 +31,7 @@ from pydantic import ValidationError
 from config.cfg import SLO_HOME as _CFG_SLO_HOME
 from config.logger import log_warning
 from src.auth.credential_resolver import CredentialResolver
+from src.utils.tree_removal import remove_tree_without_following_links
 
 from src.agents.slo_agent.compaction.compacter import CompactionResult
 from src.agents.slo_agent.history.dao import (
@@ -297,7 +298,11 @@ class FilesystemSessionHistoryStore:
 
     @property
     def root(self) -> Path:
-        """Resolved absolute history root. Read-only."""
+        """Resolved absolute history root. Read-only.
+
+        Returns:
+            Path: The history root.
+        """
         return self._root
 
     # ---- Public surface ---------------------------------------------------
@@ -523,7 +528,18 @@ class FilesystemSessionHistoryStore:
             )
 
     async def find_first_user_message_text(self, *, session_id: str, max_bytes: int) -> Optional[str]:
-        """Read the first user message from the bounded active log without taking the writer lock."""
+        """Read the first user message from the bounded active log without taking the writer lock.
+
+        Args:
+            session_id (str): The session whose active log is read.
+            max_bytes (int): Upper bound on bytes read from the start of the log.
+
+        Returns:
+            Optional[str]: The first user message text, or None when absent or the log cannot be read safely.
+
+        Raises:
+            ValueError: The session id is invalid or max_bytes is not positive.
+        """
         self._validate_observation_identity(session_id=session_id)
         if max_bytes <= 0:
             raise ValueError("max_bytes must be positive")
@@ -856,6 +872,29 @@ class FilesystemSessionHistoryStore:
                 first_kept_entry_id=first_kept_entry_id,
                 summary_event=summary_event,
             )
+
+    async def delete_session(self, *, session_id: str) -> None:
+        """Remove one session's whole directory, never following a symlink.
+
+        WHAT: Removes ``<root>/<session_id>/`` and everything in it (metadata, events, transcript,
+            lease, workflow and legacy ``children/`` files). A missing directory is a no-op. A
+            symlink planted inside the tree is unlinked, never traversed.
+        WHO: The desktop SessionDeleter, after it has refused running sessions; this store is the
+            one owner of the per-session directory layout.
+        WHEN: Once per deleted session. The store does not check liveness.
+
+        Args:
+            session_id (str): Session identity; must be exactly one safe path component.
+
+        Raises:
+            ValueError: When the identity is empty, a dot component, or contains a separator.
+            OSError: When the session path is a symlink or not a directory; nothing is removed.
+        """
+        self._validate_observation_identity(session_id=session_id)
+        session_dir: Path = self._session_dir(session_id=session_id)
+        if not os.path.lexists(session_dir):
+            return
+        await asyncio.to_thread(remove_tree_without_following_links, root=session_dir)
 
     # ---- Path helpers -----------------------------------------------------
 

@@ -23,7 +23,82 @@ from src.desktop.workspace.dao import (
     WorkspaceWriteResultDAO,
 )
 from src.desktop.workspace.limits import EDIT_MAX_BYTES
+from src.desktop.workspace import dao
+from src.desktop.workspace.service import WorkspaceFileService
+from tests.desktop.workspace.test_workspace_entry_operations import RenameFaults, entry_service
 from tests.desktop.workspace.test_workspace_file_service import WorkspaceUnderTest, build_workspace
+
+
+async def test_1_a24_new_file_never_replaces_a_file_created_at_commit(
+    *, workspace: WorkspaceUnderTest, session_history_store: FilesystemSessionHistoryStore
+) -> None:
+    """The create-only path refuses a racer without changing legacy saves."""
+    assert hasattr(WorkspaceFileService, "create_file")
+    from src.desktop.workspace.no_replace_rename import NoReplaceRenamer
+
+    target = workspace.root / "src/new.md"
+
+    def race() -> None:
+        """Write the target just as the kernel rename is attempted."""
+        target.write_bytes(b"racer")
+
+    service = entry_service(
+        store=session_history_store, renamer=NoReplaceRenamer(call=RenameFaults(actions={1: race}))
+    )
+    request = dao.WorkspaceCreateFilePayloadDAO(
+        session_id=workspace.session_id, path="src/new.md", content="mine", encoding="utf-8"
+    )
+    with pytest.raises(DesktopRequestError) as refused:
+        await service.create_file(payload=request)
+    assert refused.value.error.code == "file_exists"
+    assert target.read_bytes() == b"racer"
+    assert not list(target.parent.glob(".slo-save-*"))
+    await write(
+        workspace=workspace, path=request.path, content=b"saved", expected_version=version_of(path=target)
+    )
+    assert target.read_bytes() == b"saved"
+
+
+@pytest.mark.parametrize("before_binding", [False, True])
+async def test_1_a32_new_file_commits_through_the_bound_folder(
+    *,
+    workspace: WorkspaceUnderTest,
+    session_history_store: FilesystemSessionHistoryStore,
+    before_binding: bool,
+) -> None:
+    """A moved folder retains its create; a missing parent before binding is refused."""
+    assert hasattr(WorkspaceFileService, "create_file")
+    from src.desktop.workspace.no_replace_rename import NoReplaceRenamer
+
+    folder = workspace.root / "src"
+    moved = workspace.root / "moved"
+    outside = workspace.root.parent / "outside"
+    outside.mkdir()
+
+    def swap() -> None:
+        """Move the worktree parent; a live handle must not follow its new spelling."""
+        folder.rename(moved)
+        if not before_binding:
+            folder.symlink_to(outside)
+
+    call = RenameFaults(actions={1: swap})
+    service = entry_service(store=session_history_store, renamer=NoReplaceRenamer(call=call))
+    request = dao.WorkspaceCreateFilePayloadDAO(
+        session_id=workspace.session_id, path="src/new.md", content="mine", encoding="utf-8"
+    )
+    if before_binding:
+        swap()
+        with pytest.raises(DesktopRequestError) as refused:
+            await service.create_file(payload=request)
+        assert refused.value.error.code == "file_not_found"
+        assert not (moved / "new.md").exists()
+        assert call.calls == 0
+    else:
+        result = await service.create_file(payload=request)
+        assert result.path == request.path
+        assert result.version == version_of(path=moved / "new.md")
+        assert (moved / "new.md").read_bytes() == b"mine"
+    assert not list(outside.iterdir())
 
 
 def version_of(*, path: Path) -> FileVersionDAO:

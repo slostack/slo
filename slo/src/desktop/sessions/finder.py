@@ -112,14 +112,23 @@ class LiveSessionFinder:
         summaries: list[LocalSessionSummaryDAO] = []
         listable = self._listable_metadata(metadata_items=metadata_items)
         listed_ids = {str(item.session_id) for item in listable}
-        self._first_message_memo = {key: value for key, value in self._first_message_memo.items() if key in listed_ids}
+        self._first_message_memo = {
+            key: value for key, value in self._first_message_memo.items() if key in listed_ids
+        }
         reads_remaining = FIRST_MESSAGE_READS_PER_LISTING
         for metadata in listable:
-            session_id = str(metadata.session_id)
-            memo = self._first_message_memo.get(session_id)
-            if not metadata.session_name and not metadata.topic_name and reads_remaining and (memo is None or (memo[1] is None and memo[0] != metadata.latest_sequence)):
-                text = await self._history_store.find_first_user_message_text(session_id=session_id, max_bytes=FIRST_MESSAGE_SCAN_MAX_BYTES)
-                self._first_message_memo[session_id] = (metadata.latest_sequence, text)
+            memo_key: str = str(metadata.session_id)
+            memo = self._first_message_memo.get(memo_key)
+            if (
+                not metadata.session_name
+                and not metadata.topic_name
+                and reads_remaining
+                and (memo is None or (memo[1] is None and memo[0] != metadata.latest_sequence))
+            ):
+                text = await self._history_store.find_first_user_message_text(
+                    session_id=memo_key, max_bytes=FIRST_MESSAGE_SCAN_MAX_BYTES
+                )
+                self._first_message_memo[memo_key] = (metadata.latest_sequence, text)
                 reads_remaining -= 1
             session_id: str = str(metadata.session_id)
             live_lease: Optional[SessionOwnershipLeaseDAO] = live_leases_by_session_id.get(session_id)
@@ -156,19 +165,8 @@ class LiveSessionFinder:
         Returns:
             Optional[LocalSessionSummaryDAO]: The live summary, or None when any signal fails.
         """
-        now: datetime = self._clock()
-        live_leases_by_session_id: dict[str, SessionOwnershipLeaseDAO] = (
-            await self._live_leases_by_session_id(now=now)
-        )
-        live_lease: Optional[SessionOwnershipLeaseDAO] = live_leases_by_session_id.get(session_id)
+        live_lease: Optional[SessionOwnershipLeaseDAO] = await self.find_live_lease(session_id=session_id)
         if live_lease is None:
-            return None
-        availability: SessionAvailability = await self._availability_for(
-            session_id=session_id,
-            live_lease=live_lease,
-            now=now,
-        )
-        if availability != "live":
             return None
         metadata: Optional[SessionHistoryMetadataDAO] = await self._read_metadata_or_none(
             session_id=session_id
@@ -176,8 +174,10 @@ class LiveSessionFinder:
         if metadata is None:
             return None
         memo = self._first_message_memo.get(session_id)
-        if not metadata.session_name and not metadata.topic_name and (
-            memo is None or (memo[1] is None and memo[0] != metadata.latest_sequence)
+        if (
+            not metadata.session_name
+            and not metadata.topic_name
+            and (memo is None or (memo[1] is None and memo[0] != metadata.latest_sequence))
         ):
             text = await self._history_store.find_first_user_message_text(
                 session_id=session_id, max_bytes=FIRST_MESSAGE_SCAN_MAX_BYTES
@@ -185,10 +185,32 @@ class LiveSessionFinder:
             self._first_message_memo[session_id] = (metadata.latest_sequence, text)
         return await self._summary_for(
             metadata=metadata,
-            availability=availability,
+            availability="live",
             live_lease=live_lease,
             legacy_parent_by_child_id=await self._legacy_parent_by_child_id(),
         )
+
+    async def find_live_lease(self, *, session_id: str) -> Optional[SessionOwnershipLeaseDAO]:
+        """Return the lease of a session that satisfies the live availability rule.
+
+        Args:
+            session_id (str): Canonical session id.
+
+        Returns:
+            Optional[SessionOwnershipLeaseDAO]: The live lease, or None when any signal fails.
+        """
+        return await self._live_lease_for(session_id=session_id, now=self._clock())
+
+    async def _live_lease_for(self, *, session_id: str, now: datetime) -> Optional[SessionOwnershipLeaseDAO]:
+        """Check the lease and participant at the same reference instant."""
+        live_leases: dict[str, SessionOwnershipLeaseDAO] = await self._live_leases_by_session_id(now=now)
+        live_lease: Optional[SessionOwnershipLeaseDAO] = live_leases.get(session_id)
+        if live_lease is None:
+            return None
+        availability: SessionAvailability = await self._availability_for(
+            session_id=session_id, live_lease=live_lease, now=now
+        )
+        return live_lease if availability == "live" else None
 
     @staticmethod
     def _listable_metadata(

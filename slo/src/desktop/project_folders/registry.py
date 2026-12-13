@@ -7,7 +7,11 @@ from pathlib import Path
 from typing import Callable, TypeVar, Literal
 from uuid import UUID, uuid4
 
-from src.desktop.instance_lock import DesktopHelperInstanceLock, DesktopHelperAlreadyRunningError, DesktopHelperLockUnavailableError
+from src.desktop.instance_lock import (
+    DesktopHelperInstanceLock,
+    DesktopHelperAlreadyRunningError,
+    DesktopHelperLockUnavailableError,
+)
 from src.desktop.project_folders.model import ProjectFolder
 
 T = TypeVar("T")
@@ -92,7 +96,7 @@ class ProjectFolderRegistry:
             ).fetchone()
             if table is None:
                 connection.execute(_FOLDER_TABLE)
-            elif 'project_folder_contract' not in table[0]:
+            elif "project_folder_contract" not in table[0]:
                 indexes = connection.execute(
                     "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='project_folders' AND sql IS NOT NULL"
                 ).fetchall()
@@ -102,9 +106,13 @@ class ProjectFolderRegistry:
                 connection.execute("DROP TABLE project_folders_legacy")
                 for index in indexes:
                     connection.execute(index[0])
-            connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS project_folders_destination ON project_folders(destination_key) WHERE state <> 'failed'")
+            connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS project_folders_destination ON project_folders(destination_key) WHERE state <> 'failed'"
+            )
             connection.execute("CREATE INDEX IF NOT EXISTS project_folders_state ON project_folders(state)")
-            connection.execute("CREATE TABLE IF NOT EXISTS folder_registry_revision (epoch TEXT NOT NULL, counter INTEGER NOT NULL)")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS folder_registry_revision (epoch TEXT NOT NULL, counter INTEGER NOT NULL)"
+            )
             if connection.execute("SELECT count(*) FROM folder_registry_revision").fetchone()[0] == 0:
                 connection.execute("INSERT INTO folder_registry_revision VALUES (?, 0)", (str(uuid4()),))
             connection.execute("PRAGMA user_version = 1")
@@ -154,7 +162,14 @@ class ProjectFolderRegistry:
         return task.result()
 
     async def find(self, *, folder_id: UUID) -> ProjectFolder | None:
-        """Read one reservation by its stable request identity."""
+        """Read one reservation by its stable request identity.
+
+        Args:
+            folder_id (UUID): The reservation id.
+
+        Returns:
+            ProjectFolder | None: The record, or None when unknown.
+        """
 
         def query(connection: sqlite3.Connection) -> ProjectFolder | None:
             row = connection.execute(
@@ -165,15 +180,30 @@ class ProjectFolderRegistry:
         return await self._run(action=query)
 
     async def list_creating(self) -> list[ProjectFolder]:
-        """Read unfinished reservations for startup recovery."""
+        """Read unfinished reservations for startup recovery.
+
+        Returns:
+            list[ProjectFolder]: Every reservation still in state ``creating``.
+        """
+
         def query(connection: sqlite3.Connection) -> list[ProjectFolder]:
-            rows = connection.execute("SELECT * FROM project_folders WHERE state='creating' ORDER BY folder_id").fetchall()
+            rows = connection.execute(
+                "SELECT * FROM project_folders WHERE state='creating' ORDER BY folder_id"
+            ).fetchall()
             return [ProjectFolder.model_validate(dict(row)) for row in rows]
 
         return await self._run(action=query)
 
     async def reserve(self, *, folder: ProjectFolder) -> tuple[str, ProjectFolder | None]:
-        """Commit a new reservation and advance its snapshot revision."""
+        """Commit a new reservation and advance its snapshot revision.
+
+        Args:
+            folder (ProjectFolder): The reservation to record.
+
+        Returns:
+            tuple[str, ProjectFolder | None]: ``reserved`` or ``replayed`` with the record, or
+                ``request_conflict`` / ``destination_taken`` with None.
+        """
 
         def insert(connection: sqlite3.Connection) -> tuple[str, ProjectFolder | None]:
             row = connection.execute(
@@ -203,8 +233,21 @@ class ProjectFolderRegistry:
 
         return await self._run(action=insert, write=True)
 
-    async def finish(self, *, folder_id: UUID, state: str, problem: str | None = None, base_commit: str | None = None) -> None:
-        """Transition a creating reservation once and advance the revision."""
+    async def finish(
+        self, *, folder_id: UUID, state: str, problem: str | None = None, base_commit: str | None = None
+    ) -> None:
+        """Transition a creating reservation once and advance the revision.
+
+        Args:
+            folder_id (UUID): The reservation to finish.
+            state (str): The terminal state.
+            problem (str | None): Why it failed or needs attention.
+            base_commit (str | None): Commit a worktree was created from.
+
+        Raises:
+            RuntimeError: The folder is not in the ``creating`` state (the transaction rolls back).
+            ProjectFolderRegistryUnavailable: The registry is locked or its database failed.
+        """
 
         def update(connection: sqlite3.Connection) -> None:
             result = connection.execute(
@@ -220,7 +263,18 @@ class ProjectFolderRegistry:
     async def list_page(
         self, *, after_folder_id: UUID | None, revision: str | None = None
     ) -> tuple[str, list[ProjectFolder], UUID | None]:
-        """Read up to fifty nonfailed reservations and a snapshot revision."""
+        """Read up to fifty nonfailed reservations and a snapshot revision.
+
+        Args:
+            after_folder_id (UUID | None): Cursor; read folders after this id.
+            revision (str | None): Revision the cursor was issued under.
+
+        Returns:
+            tuple[str, list[ProjectFolder], UUID | None]: The revision, the page and the next cursor.
+
+        Raises:
+            ProjectFolderSnapshotChanged: The revision no longer matches the registry.
+        """
 
         def query(connection: sqlite3.Connection) -> tuple[str, list[ProjectFolder], UUID | None]:
             epoch, counter = connection.execute(
@@ -237,6 +291,25 @@ class ProjectFolderRegistry:
             return current_revision, folders, folders[-1].folder_id if len(rows) > 50 else None
 
         return await self._run(action=query)
+
+    async def remove(self, *, folder_id: UUID) -> bool:
+        """Delete one reservation row and advance the snapshot revision.
+
+        Args:
+            folder_id (UUID): Reservation to remove.
+
+        Returns:
+            bool: True when a row was deleted; False when the id was unknown, which is
+                not an error because the caller checks first.
+        """
+
+        def delete(connection: sqlite3.Connection) -> bool:
+            result = connection.execute("DELETE FROM project_folders WHERE folder_id = ?", (str(folder_id),))
+            if result.rowcount:
+                connection.execute("UPDATE folder_registry_revision SET counter = counter + 1")
+            return result.rowcount == 1
+
+        return await self._run(action=delete, write=True)
 
     async def close(self) -> None:
         """Close the connection before releasing the process-wide lock."""

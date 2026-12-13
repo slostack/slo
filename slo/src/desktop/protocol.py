@@ -40,14 +40,22 @@ __all__ = [
     "GetSessionSettingsPayloadDAO",
     "GetSettingsReceiptPayloadDAO",
     "JsonObject",
+    "ProjectFolderDeletePayloadDAO",
+    "ProjectFolderDeletePreviewPayloadDAO",
     "ReadSessionHistoryPayloadDAO",
+    "SessionHostShutdownPayloadDAO",
     "RequestSessionSettingsPayloadDAO",
     "SendPromptPayloadDAO",
     "SessionListDAO",
+    "SessionDeletePayloadDAO",
     "SignInMethod",
     "StartProviderSignInPayloadDAO",
     "StopFollowingPayloadDAO",
     "SubmitAuthorizationResponsePayloadDAO",
+    "EntryDisposal",
+    "WorkspaceCreateFolderPayloadDAO",
+    "WorkspaceDeletePayloadDAO",
+    "WorkspaceRenamePayloadDAO",
     "WorkspaceGitStatusPayloadDAO",
     "WorkspaceHeadTextPayloadDAO",
     "WorkspaceListFilesPayloadDAO",
@@ -70,11 +78,16 @@ JsonObject = dict[str, Any]
 JSON values, and each operation validates its own payload DAO before any value is used."""
 
 DesktopOperation = Literal[
+    "project_folder_check",
     "project_folder_create",
+    "project_folder_delete",
+    "project_folder_delete_preview",
     "project_folder_get",
     "project_folder_get_startable",
     "project_folder_list",
     "list_sessions",
+    "session_host_shutdown",
+    "session_delete",
     "read_session_history",
     "follow_session_history",
     "stop_following",
@@ -95,6 +108,11 @@ DesktopOperation = Literal[
     "workspace_read",
     # Workspace, write side (114.a.5)
     "workspace_write",
+    # Workspace entry operations (07.a.1)
+    "workspace_create_file",
+    "workspace_create_folder",
+    "workspace_rename",
+    "workspace_delete",
     # Workspace, HEAD text for the diff editor (114.a.6)
     "workspace_head_text",
     # Slash commands for the composer's autocomplete and command menu (114.b.P)
@@ -124,9 +142,11 @@ DesktopErrorCode = Literal[
     "unsupported_version",
     "project_folder_busy",
     "project_folder_kind_unsupported",
+    "project_folder_not_found",
     "unknown_operation",
     "frame_too_large",
     "session_not_found",
+    "session_is_running",
     "history_unavailable",
     "too_many_subscriptions",
     "internal_error",
@@ -145,6 +165,8 @@ DesktopErrorCode = Literal[
     "sign_in_method_unsupported",
     "authorization_response_already_submitted",
     "credential_store_unavailable",
+    # Deletion (sidebar-delete)
+    "git_failed",
     # Workspace (114.a.4 §2.3)
     "path_invalid",
     "path_outside_worktree",
@@ -155,6 +177,9 @@ DesktopErrorCode = Literal[
     "file_too_large",
     "file_read_only",
     "file_changed",
+    "file_exists",
+    "rename_unsupported",
+    "trash_unavailable",
     # Settings tab (114.b.S)
     "user_skill_exists",
 ]
@@ -221,6 +246,14 @@ class DesktopEventFrameDAO(BaseModel):
 
 
 # ── Operation payloads ────────────────────────────────────────────────────────
+
+
+class SessionHostShutdownPayloadDAO(BaseModel):
+    """Name the session whose detached host should receive shutdown."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    session_id: str = Field(min_length=1, max_length=64)
 
 
 class ReadSessionHistoryPayloadDAO(BaseModel):
@@ -419,6 +452,36 @@ class SessionListDAO(BaseModel):
     sessions: list[JsonObject] = Field(description="LocalSessionSummaryDAO.model_dump(mode='json') items.")
 
 
+# ── Deletion (sidebar-delete) ─────────────────────────────────────────────
+
+
+class SessionDeletePayloadDAO(BaseModel):
+    """Payload of ``session_delete``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    session_id: str = Field(description="Canonical UUID of the session to delete, descendants included.")
+
+
+class ProjectFolderDeletePreviewPayloadDAO(BaseModel):
+    """Payload of ``project_folder_delete_preview``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    folder_id: UUID = Field(description="Folder whose deletion is previewed.")
+
+
+class ProjectFolderDeletePayloadDAO(BaseModel):
+    """Payload of ``project_folder_delete``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    folder_id: UUID = Field(description="Folder to delete.")
+    delete_sessions: bool = Field(
+        description="True also deletes the histories of the folder's sessions, descendants included."
+    )
+
+
 # ── Workspace, read side (114.a.4 §6.3.4) ─────────────────────────────────────────
 
 
@@ -473,13 +536,44 @@ class WorkspaceReadPayloadDAO(BaseModel):
 # ── Workspace, HEAD text (114.a.6 §6.3.4) ─────────────────────────────────────────
 
 
+EntryDisposal = Literal["trash", "permanent"]
+
+
+class WorkspaceCreateFolderPayloadDAO(BaseModel):
+    """The session and path for a new folder."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    session_id: str
+    path: str
+
+
+class WorkspaceRenamePayloadDAO(BaseModel):
+    """The session and both paths for a no-replace rename."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    session_id: str
+    path: str
+    new_path: str
+
+
+class WorkspaceDeletePayloadDAO(BaseModel):
+    """The entry and the explicitly requested disposal method."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    session_id: str
+    path: str
+    disposal: EntryDisposal
+
+
 class WorkspaceHeadTextPayloadDAO(BaseModel):
     """Payload of ``workspace_head_text``: the committed (HEAD) version of one file, for the diff editor."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     session_id: str = Field(description="Session whose workdir confines the path and runs git.")
-    path: str = Field(description="Relative to the workdir, or absolute inside it. It may be deleted on disk.")
+    path: str = Field(
+        description="Relative to the workdir, or absolute inside it. It may be deleted on disk."
+    )
 
 
 # ── Workspace, working-tree status (114.b.E) ──────────────────────────────────────

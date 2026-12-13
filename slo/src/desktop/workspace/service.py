@@ -19,7 +19,8 @@ import os
 import stat as stat_mode
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, Optional
 
@@ -27,6 +28,9 @@ from config.logger import log_info, log_warning
 from src.agents.tools._gitignore import GitignoreFilter
 from src.desktop.protocol import (
     DesktopRequestError,
+    WorkspaceCreateFolderPayloadDAO,
+    WorkspaceDeletePayloadDAO,
+    WorkspaceRenamePayloadDAO,
     WorkspaceGitStatusPayloadDAO,
     WorkspaceHeadTextPayloadDAO,
     WorkspaceListFilesPayloadDAO,
@@ -34,13 +38,17 @@ from src.desktop.protocol import (
     WorkspaceReadPayloadDAO,
     WorkspaceStatPayloadDAO,
 )
-from src.desktop.workspace.atomic_write import write_text_atomically
+from src.desktop.workspace.atomic_write import WriteCommit, write_text_atomically
 from src.desktop.workspace.dao import (
     FileStampDAO,
     FileVersionDAO,
     LineEnding,
     ReadOnlyReason,
+    WorkspaceCreateFilePayloadDAO,
+    WorkspaceDeleteResultDAO,
     WorkspaceEntryDAO,
+    WorkspaceEntryPathResultDAO,
+    WorkspaceRenameResultDAO,
     WorkspaceFileIndexDAO,
     WorkspaceGitStatusResultDAO,
     WorkspaceHeadTextResultDAO,
@@ -66,7 +74,10 @@ from src.desktop.workspace.limits import (
     WALK_CLOCK_CHECK_EVERY,
     WALK_DEADLINE_SECONDS,
 )
+from src.desktop.workspace.no_replace_rename import NoReplaceRenamer, NoReplaceRenameUnsupportedError
 from src.desktop.workspace.session_workdir import WorkdirSource
+from src.desktop.workspace.tombstones import TombstoneSweeper, is_reserved_entry_name
+from src.desktop.workspace.trash import NodeTrash, TrashUnavailableError
 from src.utils.worktree_path import ConfinedPathDAO, WorktreeConfinement
 
 __all__ = ["WorkspaceFileService"]
@@ -93,6 +104,9 @@ class WorkspaceFileService:
         workdirs: WorkdirSource,
         clock: Callable[[], float] = time.monotonic,
         git: GitRunner = SubprocessGitRunner(),
+        trash: NodeTrash | None = None,
+        renamer: NoReplaceRenamer | None = None,
+        tombstones: TombstoneSweeper | None = None,
     ) -> None:
         """Compose the service.
 
@@ -105,6 +119,9 @@ class WorkspaceFileService:
         self._clock: Callable[[], float] = clock
         self._git: GitRunner = git
         self._versions: _FileVersionCache = _FileVersionCache()
+        self._renamer: NoReplaceRenamer = renamer if renamer is not None else NoReplaceRenamer()
+        self._trash: NodeTrash = trash if trash is not None else NodeTrash(renamer=self._renamer)
+        self._tombstones: TombstoneSweeper = tombstones if tombstones is not None else TombstoneSweeper()
 
     async def stat(self, *, payload: WorkspaceStatPayloadDAO) -> WorkspaceStatResultDAO:
         """Report the entry and stamp of each path; a failed path becomes an error item.
@@ -228,6 +245,132 @@ class WorkspaceFileService:
             precondition=payload.precondition,
         )
         return written
+
+    async def create_file(self, *, payload: WorkspaceCreateFilePayloadDAO) -> WorkspaceWriteResultDAO:
+        """Create a UTF-8 file without replacing any entry at its final name.
+
+        Args:
+            payload (WorkspaceCreateFilePayloadDAO): Session, path and text content.
+
+        Returns:
+            WorkspaceWriteResultDAO: The normalised path and the version of the bytes written.
+
+        Raises:
+            DesktopRequestError: ``session_not_found`` or ``workspace_unavailable`` for the session itself;
+                a confinement code (``path_invalid``, ``path_outside_worktree``, ``file_not_found``);
+                ``invalid_request`` for text that is not UTF-8; ``file_too_large`` over 1 MiB;
+                ``file_exists`` when an entry already has that name; ``rename_unsupported`` when the node
+                cannot refuse replacement; ``internal_error`` for another filesystem failure.
+        """
+        confinement = await self._confinement_for(session_id=payload.session_id)
+        return await asyncio.to_thread(
+            self._write_sync, confinement=confinement, payload=payload, commit="create_only"
+        )
+
+    async def create_folder(self, *, payload: WorkspaceCreateFolderPayloadDAO) -> WorkspaceEntryPathResultDAO:
+        """Create one folder in an existing bound parent.
+
+        Args:
+            payload (WorkspaceCreateFolderPayloadDAO): Session and folder path.
+
+        Returns:
+            WorkspaceEntryPathResultDAO: The normalised path of the new folder.
+
+        Raises:
+            DesktopRequestError: ``session_not_found`` or ``workspace_unavailable`` for the session itself;
+                a confinement code (``path_invalid``, ``path_outside_worktree``, ``file_not_found``);
+                ``file_exists`` when an entry already has that name; ``internal_error`` for another
+                filesystem failure.
+        """
+        confinement = await self._confinement_for(session_id=payload.session_id)
+        return await asyncio.to_thread(self._create_folder_sync, confinement=confinement, payload=payload)
+
+    async def rename_entry(self, *, payload: WorkspaceRenamePayloadDAO) -> WorkspaceRenameResultDAO:
+        """Move an entry without replacing a destination, preserving recovery on partial failure.
+
+        Args:
+            payload (WorkspaceRenamePayloadDAO): Session, source path and new path.
+
+        Returns:
+            WorkspaceRenameResultDAO: The normalised paths and the outcome; ``stopped_halfway`` carries
+                the recovery path.
+
+        Raises:
+            DesktopRequestError: ``session_not_found`` or ``workspace_unavailable`` for the session itself;
+                a confinement code (``path_invalid``, ``path_outside_worktree``, ``file_not_found``);
+                ``path_invalid`` when a folder would move into itself; ``file_exists`` when the destination
+                exists; ``rename_unsupported`` when the node cannot refuse replacement; ``internal_error``
+                for another filesystem failure.
+        """
+        confinement = await self._confinement_for(session_id=payload.session_id)
+        return await asyncio.to_thread(self._rename_entry_sync, confinement=confinement, payload=payload)
+
+    async def delete_entry(self, *, payload: WorkspaceDeletePayloadDAO) -> WorkspaceDeleteResultDAO:
+        """Dispose of the entry itself using only the requested mode.
+
+        Args:
+            payload (WorkspaceDeletePayloadDAO): Session, path and disposal (``trash`` or ``permanent``).
+
+        Returns:
+            WorkspaceDeleteResultDAO: The normalised path and the committed disposal.
+
+        Raises:
+            DesktopRequestError: ``session_not_found`` or ``workspace_unavailable`` for the session itself;
+                a confinement code (``path_invalid``, ``path_outside_worktree``, ``file_not_found``);
+                ``trash_unavailable`` with a path-free reason when the Trash refuses (no permanent
+                fallback happens); ``rename_unsupported`` when a permanent folder delete cannot commit its
+                tombstone; ``internal_error`` for another filesystem failure.
+        """
+        confinement = await self._confinement_for(session_id=payload.session_id)
+        return await asyncio.to_thread(self._delete_entry_sync, confinement=confinement, payload=payload)
+
+    def _create_folder_sync(
+        self, *, confinement: WorktreeConfinement, payload: WorkspaceCreateFolderPayloadDAO
+    ) -> WorkspaceEntryPathResultDAO:
+        """Bind the parent, create the directory and report its confined name."""
+        with _entry_errors(), confinement.bind_entry(raw_path=payload.path, must_exist=False) as entry:
+            entry.create_folder()
+            return WorkspaceEntryPathResultDAO(path=entry.relative)
+
+    def _rename_entry_sync(
+        self, *, confinement: WorktreeConfinement, payload: WorkspaceRenamePayloadDAO
+    ) -> WorkspaceRenameResultDAO:
+        """Rename through both bound parents and preserve a stopped rename's path."""
+        with (
+            _entry_errors(),
+            confinement.bind_entry(raw_path=payload.path, must_exist=True) as source,
+            confinement.bind_entry(raw_path=payload.new_path, must_exist=False) as target,
+        ):
+            status = source.require_status()
+            if source.contains_parent_of(target=target, status=status):
+                raise DesktopRequestError(
+                    code="path_invalid", message="A folder cannot be moved into itself."
+                )
+            if source.is_case_alias_of(target=target, status=status):
+                outcome = source.rename_case_only(new_name=target.name, renamer=self._renamer)
+            else:
+                outcome = source.rename_to(target=target, renamer=self._renamer)
+            return WorkspaceRenameResultDAO(
+                path=source.relative,
+                new_path=target.relative,
+                outcome=outcome.outcome,
+                recovery_path=(
+                    "/".join((*source.parent_parts, outcome.recovery_name))
+                    if outcome.recovery_name is not None
+                    else None
+                ),
+            )
+
+    def _delete_entry_sync(
+        self, *, confinement: WorktreeConfinement, payload: WorkspaceDeletePayloadDAO
+    ) -> WorkspaceDeleteResultDAO:
+        """Apply the chosen disposal mode without fallback."""
+        with _entry_errors(), confinement.bind_entry(raw_path=payload.path, must_exist=True) as entry:
+            if payload.disposal == "trash":
+                entry.move_to_trash(trash=self._trash)
+            else:
+                entry.remove_permanently(renamer=self._renamer, sweeper=self._tombstones)
+            return WorkspaceDeleteResultDAO(path=entry.relative, disposal=payload.disposal)
 
     async def head_text(self, *, payload: WorkspaceHeadTextPayloadDAO) -> WorkspaceHeadTextResultDAO:
         """Return the committed (HEAD) version of one file, for the diff editor (114.a.6).
@@ -427,7 +570,11 @@ class WorkspaceFileService:
         )
 
     def _write_sync(
-        self, *, confinement: WorktreeConfinement, payload: WorkspaceWritePayloadDAO
+        self,
+        *,
+        confinement: WorktreeConfinement,
+        payload: WorkspaceWritePayloadDAO | WorkspaceCreateFilePayloadDAO,
+        commit: WriteCommit = "replace",
     ) -> WorkspaceWriteResultDAO:
         """Validate, confine, check and write one file. Runs in a worker thread.
 
@@ -441,6 +588,10 @@ class WorkspaceFileService:
         Raises:
             DesktopRequestError: See :meth:`write_file`.
         """
+        if isinstance(payload, WorkspaceCreateFilePayloadDAO):
+            if commit != "create_only":
+                raise ValueError("New files require a create-only commit.")
+            return self._create_file_sync(confinement=confinement, payload=payload)
         data: bytes = _text_bytes_of(content_base64=payload.content_base64)
         confined: ConfinedPathDAO = _confine(
             confinement=confinement,
@@ -472,6 +623,62 @@ class WorkspaceFileService:
         # The next read must not reuse an older hash for an equal stamp (a coarse-mtime filesystem).
         self._versions.remember(path=confined.absolute, version=version)
         return WorkspaceWriteResultDAO(path=confined.relative, version=version)
+
+    def _create_file_sync(
+        self, *, confinement: WorktreeConfinement, payload: WorkspaceCreateFilePayloadDAO
+    ) -> WorkspaceWriteResultDAO:
+        """Use the bound parent and return a version of the bytes actually committed."""
+        try:
+            data: bytes = payload.content.encode("utf-8")
+        except UnicodeEncodeError as failure:
+            raise DesktopRequestError(
+                code="invalid_request", message="The file content is not valid UTF-8."
+            ) from failure
+        if len(data) > EDIT_MAX_BYTES:
+            raise DesktopRequestError(code="file_too_large", message="This file is larger than 1 MiB.")
+        with _entry_errors(), confinement.bind_entry(raw_path=payload.path, must_exist=False) as entry:
+            status = write_text_atomically(
+                target=entry.parent_path / entry.name,
+                data=data,
+                mode=None,
+                before_replace=_no_extra_precondition,
+                commit="create_only",
+                directory=entry.directory,
+                renamer=self._renamer,
+            )
+            assert status is not None  # create-only returns the temp inode's stat, never reopens the name
+            version = FileVersionDAO(
+                mtime_ns=status.st_mtime_ns,
+                size_bytes=status.st_size,
+                sha256=hashlib.sha256(data).hexdigest(),
+            )
+            return WorkspaceWriteResultDAO(path=entry.relative, version=version)
+
+
+@contextmanager
+def _entry_errors() -> Iterator[None]:
+    """Translate entry operation failures without logging paths or content."""
+    try:
+        yield
+    except FileExistsError as failure:
+        raise DesktopRequestError(
+            code="file_exists", message="An entry with that name already exists."
+        ) from failure
+    except NoReplaceRenameUnsupportedError as failure:
+        raise DesktopRequestError(
+            code="rename_unsupported", message="This node cannot make that change without replacing entries."
+        ) from failure
+    except TrashUnavailableError as failure:
+        raise DesktopRequestError(code="trash_unavailable", message=failure.reason) from failure
+    except OSError as failure:
+        log_warning(msg="desktop_workspace_entry_change_failed", errno=failure.errno)
+        raise DesktopRequestError(
+            code="internal_error", message="The workspace entry could not be changed."
+        ) from failure
+
+
+def _no_extra_precondition() -> None:
+    """Rely on the create-only writer's bound-parent name check."""
 
 
 class _WalkDeadline:
@@ -610,7 +817,7 @@ def _visible_entry(
     Returns:
         Optional[WorkspaceEntryDAO]: The entry, or None when hidden.
     """
-    if item.name == _GIT_FOLDER_NAME:
+    if item.name == _GIT_FOLDER_NAME or is_reserved_entry_name(name=item.name):
         return None
     is_directory: bool = item.is_dir()
     if ignore.is_ignored(Path(item.path), is_directory=is_directory):
@@ -648,7 +855,12 @@ def _index_files(*, root: Path, deadline: _WalkDeadline) -> WorkspaceFileIndexDA
             if deadline.is_passed_after_visit():
                 return WorkspaceFileIndexDAO(paths=sorted(paths), truncated=True)
             relative: str = _joined(parent=folder_relative, name=item.name)
-            if item.name == _GIT_FOLDER_NAME or item.is_symlink() and item.is_dir():
+            if (
+                item.name == _GIT_FOLDER_NAME
+                or is_reserved_entry_name(name=item.name)
+                or item.is_symlink()
+                and item.is_dir()
+            ):
                 continue
             if item.is_dir(follow_symlinks=False):
                 if not ignore.is_ignored(Path(item.path), is_directory=True):

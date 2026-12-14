@@ -367,8 +367,10 @@ def test_a2_rejects_excluded_and_malformed_candidates(
     goroot, modules, _ = go_toolchain
     go: ExternalSourceRoots = discover(search_path=go_search_path(goroot=goroot))
     monkeypatch.setenv(name="GOROOT", value="/")
-    # §5.2 Step B requires refusal before Step D can classify the reported path.
+    caplog.clear()
+    # §5.2 Step B refuses GOROOT=/ before Step D's X1 can classify it as system_root.
     assert paths_of(roots=go.compute(worktree=worktree, language="go")) == []
+    assert reasons_of(caplog=caplog) == ["goroot_mismatch"]
     monkeypatch.setenv(name="GOROOT", value=str(goroot))
     monkeypatch.setenv(name="GOMODCACHE", value=str(home))
     caplog.clear()

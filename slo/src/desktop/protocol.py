@@ -40,6 +40,7 @@ __all__ = [
     "GetSessionSettingsPayloadDAO",
     "GetSettingsReceiptPayloadDAO",
     "JsonObject",
+    "LanguageServersStatusPayloadDAO",
     "ProjectFolderDeletePayloadDAO",
     "ProjectFolderDeletePreviewPayloadDAO",
     "ReadSessionHistoryPayloadDAO",
@@ -135,6 +136,8 @@ DesktopOperation = Literal[
     "slo_instructions_stat",
     "slo_instructions_read",
     "slo_instructions_write",
+    # Language servers: node-wide status (07.a.3)
+    "language_servers_status",
 ]
 
 DesktopErrorCode = Literal[
@@ -246,6 +249,12 @@ class DesktopEventFrameDAO(BaseModel):
 
 
 # ── Operation payloads ────────────────────────────────────────────────────────
+
+
+class LanguageServersStatusPayloadDAO(BaseModel):
+    """The node-wide language-server status operation takes no inputs."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
 
 class SessionHostShutdownPayloadDAO(BaseModel):

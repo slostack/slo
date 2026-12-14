@@ -12,6 +12,7 @@ from typer._click.core import Context as ClickContext
 from src.cli.channel_commands import channel_app
 from src.cli.connector_commands import connect_command, connector_app
 from src.cli.desktop_commands import desktop_app
+from src.cli.language_server_commands import lsp_install, lsp_proxy
 from src.cli.plugin import plugin_app
 from src.cli.schedule_commands import schedule_app
 from src.cli.session_host_commands import session_host_app
@@ -92,6 +93,8 @@ app.add_typer(channel_app, name="channel")
 app.add_typer(connector_app, name="connector")
 app.command(name="connect")(connect_command)
 app.add_typer(desktop_app, name="desktop-helper", hidden=True)
+app.command(name="lsp-proxy", hidden=True)(lsp_proxy)
+app.command(name="lsp-install", hidden=True)(lsp_install)
 app.add_typer(session_host_app, name="session-host", hidden=True)
 
 

@@ -1,0 +1,23 @@
+{
+  "catalog_version": 1,
+  "library_source_suffixes": { "python": [".py", ".pyi"], "go": [".go"] },
+  "servers": [
+    { "server_id": "basedpyright", "languages": ["python"], "pinned_version": "1.40.2",
+      "launch": { "managed_argv": ["{install_dir}/venv/bin/basedpyright-langserver", "--stdio"],
+                  "path_executable": "basedpyright-langserver", "path_arguments": ["--stdio"] },
+      "requires": [],
+      "library_subpath": "venv/lib/{venv_python}/site-packages/basedpyright/dist/typeshed-fallback",
+      "install_steps": [
+        { "argv": ["{slo_python}", "-m", "venv", "{install_dir}/venv"], "environment": {} },
+        { "argv": ["{install_dir}/venv/bin/python", "-m", "pip", "install", "--disable-pip-version-check",
+                   "basedpyright=={pinned_version}"], "environment": {} } ],
+      "settings": { "basedpyright": { "analysis": { "diagnosticMode": "openFilesOnly" } } } },
+    { "server_id": "gopls", "languages": ["go"], "pinned_version": "v0.24.0",
+      "launch": { "managed_argv": ["{install_dir}/bin/gopls"], "path_executable": "gopls", "path_arguments": [] },
+      "requires": ["go"],
+      "library_subpath": null,
+      "install_steps": [ { "argv": ["go", "install", "golang.org/x/tools/gopls@{pinned_version}"],
+                           "environment": { "GOBIN": "{install_dir}/bin" } } ],
+      "settings": {} }
+  ]
+}

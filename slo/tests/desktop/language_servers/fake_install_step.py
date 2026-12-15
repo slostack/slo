@@ -9,10 +9,11 @@ import time
 from pathlib import Path
 
 
-def publish_pid(*, directory: Path, name: str) -> None:
-    pending = directory / f"{name}.tmp"
+def publish_pid(*, directory: Path, name: str, suffix: str = "pid") -> None:
+    """Publish our PID atomically as a readiness or group-ownership marker."""
+    pending: Path = directory / f"{name}.tmp"
     pending.write_text(str(os.getpid()))
-    pending.replace(directory / f"{name}.pid")
+    pending.replace(directory / f"{name}.{suffix}")
 
 
 def install_binary() -> None:
@@ -73,6 +74,9 @@ def main() -> int:
     mode = os.environ.get("FAKE_STEP_MODE", "succeed")
     if mode == "ignore-term-with-grandchild":
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if os.getpid() == os.getpgrp():
+        # Publish the group before spawning; step.pid is the later readiness event.
+        publish_pid(directory=directory, name="step", suffix="pgid")
     if mode in {"ignore-term-with-grandchild", "leader-exits-leaving-grandchild"}:
         subprocess.Popen(args=[sys.executable, __file__, "--grandchild"])
         while not (directory / "grandchild.pid").exists():

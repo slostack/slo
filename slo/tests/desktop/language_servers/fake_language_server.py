@@ -87,7 +87,7 @@ def _serve(*, modes: set[str], log_path: Path | None) -> None:
         method = message.get("method")
         if method in ("shutdown", "exit") and "ignore-shutdown" in modes:
             continue
-        if method == "exit":
+        if method == "exit" or (method == "fixture/exit" and "exit-on-request" in modes):
             return
         if method is None or "id" not in message:
             continue
@@ -146,14 +146,13 @@ def main() -> None:
         _park()
 
     modes = set(os.environ.get("FAKE_LS_MODE", "normal").split(","))
+    if pid_dir is not None and os.getpid() == os.getpgrp():
+        # Record the group before creating any descendants, even if startup fails.
+        _write_pid(pid_file=pid_dir / "server.pgid")
     if "spawn-grandchild" in modes:
         subprocess.Popen(args=[sys.executable, __file__, "--grandchild"], stdin=subprocess.DEVNULL)
     if pid_dir is not None:
         _write_pid(pid_file=pid_dir / "server.pid")
-    if "exit-soon" in modes:
-        exit_timer = threading.Timer(interval=0.5, function=os._exit, args=(0,))
-        exit_timer.daemon = True
-        exit_timer.start()
     if "flood" in modes:
         threading.Thread(target=_flood, daemon=True).start()
     log_name = os.environ.get("FAKE_LS_LOG")

@@ -431,7 +431,9 @@ class ClaudeSDKRuntime:
                             message.data.get("quota_rejection")
                         )
                     except ValidationError:
-                        raise ClaudeBridgeError.protocol_error() from None
+                        raise ClaudeBridgeError.protocol_error(
+                            reason="quota_rejection_frame_invalid"
+                        ) from None
                     assembly.validate_scope(
                         session_id=rejection.native_session_id,
                         parent_tool_use_id=rejection.parent_tool_use_id,

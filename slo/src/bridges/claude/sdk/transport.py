@@ -75,7 +75,7 @@ class ValidatedClaudeTransport(Transport):
         """
         async for message in self._transport.read_messages():
             if message.get("type") == "system" and message.get("subtype") == "slo_quota_rejected":
-                raise ClaudeBridgeError.protocol_error()
+                raise ClaudeBridgeError.protocol_error(reason="quota_rejection_frame_unexpected")
             notification = self._build_quota_notification(message=message)
             if notification is not None:
                 yield notification
@@ -96,21 +96,21 @@ class ValidatedClaudeTransport(Transport):
         if message.get("type") == "assistant" and message.get("error") == "rate_limit":
             payload = message.get("message")
             if not isinstance(payload, dict) or not isinstance(payload.get("content"), list):
-                raise ClaudeBridgeError.protocol_error()
+                raise ClaudeBridgeError.protocol_error(reason="quota_error_payload_malformed")
             for block in payload["content"]:
                 if (
                     not isinstance(block, dict)
                     or block.get("type") != "text"
                     or not isinstance(block.get("text"), str)
                 ):
-                    raise ClaudeBridgeError.protocol_error()
+                    raise ClaudeBridgeError.protocol_error(reason="quota_error_block_not_text")
         elif (
             message.get("type") == "result"
             and type(message.get("api_error_status")) is int
             and message["api_error_status"] == 429
         ):
             if message.get("is_error") is not True:
-                raise ClaudeBridgeError.protocol_error()
+                raise ClaudeBridgeError.protocol_error(reason="quota_result_not_flagged_error")
         else:
             return None
         try:
@@ -120,7 +120,7 @@ class ValidatedClaudeTransport(Transport):
                 reset_at=cls._normalize_quota_reset(message=message),
             )
         except ValidationError:
-            raise ClaudeBridgeError.protocol_error() from None
+            raise ClaudeBridgeError.protocol_error(reason="quota_rejection_invalid") from None
         return {
             "type": "system",
             "subtype": "slo_quota_rejected",
@@ -158,10 +158,10 @@ class ValidatedClaudeTransport(Transport):
             return
         payload = message.get("message")
         if not isinstance(payload, dict) or not isinstance(payload.get("content"), list):
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="assistant_content_malformed")
         for block in payload["content"]:
             if not isinstance(block, dict) or block.get("type") not in ("text", "thinking", "tool_use"):
-                raise ClaudeBridgeError.protocol_error()
+                raise ClaudeBridgeError.protocol_error(reason="assistant_block_type_unsupported")
 
     async def close(self) -> None:
         """Preserve SDK-owned underlying cleanup, without a second lifetime."""

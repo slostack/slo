@@ -12,14 +12,17 @@ restart recovery pause shows a visible notice (108.1 §2/§6).
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import AsyncExitStack, suppress
+from contextvars import Context
 from pathlib import Path
 from typing import Optional
 from uuid import UUID, uuid4
 
 import pytest
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.outputs import ChatGenerationChunk
 from langchain_core.tools import BaseTool, tool
 from textual.binding import Binding
 from pydantic import Field, PrivateAttr
@@ -29,7 +32,8 @@ from src.agents.slo_agent.agent import SloAgent
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.sessions.service import SloAgentSession
 from src.channels.dao import ChannelMessageDAO, NewMessageDAO, ParticipantDAO
-from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_for_session
+from src.agents.slo_agent.channel_delivery.poller import ChannelPoller, channel_participant_id_for_session
+from src.agents.slo_agent.channel_delivery.turn_runner import TurnOutcomeDAO
 from src.channels.gateway import ChannelGateway
 from src.channels.repository import ChannelRepository
 from src.tui.app import SloTUI
@@ -922,16 +926,24 @@ class SequencedGateFauxChatModel(FauxChatModel):
     call_releases: list[asyncio.Event] = Field(
         description="One release event per scripted model call, consumed in order.",
     )
+    call_starts: Sequence[asyncio.Event] = Field(default=(), description="Events set on provider entry.")
     _calls_served: int = PrivateAttr(default=0)
 
-    def __init__(self, *, responses: Sequence[AIMessage], call_releases: list[asyncio.Event]) -> None:
+    def __init__(
+        self,
+        *,
+        responses: Sequence[AIMessage],
+        call_releases: list[asyncio.Event],
+        call_starts: Sequence[asyncio.Event] = (),
+    ) -> None:
         """Store the scripted responses and the per-call release events.
 
         Args:
             responses (Sequence[AIMessage]): Scripted responses consumed in order.
             call_releases (list[asyncio.Event]): One gate per model call.
+            call_starts (Sequence[asyncio.Event]): Optional provider-entry signals, in call order.
         """
-        super().__init__(responses=responses, call_releases=call_releases)
+        super().__init__(responses=responses, call_releases=call_releases, call_starts=call_starts)
 
     def bind_tools(
         self,
@@ -944,6 +956,7 @@ class SequencedGateFauxChatModel(FauxChatModel):
         clone: SequencedGateFauxChatModel = SequencedGateFauxChatModel(
             responses=list(self.queue),
             call_releases=self.call_releases,
+            call_starts=self.call_starts,
         )
         clone.bound_tools = list(tools)
         clone._calls_served = self._calls_served
@@ -951,14 +964,16 @@ class SequencedGateFauxChatModel(FauxChatModel):
 
     async def _astream(
         self,
-        messages: list,
+        messages: list[BaseMessage],
         stop: Optional[list[str]] = None,
         run_manager: Optional[AsyncCallbackManagerForLLMRun] = None,
         **kwargs: object,
-    ):
-        """Hold call N until its release event, then stream the scripted chunks."""
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        """Signal entry to call N, then hold it until released before streaming."""
         index: int = self._calls_served
         self._calls_served += 1
+        if index < len(self.call_starts):
+            self.call_starts[index].set()
         if index < len(self.call_releases):
             await self.call_releases[index].wait()
         async for chunk in super()._astream(messages=messages, stop=stop, run_manager=run_manager, **kwargs):
@@ -973,76 +988,129 @@ class TestAbortEscalationNeverKillsALaterRun:
     quick ``/queue resume`` started after the aborted one had wound down.
     """
 
-    async def test_abort_grace_does_not_cancel_a_resumed_run(self, tmp_path: Path) -> None:
-        """/abort during a held run; a resumed run held past the grace completes."""
+    async def test_abort_grace_does_not_cancel_a_resumed_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Resume while the abort unwinds, then hold the next run through grace expiry."""
+        aborted_run_started: asyncio.Event = asyncio.Event()
+        resumed_run_started: asyncio.Event = asyncio.Event()
         release_aborted_run: asyncio.Event = asyncio.Event()
         release_resumed_run: asyncio.Event = asyncio.Event()
+        abort_grace_armed: asyncio.Event = asyncio.Event()
+        abort_grace_expired: asyncio.Event = asyncio.Event()
+        loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
+        call_later: Callable[..., asyncio.TimerHandle] = loop.call_later
+
+        async def cancel_expiry_task(*, expiry_task: asyncio.Task[None]) -> None:
+            """Cancel and join the escalation if the later run never starts."""
+            expiry_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await expiry_task
+
+        def observe_abort_timer(
+            delay: float, callback: Callable[..., object], *args: object, context: Optional[Context] = None
+        ) -> asyncio.TimerHandle:
+            """Keep the real grace delay, but gate escalation on entry to the later run."""
+            if getattr(callback, "__module__", None) != ChannelPoller.__module__:
+                return call_later(delay, callback, *args, context=context)
+
+            async def expire_abort_grace() -> None:
+                """Invoke the real escalation only while the next provider call is held."""
+                await asyncio.wait_for(fut=resumed_run_started.wait(), timeout=20.0)
+                assert not release_resumed_run.is_set()
+                callback(*args)
+                abort_grace_expired.set()
+
+            def start_abort_grace_expiry() -> None:
+                """Start the gated escalation when the real timer elapses."""
+                expiry_task: asyncio.Task[None] = loop.create_task(coro=expire_abort_grace())
+                abort_cleanup.push_async_callback(cancel_expiry_task, expiry_task=expiry_task)
+
+            timer: asyncio.TimerHandle = call_later(delay=delay, callback=start_abort_grace_expiry, context=context)
+            abort_cleanup.callback(timer.cancel)
+            abort_grace_armed.set()
+            return timer
+
         model: SequencedGateFauxChatModel = SequencedGateFauxChatModel(
             responses=[AIMessage(content="aborted run"), AIMessage(content="resumed answer")],
             call_releases=[release_aborted_run, release_resumed_run],
+            call_starts=[aborted_run_started, resumed_run_started],
         )
         session: SloAgentSession = _build_session(tmp_path=tmp_path, responses=[], model=model)
         gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
         app: SloTUI = SloTUI(session=session, channel_gateway=gateway)
         try:
-            async with app.run_test() as pilot:
+            async with app.run_test() as pilot, AsyncExitStack() as abort_cleanup:
+                abort_cleanup.callback(release_aborted_run.set)
+                abort_cleanup.callback(release_resumed_run.set)
                 await pilot.pause()
                 prompt_input: PromptInputComponent = app.query_one(PromptInputComponent)
-                poller = session.channel_poller
+                poller: Optional[ChannelPoller] = session.channel_poller
                 assert poller is not None
                 agent_id: UUID = channel_participant_id_for_session(session_id=session.session_id)
 
-                async def _conversation() -> list[ChannelMessageDAO]:
-                    return await gateway.repository.list_conversation_messages(agent_session_id=agent_id)
-
                 prompt_input.text = "first"
                 await pilot.press("enter")
-                await pump_until(pilot=pilot, predicate=lambda: poller.busy)
+                await pump_until(pilot=pilot, predicate=aborted_run_started.is_set, max_cycles=200)
+                aborted_task: Optional[asyncio.Task[TurnOutcomeDAO]] = poller.current_run_task
+                assert aborted_run_started.is_set() and aborted_task is not None and poller.busy
                 prompt_input.text = "second"
                 await pilot.press("enter")
-                await pilot.pause()
 
-                # /abort during the held run: the escalation binds to THIS run.
-                prompt_input.text = "/abort"
-                await pilot.press("enter")
-                await pump_until(pilot=pilot, predicate=lambda: poller.paused == "aborted")
+                # /abort during the held run: observe the timer it arms for this run.
+                with monkeypatch.context() as timer_observer:
+                    timer_observer.setattr(target=loop, name="call_later", value=observe_abort_timer)
+                    prompt_input.text = "/abort"
+                    await pilot.press("enter")
+                    await pump_until(pilot=pilot, predicate=abort_grace_armed.is_set, max_cycles=200)
+                assert abort_grace_armed.is_set() and poller.paused == "aborted"
 
-                release_aborted_run.set()
-                await pump_until(pilot=pilot, predicate=lambda: not poller.busy)
-                await pilot.pause()
-
-                # A quick resume starts the next run inside the grace window;
-                # hold it at the provider boundary past the grace.
+                # Resume must survive settlement of the old run even when the command wins that race.
                 prompt_input.text = "/queue resume"
                 await pilot.press("enter")
-                await pump_until(pilot=pilot, predicate=lambda: poller.busy)
-                await asyncio.sleep(2.6)
+                await pump_until(pilot=pilot, predicate=lambda: poller.paused is None, max_cycles=200)
+                assert poller.paused is None and not aborted_task.done()
+                release_aborted_run.set()
 
+                await pump_until(
+                    pilot=pilot,
+                    predicate=lambda: resumed_run_started.is_set() and poller.busy and poller.paused is None,
+                    max_cycles=200,
+                )
+                assert poller.paused is None, "settling the aborted run overwrote /queue resume"
+                resumed_task: Optional[asyncio.Task[TurnOutcomeDAO]] = poller.current_run_task
+                assert aborted_task.done() and resumed_task is not None and resumed_task is not aborted_task
+                assert resumed_run_started.is_set() and poller.busy
+
+                await pump_until(pilot=pilot, predicate=abort_grace_expired.is_set, max_cycles=200)
+                assert abort_grace_expired.is_set() and poller.current_run_task is resumed_task
+                assert poller.busy and not resumed_task.cancelling()
+                assert poller.paused is None
                 release_resumed_run.set()
-                await pump_until(pilot=pilot, predicate=lambda: not poller.busy)
-                await pilot.pause()
+                await pump_until(pilot=pilot, predicate=lambda: poller.current_run_task is None, max_cycles=200)
+                assert poller.current_run_task is None
+                assert not resumed_task.cancelled()
                 assert poller.paused is None
 
-                async def _resumed_reply_completed() -> bool:
-                    conversation: list[ChannelMessageDAO] = await _conversation()
-                    resumed = next(
-                        (
-                            r
-                            for r in conversation
-                            if r.message_contents == "second" and r.accepted_at is not None
-                        ),
-                        None,
-                    )
-                    if resumed is None:
-                        return False
-                    replies = [
-                        r
-                        for r in conversation
-                        if r.message_type == "reply" and r.in_reply_to_id == resumed.id
-                    ]
-                    return len(replies) == 1 and replies[0].message_contents == "resumed answer"
-
-                await _wait_until_db(predicate=_resumed_reply_completed, timeout_seconds=10.0)
+                # The poller settles the reply before it clears the current task.
+                conversation: list[ChannelMessageDAO] = await gateway.repository.list_conversation_messages(
+                    agent_session_id=agent_id
+                )
+                resumed: Optional[ChannelMessageDAO] = next(
+                    (
+                        message
+                        for message in conversation
+                        if message.message_contents == "second" and message.accepted_at is not None
+                    ),
+                    None,
+                )
+                assert resumed is not None
+                replies: list[str] = [
+                    message.message_contents
+                    for message in conversation
+                    if message.message_type == "reply" and message.in_reply_to_id == resumed.id
+                ]
+                assert replies == ["resumed answer"]
         finally:
             await gateway.close()
 

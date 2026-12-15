@@ -43,6 +43,51 @@ async def test_cancelled_registry_transaction_drains_before_close(tmp_path: Path
         await operation
 
 
+async def test_provisioner_closes_as_workspace_thread_finishes(tmp_path: Path) -> None:
+    """Close the real provisioning lane even if directory completion races cancellation."""
+    desktop_home: Path = tmp_path / "desktop"
+    project_home: Path = tmp_path / "project"
+    project_home.mkdir()
+    loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
+    directory_created: asyncio.Event = asyncio.Event()
+    release_thread: threading.Event = threading.Event()
+
+    def make_directory(target: WorkspaceDirectoryTarget) -> None:
+        """Create the real directory, then hold the thread at the point of returning."""
+        make_workspace_directory(target=target)
+        loop.call_soon_threadsafe(directory_created.set)
+        assert release_thread.wait(timeout=5)
+
+    service: ProjectFolderService = ProjectFolderService.create(
+        desktop_home=desktop_home, make_workspace_directory=make_directory
+    )
+    folder = await service.create_folder(
+        payload=CreateProjectFolderPayloadDAO(
+            request_id=uuid4(), kind="workspace", project_home=str(project_home), name="notes"
+        )
+    )
+    try:
+        async with asyncio.timeout(delay=5):
+            await directory_created.wait()
+            # Python 3.11 wait_for creates a separate task for to_thread. Let that
+            # task finish, then close before the lane can resume from wait_for.
+            thread_tasks: list[asyncio.Task[None]] = [
+                task for task in asyncio.all_tasks(loop=loop) if task.get_coro().__qualname__ == "to_thread"
+            ]
+            release_thread.set()
+            while any(not task.done() for task in thread_tasks):
+                await asyncio.sleep(delay=0)
+            await service.close()
+    finally:
+        release_thread.set()
+        async with asyncio.timeout(delay=5):
+            await service.close()
+
+    assert Path(folder.folder_path).is_dir()
+    with sqlite3.connect(database=desktop_home / "project-folders.db") as connection:
+        assert connection.execute("SELECT state FROM project_folders").fetchall() == [("creating",)]
+
+
 async def test_unexpected_workspace_error_does_not_stop_next_job(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

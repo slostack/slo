@@ -843,11 +843,14 @@ class HerdrReporter:
             self._log_failure(category="release_unavailable")
         if self._binding is not None and self._sequence_safe:
             self._close_deadline = asyncio.get_running_loop().time() + 2.0
+            close_budget: asyncio.Timeout = asyncio.timeout_at(when=self._close_deadline)
             try:
-                async with asyncio.timeout_at(when=self._close_deadline):
+                async with close_budget:
                     await self._shutdown_release()
-            except Exception:
-                self._cleanup_failed = True
+            except Exception as exc:
+                # Budget expiry during optional clears cannot undo confirmed withdrawal.
+                if not (isinstance(exc, TimeoutError) and close_budget.expired() and self._shutdown_released):
+                    self._cleanup_failed = True
                 self._log_failure(category="release_unavailable")
         return self._close_outcome()
 

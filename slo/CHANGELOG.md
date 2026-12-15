@@ -69,6 +69,17 @@ sessions on a node.
   or the first line of the first user message (up to 80 characters), with
   "Untitled discussion" as the fallback.
 
+### Fixes
+
+- Channel delivery: settling an aborted run no longer overwrites a resume queued
+  with `/queue`. An abort in a later run can still pause the queue.
+- herdr: if the 2-second close budget runs out during the optional display clear
+  after a confirmed release, the close result stays "safe" instead of becoming a
+  lasting "uncertain".
+- Desktop helper: on Python 3.11 the project folder provisioner could swallow the
+  shutdown cancel, so `close()` hung and the helper never exited. It now uses
+  `asyncio.timeout` and checks for cancellation before taking the next job.
+
 ## [0.37.0] — 2026-12-10
 
 Changes since v0.36.1. This release teaches agents to draw trading charts and lets

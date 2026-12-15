@@ -1,6 +1,9 @@
 """Sanitized operational failures at the native boundary."""
 
+import logging
 from datetime import datetime, timedelta
+
+_LOGGER: logging.Logger = logging.getLogger(__name__)
 
 
 class ClaudeBridgeError(RuntimeError):
@@ -12,12 +15,16 @@ class ClaudeBridgeError(RuntimeError):
         super().__init__(safe_message[:300])
 
     @classmethod
-    def protocol_error(cls) -> "ClaudeBridgeError":
+    def protocol_error(cls, *, reason: str) -> "ClaudeBridgeError":
         """Construct the fixed payload-free failure for malformed native responses.
+
+        Args:
+            reason (str): Snake_case code naming the check that failed; never payload data.
 
         Returns:
             A new safe error; no native content or lifecycle state is retained.
         """
+        _LOGGER.warning("claude_bridge protocol_error reason=%s", reason)
         return ClaudeBridgeError(
             code="stream_protocol_failed", safe_message="Malformed or unfinished Claude response."
         )

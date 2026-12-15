@@ -167,6 +167,7 @@ class ChannelPoller:
         self._running_row_started: bool = False
         self._queue_admission_lock: asyncio.Lock = asyncio.Lock()
         self._paused_reason: Optional[str] = None
+        self._resumed_aborted_run: Optional[asyncio.Task[TurnOutcomeDAO]] = None
         self._stopping: bool = False
         self._started: bool = False
         self._start_settled: asyncio.Event = asyncio.Event()
@@ -325,9 +326,12 @@ class ChannelPoller:
             reason (str): Why the poller paused, shown by ``/queue``.
         """
         self._paused_reason = reason
+        self._resumed_aborted_run = None
 
     def resume(self) -> None:
-        """Continue after a pause."""
+        """Continue after a pause, even if the aborted run is still settling."""
+        if self._paused_reason == "aborted":
+            self._resumed_aborted_run = self._run_task
         self._paused_reason = None
         self._gateway.local_wake(recipient_id=self._participant_id).set()
 
@@ -685,15 +689,16 @@ class ChannelPoller:
         if run_task is None or row is None:
             self._run_task = None
             self._running_row = None
+            self._resumed_aborted_run = None
             return
         outcome: Optional[TurnOutcomeDAO] = self._finished_run_outcome(run_task=run_task)
-        if outcome is None:
-            self._paused_reason = "aborted"
-        elif outcome.status == "not_started":
+        # An explicit resume acknowledges this abort; settling or retrying the same
+        # run must not undo it. An abort in a later run can still pause the queue.
+        if (outcome is None or outcome.status == "aborted") and run_task is not self._resumed_aborted_run:
+            self.pause(reason="aborted")
+        if outcome is not None and outcome.status == "not_started":
             await self._gateway.cancel(message_id=row.id, reason="start_failed")
-        else:
-            if outcome.status == "aborted":
-                self._paused_reason = "aborted"
+        elif outcome is not None:
             try:
                 await self._replies.write(request=row, outcome=outcome)
             except RecipientClosedError as error:
@@ -705,6 +710,7 @@ class ChannelPoller:
         self._run_task = None
         self._running_row = None
         self._running_row_started = False
+        self._resumed_aborted_run = None
         self._boundary_inbox.release(message_id=row.id)
 
     def _log_reply_refused_by_closed_sender(

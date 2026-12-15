@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.38.0] — 2026-12-14
+## [0.38.0] — 2026-12-15
 
 Changes since v0.37.0. This release adds language servers and code navigation for
 Slo Desktop, and lets the desktop helper manage project folders, worktree files and

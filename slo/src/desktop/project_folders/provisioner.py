@@ -98,7 +98,12 @@ class ProjectFolderProvisioner:
 
     async def _run(self) -> None:
         """Process the lane until shutdown."""
+        lane: asyncio.Task[None] | None = asyncio.current_task()
+        assert lane is not None
         while True:
+            # Re-raise a swallowed shutdown cancellation between jobs, without interrupting cleanup.
+            if lane.cancelling():
+                raise asyncio.CancelledError
             folder = await self._queue.get()
             try:
                 if str(folder.folder_id) in self._recovery_ids:
@@ -118,7 +123,9 @@ class ProjectFolderProvisioner:
                     target = WorkspaceDirectoryTarget(
                         desktop_home=self._home, project_name=folder.project_name, name=folder.name
                     )
-                    await asyncio.wait_for(asyncio.to_thread(self._make_directory, target), timeout=self._deadline)
+                    # On Python 3.11, wait_for can swallow cancellation when its child finishes.
+                    async with asyncio.timeout(delay=self._deadline):
+                        await asyncio.to_thread(self._make_directory, target)
                 except WorkspaceEffectUnverified:
                     await self._registry.finish(
                         folder_id=folder.folder_id, state="needs_attention", problem="effect_unverified"
@@ -205,7 +212,7 @@ class ProjectFolderProvisioner:
             os.close(fd)
 
     async def close(self) -> None:
-        """Cancel and join the lane, leaving unfinished rows for recovery."""
+        """Cancel and join the lane, which rechecks cancellation before taking another job."""
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)

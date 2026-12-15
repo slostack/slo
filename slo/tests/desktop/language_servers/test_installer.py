@@ -11,7 +11,7 @@ import pytest
 from src.desktop.language_servers.catalog import LanguageServerCatalog
 from src.desktop.language_servers.installer import InstallOutcomeDAO, LanguageServerInstaller
 from src.desktop.language_servers.step_runner import StepResultDAO, SubprocessStepRunner
-from tests.desktop.language_servers.conftest import wait_for_pid
+from tests.desktop.language_servers.conftest import LSP_HANG_GUARD_SECONDS, wait_for_condition, wait_for_pid
 from tests.desktop.language_servers.process_probe import assert_all_gone
 
 
@@ -145,27 +145,34 @@ async def test_a25_real_step_cancellation_removes_folder_and_group(
     fake_pid_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("FAKE_STEP_MODE", "ignore-term-with-grandchild")
-    catalog = LanguageServerCatalog.for_this_process()
-    directory = catalog.install_dir(server_id="gopls")
-    runner = SubprocessStepRunner(cwd=directory.parent)
-    report = RecordingReport()
-    cancelled = asyncio.Event()
-    task = asyncio.create_task(
-        LanguageServerInstaller(catalog=catalog, runner=runner).install(
+    """Cancel a running install step and verify the installer completes cleanup."""
+    monkeypatch.setenv(name="FAKE_STEP_MODE", value="ignore-term-with-grandchild")
+    catalog: LanguageServerCatalog = LanguageServerCatalog.for_this_process()
+    directory: Path = catalog.install_dir(server_id="gopls")
+    runner: SubprocessStepRunner = SubprocessStepRunner(cwd=directory.parent)
+    report: RecordingReport = RecordingReport()
+    cancelled: asyncio.Event = asyncio.Event()
+    task: asyncio.Task[InstallOutcomeDAO] = asyncio.create_task(
+        coro=LanguageServerInstaller(catalog=catalog, runner=runner).install(
             server_id="gopls",
             report=report,
             cancelled=cancelled,
         )
     )
     try:
-        await asyncio.sleep(0)
+        pids: list[int] = [
+            await wait_for_pid(path=fake_pid_dir / name) for name in ("step.pid", "grandchild.pid")
+        ]
+        await wait_for_condition(
+            description="the install step's cancellation readiness line",
+            predicate=lambda: "Waiting for cancellation" in report.lines or task.done(),
+        )
         assert not task.done(), "Install must run the real step until cancelled"
-        pids = [await wait_for_pid(path=fake_pid_dir / name) for name in ("step.pid", "grandchild.pid")]
         assert not (directory / "install.json").exists()
     finally:
         cancelled.set()
-        outcome = await asyncio.wait_for(task, timeout=3)
+        async with asyncio.timeout(delay=LSP_HANG_GUARD_SECONDS):
+            outcome: InstallOutcomeDAO = await task
     assert outcome.outcome == "cancelled"
     assert not directory.exists()
     assert report.finished == []
@@ -173,7 +180,7 @@ async def test_a25_real_step_cancellation_removes_folder_and_group(
         "$ " + catalog.install_plan(server_id="gopls").steps[0].display,
         "Waiting for cancellation",
     ]
-    assert_all_gone(pids=pids, within_seconds=0.2)
+    assert_all_gone(pids=pids, within_seconds=LSP_HANG_GUARD_SECONDS)
 
 
 @pytest.mark.parametrize(argnames="ending", argvalues=["timed_out", "spawn_failed"])

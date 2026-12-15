@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.38.1] — 2026-12-15
+
+Changes since v0.38.0. This patch release stops Claude bridge runs from failing when
+a tool argument contains a Unicode escape.
+
+### Fixes
+
+- Claude bridge: a run no longer stops with "Malformed or unfinished Claude response"
+  when the model writes a literal Unicode escape (a backslash, `u` and four hex
+  digits) in a tool argument (MR !211). The Claude CLI decodes these escapes before it
+  returns the tool call, and Slo treated the changed text as a protocol error. Slo now
+  accepts exactly that rewrite, in both the echoed response and the tool callback. Any
+  other difference in the arguments, the tool name or the call ID is still refused.
+
+### Diagnostics
+
+- Claude bridge protocol errors now log a fixed reason code,
+  `claude_bridge protocol_error reason=<code>`. The log line contains no message or
+  tool content.
+
+### Tests
+
+- The desktop language-server, worktree cancellation and git-deadline tests now wait
+  on real process state instead of fixed delays, which makes CI less flaky.
+
 ## [0.38.0] — 2026-12-15
 
 Changes since v0.37.0. This release adds language servers and code navigation for

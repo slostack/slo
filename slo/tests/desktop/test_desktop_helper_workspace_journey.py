@@ -10,13 +10,17 @@ import base64
 import hashlib
 import json
 import os
+import socket
 import subprocess
 import time
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
+
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.desktop.protocol import MAX_FRAME_BYTES
+from src.desktop.workspace.limits import OPEN_MAX_BYTES, PATH_MAX_CHARS, READ_CHUNK_MAX_BYTES
 from tests.desktop.conftest import DesktopHelperProcess, JsonFrame, register_session_metadata
 
 _MAIN_REQUEST_TIMEOUT_SECONDS: float = 10.0
@@ -111,6 +115,206 @@ class TestWorkspaceOperationsOverPipes:
         assert len(content) == 3 * 1024 * 1024
         assert len(chunks) == 4
         assert b"".join(chunks) == content
+
+
+async def test_reads_node_file_without_widening_workspace_read(
+    desktop_helper: DesktopHelperProcess,
+    session_history_store: FilesystemSessionHistoryStore,
+    tmp_path: Path,
+) -> None:
+    """Read canonical, unchanged outside files while keeping the session read confined."""
+    root: Path = tmp_path / "worktree"
+    session_id: str = await seed_worktree(history_store=session_history_store, root=root)
+    outside: Path = tmp_path / "outside.md"
+    alias: Path = root / "alias.md"
+    empty: Path = tmp_path / "empty.md"
+    large: Path = tmp_path / "large.md"
+    content: bytes = b"# Outside notes\n"
+    large_content: bytes = b"a" * READ_CHUNK_MAX_BYTES + b"tail\n"
+    outside.write_bytes(content)
+    alias.symlink_to(outside)
+    empty.touch()
+    large.write_bytes(large_content)
+
+    for path, expected_path, expected_bytes in (
+        (outside, outside, content),
+        (alias, outside, content),
+        (empty, empty, b""),
+    ):
+        reply: JsonFrame = await desktop_helper.request(
+            operation="node_file_read", payload={"absolute_path": str(path)}
+        )
+        assert reply["outcome"] == "ok", reply
+        chunk: JsonFrame = reply["payload"]
+        assert chunk["path"] == str(expected_path.resolve())
+        assert chunk["offset_bytes"] == 0
+        assert chunk["total_bytes"] == len(expected_bytes)
+        assert chunk["is_last"] is True
+        assert base64.b64decode(chunk["chunk_base64"], validate=True) == expected_bytes
+
+    first_reply: JsonFrame = await desktop_helper.request(
+        operation="node_file_read", payload={"absolute_path": str(large)}
+    )
+    second_reply: JsonFrame = await desktop_helper.request(
+        operation="node_file_read",
+        payload={"absolute_path": str(large), "offset_bytes": READ_CHUNK_MAX_BYTES, "max_bytes": 5},
+    )
+    assert first_reply["outcome"] == second_reply["outcome"] == "ok"
+    first_chunk: JsonFrame = first_reply["payload"]
+    second_chunk: JsonFrame = second_reply["payload"]
+    assert first_chunk["path"] == second_chunk["path"] == str(large.resolve())
+    assert first_chunk["version"] == second_chunk["version"]
+    assert first_chunk["version"]["sha256"] == hashlib.sha256(large_content).hexdigest()
+    assert first_chunk["total_bytes"] == second_chunk["total_bytes"] == len(large_content)
+    assert first_chunk["offset_bytes"] == 0 and first_chunk["is_last"] is False
+    assert second_chunk["offset_bytes"] == READ_CHUNK_MAX_BYTES and second_chunk["is_last"] is True
+    assert (
+        base64.b64decode(first_chunk["chunk_base64"], validate=True) == large_content[:READ_CHUNK_MAX_BYTES]
+    )
+    assert (
+        base64.b64decode(second_chunk["chunk_base64"], validate=True) == large_content[READ_CHUNK_MAX_BYTES:]
+    )
+
+    for path in (str(outside), alias.name):
+        refused: JsonFrame = await desktop_helper.request(
+            operation="workspace_read", payload={"session_id": session_id, "path": path}
+        )
+        assert refused["outcome"] == "error"
+        assert refused["error"]["code"] == "path_outside_worktree"
+    assert outside.read_bytes() == alias.read_bytes() == content
+    assert empty.read_bytes() == b""
+    assert large.read_bytes() == large_content
+
+
+async def test_node_file_refusals_are_bounded_and_path_free(
+    desktop_helper: DesktopHelperProcess,
+    session_history_store: FilesystemSessionHistoryStore,
+    tmp_path: Path,
+    isolated_slo_home: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refuse invalid, missing, special, denied and oversize files without leaking their data."""
+    root: Path = tmp_path / "worktree"
+    session_id: str = await seed_worktree(history_store=session_history_store, root=root)
+    content: str = "private-node-file-content-marker"
+    denied: Path = tmp_path / "denied-node-file.txt"
+    denied_worktree: Path = root / "denied-worktree-file.txt"
+    exact_cap: Path = tmp_path / "exact-cap-node-file.txt"
+    oversize: Path = tmp_path / "oversize-node-file.txt"
+    for path in (denied, denied_worktree):
+        path.write_text(content, encoding="utf-8")
+    for path, size in ((exact_cap, OPEN_MAX_BYTES), (oversize, OPEN_MAX_BYTES + 1)):
+        path.write_bytes((content.encode() * (size // len(content) + 1))[:size])
+
+    missing: Path = tmp_path / "missing-node-parent" / "missing-node-file"
+    dangling: Path = tmp_path / "dangling-node-link"
+    dangling.symlink_to(missing)
+    loop: Path = tmp_path / "looping-node-link"
+    loop.symlink_to(loop.name)
+    control_file: Path = tmp_path / "control\tnode-file"
+    control_file.touch()
+    control_alias: Path = tmp_path / "control-node-link"
+    control_alias.symlink_to(control_file)
+    fifo: Path = tmp_path / "node-file-fifo"
+    os.mkfifo(fifo)
+    socket_path: Path = tmp_path / "node-file.sock"
+
+    with socket.socket(family=socket.AF_UNIX) as unix_socket:
+        # Bind relative to tmp_path so long pytest paths fit in sockaddr_un on macOS.
+        with monkeypatch.context() as socket_setup:
+            socket_setup.chdir(tmp_path)
+            unix_socket.bind(socket_path.name)
+
+        invalid_payloads: tuple[JsonFrame, ...] = (
+            {"absolute_path": "relative-node-file"},
+            {"absolute_path": "~/node-file"},
+            {"absolute_path": " "},
+            {"absolute_path": "/" + str(exact_cap)},
+            {"absolute_path": f"{exact_cap}\x00"},
+            {"absolute_path": f"{exact_cap}\x7f"},
+            {"absolute_path": "/" + "a" * PATH_MAX_CHARS},
+            {"absolute_path": str(exact_cap), "offset_bytes": -1},
+            {"absolute_path": str(exact_cap), "offset_bytes": OPEN_MAX_BYTES + 1},
+            {"absolute_path": str(exact_cap), "offset_bytes": "0"},
+            {"absolute_path": str(exact_cap), "max_bytes": True},
+            {"absolute_path": str(exact_cap), "max_bytes": 0},
+            {"absolute_path": str(exact_cap), "max_bytes": READ_CHUNK_MAX_BYTES + 1},
+            {"absolute_path": str(exact_cap), "include_binary": True},
+        )
+        for payload in invalid_payloads:
+            reply: JsonFrame = await desktop_helper.request(operation="node_file_read", payload=payload)
+            _assert_read_refused(
+                reply=reply, code="invalid_request", message="The request payload is invalid."
+            )
+
+        # The helper fixture bounds every response wait, including the FIFO without a writer.
+        refusal_cases: tuple[tuple[Path, str, str], ...] = (
+            (missing, "file_not_found", "File not found."),
+            (dangling, "file_not_found", "File not found."),
+            (exact_cap / "not-a-directory", "file_not_found", "File not found."),
+            (root, "not_a_file", "That path is not a regular file."),
+            (Path("/"), "not_a_file", "That path is not a regular file."),
+            (fifo, "not_a_file", "That path is not a regular file."),
+            (socket_path, "not_a_file", "That path is not a regular file."),
+            (loop, "path_invalid", "That path is not available."),
+            (control_alias, "path_invalid", "That path is not available."),
+            (tmp_path / ("long-node-name-" * 100), "path_invalid", "That path is not available."),
+            (oversize, "file_too_large", "File is larger than 5 MiB."),
+        )
+        for path, code, message in refusal_cases:
+            reply = await desktop_helper.request(
+                operation="node_file_read", payload={"absolute_path": str(path)}
+            )
+            _assert_read_refused(reply=reply, code=code, message=message)
+
+    if os.geteuid() != 0:
+        for path in (denied, denied_worktree):
+            path.chmod(0o000)
+        try:
+            reply = await desktop_helper.request(
+                operation="node_file_read", payload={"absolute_path": str(denied)}
+            )
+            _assert_read_refused(reply=reply, code="file_permission_denied", message="Permission denied.")
+            reply = await desktop_helper.request(
+                operation="workspace_read", payload={"session_id": session_id, "path": denied_worktree.name}
+            )
+            _assert_read_refused(reply=reply, code="internal_error", message="Permission denied.")
+        finally:
+            for path in (denied, denied_worktree):
+                path.chmod(0o600)
+
+    reply = await desktop_helper.request(
+        operation="node_file_read",
+        payload={"absolute_path": str(exact_cap), "offset_bytes": OPEN_MAX_BYTES - 7, "max_bytes": 7},
+    )
+    assert reply["outcome"] == "ok", reply
+    assert reply["payload"]["total_bytes"] == OPEN_MAX_BYTES
+    assert reply["payload"]["is_last"] is True
+    assert base64.b64decode(reply["payload"]["chunk_base64"], validate=True) == exact_cap.read_bytes()[-7:]
+
+    # caplog captures this process, not the helper's stderr and on-disk logs.
+    log_paths: list[Path] = [tmp_path / "helper.stderr", *(isolated_slo_home / "logs").glob("*.log")]
+    log_text: str = caplog.text + "\n".join(
+        path.read_text(encoding="utf-8", errors="replace") for path in log_paths
+    )
+    for path in (
+        exact_cap,
+        denied,
+        denied_worktree,
+        *(path for path, _, _ in refusal_cases if path != Path("/")),
+    ):
+        assert str(path) not in log_text
+        assert path.name not in log_text
+    assert content not in log_text
+    assert base64.b64encode(content.encode()).decode("ascii") not in log_text
+
+
+def _assert_read_refused(*, reply: JsonFrame, code: str, message: str) -> None:
+    """Assert that a read sends only the fixed error, not a partial chunk."""
+    assert reply["outcome"] == "error", reply
+    assert reply["error"] == {"code": code, "message": message}
+    assert reply.get("payload") is None
 
 
 class TestWorkspaceRefusals:

@@ -55,6 +55,7 @@ from src.desktop.protocol import (
     GetSettingsReceiptPayloadDAO,
     JsonObject,
     LanguageServersStatusPayloadDAO,
+    NodeFileReadPayloadDAO,
     ProjectFolderDeletePayloadDAO,
     ProjectFolderDeletePreviewPayloadDAO,
     ReadSessionHistoryPayloadDAO,
@@ -104,6 +105,7 @@ from src.desktop.user_skills.dao import (
 from src.desktop.user_skills.folder import UserSkillsFolder
 from src.desktop.workspace.dao import WorkspaceCreateFilePayloadDAO
 from src.desktop.workspace.dao import WorkspaceWritePayloadDAO
+from src.desktop.workspace.node_file import NodeFileReader
 from src.desktop.workspace.service import WorkspaceFileService
 from src.utils.json_line_stdio import FrameLineReader, FrameWriter, JsonLineTooLargeError
 
@@ -183,6 +185,7 @@ class DesktopHelper:
         models: DesktopModelCatalog,
         authentication: DesktopAuthenticationService,
         workspace: WorkspaceFileService,
+        node_files: Optional[NodeFileReader] = None,
         language_servers: Optional[LanguageServerCatalog] = None,
         slash_commands: Optional[DesktopSlashCommandCatalog] = None,
         slo_settings: Optional[SloSettingsService] = None,
@@ -212,6 +215,8 @@ class DesktopHelper:
                 and cancels its running attempt when the helper stops.
             workspace (WorkspaceFileService): Serves the workspace operations (114.a.4 reads, 114.a.5 writes,
                 114.a.6 HEAD text).
+            node_files (Optional[NodeFileReader]): Serves node_file_read. Defaults to a reader under
+                the node account's OS permissions.
             slash_commands (Optional[DesktopSlashCommandCatalog]): Serves list_slash_commands (114.b.P).
                 Defaults to the shipped registry.
             slo_settings (Optional[SloSettingsService]): Serves the saved Slo settings operations (114.b.S).
@@ -243,6 +248,7 @@ class DesktopHelper:
         self._language_servers: Optional[LanguageServerCatalog] = language_servers
         self._authentication: DesktopAuthenticationService = authentication
         self._workspace: WorkspaceFileService = workspace
+        self._node_files: NodeFileReader = node_files if node_files is not None else NodeFileReader()
         self._slash_commands: DesktopSlashCommandCatalog = (
             slash_commands if slash_commands is not None else DesktopSlashCommandCatalog()
         )
@@ -505,6 +511,12 @@ class DesktopHelper:
                 return (
                     await self._workspace.read_chunk(
                         payload=_payload_of(model=WorkspaceReadPayloadDAO, request=request)
+                    )
+                ).model_dump(mode="json")
+            case "node_file_read":
+                return (
+                    await self._node_files.read_chunk(
+                        payload=_payload_of(model=NodeFileReadPayloadDAO, request=request)
                     )
                 ).model_dump(mode="json")
             case "workspace_create_file":

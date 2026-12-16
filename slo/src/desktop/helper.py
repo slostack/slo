@@ -267,7 +267,8 @@ class DesktopHelper:
             session_deleter
             if session_deleter is not None
             else SessionDeleter(
-                finder=finder, history_store=cast(FilesystemSessionHistoryStore, history_store)
+                finder=finder.with_sidebar_lineage(),
+                history_store=cast(FilesystemSessionHistoryStore, history_store),
             )
         )
         self._project_folders: ProjectFolderService = project_folders or ProjectFolderService.create(

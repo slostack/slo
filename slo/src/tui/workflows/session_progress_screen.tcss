@@ -13,11 +13,29 @@ SessionProgressScreen {
     padding: 1 2;
 }
 
-#progress-heading {
-    height: 1;
+/* Header: three identity rows (plus Subagent Task for children) that wrap and scroll
+   within a bounded box, so the detail below stays reachable at 60x20. */
+
+#progress-header-scroll {
+    height: auto;
+    max-height: 6;
+    scrollbar-size: 1 1;
+}
+
+#progress-header-scroll Static {
+    height: auto;
     width: 1fr;
+    color: $text;
+}
+
+#progress-heading {
     color: $accent;
     text-style: bold;
+}
+
+SessionProgressScreen.-progress-narrow #progress-header-scroll,
+SessionProgressScreen.-progress-short #progress-header-scroll {
+    max-height: 4;
 }
 
 #task-scroll {
@@ -146,5 +164,43 @@ SessionProgressScreen.-progress-short #progress-box.-with-composer AgentComposer
 SessionProgressScreen.-progress-short #progress-box.-with-composer .agent-composer-header,
 SessionProgressScreen.-progress-short #progress-box.-with-composer .agent-composer-notes,
 SessionProgressScreen.-progress-short #progress-box.-with-composer .agent-composer-rows {
+    display: none;
+}
+
+/* Below 24 rows the composer needs every row it had before the header grew: the header
+   keeps one scrollable row (Session ID first; Model and Parent are one scroll away). */
+
+SessionProgressScreen.-progress-short #progress-box.-with-composer #progress-header-scroll {
+    max-height: 1;
+}
+
+/* Live sidebar (118.a.2): a local question editor above the footer. */
+
+#sidebar-editor {
+    height: 4;
+    min-height: 3;
+    max-height: 6;
+    border: tall $accent 40%;
+    background: $surface;
+}
+
+SessionProgressScreen.-progress-short #sidebar-editor {
+    height: 3;
+    min-height: 3;
+}
+
+#sidebar-editor-hint {
+    height: 1;
+    color: $text-dim;
+}
+
+SessionProgressScreen.-progress-narrow #sidebar-editor-hint {
+    display: none;
+}
+
+/* Send to parent (118.a.3): the unbound hint stays visible at every size. */
+#sidebar-send-hint {
+    height: 1;
+    color: $warning;
     display: none;
 }

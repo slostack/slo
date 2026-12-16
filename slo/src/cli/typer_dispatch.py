@@ -464,9 +464,34 @@ class TyperDispatch:
         if resume_session_reference is None:
             return None
         store: FilesystemSessionHistoryStore = FilesystemSessionHistoryStore()
-        return asyncio.run(
+        resolved_session_id: str = asyncio.run(
             store.resolve_session_reference(reference=resume_session_reference),
         )
+        cls._refuse_sidebar_session(store=store, session_id=resolved_session_id)
+        return resolved_session_id
+
+    @classmethod
+    def _refuse_sidebar_session(cls, *, store: FilesystemSessionHistoryStore, session_id: str) -> None:
+        """Exit 2 when the resolved session is a sidebar discussion (118.a.2 §4 Change 8).
+
+        Args:
+            store (FilesystemSessionHistoryStore): History store that resolved the reference.
+            session_id (str): Resolved canonical session id.
+
+        Raises:
+            typer.Exit: With code 2 for a sidebar session.
+        """
+        try:
+            metadata = asyncio.run(store.read_metadata(session_id=session_id))
+        except (OSError, ValueError):
+            return
+        if metadata.sidebar is None:
+            return
+        typer.echo(
+            f"{session_id} is a sidebar discussion; open it from its parent session's [Sidebar] row.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
 
     @classmethod
     def _resolve_workspace_file(

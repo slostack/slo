@@ -90,9 +90,13 @@ class SlashSuggestionEngine:
         Returns:
             Whether a registered command owns argument completion, even with no matches.
         """
-        token, separator, _ = buffer_text.lstrip().partition(" ")
-        command = self._registry.resolve(token=token.removeprefix("/"))
-        return bool(token.startswith("/") and separator and command and command.argument_mode == "enumerated")
+        stripped: str = buffer_text.lstrip()
+        token, _rest = self._registry.split_command_token(line=stripped)
+        command = self._registry.resolve(token=token)
+        has_separator: bool = len(stripped) > len(token) + 1
+        return bool(
+            stripped.startswith("/") and has_separator and command and command.argument_mode == "enumerated"
+        )
 
     def record_selection(self, *, model_name: str) -> None:
         """Remember at most five successful session-local selections without persistence."""
@@ -120,8 +124,10 @@ class SlashSuggestionEngine:
         if not stripped.startswith("/"):
             return SlashSuggestionStateDAO(visible=False)
 
-        command_token, has_space, remainder = self._parse_command(buffer_text=stripped)
-        command_query: str = command_token[1:]
+        command_query: str
+        remainder: str
+        command_query, remainder = self._registry.split_command_token(line=stripped)
+        has_space: bool = len(stripped) > len(command_query) + 1
         if self._is_model_argument_query(
             command_query=command_query,
             has_space=has_space,
@@ -140,22 +146,6 @@ class SlashSuggestionEngine:
         if has_space:
             return SlashSuggestionStateDAO(visible=False)
         return self._command_state(command_query=command_query)
-
-    @staticmethod
-    def _parse_command(*, buffer_text: str) -> tuple[str, bool, str]:
-        """Split ``/cmd rest`` into token, separator flag, and remainder.
-
-        Args:
-            buffer_text (str): Left-stripped prompt buffer.
-
-        Returns:
-            tuple[str, bool, str]: Parsed token, spacing flag, and remainder.
-        """
-        command_token: str
-        separator: str
-        remainder: str
-        command_token, separator, remainder = buffer_text.partition(" ")
-        return command_token, bool(separator), remainder
 
     @staticmethod
     def _is_model_argument_query(*, command_query: str, has_space: bool) -> bool:

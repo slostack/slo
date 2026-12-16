@@ -5,15 +5,27 @@ import json
 import signal
 import sys
 import time
+from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
 
+from src.desktop.language_servers.owned_process_group import OWNED_GROUP_TERM_GRACE_SECONDS
 from src.desktop.language_servers.step_runner import bounded_install_line
-from tests.desktop.language_servers.conftest import lsp_command, read_frame, send_frame, wait_for_pid
-from tests.desktop.language_servers.process_probe import assert_all_gone
+from tests.desktop.language_servers.conftest import (
+    LSP_HANG_GUARD_SECONDS,
+    WATCHDOG_CLEANUP_ALLOWANCE_SECONDS,
+    WATCHDOG_SILENCE_SECONDS,
+    keep_watchdog_alive,
+    lsp_command,
+    read_frame,
+    wait_for_pid,
+)
+from tests.desktop.language_servers.process_probe import CLEANUP_CI_BUFFER_SECONDS, assert_all_gone
 
 _ARGS = ["lsp-install", "--server", "gopls"]
+_INSTALL_CLEANUP_BUDGET_SECONDS: float = OWNED_GROUP_TERM_GRACE_SECONDS + 1.0
 _SUCCESS = {"frame": "finished", "outcome": "succeeded", "message": None, "code": None}
 
 
@@ -37,7 +49,7 @@ async def test_removed_language_server_is_refused_like_unknown_value(
     refusals: list[tuple[int | None, bytes, list[str]]] = []
     for value in (unknown_value, removed_value):
         async with lsp_command(args=[*args, value], stderr=asyncio.subprocess.PIPE) as process:
-            stdout, stderr = await asyncio.wait_for(fut=process.communicate(), timeout=5)
+            stdout, stderr = await asyncio.wait_for(fut=process.communicate(), timeout=LSP_HANG_GUARD_SECONDS)
         message: str = stderr.decode(encoding="utf-8")
         assert f"Invalid value for '{option}': '{value}' is not one of" in message, value
         usage: list[str] = [line for line in message.splitlines() if line.startswith(("Usage:", "Try "))]
@@ -54,44 +66,55 @@ async def test_a26_install_busy_silent_and_signalled(
     fake_pid_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     isolated_slo_home: Path,
+    record_property: Callable[[str, float], None],
 ) -> None:
     """07.a.3 §5.5.3 lines 504–512: EOF and both stop signals cancel without a finished frame."""
     monkeypatch.setenv(name="FAKE_STEP_MODE", value="ignore-term-with-grandchild")
-    watchdog = ["--watchdog-silence-seconds", "0.2"] if ending == "silent" else []
+    watchdog = ["--watchdog-silence-seconds", str(WATCHDOG_SILENCE_SECONDS)] if ending == "silent" else []
     async with lsp_command(args=[*_ARGS, *watchdog]) as owner:
-
-        async def ping_during_startup() -> None:
-            while True:
-                await send_frame(process=owner, frame={"frame": "ping"})
-                await asyncio.sleep(0.03)
-
-        # Silence begins after the real step is running, not while the OS is
-        # still scheduling the fake and its child for the first time.
-        pings = asyncio.create_task(ping_during_startup()) if ending == "silent" else None
-        try:
+        # Start the silence scenario only once the real step and grandchild are running.
+        async with keep_watchdog_alive(process=owner) if ending == "silent" else nullcontext():
             assert (await read_frame(process=owner))["frame"] == "progress"
             assert await read_frame(process=owner) == {
                 "frame": "progress",
                 "line": "Waiting for cancellation",
             }
-            pids = [await wait_for_pid(path=fake_pid_dir / name) for name in ("step.pid", "grandchild.pid")]
-        finally:
-            if pings is not None:
-                pings.cancel()
-                await asyncio.gather(pings, return_exceptions=True)
-        if ending == "twin":
-            async with lsp_command(args=_ARGS) as twin:
-                assert await asyncio.wait_for(twin.communicate(), timeout=10) == (b"", None)
-                assert twin.returncode == 75
-            assert int((fake_pid_dir / "step.pid").read_text()) == pids[0]
-        if ending == "eof":
-            assert owner.stdin is not None
-            owner.stdin.close()
-            await asyncio.wait_for(fut=owner.stdin.wait_closed(), timeout=2)
-        elif ending != "silent":
-            owner.send_signal(signal=signal.SIGHUP if ending == "hup" else signal.SIGTERM)
-        assert_all_gone(pids=[owner.pid, *pids], within_seconds=1.5 if ending == "silent" else 3)
-        output, _ = await asyncio.wait_for(fut=owner.communicate(), timeout=2)
+            pids: list[int] = [
+                await wait_for_pid(path=fake_pid_dir / name) for name in ("step.pid", "grandchild.pid")
+            ]
+        if ending == "silent":
+            silence_started_at: float = time.monotonic()
+            # Wait for actual exit with stdin still open.
+            assert_all_gone(
+                pids=[owner.pid, *pids],
+                within_seconds=WATCHDOG_SILENCE_SECONDS
+                + WATCHDOG_CLEANUP_ALLOWANCE_SECONDS
+                + CLEANUP_CI_BUFFER_SECONDS,
+                started_at=silence_started_at,
+            )
+            record_property("silent_cleanup_seconds", time.monotonic() - silence_started_at)
+        else:
+            if ending == "twin":
+                async with lsp_command(args=_ARGS) as twin:
+                    assert await asyncio.wait_for(fut=twin.communicate(), timeout=LSP_HANG_GUARD_SECONDS) == (
+                        b"",
+                        None,
+                    )
+                    assert twin.returncode == 75
+                assert int((fake_pid_dir / "step.pid").read_text()) == pids[0]
+            cleanup_started_at: float = time.monotonic()
+            if ending == "eof":
+                assert owner.stdin is not None
+                owner.stdin.close()
+                await asyncio.wait_for(fut=owner.stdin.wait_closed(), timeout=LSP_HANG_GUARD_SECONDS)
+            else:
+                owner.send_signal(signal=signal.SIGHUP if ending == "hup" else signal.SIGTERM)
+            assert_all_gone(
+                pids=[owner.pid, *pids],
+                within_seconds=_INSTALL_CLEANUP_BUDGET_SECONDS + CLEANUP_CI_BUFFER_SECONDS,
+                started_at=cleanup_started_at,
+            )
+        output, _ = await asyncio.wait_for(fut=owner.communicate(), timeout=LSP_HANG_GUARD_SECONDS)
         assert all(json.loads(line)["frame"] == "progress" for line in output.splitlines())
         assert owner.returncode == 1
         if ending != "silent":

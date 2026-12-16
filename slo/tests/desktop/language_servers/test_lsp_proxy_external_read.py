@@ -12,6 +12,7 @@ import pytest
 
 from src.desktop.workspace.limits import OPEN_MAX_BYTES, READ_CHUNK_MAX_BYTES
 from tests.desktop.language_servers.conftest import (
+    LSP_HANG_GUARD_SECONDS,
     go_search_path,
     lsp_command,
     make_python_base,
@@ -47,7 +48,7 @@ async def request_local(
             },
         },
     )
-    response = await read_frame(process=process, timeout=3)
+    response = await read_frame(process=process)
     assert response["frame"] == "lsp"
     assert response["message"]["id"] == "slo-main:1"
     return response["message"]
@@ -75,7 +76,7 @@ async def test_a5_external_read_stays_in_the_proxy(
         assert unknown["error"]["code"] == -32601
         assert proxy.stdin is not None
         proxy.stdin.close()
-        assert await asyncio.wait_for(fut=proxy.communicate(), timeout=5) == (b"", None)
+        assert await asyncio.wait_for(fut=proxy.communicate(), timeout=LSP_HANG_GUARD_SECONDS) == (b"", None)
         assert proxy.returncode == 0
     methods: str = (fake_pid_dir / "methods.jsonl").read_text()
     assert '"method": "shutdown"' in methods

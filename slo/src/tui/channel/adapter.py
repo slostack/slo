@@ -30,6 +30,7 @@ from src.channels.dao import (
 )
 from src.channels.gateway import ChannelGateway
 from src.tui.components.chat_transcript.commands import TranscriptNoticeDAO
+from src.tui.sidebar.errors import SidebarDeliveryError
 
 if TYPE_CHECKING:
     from src.channels.protocol import AdapterContext
@@ -298,6 +299,65 @@ class TuiChannelAdapter:
                 force=force,
             )
         )
+
+    def build_sidebar_prompt(self, *, parent_session_id: str, message_id: UUID, text: str) -> NewMessageDAO:
+        """Build the one envelope a sidebar approval sends to its parent; performs no I/O.
+
+        Args:
+            parent_session_id (str): Session the prompt is addressed to.
+            message_id (UUID): Deterministic id of this approval.
+            text (str): Complete message text, attribution line included.
+
+        Returns:
+            NewMessageDAO: Ordinary prompt from this TUI's operator, sampled at the current UTC time.
+
+        Raises:
+            SidebarDeliveryError: ``invalid_payload`` when the text is not a valid message body.
+        """
+        try:
+            return NewMessageDAO(
+                id=message_id,
+                sender_id=self.user_participant.id,
+                recipient_id=channel_participant_id_for_session(session_id=parent_session_id),
+                message_contents=text,
+                channel_id=self.channel.id,
+            )
+        except ValueError:
+            raise SidebarDeliveryError(reason="invalid_payload") from None
+
+    async def send_sidebar_prompt(self, *, new: NewMessageDAO) -> ChannelMessageDAO:
+        """Queue one approved envelope, refusing a stored row that is not exactly it.
+
+        Args:
+            new (NewMessageDAO): Frozen envelope; the queue returns an existing row unchanged.
+
+        Returns:
+            ChannelMessageDAO: The stored row for ``new.id``.
+
+        Raises:
+            SidebarDeliveryError: ``id_conflict`` when the row under that id differs from ``new``.
+        """
+        stored: ChannelMessageDAO = await self._gateway.send(new=new)
+        if not stored.matches_envelope(new=new):
+            raise SidebarDeliveryError(reason="id_conflict")
+        return stored
+
+    async def find_sidebar_prompt(self, *, new: NewMessageDAO) -> Optional[ChannelMessageDAO]:
+        """Look up the row of one approval without writing.
+
+        Args:
+            new (NewMessageDAO): Frozen envelope whose id is looked up.
+
+        Returns:
+            Optional[ChannelMessageDAO]: The matching row, or ``None`` when none is stored.
+
+        Raises:
+            SidebarDeliveryError: ``id_conflict`` when the stored row differs from ``new``.
+        """
+        stored: Optional[ChannelMessageDAO] = await self._gateway.find_message(message_id=new.id)
+        if stored is not None and not stored.matches_envelope(new=new):
+            raise SidebarDeliveryError(reason="id_conflict")
+        return stored
 
     async def deliver(self, *, message: ChannelMessageDAO, user: Optional[ParticipantDAO] = None) -> bool:
         """Deliver one outbound row to the operator.

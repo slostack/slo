@@ -7,7 +7,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from src.agents.slo_agent.herdr.dao import HerdrCliCommandDAO
+from src.agents.slo_agent.herdr.dao import (
+    HerdrCliCommandDAO,
+    HerdrCommandAdmission,
+    HerdrCommandResultDAO,
+    HerdrReporterConfigDAO,
+)
 from src.agents.slo_agent.herdr.reporter import HerdrReporter
 from src.agents.slo_agent.herdr.service import HerdrCliTransport
 from src.agents.slo_agent.sessions.dao import SessionConfigDAO
@@ -64,25 +69,55 @@ async def test_mounted_wire_fault_close_authority(
 ) -> None:
     """Real ambiguous CLI completion differs from confirmed release and display failure.
 
-    A ``timeout`` fault proves the product's default deadline inside the fixed
-    close budget, so it removes the fixture's longer deadline.
+    Only the stalled command uses the product's default command deadline;
+    unfaulted commands use the fixture deadline within the same fixed close budget.
     """
-    if effect == "timeout":
-        monkeypatch.delenv(name="SLO_HERDR_COMMAND_TIMEOUT_SECONDS")
     fake_herdr.guard.require_registered(path=fake_herdr.executable)
-    script = fake_herdr.executable.read_text()
-    target = {
+    script: str = fake_herdr.executable.read_text()
+    target: str = {
         "activation": "release-agent",
         "claim": "report-agent",
         "restore": "report-agent",
         "shutdown": "release-agent",
         "clear": "report-metadata",
     }[phase]
-    condition = "'--herdr-restore' in sys.argv" if phase == "restore" else f"sys.argv[2] == {target!r}"
-    fault = f"\nif {condition}:\n"
+    condition: str = "'--herdr-restore' in sys.argv" if phase == "restore" else f"sys.argv[2] == {target!r}"
+    fault: str = f"\nif {condition}:\n"
     fault += " sys.exit(7)\n" if effect == "reject" else " import time\n time.sleep(30)\n"
-    if phase in ("activation", "claim", "restore"):
+    fault_installed: bool = phase in ("activation", "claim", "restore")
+    if fault_installed:
         fake_herdr.executable.write_text(script + fault)
+    original_invoke = HerdrCliTransport.invoke
+    claim_timed_out = asyncio.Event()
+
+    async def invoke_with_fixture_deadline(
+        transport: HerdrCliTransport, *, command: HerdrCliCommandDAO, admission: HerdrCommandAdmission
+    ) -> HerdrCommandResultDAO:
+        """Give successful fixture commands headroom without changing the real timeout path."""
+        matches_fault: bool = (
+            "--herdr-restore" in command.argv if phase == "restore" else command.argv[1] == target
+        )
+        if fault_installed and matches_fault:
+            result: HerdrCommandResultDAO = await original_invoke(
+                self=transport, command=command, admission=admission
+            )
+            if phase == "claim" and result.admitted and result.outcome.status == "timeout":
+                claim_timed_out.set()
+            return result
+        # The environment deadline is captured for the transport's lifetime.
+        # This test has no viewer commands; mounts, publishing and close are serialized per transport.
+        config: HerdrReporterConfigDAO = transport._config
+        transport._config = config.model_copy(
+            update={"command_timeout_seconds": fake_herdr.command_timeout_seconds}
+        )
+        try:
+            return await original_invoke(self=transport, command=command, admission=admission)
+        finally:
+            transport._config = config
+
+    if effect == "timeout":
+        monkeypatch.delenv(name="SLO_HERDR_COMMAND_TIMEOUT_SECONDS")
+        monkeypatch.setattr(target=HerdrCliTransport, name="invoke", value=invoke_with_fixture_deadline)
     session = SloAgentSession.build(config=SessionConfigDAO(workdir=tmp_path, model_name="gpt-5.4"))
     await session.rename_session(session_name="fault fixture")
     app = SloTUI(session=session)
@@ -92,12 +127,17 @@ async def test_mounted_wire_fault_close_authority(
         assert isinstance(reporter, HerdrReporter)
         if phase == "claim":
             await eventually(
-                predicate=lambda: reporter._binding is not None and reporter._admitted_ticket is None
+                predicate=lambda: reporter._binding is not None
+                and reporter._admitted_ticket is None
+                and (effect != "timeout" or claim_timed_out.is_set())
             )
         elif phase == "restore":
+            # The argv row is written at entry; wait for terminal accounting and reap.
             await eventually(
-                predicate=lambda: any("--herdr-restore" in row for row in commands(fake_herdr))
+                predicate=lambda: any("--herdr-restore" in command for command in commands(fake=fake_herdr))
                 and reporter._admitted_ticket is None
+                and reporter._transport.resources_drained
+                and not reporter._transport._command_lock.locked()
             )
             assert reporter._binding is not None and reporter._binding.certainty == "confirmed"
             assert reporter._restore_ack is None
@@ -116,10 +156,15 @@ async def test_mounted_wire_fault_close_authority(
         events = await session._history_store.load_events(session_id=session.session_id)
         assert any(event.kind == "run_completed" for event in events)
         reporter.revoke_viewer_admission()
-        async with reporter._transport._command_lock:
-            boundary = len(commands(fake_herdr))
-            fake_herdr.guard.require_registered(path=fake_herdr.executable)
-            fake_herdr.executable.write_text(script + fault if phase in ("shutdown", "clear") else script)
+        # The prompt or periodic refresh may have started another restore attempt.
+        await eventually(
+            predicate=lambda: reporter._transport.resources_drained
+            and not reporter._transport._command_lock.locked()
+        )
+        boundary: int = len(commands(fake=fake_herdr))
+        fake_herdr.guard.require_registered(path=fake_herdr.executable)
+        fault_installed = phase in ("shutdown", "clear")
+        fake_herdr.executable.write_text(script + fault if fault_installed else script)
         await app._dispatch_slash_command(line="/new")
         assert session._herdr_close_task is not None
         outcome = session._herdr_close_task.result()
@@ -142,6 +187,43 @@ async def test_mounted_wire_fault_close_authority(
             assert reporter._transport_close_task.result().replacement == "safe"
         fake_herdr.guard.require_registered(path=fake_herdr.executable)
         fake_herdr.executable.write_text(script)
+        fault_installed = False
+
+
+async def test_mounted_close_budget_expires_after_confirmed_release(
+    tmp_path: Path, fake_herdr: FakeHerdrFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A stalled display clear must not undo confirmed withdrawal on /new."""
+    session = SloAgentSession.build(config=SessionConfigDAO(workdir=tmp_path, model_name="gpt-5.4"))
+    app = SloTUI(session=session)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        reporter = session._herdr_reporter
+        assert isinstance(reporter, HerdrReporter)
+        await eventually(predicate=lambda: reporter._display_ack_revision is not None)
+        reporter.revoke_viewer_admission()
+        await eventually(predicate=lambda: not reporter._transport._command_lock.locked())
+        fake_herdr.guard.require_registered(path=fake_herdr.executable)
+        script: str = fake_herdr.executable.read_text()
+        boundary: int = len(commands(fake=fake_herdr))
+        fake_herdr.executable.write_text(
+            script + "\nif sys.argv[2] == 'report-metadata':\n import time\n time.sleep(30)\n"
+        )
+        try:
+            await app._dispatch_slash_command(line="/new")
+        finally:
+            fake_herdr.guard.require_registered(path=fake_herdr.executable)
+            fake_herdr.executable.write_text(script)
+        assert reporter._shutdown_released
+        assert [command[1] for command in commands(fake=fake_herdr)[boundary:][:2]] == [
+            "release-agent",
+            "report-metadata",
+        ]
+        assert "herdr_release_unavailable" in caplog.messages
+        assert session._herdr_close_task is not None
+        assert session._herdr_close_task.result().resources == "drained"
+        assert session._herdr_close_task.result().replacement == "safe"
+        assert not app._session._herdr_suppressed
 
 
 @pytest.mark.parametrize("phase", ["activation", "claim", "restore", "shutdown"])

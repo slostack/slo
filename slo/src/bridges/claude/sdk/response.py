@@ -11,6 +11,7 @@ from typing import Any, ClassVar, NamedTuple
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from config.logger import log_warning
+from .cli_input_rewrite import ClaudeCliInputRewrite
 from .dao import ClaudeToolCallDAO, ClaudeUsageDAO
 from .exceptions import ClaudeBridgeError
 
@@ -46,12 +47,12 @@ class NativeBlock(BaseModel):
     def append(self, *, delta: dict[str, Any]) -> str:
         """Accept only deltas belonging to this still-open block."""
         if self.stopped or not isinstance(delta, dict):
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="block_closed_or_delta_not_object")
         kind = delta.get("type")
         if self.type == "tool_use" and kind == "input_json_delta":
             fragment = delta.get("partial_json")
             if not isinstance(fragment, str):
-                raise ClaudeBridgeError.protocol_error()
+                raise ClaudeBridgeError.protocol_error(reason="tool_delta_fragment_not_string")
             if len(self.partial_json.encode()) + len(fragment.encode()) > 1024 * 1024:
                 raise ClaudeBridgeError(
                     code="buffer_limit_exceeded", safe_message="Claude tool input exceeded its limit."
@@ -61,17 +62,17 @@ class NativeBlock(BaseModel):
         if self.type == "text" and kind == "text_delta":
             fragment = delta.get("text")
             if not isinstance(fragment, str):
-                raise ClaudeBridgeError.protocol_error()
+                raise ClaudeBridgeError.protocol_error(reason="text_delta_fragment_not_string")
             self.text += fragment
             return fragment
         if self.type == "thinking" and kind in {"thinking_delta", "signature_delta"}:
             field = "thinking" if kind == "thinking_delta" else "signature"
             fragment = delta.get(field)
             if not isinstance(fragment, str):
-                raise ClaudeBridgeError.protocol_error()
+                raise ClaudeBridgeError.protocol_error(reason="thinking_delta_fragment_not_string")
             setattr(self, field, getattr(self, field) + fragment)
             return ""
-        raise ClaudeBridgeError.protocol_error()
+        raise ClaudeBridgeError.protocol_error(reason="block_delta_unsupported")
 
     def is_slo_tool(self) -> bool:
         """Return True when this block is a tool_use addressed to a Slo-owned MCP tool.
@@ -123,38 +124,29 @@ class NativeBlock(BaseModel):
                 nonfinite numbers (including exponent overflow) or non-object arguments.
         """
         if self.type != "tool_use" or not 1 <= len(self.id) <= 256:
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="tool_use_invalid_block")
         try:
             arguments = json.loads(self.partial_json) if self.partial_json else self.input
             # Delta strings bypass admission's JSON check; validate decoded values,
             # including exponent overflow, independently of optional assistant echoes.
             NativeResponseAssembly.json_identity(value=arguments)
         except (ValueError, RecursionError):
-            raise ClaudeBridgeError.protocol_error() from None
+            raise ClaudeBridgeError.protocol_error(reason="tool_arguments_not_json") from None
         if not isinstance(arguments, dict):
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="tool_arguments_not_object")
         return arguments
-
-    def tool_use_identity(self) -> str:
-        """Encode the validated native ID, name and arguments for exact corroboration.
-
-        Compares the native tool_use itself, so a built-in echo needs no Slo call.
-        """
-        return NativeResponseAssembly.json_identity(
-            value={"tool_call_id": self.id, "name": self.name, "arguments": self.validated_arguments()}
-        )
 
     def complete_call(self) -> ClaudeToolCallDAO:
         """Build the Slo call for a validated Slo tool; built-in attempts are never calls."""
         if not self.is_slo_tool():
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="tool_call_not_slo_tool")
         arguments = self.validated_arguments()
         try:
             return ClaudeToolCallDAO(
                 tool_call_id=self.id, name=self.name.removeprefix(SLO_TOOL_PREFIX), arguments=arguments
             )
         except ValidationError:
-            raise ClaudeBridgeError.protocol_error() from None
+            raise ClaudeBridgeError.protocol_error(reason="tool_call_dao_invalid") from None
 
 
 class NativeResponseAssembly:
@@ -206,13 +198,13 @@ class NativeResponseAssembly:
         Any supplied parent (including empty string) is not the native root.
         """
         if parent_tool_use_id is not None:
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="scope_parent_tool_use_present")
         if session_id is None:
             return
         if not isinstance(session_id, str) or not 1 <= len(session_id) <= 256:
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="scope_session_id_invalid")
         if self._native_session_id is not None and session_id != self._native_session_id:
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="scope_session_id_changed")
         self._native_session_id = session_id
 
     def consume(self, *, event: dict[str, Any]) -> NativeFragment:
@@ -228,13 +220,13 @@ class NativeResponseAssembly:
             self._start(event=event)
             return NativeFragment(text="", boundary=False)
         if not self._open:
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="event_outside_open_response")
         if kind == "message_delta":
             if self._stop_reason is not None:
-                raise ClaudeBridgeError.protocol_error()
+                raise ClaudeBridgeError.protocol_error(reason="message_delta_repeated")
             delta = event.get("delta")
             if not isinstance(delta, dict) or not isinstance(delta.get("stop_reason"), str):
-                raise ClaudeBridgeError.protocol_error()
+                raise ClaudeBridgeError.protocol_error(reason="message_delta_invalid")
             self._stop_reason = delta["stop_reason"]
             self.usage = self.usage.overwritten_by_native(payload=event.get("usage"))
             return NativeFragment(text="", boundary=False)
@@ -243,7 +235,7 @@ class NativeResponseAssembly:
             return NativeFragment(text="", boundary=True)
         index = event.get("index")
         if not isinstance(index, int) or index < 0:
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="block_index_invalid")
         if kind == "content_block_start":
             self._start_block(index=index, event=event)
             started = self._blocks[index]
@@ -257,7 +249,7 @@ class NativeResponseAssembly:
             )
         block = self._blocks.get(index)
         if block is None or block.stopped:
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="block_missing_or_stopped")
         if kind == "content_block_stop":
             block.stopped = True
             return NativeFragment(text="", boundary=False)
@@ -271,7 +263,7 @@ class NativeResponseAssembly:
                     code="buffer_limit_exceeded", safe_message="Claude response exceeded its limit."
                 )
             return NativeFragment(text=fragment, boundary=False, thinking=thinking, thinking_index=index)
-        raise ClaudeBridgeError.protocol_error()
+        raise ClaudeBridgeError.protocol_error(reason="event_type_unsupported")
 
     def _start(self, *, event: dict[str, Any]) -> None:
         """Reject overlap and reused response identities instead of discarding state."""
@@ -282,7 +274,7 @@ class NativeResponseAssembly:
             or not 1 <= len(identity) <= 256
             or identity in self._response_ids
         ):
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="message_start_invalid_or_overlapping")
         if len(self._response_ids) >= 10000:
             raise ClaudeBridgeError(
                 code="buffer_limit_exceeded", safe_message="Claude response identity limit exceeded."
@@ -300,30 +292,30 @@ class NativeResponseAssembly:
     def _start_block(self, *, index: int, event: dict[str, Any]) -> None:
         """Preserve source order and prevent duplicate or overlapping blocks."""
         if index != len(self._blocks) or any(not b.stopped for b in self._blocks.values()):
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="block_start_out_of_order")
         raw = event.get("content_block")
         if not isinstance(raw, dict) or {"stopped", "partial_json"}.intersection(raw):
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="block_start_payload_invalid")
         try:
             block = NativeBlock.model_validate(raw)
         except ValidationError:
-            raise ClaudeBridgeError.protocol_error() from None
+            raise ClaudeBridgeError.protocol_error(reason="block_start_schema_invalid") from None
         if block.type not in {"text", "tool_use", "thinking"}:
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="block_start_type_unsupported")
         self._blocks[index] = block
 
     def _complete(self) -> None:
         """Commit calls only for a complete, nontruncated tool-use response."""
         if any(not b.stopped for b in self._blocks.values()):
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="response_has_unstopped_block")
         # No message_delta means the response was cut off (abort or interrupt).
         if self._stop_reason is None:
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="response_missing_stop_reason")
         tools = [b for b in self._blocks.values() if b.type == "tool_use"]
         if tools and self._stop_reason != "tool_use":
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="tool_use_stop_reason_mismatch")
         if not tools and self._stop_reason not in {"end_turn", "stop_sequence", "max_tokens"}:
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="text_stop_reason_unsupported")
         # The response ended on tool_use, so unreadable input is a call the CLI refused itself.
         # Every other native call is validated, and IDs are unique across all calls, before
         # anything is published; only readable Slo tools then become executable calls.
@@ -332,7 +324,7 @@ class NativeResponseAssembly:
         for tool in readable_tools:
             tool.validated_arguments()
         if len({tool.id for tool in tools}) != len(tools):
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="tool_call_ids_duplicated")
         self._record_rejected_tools(rejected_tools=rejected_tools)
         calls = tuple(tool.complete_call() for tool in readable_tools if tool.is_slo_tool())
         snapshot = tuple(self._blocks.values())
@@ -373,7 +365,7 @@ class NativeResponseAssembly:
     def validate_terminal(self) -> None:
         """No successful terminal result may conceal an unfinished response."""
         if self._open:
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="terminal_with_open_response")
 
     def reconcile_echo(self, *, message: AssistantMessage) -> None:
         """Validate a response-scoped fragment without publishing its content.
@@ -392,17 +384,17 @@ class NativeResponseAssembly:
         self.validate_scope(session_id=message.session_id, parent_tool_use_id=message.parent_tool_use_id)
         identity = message.message_id
         if identity is not None and not isinstance(identity, str):
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="echo_message_id_invalid")
         if identity is None or identity == "":
             identity = self.response_id
         if identity not in self._response_ids or message.parent_tool_use_id or message.error:
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="echo_response_unknown")
         fragment = tuple(self._echo_block(block=block) for block in message.content)
         fragment_key = NativeResponseAssembly.json_identity(value=[b.model_dump() for b in fragment])
         if message.uuid:
             previous = self._fragment_ids.get(message.uuid)
             if previous is not None and previous != (identity, fragment_key):
-                raise ClaudeBridgeError.protocol_error()
+                raise ClaudeBridgeError.protocol_error(reason="echo_uuid_conflict")
             self._fragment_ids[message.uuid] = (identity, fragment_key)
         if identity == self.response_id and self._open:
             if not any(
@@ -419,11 +411,11 @@ class NativeResponseAssembly:
         kinds = {TextBlock: "text", ThinkingBlock: "thinking", ToolUseBlock: "tool_use"}
         kind = kinds.get(type(block))
         if kind is None or not isinstance(block, (TextBlock, ThinkingBlock, ToolUseBlock)):
-            raise ClaudeBridgeError.protocol_error()
+            raise ClaudeBridgeError.protocol_error(reason="echo_block_type_unsupported")
         try:
             return NativeBlock.model_validate({"type": kind, **asdict(block)})
         except (ValidationError, TypeError):
-            raise ClaudeBridgeError.protocol_error() from None
+            raise ClaudeBridgeError.protocol_error(reason="echo_block_schema_invalid") from None
 
     @staticmethod
     def _validate_fragment(*, fragment: tuple[NativeBlock, ...], snapshot: tuple[NativeBlock, ...]) -> None:
@@ -437,7 +429,7 @@ class NativeResponseAssembly:
             if not any(
                 NativeResponseAssembly._same_block(echoed=echoed, streamed=block) for block in remaining
             ):
-                raise ClaudeBridgeError.protocol_error()
+                raise ClaudeBridgeError.protocol_error(reason="echo_block_mismatch")
 
     @staticmethod
     def _same_block(*, echoed: NativeBlock, streamed: NativeBlock) -> bool:
@@ -447,10 +439,37 @@ class NativeResponseAssembly:
         if streamed.has_unreadable_input():
             return streamed.is_echo_of_unreadable_call(echoed=echoed)
         if echoed.type == "tool_use":
-            return echoed.tool_use_identity() == streamed.tool_use_identity()
+            return (
+                echoed.id == streamed.id
+                and echoed.name == streamed.name
+                and NativeResponseAssembly.same_tool_arguments(
+                    streamed=streamed.validated_arguments(), received=echoed.validated_arguments()
+                )
+            )
         if echoed.type == "text":
             return echoed.text == streamed.text
         return echoed.thinking == streamed.thinking and echoed.signature == streamed.signature
+
+    @classmethod
+    def same_tool_arguments(cls, *, streamed: dict[str, Any], received: dict[str, Any]) -> bool:
+        """Return True when ``received`` equals ``streamed`` exactly or as the CLI rewrites it.
+
+        The bundled CLI decodes escape tokens inside tool-input strings before echoing
+        or calling back. This is the only place that comparison lives; the streamed
+        arguments stay the ones Slo publishes and executes.
+
+        Args:
+            streamed: Arguments decoded from the model's streamed input.
+            received: Arguments echoed or called back by the CLI.
+
+        Raises:
+            ClaudeBridgeError: Either side is nonfinite, recursive or unsupported JSON.
+        """
+        received_identity = cls.json_identity(value=received)
+        return received_identity in (
+            cls.json_identity(value=streamed),
+            cls.json_identity(value=ClaudeCliInputRewrite.apply(arguments=streamed)),
+        )
 
     @classmethod
     def json_identity(cls, *, value: object) -> str:
@@ -469,4 +488,4 @@ class NativeResponseAssembly:
         try:
             return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
         except (ValueError, TypeError, RecursionError):
-            raise ClaudeBridgeError.protocol_error() from None
+            raise ClaudeBridgeError.protocol_error(reason="json_value_not_finite_json") from None

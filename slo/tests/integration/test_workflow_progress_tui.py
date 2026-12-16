@@ -12,7 +12,7 @@ terminal or user history is touched; visualizer launch stays disabled.
 
 from __future__ import annotations
 
-from src.tui.components.workflow_progress.events import MinimizeProgressDAO, SessionsUpdatedDAO
+from src.tui.components.workflow_progress.events import DismissProgressDAO, SessionsUpdatedDAO
 
 from src.tui.components.chat_transcript.component import ChatTranscriptComponent
 import asyncio
@@ -600,7 +600,7 @@ class TestOwnedWorkflowListToProgress:
             coordinator: WorkflowProgressCoordinator = _coordinator(app=app)
             order: list[str] = []
             results: list[Optional[bool]] = []
-            real_minimize = coordinator.minimize
+            real_minimize = coordinator.dismiss_progress
             real_withdraw = confirmation.withdraw
             real_dismiss = confirmation.dismiss
             real_retire = screen.retire
@@ -621,7 +621,7 @@ class TestOwnedWorkflowListToProgress:
                 order.append("retire")
                 real_retire()
 
-            coordinator.minimize = minimize  # type: ignore[method-assign]
+            coordinator.dismiss_progress = minimize  # type: ignore[method-assign]
             confirmation.withdraw = withdraw  # type: ignore[method-assign]
             confirmation.dismiss = dismiss  # type: ignore[method-assign]
             screen.retire = retire  # type: ignore[method-assign]
@@ -859,7 +859,7 @@ class TestOwnedWorkflowListToProgress:
                 assert sink.open_progress(key=key) is True
                 await _until_live(pilot=pilot, screen=_screen(app=app))
             assert len(sink._viewports) == 64
-            await sink.handle(event=MinimizeProgressDAO())
+            await sink.handle(event=DismissProgressDAO())
             await pilot.pause()
 
             assert len(sink._viewports) == 64

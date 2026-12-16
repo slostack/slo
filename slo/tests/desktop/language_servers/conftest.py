@@ -6,7 +6,7 @@ import os
 import shutil
 import signal
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -17,6 +17,13 @@ import pytest
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.desktop.protocol import MAX_FRAME_BYTES
 from tests.desktop.conftest import register_session_metadata
+from tests.desktop.language_servers.process_probe import assert_all_gone
+
+LSP_HANG_GUARD_SECONDS: float = 30.0
+LSP_TEARDOWN_EOF_GUARD_SECONDS: float = 15.0
+WATCHDOG_SILENCE_SECONDS: float = 3.0
+WATCHDOG_CLEANUP_ALLOWANCE_SECONDS: float = 1.5
+WATCHDOG_EXIT_GUARD_SECONDS: float = 12.0
 
 
 @pytest.fixture(autouse=True)
@@ -50,10 +57,16 @@ def fake_pid_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pa
     monkeypatch.setenv("FAKE_LS_PID_DIR", str(directory))
     monkeypatch.setenv("FAKE_STEP_PID_DIR", str(directory))
     yield directory
-    for pid_file in (directory / "grandchild.pid", directory / "server.pid", directory / "step.pid"):
-        if pid_file.exists():
-            with suppress(ProcessLookupError):
-                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+    group_ids: list[int] = [int(path.read_text()) for path in directory.glob("*.pgid")]
+    for group_id in group_ids:
+        with suppress(ProcessLookupError):
+            os.killpg(group_id, signal.SIGKILL)
+    pids: list[int] = [int(path.read_text()) for path in directory.glob("*.pid")]
+    # Also stop recorded processes whose group marker was not published.
+    for pid in pids:
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+    assert_all_gone(pids=pids, within_seconds=LSP_HANG_GUARD_SECONDS)
 
 
 @asynccontextmanager
@@ -73,20 +86,29 @@ async def lsp_command(
         stdout=stdout,
         stderr=stderr,
         limit=MAX_FRAME_BYTES,
+        start_new_session=True,
     )
     try:
         yield process
     finally:
-        if process.returncode is None:
+        assert process.stdin is not None
+        process.stdin.close()
+        try:
+            await asyncio.wait_for(fut=process.communicate(), timeout=LSP_TEARDOWN_EOF_GUARD_SECONDS)
+        except TimeoutError:
+            # A blocked owner may not see EOF. The fake_pid_dir fixture reaps the
+            # independently owned server/step groups after this CLI group exits.
             with suppress(ProcessLookupError):
-                process.kill()
-            await asyncio.wait_for(process.communicate(), timeout=5)
+                os.killpg(process.pid, signal.SIGKILL)
+            await asyncio.wait_for(fut=process.communicate(), timeout=LSP_HANG_GUARD_SECONDS)
 
 
-async def read_frame(*, process: asyncio.subprocess.Process, timeout: float = 10) -> dict[str, Any]:
+async def read_frame(
+    *, process: asyncio.subprocess.Process, timeout: float = LSP_HANG_GUARD_SECONDS
+) -> dict[str, Any]:
     """Require a frame within the deadline rather than accepting silent CLI exit."""
     assert process.stdout is not None
-    line = await asyncio.wait_for(process.stdout.readline(), timeout=timeout)
+    line: bytes = await asyncio.wait_for(fut=process.stdout.readline(), timeout=timeout)
     assert line, f"Expected a protocol frame (CLI exit: {process.returncode})"
     return json.loads(line)
 
@@ -95,15 +117,51 @@ async def send_frame(*, process: asyncio.subprocess.Process, frame: dict[str, An
     """Send one JSON line while leaving the owner stdin open."""
     assert process.stdin is not None
     process.stdin.write(json.dumps(frame).encode() + b"\n")
-    await asyncio.wait_for(process.stdin.drain(), timeout=5)
+    # In Python 3.11 wait_for can swallow ping cancellation when drain completes.
+    async with asyncio.timeout(delay=LSP_HANG_GUARD_SECONDS):
+        await process.stdin.drain()
+
+
+@asynccontextmanager
+async def keep_watchdog_alive(*, process: asyncio.subprocess.Process) -> AsyncIterator[None]:
+    """Feed the short test watchdog until the caller finishes setting up the silence scenario."""
+
+    async def send_pings() -> None:
+        """Send heartbeats during setup until cancelled or the command closes stdin."""
+        while True:
+            try:
+                await send_frame(process=process, frame={"frame": "ping"})
+            except ConnectionError:  # Includes BrokenPipeError if the command exits early.
+                return
+            await asyncio.sleep(delay=0.1)
+
+    pings: asyncio.Task[None] = asyncio.create_task(coro=send_pings())
+    try:
+        yield
+    finally:
+        pings.cancel()
+        try:
+            await pings
+        except asyncio.CancelledError:
+            current_task: asyncio.Task[Any] | None = asyncio.current_task()
+            if current_task is not None and current_task.cancelling():
+                raise
 
 
 async def wait_for_pid(*, path: Path) -> int:
     """Wait for the fake to publish its PID after setting its signal behavior."""
-    async with asyncio.timeout(6):
-        while not path.exists():
-            await asyncio.sleep(0.01)
+    await wait_for_condition(description=f"PID file {path}", predicate=path.is_file)
     return int(path.read_text())
+
+
+async def wait_for_condition(*, description: str, predicate: Callable[[], bool]) -> None:
+    """Poll for a test fixture event, returning as soon as its condition holds."""
+    try:
+        async with asyncio.timeout(delay=LSP_HANG_GUARD_SECONDS):
+            while not predicate():
+                await asyncio.sleep(delay=0.01)
+    except TimeoutError as error:
+        raise AssertionError(f"Timed out waiting for {description}") from error
 
 
 def make_python_base(*, base: Path) -> Path:

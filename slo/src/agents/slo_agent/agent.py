@@ -143,6 +143,7 @@ class SloAgent:
         connector_service: Optional[ConnectorService] = None,
         gate_holder: Optional[ConfirmationGateHolder] = None,
         owns_connector_service: bool = False,
+        discover_project_context: bool = True,
     ) -> None:
         """Build the graph and retain explicitly owned connector service dependencies.
 
@@ -202,6 +203,7 @@ class SloAgent:
             gate_holder (Optional[ConfirmationGateHolder]): Live gate shared by bound connector tools.
                 Defaults to ``None``.
             owns_connector_service (bool): Close a supplied service when this agent owns it. Defaults to ``False``.
+            discover_project_context (bool): Discover project context files for the prompt. Defaults to ``True``.
         """
         self._llm: Optional[LLM] = llm
         self._plugin_dispatcher: Optional["PluginDispatcher"] = plugin_dispatcher
@@ -241,9 +243,13 @@ class SloAgent:
         self._cwd: str = cwd if cwd is not None else os.getcwd()
         self._workspace_file: Optional[Path] = workspace_file
         self._workspace_folders: list[WorkspaceFolderDAO] = self._resolve_workspace_folders()
-        self._project_context_files: list[ContextFileEntryDAO] = ProjectContextDiscovery.invoke(
-            cwd=self._cwd,
-            workspace_folders=self._workspace_folders or None,
+        self._project_context_files: list[ContextFileEntryDAO] = (
+            ProjectContextDiscovery.invoke(
+                cwd=self._cwd,
+                workspace_folders=self._workspace_folders or None,
+            )
+            if discover_project_context
+            else []
         )
         self.context_files: list[ContextFileEntryDAO] = list(self._project_context_files)
         self._skills: list[SkillEntryDAO] = SkillsLoader.load_merged(

@@ -19,11 +19,12 @@ from src.tui.components.workflow_progress.events import (
     WorkflowProgressUpdate,
     SessionsUpdatedDAO,
     ProgressUpdatedDAO,
-    MinimizeProgressDAO,
+    DismissProgressDAO,
     MembershipRemovedDAO,
     ObservationFailedDAO,
 )
 from src.tui.workflows.dao import (
+    SessionProgressHeaderDAO,
     SessionProgressSnapshotDAO,
     WorkflowSessionKeyDAO,
     WorkflowSessionRowDAO,
@@ -92,6 +93,7 @@ def _progress(
     availability: str = "available",
     final_read_complete: bool = False,
     membership_removed: bool = False,
+    header: Optional[SessionProgressHeaderDAO] = None,
 ) -> SessionProgressSnapshotDAO:
     """Build one progress result.
 
@@ -102,11 +104,13 @@ def _progress(
         availability (str, optional): Readability. Defaults to ``"available"``.
         final_read_complete (bool, optional): Terminal final read. Defaults to False.
         membership_removed (bool, optional): Authoritative removal. Defaults to False.
+        header (Optional[SessionProgressHeaderDAO], optional): Verified header. Defaults to the empty header.
 
     Returns:
         SessionProgressSnapshotDAO: Progress result.
     """
     return SessionProgressSnapshotDAO(
+        header=header or SessionProgressHeaderDAO(),
         key=key,
         execution_id="" if membership_removed else execution_id,
         revision=revision,
@@ -234,7 +238,7 @@ class _RecordingSink:
             await self.apply_sessions(snapshot=event.snapshot)
         elif isinstance(event, ProgressUpdatedDAO):
             self.apply_progress(snapshot=event.snapshot)
-        elif isinstance(event, MinimizeProgressDAO):
+        elif isinstance(event, DismissProgressDAO):
             self.minimize_progress()
         elif isinstance(event, MembershipRemovedDAO):
             self.membership_removed(key=event.key)
@@ -478,7 +482,7 @@ class TestGenerationDiscard:
         harness.coordinator.select(key=_CHILD_KEY)
         await harness.service.progress_entered.wait()
 
-        await harness.coordinator.minimize()
+        await harness.coordinator.dismiss_progress()
         harness.service.progress_gate.set()
         await harness.settle()
 
@@ -499,6 +503,24 @@ class TestGenerationDiscard:
 
         assert [snapshot.revision for snapshot in harness.sink.applied_progress] == ["new"]
         assert harness.service.progress_reads == ["progress:child-a", "progress:child-b"]
+
+    async def test_late_header_cannot_paint_reopened_selection(self, harness: _Harness) -> None:
+        """A header read for a closed view never paints the reopened view (118.a.1 A6)."""
+        harness.service.default_sessions = _sessions(_row())
+        harness.service.progress = [
+            _progress(revision="old", header=SessionProgressHeaderDAO(model_name="old-model")),
+            _progress(revision="new", header=SessionProgressHeaderDAO(model_name="new-model")),
+        ]
+        harness.service.progress_gate = asyncio.Event()
+        harness.coordinator.select(key=_CHILD_KEY)
+        await harness.service.progress_entered.wait()
+
+        await harness.coordinator.dismiss_progress()
+        harness.coordinator.select(key=_CHILD_KEY)
+        harness.service.progress_gate.set()
+        await harness.settle()
+
+        assert [snapshot.header.model_name for snapshot in harness.sink.applied_progress] == ["new-model"]
 
     async def test_close_during_read_joins_without_late_paint(self, harness: _Harness) -> None:
         """Close cancels and awaits the read; no paint and no failure notice follow."""
@@ -574,7 +596,7 @@ class TestTerminalSuppression:
         harness.service.default_progress = _progress(final_read_complete=True)
         harness.coordinator.select(key=_CHILD_KEY)
         await harness.settle()
-        await harness.coordinator.minimize()
+        await harness.coordinator.dismiss_progress()
 
         harness.coordinator.select(key=_CHILD_KEY)
         await harness.settle()

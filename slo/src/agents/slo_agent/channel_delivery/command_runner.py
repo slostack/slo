@@ -51,6 +51,7 @@ _NOTHING_TO_SHOW_TEXT: str = "(done)"
 _QUEUE_ROW_GONE_TEXT: str = "(row {position} is already running or no longer pending)"
 _CANCELLED_TEXT: str = "Stopped before it finished."
 _WINDOW_COMMAND_TEXT: str = "/{name} works in the desktop window"
+_TUI_ONLY_TEXT: str = "This command is available only in the terminal UI."
 
 
 class PollerControls(Protocol):
@@ -163,9 +164,13 @@ class ChannelCommandRunner:
 
         Returns:
             TurnOutcomeDAO: ``completed`` for completed and refused commands, ``failed``
-                (with the text as its error) for failed ones.
+                (with the text as its error) for failed ones. A ``tui_only`` command is refused
+                with ``This command is available only in the terminal UI.`` before anything is recorded.
         """
         line: str = row.message_contents.strip()
+        refused_spec: Optional[SlashCommandSpecDAO] = self._spec_for(line=line)
+        if refused_spec is not None and refused_spec.tui_only:
+            return TurnOutcomeDAO(status="completed", final_text=_TUI_ONLY_TEXT)
         await self._record_started(row=row, line=line)
         try:
             result: CommandResultDAO = await self._result_of(row=row, line=line)
@@ -242,8 +247,9 @@ class ChannelCommandRunner:
         Returns:
             Optional[SlashCommandSpecDAO]: The registered command, or ``None`` when unknown.
         """
-        words: list[str] = line.strip()[1:].split(maxsplit=1)
-        return self._registry.resolve(token=words[0]) if words else None
+        token: str
+        token, _rest = self._registry.split_command_token(line=line.strip())
+        return self._registry.resolve(token=token) if token else None
 
     # ------------------------------------------------------------------ effects
 

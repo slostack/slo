@@ -13,7 +13,7 @@ parse events written by this store without error.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from src.agents.slo_agent.history.dao import (
     HISTORY_OBSERVATION_MAX_BYTES,
@@ -22,6 +22,7 @@ from src.agents.slo_agent.history.dao import (
     SessionHistoryEventDAO,
     SessionHistoryMetadataDAO,
     SessionRole,
+    SidebarSessionDAO,
 )
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.compaction.compacter import CompactionResult
@@ -77,6 +78,7 @@ class TreeBasedFilesystemSessionHistoryStore:
         workspace_file: Optional[Path] = None,
         parent_session_id: Optional[str] = None,
         session_role: SessionRole = "primary",
+        sidebar: Optional[SidebarSessionDAO] = None,
     ) -> SessionHistoryMetadataDAO:
         """Create or verify a session directory and write initial metadata.
 
@@ -87,6 +89,7 @@ class TreeBasedFilesystemSessionHistoryStore:
             workspace_file (Optional[Path]): Optional workspace file.
             parent_session_id (Optional[str]): Canonical UUID of the launching session, or None.
             session_role (SessionRole): Who launched the session. Defaults to ``primary``.
+            sidebar (Optional[SidebarSessionDAO]): Sidebar-discussion facts, persisted at creation only.
 
         Returns:
             SessionHistoryMetadataDAO: The persisted metadata.
@@ -98,6 +101,39 @@ class TreeBasedFilesystemSessionHistoryStore:
             workspace_file=workspace_file,
             parent_session_id=parent_session_id,
             session_role=session_role,
+            sidebar=sidebar,
+        )
+
+    async def list_sidebar_sessions(self, *, parent_session_id: str) -> tuple[SessionHistoryMetadataDAO, ...]:
+        """Return the sidebar discussions of ``parent_session_id`` (read-only; delegates to the flat store).
+
+        Args:
+            parent_session_id (str): The primary session's identifier.
+
+        Returns:
+            tuple[SessionHistoryMetadataDAO, ...]: Sidebar records, oldest first.
+        """
+        return await self._flat.list_sidebar_sessions(parent_session_id=parent_session_id)
+
+    async def finalize_sidebar_session(
+        self,
+        *,
+        session_id: str,
+        parent_session_id: str,
+        status: Literal["completed", "failed"],
+    ) -> SessionHistoryMetadataDAO:
+        """Move a sidebar from ``open`` to a terminal status (delegates to the flat store).
+
+        Args:
+            session_id (str): The sidebar session.
+            parent_session_id (str): The parent the record must name.
+            status (Literal["completed", "failed"]): Terminal status to store.
+
+        Returns:
+            SessionHistoryMetadataDAO: The stored record.
+        """
+        return await self._flat.finalize_sidebar_session(
+            session_id=session_id, parent_session_id=parent_session_id, status=status
         )
 
     async def read_metadata(

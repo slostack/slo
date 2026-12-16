@@ -6,6 +6,7 @@ import asyncio
 import subprocess
 import sys
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from tests.desktop.conftest import desktop_helper_process, register_session_metadata
@@ -130,35 +131,69 @@ async def test_git_deadline_reaps_child_and_classifies_effect(tmp_path: Path) ->
     git(cwd=project, args=["commit", "-qm", "initial"])
     real_git = shutil.which("git")
     assert real_git is not None
-    for mode, expected in [("hold_before_add", "failed"), ("hang_after_add", "needs_attention")]:
-        directory = tmp_path / mode
+    # Give Git setup time on loaded CI, but expire well before the wrapper's ~30 s hold ends.
+    worktree_deadline_seconds: int = 10
+    state_poll_guard_seconds: int = worktree_deadline_seconds + 35
+    cases: tuple[tuple[Literal["hold_before_add", "hang_after_add"], str, str], ...] = (
+        ("hold_before_add", "holding", "failed"),
+        ("hang_after_add", "created", "needs_attention"),
+    )
+    for mode, marker, expected in cases:
+        directory: Path = tmp_path / mode
         directory.mkdir()
         gated = write_gated_git(directory=directory, real_git=Path(real_git), mode=mode)
-        folder_id = str(uuid4())
-        argv = (sys.executable, "-m", "tests.desktop.project_folder_helper", "--desktop-home", str(directory / "desktop"), "--git", str(gated.path), "--worktree-deadline", "1")
+        folder_id: str = str(uuid4())
+        name: str = mode.replace("_", "-")
+        argv: tuple[str, ...] = (
+            sys.executable,
+            "-m",
+            "tests.desktop.project_folder_helper",
+            "--desktop-home",
+            str(directory / "desktop"),
+            "--git",
+            str(gated.path),
+            "--worktree-deadline",
+            str(worktree_deadline_seconds),
+        )
         async with desktop_helper_process(argv=argv, stderr_path=directory / "helper.stderr") as helper:
-            result = await helper.request(operation="project_folder_create", payload={"request_id": folder_id, "kind": "worktree", "project_home": str(project), "name": mode.replace("_", "-")})
-            assert result["payload"]["state"] == "creating"
-            async with asyncio.timeout(10):
-                while True:
-                    result = await helper.request(operation="project_folder_get", payload={"folder_id": folder_id})
-                    folder = result["payload"]["folder"]
-                    if folder["state"] != "creating":
-                        break
-                    await asyncio.sleep(0.05)
-            assert folder["state"] == expected, folder
-            assert folder["problem"] == "deadline_exceeded"
-            assert gated.recorded_pids()
-            assert gated.recorded_descendants()
-            assert "descendant_signal:15" in gated.pid_log.read_text()
-            for pid in gated.recorded_pids() + gated.recorded_descendants():
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    continue
-                raise AssertionError(f"Git process {pid} survived deadline")
-            helper.close_stdin()
-            assert await helper.wait() == 0
+            try:
+                created = await helper.request(
+                    operation="project_folder_create",
+                    payload={
+                        "request_id": folder_id,
+                        "kind": "worktree",
+                        "project_home": str(project),
+                        "name": name,
+                    },
+                )
+                assert created["payload"]["state"] == "creating"
+                async with asyncio.timeout(delay=state_poll_guard_seconds):
+                    while True:
+                        result = await helper.request(
+                            operation="project_folder_get", payload={"folder_id": folder_id}
+                        )
+                        folder = result["payload"]["folder"]
+                        if folder["state"] != "creating":
+                            break
+                        await asyncio.sleep(delay=0.05)
+                assert folder["state"] == expected, folder
+                assert folder["problem"] == "deadline_exceeded"
+                assert Path(folder["folder_path"]).is_dir() == (marker == "created")
+                assert gated.recorded_pids()
+                assert gated.recorded_descendants()
+                git_events: list[str] = gated.pid_log.read_text(encoding="utf-8").splitlines()
+                assert marker in git_events and "descendant_signal:15" in git_events, git_events
+                assert git_events.index(marker) < git_events.index("descendant_signal:15"), git_events
+                for pid in gated.recorded_pids() + gated.recorded_descendants():
+                    try:
+                        os.kill(pid, 0)  # Positional-only standard library API.
+                    except ProcessLookupError:
+                        continue
+                    raise AssertionError(f"Git process {pid} survived deadline")
+            finally:
+                helper.close_stdin()
+                exit_code: int = await helper.wait()
+            assert exit_code == 0
 
 
 async def test_restart_inspects_git_effects_after_helper_disconnect(tmp_path: Path) -> None:

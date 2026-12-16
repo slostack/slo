@@ -12,7 +12,7 @@ import json
 import os
 import sys
 from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Optional
 from uuid import uuid4
@@ -39,6 +39,9 @@ SLO_ROOT: Path = Path(__file__).resolve().parents[2]
 
 HELPER_ARGV: tuple[str, ...] = (sys.executable, "-m", "src.cli", "desktop-helper")
 FRAME_TIMEOUT_SECONDS: float = 15.0
+PROCESS_EXIT_TIMEOUT_SECONDS: float = 60.0
+"""Allow more time for process exit than for an individual protocol frame on loaded runners."""
+
 STREAM_LIMIT_BYTES: int = 8 * 1024 * 1024
 """Asyncio stream limit for helper stdout; history pages can exceed the 64 KiB default."""
 
@@ -313,8 +316,11 @@ class DesktopHelperProcess:
 
         Returns:
             int: The process exit code.
+
+        Raises:
+            TimeoutError: The helper did not exit before the process exit deadline.
         """
-        return await asyncio.wait_for(self._process.wait(), timeout=FRAME_TIMEOUT_SECONDS)
+        return await asyncio.wait_for(fut=self._process.wait(), timeout=PROCESS_EXIT_TIMEOUT_SECONDS)
 
 
 @asynccontextmanager
@@ -347,6 +353,13 @@ async def desktop_helper_process(
         )
         try:
             yield DesktopHelperProcess(process=process)
+        except Exception as error:
+            with suppress(OSError):
+                with stderr_path.open(mode="rb") as captured:
+                    captured.seek(max(0, stderr_path.stat().st_size - 4096))
+                    stderr_tail: str = captured.read(4096).decode(encoding="utf-8", errors="replace")
+                error.add_note(f"Desktop helper stderr tail ({stderr_path}):\n{stderr_tail}")
+            raise
         finally:
             if process.returncode is None:
                 process.kill()

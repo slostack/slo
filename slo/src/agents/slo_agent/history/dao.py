@@ -19,6 +19,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.agents.providers.message_extension import ProviderMessageExtensionDAO
+from src.agents.reasoning_capabilities import ReasoningLevel
 
 __all__ = [
     "HistoryEventKind",
@@ -32,6 +33,8 @@ __all__ = [
     "SessionHistoryEventDAO",
     "SessionHistoryMetadataDAO",
     "SessionRole",
+    "SidebarSessionDAO",
+    "SidebarStatus",
     "SlashCommandStatus",
 ]
 
@@ -41,6 +44,12 @@ SlashCommandStatus = Literal["completed", "refused", "failed"]
 
 SessionRole = Literal["primary", "headless", "sub_agent"]
 """Who launched a persisted session (113.a.2.12 §3). Written once at creation; absent in older sessions."""
+
+SidebarStatus = Literal["open", "completed", "failed"]
+"""Stored lifecycle of a sidebar discussion (118.a.2 §3). ``interrupted`` is display-only, never stored."""
+
+SIDEBAR_SUBJECT_MAX_BYTES: int = 512
+"""Largest sidebar subject, in UTF-8 bytes."""
 
 HistoryEventKind = Literal[
     "session_started",
@@ -160,6 +169,51 @@ class SessionHistoryEventDAO(BaseModel):
         return value if isinstance(value, str) and bool(value) else None
 
 
+class SidebarSessionDAO(BaseModel):
+    """Sidebar-discussion facts stored in a sidebar session's ``session.json`` (118.a.2 §3)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    sidebar_subject: str = Field(
+        description="Nonblank subject the discussion stays on, at most 512 UTF-8 bytes."
+    )
+    reasoning_level: ReasoningLevel = Field(
+        description="Effective reasoning level pinned when the sidebar started."
+    )
+    status: SidebarStatus = Field(default="open", description="Stored lifecycle: open, completed or failed.")
+
+    @field_validator("sidebar_subject")
+    @classmethod
+    def _require_bounded_nonblank_subject(cls, value: str) -> str:
+        """Reject a blank or oversized subject.
+
+        Args:
+            value (str): Candidate subject.
+
+        Returns:
+            str: The accepted subject, unchanged.
+
+        Raises:
+            ValueError: When blank or longer than 512 UTF-8 bytes.
+        """
+        if not value.strip():
+            raise ValueError("sidebar_subject must not be blank")
+        if len(value.encode("utf-8")) > SIDEBAR_SUBJECT_MAX_BYTES:
+            raise ValueError("sidebar_subject exceeds 512 UTF-8 bytes")
+        return value
+
+    def with_status(self, *, status: SidebarStatus) -> "SidebarSessionDAO":
+        """Return a copy in another stored status.
+
+        Args:
+            status (SidebarStatus): The new stored status.
+
+        Returns:
+            SidebarSessionDAO: A new frozen value.
+        """
+        return self.model_copy(update={"status": status})
+
+
 class SessionHistoryMetadataDAO(BaseModel):
     """Per-session metadata stored in ``session.json``.
 
@@ -182,6 +236,8 @@ class SessionHistoryMetadataDAO(BaseModel):
             this one (113.a.2.12). ``None`` when no parent is known. Written once at creation.
         session_role (Optional[SessionRole]): ``primary``, ``headless`` or ``sub_agent``
             (113.a.2.12). ``None`` only in sessions written before 113.a.2.12; readers derive it.
+        sidebar (Optional[SidebarSessionDAO]): Present only for a sidebar discussion (118.a.2);
+            a malformed value reads as ``None``.
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -201,6 +257,28 @@ class SessionHistoryMetadataDAO(BaseModel):
     latest_sequence: int = 0
     last_completed_turn_id: Optional[str] = None
     startup_notice_shown_at: Optional[datetime] = None
+    sidebar: Optional[SidebarSessionDAO] = Field(
+        default=None,
+        description="Sidebar-discussion facts; None for every session that is not a sidebar.",
+    )
+
+    @field_validator("sidebar", mode="before")
+    @classmethod
+    def read_malformed_sidebar_as_absent(cls, value: object) -> object:
+        """Read a ``sidebar`` field this build cannot validate as absent, so the session still loads.
+
+        Args:
+            value (object): Raw ``sidebar`` from the file or the caller.
+
+        Returns:
+            object: A valid ``SidebarSessionDAO`` (or ``None``); otherwise ``None``.
+        """
+        if value is None or isinstance(value, SidebarSessionDAO):
+            return value
+        try:
+            return SidebarSessionDAO.model_validate(value)
+        except ValueError:
+            return None
 
     @field_validator("session_role", mode="before")
     @classmethod

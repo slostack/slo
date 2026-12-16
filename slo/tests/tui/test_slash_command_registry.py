@@ -47,6 +47,7 @@ class TestSlashCommandRegistry:
             "auth",
             "connect",
             "workflows",
+            "sidebar",
             "schedules",
             "model",
             "reasoning",

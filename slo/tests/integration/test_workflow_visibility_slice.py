@@ -76,6 +76,7 @@ class RunningBatchFactory:
         history_store: Optional[SessionHistoryStoreProtocol],
         attached_abort: Optional[AttachedChildAbort],
         attached_capability: Optional[Callable[[], Optional[ChildControlCapabilityDAO]]],
+        attached_model_name: Callable[[], str],
     ) -> DetachedWorkflowAppService:
         """Compose the real service using a controlled registry supplier."""
         self.service = DetachedWorkflowAppService(
@@ -93,6 +94,7 @@ class RunningBatchFactory:
             ),
             attached_abort=self.abort,
             attached_capability=attached_capability,
+            attached_model_name=attached_model_name,
         )
         return self.service
 
@@ -360,6 +362,7 @@ async def test_new_waits_for_old_service_disposal_before_session_assignment(tmp_
         history_store: Optional[SessionHistoryStoreProtocol],
         attached_abort: Optional[AttachedChildAbort],
         attached_capability: Optional[Callable[[], Optional[ChildControlCapabilityDAO]]],
+        attached_model_name: Callable[[], str],
     ) -> DetachedWorkflowAppService:
         """Compose an owner-specific real service with gated disposal."""
         owners.append(owner_session_id)
@@ -370,6 +373,7 @@ async def test_new_waits_for_old_service_disposal_before_session_assignment(tmp_
             history_store=history_store,
             attached_abort=attached_abort,
             attached_capability=attached_capability,
+            attached_model_name=attached_model_name,
         )
 
     session = SloAgentSession(
@@ -453,6 +457,7 @@ async def replacement_barrier(tmp_path: Path, *, phase: str) -> AsyncIterator[di
         history_store: Optional[SessionHistoryStoreProtocol],
         attached_abort: Optional[AttachedChildAbort],
         attached_capability: Optional[Callable[[], Optional[ChildControlCapabilityDAO]]],
+        attached_model_name: Callable[[], str],
     ) -> DetachedWorkflowAppService:
         """Compose real visibility and abort ownership for each adopted session."""
         service = ObservedService(
@@ -463,6 +468,7 @@ async def replacement_barrier(tmp_path: Path, *, phase: str) -> AsyncIterator[di
             attached_capability=lambda: _capability(
                 owner_session_id=owner_session_id, orchestrator_session_id=owner_session_id
             ),
+            attached_model_name=attached_model_name,
         )
         services.append(service)
         return service

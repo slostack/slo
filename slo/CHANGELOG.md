@@ -1,5 +1,74 @@
 # Changelog
 
+## [0.39.0] — 2026-12-16
+
+Changes since v0.38.1. This release adds sidebar discussions to the terminal UI
+(spec 118). You can ask a side question about the current answer in a separate
+session without adding it to the main conversation's context. Progress modals now
+show which session, model and parent you are looking at.
+
+### TUI — sidebar discussions (specs 118.a.2 and 118.a.3)
+
+- New `/sidebar <subject>` command, with an optional quoted excerpt from the
+  answer. It opens a sidebar discussion in a modal while the primary session keeps
+  running behind it.
+- A sidebar is a second session that runs in the TUI process. It is not a
+  subprocess or a workflow. It uses the primary's routed model and effective
+  reasoning, fixed when the sidebar opens; later model changes in the primary do
+  not affect it. It has no tools, plugins, project files or native continuation.
+- When the sidebar opens, it copies recent completed exchanges from the primary's
+  history once: newest first, capped at 24,576 bytes (about 6,000 tokens). No
+  summarizer call is made. An existing compaction summary is reused only if it
+  fits. The primary is never paused, locked or read again.
+- Escape ends the sidebar; there is no minimize. The ended discussion appears in
+  **Ongoing workflow tasks** as a `[Sidebar] <subject>` row and reopens read-only.
+- **Send to parent.** Nothing returns to the primary unless you press **Send to
+  parent** on a completed answer. That queues one attributed prompt on the existing
+  channel queue, in normal FIFO order. The message id is a deterministic uuid5, so
+  a retry cannot create a duplicate. A failed send can be retried, and deliveries
+  still pending are recovered.
+- The `/sidebar` command, refused drafts and sidebar turns never enter the
+  primary's transcript, queue or slash recall.
+- Manual `/compact` runs as a retained background task, so the key handler no
+  longer waits for compaction.
+- A single shared splitter, `split_command_token`, now separates a slash command
+  token from its arguments. The router, suggestion engine, sidebar intake and
+  channel command runner all use it.
+
+### TUI — progress modal headers (spec 118.a.1)
+
+- Every progress modal shows **Session ID**, **Model** and **Parent Session ID**.
+  Workflow children also show **Subagent Task**; sidebars show **Sidebar
+  Subject**.
+- `MinimizeProgressDAO` is renamed to `DismissProgressDAO`.
+
+### Channels, Desktop and CLI
+
+- Slash commands can be marked TUI-only. The channel command runner refuses one
+  with "This command is available only in the terminal UI." before anything is
+  recorded. The Desktop helper's command catalog no longer lists TUI-only commands,
+  so `/sidebar` is not offered there.
+- Session metadata records sidebar lineage: a `sidebar` block and the parent
+  session id. Desktop session listings hide sidebar sessions. The deletion view
+  lists each sidebar under its parent and treats it as running while the parent
+  runs, so deleting a session also deletes its sidebars and a running one is
+  refused.
+- `slo --resume` refuses a sidebar session with exit code 2 and points you to the
+  parent's `[Sidebar]` row.
+- A new adapter-only check, `matches_envelope`, confirms that a stored channel
+  message carries exactly the envelope being re-sent before a sidebar delivery
+  counts as already queued.
+
+### Tests
+
+- New suites for the progress headers, the sidebar discussion, its lifecycle and
+  boundaries, Send to parent and delivery recovery. They check that the sidebar has
+  no tools, that the fork stays within its cap, and that only Send to parent
+  reaches the primary.
+- The existing workflow progress, slash registry, session, resume-precedence and
+  Desktop deletion tests are updated for the new headers, the `DismissProgressDAO`
+  rename, TUI-only commands and sidebar lineage.
+
 ## [0.38.1] — 2026-12-15
 
 Changes since v0.38.0. This patch release stops Claude bridge runs from failing when

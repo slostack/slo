@@ -8,7 +8,11 @@ from uuid import uuid4
 
 import pytest
 
-from src.desktop.project_folders.dao import CreateProjectFolderPayloadDAO, GetProjectFolderPayloadDAO
+from src.desktop.project_folders.dao import (
+    CreateProjectFolderPayloadDAO,
+    GetProjectFolderPayloadDAO,
+    ProjectFolderLookupDAO,
+)
 from src.desktop.project_folders.provisioner import WorkspaceDirectoryTarget, make_workspace_directory
 from src.desktop.project_folders.registry import ProjectFolderRegistry
 from src.desktop.project_folders.service import ProjectFolderService
@@ -257,7 +261,13 @@ async def test_slow_project_home_check_is_bounded_by_the_reserve_budget(
     service = ProjectFolderService.create(desktop_home=tmp_path / "desktop")
     request_id = uuid4()
     try:
-        async with asyncio.timeout(1):
+        # Open and migrate the registry before the clock starts; that one-time cost is not under test.
+        before: ProjectFolderLookupDAO = await service.get_folder(
+            payload=GetProjectFolderPayloadDAO(folder_id=request_id)
+        )
+        assert before.folder is None
+        # The guard stays below the 5 s the fake check is held, so only the 0.1 s budget can answer.
+        async with asyncio.timeout(4):
             with pytest.raises(DesktopRequestError) as refused:
                 await service.create_folder(payload=CreateProjectFolderPayloadDAO(
                     request_id=request_id, kind="workspace", project_home=str(project), name="notes"

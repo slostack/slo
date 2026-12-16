@@ -8,7 +8,7 @@ multi-agent simplification.
 
 from __future__ import annotations
 
-from src.tui.components.chat_transcript.component import ChatTranscriptComponent
+from src.tui.components.chat_transcript.component import ChatTranscriptComponent, TranscriptScrollComponent
 from src.tui.components.chat_transcript.commands import TranscriptNoticeDAO
 from pathlib import Path
 from uuid import uuid4
@@ -22,6 +22,7 @@ from src.agents.slo_agent.events.stream import AgentStreamEventDAO
 from src.agents.providers.faux import FauxChatModel
 from src.tui.app import SloTUI
 from tests.tui._scroll_settle import pump_until
+from tests.tui.authentication._painted_output import wait_for_condition
 
 
 def _build_session() -> SloAgentSession:
@@ -94,18 +95,40 @@ class TestOrchestratorScrollFollow:
                 await app.query_one(ChatTranscriptComponent).handle(
                     command=TranscriptNoticeDAO(content=f"line {idx}", classes="tool-result")
                 )
-            await pilot.pause()
             assert app.query_one(ChatTranscriptComponent)._transcript_scroll is not None
-            app.query_one(ChatTranscriptComponent)._transcript_scroll.scroll_to(y=0, animate=False)
-            await pilot.pause()
-            anchored_y: float = app.query_one(ChatTranscriptComponent)._transcript_scroll.scroll_y
+            transcript: ChatTranscriptComponent = app.query_one(ChatTranscriptComponent)
+            scroll: TranscriptScrollComponent = transcript._transcript_scroll
+            # Home is refused until the lines are laid out and there is something to scroll.
+            await wait_for_condition(
+                pilot=pilot,
+                predicate=lambda: scroll.max_scroll_y > 0 and transcript._active_pin is None,
+                description="transcript laid out and settled at the bottom",
+                read_last_value=lambda: (scroll.max_scroll_y, transcript._active_pin),
+            )
+            # A user scrolls with input actions. scroll_to is not user input: it neither
+            # enters reading mode nor cancels a pending move to the bottom.
+            scroll.action_scroll_home()
+            await wait_for_condition(
+                pilot=pilot,
+                predicate=lambda: scroll.scroll_y == 0 and transcript._native_navigation is None,
+                description="transcript scrolled to the top and navigation settled",
+                read_last_value=lambda: (scroll.scroll_y, transcript._native_navigation),
+            )
+            anchored_y: float = scroll.scroll_y
+            max_scroll_before: float = scroll.max_scroll_y
 
             await app._render_event(
                 AgentStreamEventDAO(kind="text_delta", delta="new content", iteration=0),
             )
-            await pilot.pause()
+            # Wait for the new content to be laid out, so a wrongly pulled-down viewport shows.
+            await wait_for_condition(
+                pilot=pilot,
+                predicate=lambda: scroll.max_scroll_y > max_scroll_before,
+                description="streamed content laid out below the viewport",
+                read_last_value=lambda: (scroll.max_scroll_y, max_scroll_before),
+            )
 
-            assert app.query_one(ChatTranscriptComponent)._transcript_scroll.scroll_y == anchored_y
+            assert scroll.scroll_y == anchored_y
 
     @pytest.mark.asyncio
     async def test_flat_line_write_keeps_follow_mode_at_bottom(self) -> None:
@@ -144,19 +167,36 @@ class TestOrchestratorScrollFollow:
                 await app.query_one(ChatTranscriptComponent).handle(
                     command=TranscriptNoticeDAO(content=f"line {idx}", classes="tool-result")
                 )
-            await pilot.pause()
             assert app.query_one(ChatTranscriptComponent)._transcript_scroll is not None
-            app.query_one(ChatTranscriptComponent)._transcript_scroll.scroll_to(y=0, animate=False)
-            await pilot.pause()
-            previous_scroll_y: float = app.query_one(ChatTranscriptComponent)._transcript_scroll.scroll_y
-
-            await app.query_one(ChatTranscriptComponent).handle(
-                command=TranscriptNoticeDAO(content="tail", classes="tool-result")
+            transcript: ChatTranscriptComponent = app.query_one(ChatTranscriptComponent)
+            scroll: TranscriptScrollComponent = transcript._transcript_scroll
+            # Home is refused until the lines are laid out and there is something to scroll.
+            await wait_for_condition(
+                pilot=pilot,
+                predicate=lambda: scroll.max_scroll_y > 0 and transcript._active_pin is None,
+                description="transcript laid out and settled at the bottom",
+                read_last_value=lambda: (scroll.max_scroll_y, transcript._active_pin),
             )
-            await pilot.pause()
-
-            assert app.query_one(ChatTranscriptComponent)._transcript_scroll.scroll_y == previous_scroll_y
-            assert (
-                app.query_one(ChatTranscriptComponent)._transcript_scroll.scroll_y
-                < app.query_one(ChatTranscriptComponent)._transcript_scroll.max_scroll_y
+            # A user scrolls with input actions. scroll_to is not user input: it neither
+            # enters reading mode nor cancels a pending move to the bottom.
+            scroll.action_scroll_home()
+            await wait_for_condition(
+                pilot=pilot,
+                predicate=lambda: scroll.scroll_y == 0 and transcript._native_navigation is None,
+                description="transcript scrolled to the top and navigation settled",
+                read_last_value=lambda: (scroll.scroll_y, transcript._native_navigation),
             )
+            previous_scroll_y: float = scroll.scroll_y
+            max_scroll_before: float = scroll.max_scroll_y
+
+            await transcript.handle(command=TranscriptNoticeDAO(content="tail", classes="tool-result"))
+            # Wait for the new line to be laid out, so a wrongly pulled-down viewport shows.
+            await wait_for_condition(
+                pilot=pilot,
+                predicate=lambda: scroll.max_scroll_y > max_scroll_before,
+                description="tail line laid out below the viewport",
+                read_last_value=lambda: (scroll.max_scroll_y, max_scroll_before),
+            )
+
+            assert scroll.scroll_y == previous_scroll_y
+            assert scroll.scroll_y < scroll.max_scroll_y

@@ -971,6 +971,15 @@ render and run background turns much more slowly there than locally. Timing flak
   poller, which starts the run later. A loop that stops as soon as `session.is_running` is False can stop before the
   run began (`test_mounted_openrouter_auth_picker_router_session_and_resume_flow` failed so in CI). Wait for the
   answer in the transcript *and* `is_running is False`, with `wait_for_condition`.
+- **Scroll a transcript in tests with user actions, not `scroll_to`.** `scroll_to(y=0)` is not user input: it
+  neither enters reading mode nor cancels a pending move to the bottom, so on a slow runner the viewport is still
+  following and new content correctly pulls it down (`37.0 == 36.0` in CI). First wait
+  until `max_scroll_y > 0` and `_active_pin is None` (Home raises `SkipAction` before layout). Then use
+  `action_scroll_home()` and wait until `scroll_y == 0` and `_native_navigation is None`
+  (`test_pane_scroll_follow.py`).
+- **Start a test's clock after one-time set-up.** A timed block must not cover the first registry open and
+  migration; on a slow disk that alone used up the 1 s guard. Call `get_folder` first, then time only the behaviour
+  under test (`test_slow_project_home_check_is_bounded_by_the_reserve_budget`).
 
 ## Connector session lease: start-up budget vs contention window (114.c)
 

@@ -15,7 +15,7 @@ from src.tui.components.workflow_progress.events import (
     WorkflowProgressUpdate,
     SessionsUpdatedDAO,
     ProgressUpdatedDAO,
-    MinimizeProgressDAO,
+    DismissProgressDAO,
     MembershipRemovedDAO,
     ObservationFailedDAO,
     ConfirmAbortDAO,
@@ -140,7 +140,7 @@ class WorkflowProgressUpdatesAdapter:
             await self._present_sessions(snapshot=event.snapshot)
         elif isinstance(event, ProgressUpdatedDAO):
             await self._present_progress(snapshot=event.snapshot)
-        elif isinstance(event, MinimizeProgressDAO):
+        elif isinstance(event, DismissProgressDAO):
             self._release_owned_view()
         elif isinstance(event, MembershipRemovedDAO):
             self._viewports.pop(event.key, None)
@@ -221,8 +221,10 @@ class WorkflowProgressUpdatesAdapter:
             key=key,
             viewport=self._viewports.get(key, ProgressViewportDAO()),
             composer=self._host.progress_composer_for(key=key),
+            sidebar_view=self._host.sidebar_view_for(key=key),
         )
-        self._selected_identity = self._identities.get(key)
+        # A sidebar row is published with its modal, before any list carries it; its identity is empty.
+        self._selected_identity = self._identities.get(key, ("", "") if key.is_sidebar else None)
         self._screen_mount = self._host.present_progress(
             screen=self._screen,
             on_closed=partial(

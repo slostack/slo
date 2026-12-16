@@ -24,7 +24,7 @@ from src.tui.components.workflow_progress.events import (
     WorkflowProgressUpdate,
     SessionsUpdatedDAO,
     ProgressUpdatedDAO,
-    MinimizeProgressDAO,
+    DismissProgressDAO,
     MembershipRemovedDAO,
     ObservationFailedDAO,
 )
@@ -142,7 +142,7 @@ class WorkflowProgressCoordinator:
         self._timer = self._schedule(REFRESH_INTERVAL_SECONDS, self.request_refresh)
         self.request_refresh()
 
-    def select(self, *, key: WorkflowSessionKeyDAO) -> None:
+    def select(self, *, key: WorkflowSessionKeyDAO) -> bool:
         """Replace observation after the app accepts a list activation.
 
         WHAT: Asks the sink to open the view; on acceptance invalidates in-flight
@@ -153,15 +153,19 @@ class WorkflowProgressCoordinator:
 
         Args:
             key (WorkflowSessionKeyDAO): Exact owner-scoped selected key.
+
+        Returns:
+            bool: Whether the view was accepted and observation now follows ``key``.
         """
         if self._closed or not self._sink.open_progress(key=key):
-            return
+            return False
         self._generation += 1
         self._selected = key
         self._terminal_read = None
         self.request_refresh()
+        return True
 
-    async def minimize(self) -> None:
+    async def dismiss_progress(self) -> None:
         """Invalidate any in-flight paint, drop the selection and let the sink dismiss.
 
         WHO: SloTUI for Escape/Minimize and for a same-key incarnation change; the
@@ -172,7 +176,7 @@ class WorkflowProgressCoordinator:
             return
         self._generation += 1
         self._selected = None
-        await self._sink.handle(event=MinimizeProgressDAO())
+        await self._sink.handle(event=DismissProgressDAO())
 
     def invalidate_selection(self) -> None:
         """Invalidate an incarnation synchronously before the sink releases its view.
@@ -365,7 +369,7 @@ class WorkflowProgressCoordinator:
         Args:
             key (WorkflowSessionKeyDAO): Selection no longer in the owner's list.
         """
-        await self.minimize()
+        await self.dismiss_progress()
         await self._sink.handle(event=MembershipRemovedDAO(key=key))
 
     def _remember_final_read(

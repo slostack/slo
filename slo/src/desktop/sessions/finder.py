@@ -69,6 +69,7 @@ class LiveSessionFinder:
         history_reader: SessionHistoryReader,
         process_probe: type[ProcessProbe] = ProcessProbe,
         clock: Callable[[], datetime] = utc_now,
+        include_sidebars: bool = False,
     ) -> None:
         """Bind the finder to its read-only collaborators.
 
@@ -81,6 +82,8 @@ class LiveSessionFinder:
                 Defaults to ProcessProbe.
             clock (Callable[[], datetime], optional): Source of the reference instant.
                 Defaults to utc_now; tests inject a stub.
+            include_sidebars (bool, optional): Deletion-only view: list sidebar discussions and report
+                each as running while its parent runs (118.a.2 §4). Defaults to False, which hides them.
         """
         self._lease_store: SessionOwnershipLeaseStore = lease_store
         self._gateway: ChannelGateway = gateway
@@ -88,7 +91,28 @@ class LiveSessionFinder:
         self._history_reader: SessionHistoryReader = history_reader
         self._process_probe: type[ProcessProbe] = process_probe
         self._clock: Callable[[], datetime] = clock
+        self._include_sidebars: bool = include_sidebars
         self._first_message_memo: dict[str, tuple[int, Optional[str]]] = {}
+
+    def with_sidebar_lineage(self) -> "LiveSessionFinder":
+        """Return a deletion-only view of this finder that includes sidebar discussions.
+
+        The view lists each sidebar under its parent and reports it as running while the parent
+        runs, so the unchanged SessionDeleter refuses and cascades correctly. The public
+        listing keeps hiding sidebars.
+
+        Returns:
+            LiveSessionFinder: A new finder over the same collaborators with sidebars included.
+        """
+        return LiveSessionFinder(
+            lease_store=self._lease_store,
+            gateway=self._gateway,
+            history_store=self._history_store,
+            history_reader=self._history_reader,
+            process_probe=self._process_probe,
+            clock=self._clock,
+            include_sidebars=True,
+        )
 
     async def list_sessions(self) -> list[LocalSessionSummaryDAO]:
         """Return the newest local sessions, each with its state, newest first.
@@ -104,6 +128,7 @@ class LiveSessionFinder:
         now: datetime = self._clock()
         metadata_items: list[SessionHistoryMetadataDAO] = await self._history_store.list_session_metadata(
             limit=MAX_LISTED_SESSIONS,
+            sidebar_scope="include" if self._include_sidebars else "omit",
         )
         live_leases_by_session_id: dict[str, SessionOwnershipLeaseDAO] = (
             await self._live_leases_by_session_id(now=now)
@@ -136,6 +161,10 @@ class LiveSessionFinder:
                 session_id=session_id,
                 live_lease=live_lease,
                 now=now,
+                sidebar_parent_session_id=(
+                    metadata.parent_session_id if metadata.sidebar is not None else None
+                ),
+                live_leases_by_session_id=live_leases_by_session_id,
             )
             summaries.append(
                 await self._summary_for(
@@ -285,6 +314,8 @@ class LiveSessionFinder:
         session_id: str,
         live_lease: Optional[SessionOwnershipLeaseDAO],
         now: datetime,
+        sidebar_parent_session_id: Optional[str] = None,
+        live_leases_by_session_id: Optional[dict[str, SessionOwnershipLeaseDAO]] = None,
     ) -> SessionAvailability:
         """Apply the three-signal state rule to one session (113.a.2.3 §2.1).
 
@@ -296,10 +327,33 @@ class LiveSessionFinder:
             session_id (str): Canonical session id.
             live_lease (Optional[SessionOwnershipLeaseDAO]): The session's live lease, or None.
             now (datetime): Reference instant shared by one request.
+            sidebar_parent_session_id (Optional[str]): Parent of a sidebar discussion in the
+                deletion view; the sidebar is running while its parent is (118.a.2 §4).
+            live_leases_by_session_id (Optional[dict[str, SessionOwnershipLeaseDAO]]): Leases of
+                the same request, used to find the parent's lease.
 
         Returns:
             SessionAvailability: live, headless or stopped.
         """
+        own: SessionAvailability = await self._own_availability_for(
+            session_id=session_id, live_lease=live_lease, now=now
+        )
+        if own != "stopped" or not sidebar_parent_session_id or not self._include_sidebars:
+            return own
+        return await self._own_availability_for(
+            session_id=sidebar_parent_session_id,
+            live_lease=(live_leases_by_session_id or {}).get(sidebar_parent_session_id),
+            now=now,
+        )
+
+    async def _own_availability_for(
+        self,
+        *,
+        session_id: str,
+        live_lease: Optional[SessionOwnershipLeaseDAO],
+        now: datetime,
+    ) -> SessionAvailability:
+        """Apply the three signals to one session alone."""
         if not await self._is_participant_open_and_fresh(session_id=session_id, now=now):
             return "stopped"
         return "live" if live_lease is not None else "headless"

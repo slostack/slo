@@ -29,7 +29,7 @@ class DesktopSlashCommandCatalog:
         self._registry: SlashCommandRegistry = registry if registry is not None else build_default_registry()
 
     def list_commands(self) -> SlashCommandListDAO:
-        """Return every registry command in display order.
+        """Return every registry command the desktop may offer, in display order, leaving out TUI-only ones.
 
         Returns:
             SlashCommandListDAO: The commands as the desktop shows them.
@@ -38,5 +38,6 @@ class DesktopSlashCommandCatalog:
             commands=[
                 SlashCommandViewDAO.build(slash_command_spec=slash_command_spec)
                 for slash_command_spec in self._registry.ordered_commands()
+                if not slash_command_spec.tui_only
             ]
         )

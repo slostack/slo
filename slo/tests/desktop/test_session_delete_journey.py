@@ -210,3 +210,61 @@ async def test_delete_refuses_a_symlinked_session_directory(
     assert (outside / "keep.txt").read_text(encoding="utf-8") == "untouched"
     desktop_helper.close_stdin()
     assert await desktop_helper.wait() == 0
+
+
+async def make_sidebar(*, history_store: FilesystemSessionHistoryStore, parent_id: str, workdir: Path) -> str:
+    """Create one stored sidebar discussion under ``parent_id`` and return its id."""
+    from src.agents.slo_agent.history.dao import SidebarSessionDAO
+
+    sidebar_id: str = str(uuid4())
+    await history_store.ensure_session(
+        session_id=sidebar_id,
+        workdir=workdir,
+        model_name="model-x",
+        parent_session_id=parent_id,
+        session_role="sub_agent",
+        sidebar=SidebarSessionDAO(sidebar_subject="why", reasoning_level="medium"),
+    )
+    return sidebar_id
+
+
+async def test_desktop_hides_sidebars_but_deletes_with_parent(
+    tmp_path: Path,
+    session_history_store: FilesystemSessionHistoryStore,
+    lease_store: SessionOwnershipLeaseStore,
+    channel_gateway: ChannelGateway,
+    desktop_helper,
+) -> None:
+    """Sidebars are hidden from the list, follow a running parent, and cascade with a stopped one."""
+    stopped_id: str = str(uuid4())
+    running_id: str = str(uuid4())
+    for session_id in (stopped_id, running_id):
+        await register_session_metadata(
+            history_store=session_history_store, session_id=session_id, workdir=tmp_path
+        )
+    stopped_sidebar: str = await make_sidebar(
+        history_store=session_history_store, parent_id=stopped_id, workdir=tmp_path
+    )
+    running_sidebar: str = await make_sidebar(
+        history_store=session_history_store, parent_id=running_id, workdir=tmp_path
+    )
+    await open_live_signals(lease_store=lease_store, gateway=channel_gateway, session_id=running_id)
+
+    listing = await desktop_helper.request(operation="list_sessions")
+    listed = {item["session_id"] for item in listing["payload"]["sessions"]}
+    assert {stopped_id, running_id} <= listed
+    assert not {stopped_sidebar, running_sidebar} & listed
+
+    for target in (running_sidebar, running_id):
+        response = await request_delete(desktop_helper, session_id=target)
+        assert response["outcome"] == "error"
+        assert response["error"]["code"] == "session_is_running", response
+    assert (session_history_store.root / running_sidebar / "session.json").is_file()
+    assert (session_history_store.root / running_id / "session.json").is_file()
+
+    response = await request_delete(desktop_helper, session_id=stopped_id)
+    assert response["outcome"] == "ok", response
+    assert sorted(response["payload"]["deleted_session_ids"]) == sorted([stopped_id, stopped_sidebar])
+    assert not (session_history_store.root / stopped_sidebar).exists()
+    desktop_helper.close_stdin()
+    assert await desktop_helper.wait() == 0

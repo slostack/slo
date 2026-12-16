@@ -40,6 +40,7 @@ from src.agents.slo_agent.orchestrator.workflow_registry import (
     WorkflowHandleStore,
     WorkflowState,
 )
+from src.tui.sidebar.progress_source import SidebarProgressSource
 from src.tui.workflows.abort_submission import ChildAbortSubmission
 from src.tui.workflows.dao import (
     ChildAbortTargetDAO,
@@ -50,6 +51,7 @@ from src.tui.workflows.dao import (
     ParsedLaunchResultDAO,
     ParsedWorkflowLifecycleMessageDAO,
     SessionProgressAvailability,
+    SessionProgressHeaderDAO,
     SessionProgressSnapshotDAO,
     WorkflowListGroupDAO,
     WorkflowListGroupKeyDAO,
@@ -222,6 +224,7 @@ class DetachedWorkflowAppService:
         history_store: Optional[SessionHistoryStoreProtocol] = None,
         attached_abort: Optional[AttachedChildAbort] = None,
         attached_capability: Optional[Callable[[], Optional[ChildControlCapabilityDAO]]] = None,
+        attached_model_name: Optional[Callable[[], str]] = None,
         monotonic: Callable[[], float] = time.monotonic,
         loader_factory: Optional[WorkflowObservationLoaderFactory] = None,
         control_store_factory: Callable[..., ChildAbortStore] = ChildAbortStore,
@@ -246,6 +249,9 @@ class DetachedWorkflowAppService:
             attached_capability (Optional[Callable[[], Optional[ChildControlCapabilityDAO]]], optional):
                 Attached child-control capability supplier; None means unavailable.
                 Defaults to None.
+            attached_model_name (Optional[Callable[[], str]], optional): Live routed model of
+                the session that owns the attached batch; read only for the current attached
+                orchestrator row's progress header. Defaults to None.
             loader_factory (Optional[WorkflowObservationLoaderFactory]): Lazy bounded-loader
                 construction seam; None selects the production adapter.
             control_store_factory: Existing child-control adapter constructor; tests may
@@ -268,6 +274,7 @@ class DetachedWorkflowAppService:
         self._attached_capability: Optional[Callable[[], Optional[ChildControlCapabilityDAO]]] = (
             attached_capability
         )
+        self._attached_model_name: Optional[Callable[[], str]] = attached_model_name
         self._list_groups: dict[WorkflowListGroupKeyDAO, WorkflowListGroupDAO] = {}
         self._next_group_order: int = 0
         self._visibility_revision: int = 0
@@ -285,6 +292,15 @@ class DetachedWorkflowAppService:
         # Service-owned submissions, latest last; joined on close, never cancelled.
         self._abort_submissions: dict[ChildAbortTargetDAO, ChildAbortSubmission] = {}
         self._control_stores: dict[str, ChildAbortStore] = {}
+        self._sidebars: Optional[SidebarProgressSource] = None
+
+    def bind_sidebar_source(self, *, source: SidebarProgressSource) -> None:
+        """Merge ``source``'s sidebar rows after the workflow groups from now on (118.a.2 §4).
+
+        Args:
+            source (SidebarProgressSource): The mounted sidebar owner; borrowed, never closed here.
+        """
+        self._sidebars = source
 
     async def reconcile_snapshot(self) -> dict[str, WorkflowState]:
         """Refresh the cached workflow states from a pid-liveness reconcile pass.
@@ -933,7 +949,10 @@ class DetachedWorkflowAppService:
             )
         )
         self._rows = {row.key: row for row in rows}
-        return WorkflowSessionSnapshotDAO(rows=rows, notice=self._observation_notice)
+        sidebar_rows: tuple[WorkflowSessionRowDAO, ...] = (
+            () if self._closed or self._sidebars is None else self._sidebars.sidebar_rows()
+        )
+        return WorkflowSessionSnapshotDAO(rows=rows + sidebar_rows, notice=self._observation_notice)
 
     def _ordered_groups(self) -> tuple[WorkflowListGroupDAO, ...]:
         """Project current attached, retained attached, then chronological detached groups."""
@@ -1042,6 +1061,8 @@ class DetachedWorkflowAppService:
                 notice, or a removal; carries an abort target only for an eligible
                 current child (a.4) and the tracked request's fixed notice.
         """
+        if key.is_sidebar:
+            return await self._load_sidebar_progress(key=key)
         row: Optional[WorkflowSessionRowDAO] = None if self._closed else self._rows.get(key)
         if row is None:
             return self._progress_notice(key=key, removed=True)
@@ -1068,7 +1089,54 @@ class DetachedWorkflowAppService:
         if refused is not None:
             return refused
         controlled = await self._with_abort_control(snapshot=snapshot, current=current)
-        return self._progress_invalidation(row=row, revision=revision) or controlled
+        return self._progress_invalidation(row=row, revision=revision) or self._with_live_model(
+            snapshot=controlled, current=current
+        )
+
+    async def _load_sidebar_progress(self, *, key: WorkflowSessionKeyDAO) -> SessionProgressSnapshotDAO:
+        """Route a sidebar key to the sidebar owner; without one the key is no longer a member."""
+        if self._closed or self._sidebars is None:
+            return self._progress_notice(key=key, removed=True)
+        return await self._sidebars.load_sidebar_progress(key=key)
+
+    def _with_live_model(
+        self, *, snapshot: SessionProgressSnapshotDAO, current: Optional[WorkflowSessionRowDAO]
+    ) -> SessionProgressSnapshotDAO:
+        """Show the attached orchestrator's live routed model instead of its stored one.
+
+        Applies only to the current attached orchestrator row (same key, execution and
+        dispatch as the snapshot); a usable live value overrides the disk model, and stored
+        lineage is never changed. Any other snapshot is returned unchanged.
+
+        Args:
+            snapshot (SessionProgressSnapshotDAO): Accepted progress.
+            current (Optional[WorkflowSessionRowDAO]): Authoritative current row.
+
+        Returns:
+            SessionProgressSnapshotDAO: Snapshot whose header carries the live model, or the input.
+        """
+        if (
+            self._attached_model_name is None
+            or current is None
+            or not current.key.is_parent
+            or not self._is_attached(key=current.key)
+            or (current.key, current.execution_id, current.dispatch_id)
+            != (snapshot.key, snapshot.execution_id, snapshot.dispatch_id)
+        ):
+            return snapshot
+        try:
+            live: str = self._attached_model_name()
+        except RuntimeError:
+            return snapshot
+        header: SessionProgressHeaderDAO = SessionProgressHeaderDAO.from_evidence(
+            own_session_id=snapshot.key.session_id,
+            model_name=live,
+            parent_session_id=snapshot.header.parent_session_id,
+            task_summary=snapshot.header.task_summary,
+        )
+        if header.model_name is None:
+            return snapshot
+        return snapshot.model_copy(update={"header": header})
 
     def _progress_invalidation(
         self, *, row: WorkflowSessionRowDAO, revision: int

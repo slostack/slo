@@ -47,6 +47,7 @@ class SlashCommandSpecDAO(BaseModel):
             accepts, in menu order (114.b.P). The desktop offers them as a
             picker. Empty when the arguments are free text or depend on the
             session (``/reasoning`` levels depend on the model).
+        tui_only (bool): Whether only the terminal UI may run the command (118.a.2).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -60,6 +61,11 @@ class SlashCommandSpecDAO(BaseModel):
     display_order: int = 0
     shows_activity: bool = False
     argument_choices: list[str] = Field(default_factory=list)
+    tui_only: bool = Field(
+        default=False,
+        description="True when only the terminal UI may run the command; channels and the desktop refuse or omit it.",
+    )
+    """True when only the terminal UI may run the command; channels and the desktop refuse or omit it."""
 
 
 class SlashCommandRegistry:
@@ -142,6 +148,26 @@ class SlashCommandRegistry:
         if token in self._canonical_by_token:
             raise ValueError(f"Duplicate slash token: {token}")
         self._canonical_by_token[token] = canonical_name
+
+    def split_command_token(self, *, line: str) -> tuple[str, str]:
+        """Split a slash line into its command token and the text after one separator.
+
+        The token ends at the first whitespace character. Only an ASCII space or one line break
+        (a CRLF pair counts as one) is consumed as the separator; any other whitespace, such as a
+        tab or a no-break space, stays at the start of ``rest`` so ``/sidebar`` can refuse it.
+        Nothing else is trimmed. This is the only place a slash token is split.
+
+        Args:
+            line (str): A line that normally starts with ``/``.
+
+        Returns:
+            tuple[str, str]: ``(token, rest)``; ``rest`` is empty when no separator follows.
+        """
+        body: str = line.removeprefix("/")
+        token_length: int = next((index for index, char in enumerate(body) if char.isspace()), len(body))
+        separator: str = body[token_length : token_length + 2]
+        separator_length: int = 2 if separator == "\r\n" else 1 if separator[:1] in (" ", "\r", "\n") else 0
+        return body[:token_length], body[token_length + separator_length :]
 
     def resolve(self, *, token: str) -> Optional[SlashCommandSpecDAO]:
         """Resolve one raw token to a command spec.
@@ -248,6 +274,15 @@ _DEFAULT_COMMANDS: list[SlashCommandSpecDAO] = [
         argument_hint="abort <id> | dismiss <id> | resume <id> | tui dismiss [<id>]",
         argument_choices=["tui show", "tui dismiss"],
         display_order=75,
+    ),
+    SlashCommandSpecDAO(
+        name="sidebar",
+        description="discuss a point privately in a sidebar; nothing returns to this session unless you send it",
+        argument_mode="free_text",
+        usage="/sidebar <subject> (optional Markdown quote)",
+        argument_hint="subject",
+        display_order=76,
+        tui_only=True,
     ),
     SlashCommandSpecDAO(
         name="schedules",

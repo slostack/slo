@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable
 from typing import Optional, Protocol, TYPE_CHECKING
 
 from src.tui.workflows.abort_confirmation_screen import AbortConfirmationScreen
-from src.tui.workflows.dao import ChildAbortTargetDAO, WorkflowSessionKeyDAO
+from src.tui.workflows.dao import ChildAbortTargetDAO, SidebarViewDAO, WorkflowSessionKeyDAO
 from src.tui.workflows.session_progress_screen import SessionProgressScreen
 
 if TYPE_CHECKING:
@@ -69,6 +69,17 @@ class WorkflowProgressHost(Protocol):
             Optional[AgentComposerComponent]: A composer for the row's agent
                 (children send forced by default), or ``None`` without channel
                 delivery.
+        """
+        ...
+
+    def sidebar_view_for(self, *, key: WorkflowSessionKeyDAO) -> Optional[SidebarViewDAO]:
+        """Return the sidebar mode and subject for a sidebar key, or ``None`` for a workflow key.
+
+        Args:
+            key (WorkflowSessionKeyDAO): Session row being opened.
+
+        Returns:
+            Optional[SidebarViewDAO]: Live or history view facts of the sidebar, else ``None``.
         """
         ...
 

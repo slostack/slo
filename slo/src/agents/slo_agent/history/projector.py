@@ -101,7 +101,7 @@ class SessionHistoryProjector:
             list[BaseMessage]: Ordered ``BaseMessage`` history suitable
                 for ``SloAgent.invoke(message_history=...)``.
         """
-        context_events: list[SessionHistoryEventDAO] = cls._context_event_slice(
+        context_events: list[SessionHistoryEventDAO] = cls.context_event_slice(
             events=events,
             excluded_turn_ids=excluded_turn_ids,
         )
@@ -126,12 +126,12 @@ class SessionHistoryProjector:
         """
         return [
             event
-            for event in cls._context_event_slice(events=events, excluded_turn_ids=excluded_turn_ids)
+            for event in cls.context_event_slice(events=events, excluded_turn_ids=excluded_turn_ids)
             if cls._event_to_message(event=event) is not None
         ]
 
     @classmethod
-    def _context_event_slice(
+    def context_event_slice(
         cls,
         *,
         events: list[SessionHistoryEventDAO],

@@ -948,7 +948,7 @@ class TestProgressLifecycleEdges:
             await app.push_screen(modal)
             await pilot.pause()
 
-            await _coordinator(app=app).minimize()
+            await _coordinator(app=app).dismiss_progress()
             await pilot.pause()
 
             assert app.screen is modal

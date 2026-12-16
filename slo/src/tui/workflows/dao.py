@@ -12,8 +12,9 @@ import json
 from datetime import datetime
 from typing import TYPE_CHECKING, List, Literal, Optional, TypeAlias, cast, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from src.agents.slo_agent.history.dao import SidebarSessionDAO
 from src.agents.slo_agent.history.transcript import TranscriptEntryDAO
 from src.agents.slo_agent.orchestrator.dao import canonical_uuid, safe_identifier
 from src.agents.slo_agent.orchestrator.workflow_registry import WorkflowState
@@ -32,6 +33,9 @@ __all__ = [
     "ParsedWorkflowLifecycleMessageDAO",
     "ProgressViewportDAO",
     "SessionProgressAvailability",
+    "SessionProgressHeaderDAO",
+    "SidebarMode",
+    "SidebarViewDAO",
     "SessionProgressSnapshotDAO",
     "WorkflowLifecycleTarget",
     "WorkflowListGroupKeyDAO",
@@ -41,6 +45,7 @@ __all__ = [
     "WorkflowSessionAvailability",
     "WorkflowSessionKeyDAO",
     "WorkflowSessionRole",
+    "WorkflowSessionSource",
     "WorkflowSessionRowDAO",
     "WorkflowSessionSnapshotDAO",
     "workflow_lifecycle_target_for_kind",
@@ -368,8 +373,11 @@ def _is_path_safe_workflow_id(*, workflow_id: str) -> bool:
     return not any(marker in workflow_id for marker in _UNSAFE_WORKFLOW_ID_MARKERS)
 
 
-WorkflowSessionRole: TypeAlias = Literal["orchestrator", "child"]
-"""Row role in the session list; the parent row is always ``orchestrator``."""
+WorkflowSessionRole: TypeAlias = Literal["orchestrator", "child", "sidebar"]
+"""Row role in the session list; the parent row is always ``orchestrator`` and a sidebar row ``sidebar``."""
+
+WorkflowSessionSource: TypeAlias = Literal["workflow", "sidebar"]
+"""Where a session key comes from: a workflow group or a sidebar discussion (118.a.2)."""
 
 WorkflowSessionAvailability: TypeAlias = Literal["available", "stale", "unavailable"]
 """Whether a row reflects a fresh read, retained last-good data, or no readable data."""
@@ -386,6 +394,8 @@ class WorkflowSessionKeyDAO(BaseModel):
     Attributes:
         orchestrator_session_id (str): Parent orchestrator owning the group.
         session_id (str): Exact row session; never a clipped display string.
+        source (WorkflowSessionSource): ``workflow`` by default; ``sidebar`` names a sidebar
+            discussion whose ``orchestrator_session_id`` is its primary (118.a.2).
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -393,6 +403,9 @@ class WorkflowSessionKeyDAO(BaseModel):
     orchestrator_session_id: str = Field(min_length=1)
     session_id: str = Field(min_length=1)
     attached_dispatch_id: str = Field(default="", description="Transient attached batch scope, never a path.")
+    source: WorkflowSessionSource = Field(
+        default="workflow", description="Whether the key names a workflow member or a sidebar discussion."
+    )
 
     @field_validator("attached_dispatch_id")
     @classmethod
@@ -403,7 +416,12 @@ class WorkflowSessionKeyDAO(BaseModel):
     @property
     def is_parent(self) -> bool:
         """Return whether this key names the orchestrator's own row."""
-        return self.session_id == self.orchestrator_session_id
+        return self.source == "workflow" and self.session_id == self.orchestrator_session_id
+
+    @property
+    def is_sidebar(self) -> bool:
+        """Return whether this key names a sidebar discussion."""
+        return self.source == "sidebar"
 
 
 class WorkflowSessionRowDAO(BaseModel):
@@ -426,6 +444,7 @@ class WorkflowSessionRowDAO(BaseModel):
         availability (WorkflowSessionAvailability): Freshness of the row's data;
             fresh rows default to ``available`` and only stale or unavailable
             projections pass it explicitly.
+        sidebar (Optional[SidebarSessionDAO]): Stored sidebar facts, only for ``sidebar`` rows.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -444,6 +463,9 @@ class WorkflowSessionRowDAO(BaseModel):
     task_text_complete: bool
     availability: WorkflowSessionAvailability = "available"
     retained_batch: bool = Field(default=False, description="Display-only obsolete attached batch.")
+    sidebar: Optional[SidebarSessionDAO] = Field(
+        default=None, description="Stored sidebar facts; present only on sidebar rows."
+    )
 
     @field_validator("execution_id", "dispatch_id")
     @classmethod
@@ -463,7 +485,11 @@ class WorkflowSessionRowDAO(BaseModel):
         Raises:
             ValueError: If role and key disagree, or a parent row names an execution.
         """
-        if (self.role == "orchestrator") != self.key.is_parent:
+        if (self.role == "sidebar") != self.key.is_sidebar:
+            raise ValueError("sidebar role requires a sidebar key")
+        if self.role != "sidebar" and self.sidebar is not None:
+            raise ValueError("only a sidebar row carries sidebar facts")
+        if self.role != "sidebar" and (self.role == "orchestrator") != self.key.is_parent:
             raise ValueError("orchestrator role requires the parent key")
         if self.role == "orchestrator" and self.execution_id:
             raise ValueError("parent row has no execution identity")
@@ -653,10 +679,86 @@ class ChildAbortTargetDAO(BaseModel):
     @field_validator("key")
     @classmethod
     def _validate_child_key(cls, value: WorkflowSessionKeyDAO) -> WorkflowSessionKeyDAO:
-        """Refuse the orchestrator's own key; only children can be aborted individually."""
-        if value.is_parent:
+        """Refuse the orchestrator's own key and any sidebar key; only children can be aborted."""
+        if value.is_parent or value.is_sidebar:
             raise ValueError("abort target must name a child session")
         return value
+
+
+class SessionProgressHeaderDAO(BaseModel):
+    """Who a progress view shows: verified model, launching session and task label (118.a.1).
+
+    A read-only projection of records that already exist. It grants no control. Direct
+    construction is strict; ``from_evidence`` is the tolerant door the loader uses, so
+    one unusable value never hides another.
+
+    Attributes:
+        model_name (Optional[str]): Verified model; None when unknown.
+        parent_session_id (Optional[str]): Canonical UUID of the launching session.
+        task_summary (str): Concise Subagent Task, separate from the task details.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    model_name: Optional[str] = Field(default=None, description="Verified model; None when unknown.")
+    parent_session_id: Optional[str] = Field(
+        default=None, description="Canonical UUID of the launching session."
+    )
+    task_summary: str = Field(default="", description="Concise Subagent Task, separate from details.")
+
+    @field_validator("model_name")
+    @classmethod
+    def _validate_model_name(cls, value: Optional[str]) -> Optional[str]:
+        """Accept only a non-empty, printable, already stripped model name."""
+        if value is None:
+            return None
+        if not value or value != value.strip() or not value.isprintable():
+            raise ValueError("model name must be non-empty, printable and stripped")
+        return value
+
+    @field_validator("parent_session_id")
+    @classmethod
+    def _validate_parent_session_id(cls, value: Optional[str]) -> Optional[str]:
+        """Accept only a canonical UUID parent."""
+        return None if value is None else canonical_uuid(value=value)
+
+    @classmethod
+    def from_evidence(
+        cls,
+        *,
+        own_session_id: str,
+        model_name: Optional[str],
+        parent_session_id: Optional[str],
+        task_summary: str = "",
+    ) -> "SessionProgressHeaderDAO":
+        """Build a header from untrusted evidence, dropping each unusable part independently.
+
+        Args:
+            own_session_id (str): The session the header describes; it is never its own parent.
+            model_name (Optional[str]): Candidate model; unusable text becomes None.
+            parent_session_id (Optional[str]): Candidate parent; a non-UUID or the
+                session itself becomes None.
+            task_summary (str, optional): Task label. Defaults to "".
+
+        Returns:
+            SessionProgressHeaderDAO: Header carrying only the usable evidence.
+        """
+        parent: Optional[str] = cls._usable(
+            candidate={"parent_session_id": parent_session_id}
+        ).parent_session_id
+        return cls(
+            model_name=cls._usable(candidate={"model_name": model_name}).model_name,
+            parent_session_id=None if parent == own_session_id else parent,
+            task_summary=task_summary,
+        )
+
+    @classmethod
+    def _usable(cls, *, candidate: dict[str, Optional[str]]) -> "SessionProgressHeaderDAO":
+        """Validate one candidate field alone; an unusable value yields the empty header."""
+        try:
+            return cls.model_validate(candidate)
+        except ValidationError:
+            return cls()
 
 
 class SessionProgressSnapshotDAO(BaseModel):
@@ -684,6 +786,13 @@ class SessionProgressSnapshotDAO(BaseModel):
         final_read_complete (bool): True only after a stable terminal source read.
         abort_target (Optional[ChildAbortTargetDAO]): Confirmation identity; None in
             read-only consumers.
+        header (SessionProgressHeaderDAO): Verified model, parent and task label;
+            the empty default when evidence is unknown or the snapshot reports removal.
+        sidebar (Optional[SidebarSessionDAO]): Stored sidebar facts for a sidebar view.
+        sidebar_can_ask (bool): True only while a live sidebar accepts a local question.
+        sidebar_send_action (Literal["none", "send", "retry"]): Send-to-parent affordance (118.a.3).
+        sidebar_send_turn_id (Optional[str]): Sidebar turn the send action is bound to.
+        sidebar_send_hint (Optional[str]): Fixed hint shown when the session has no live channel.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -703,6 +812,24 @@ class SessionProgressSnapshotDAO(BaseModel):
     membership_removed: bool = False
     final_read_complete: bool = False
     abort_target: Optional[ChildAbortTargetDAO] = None
+    header: SessionProgressHeaderDAO = Field(
+        default_factory=SessionProgressHeaderDAO, description="Verified model, parent and task label."
+    )
+    sidebar: Optional[SidebarSessionDAO] = Field(
+        default=None, description="Stored sidebar facts when the key names a sidebar discussion."
+    )
+    sidebar_can_ask: bool = Field(
+        default=False, description="True only while a live sidebar accepts a local question."
+    )
+    sidebar_send_action: Literal["none", "send", "retry"] = Field(
+        default="none", description="Send-to-parent affordance; 118.a.3 gives it meaning."
+    )
+    sidebar_send_turn_id: Optional[str] = Field(
+        default=None, description="Canonical sidebar turn ID the send action is bound to."
+    )
+    sidebar_send_hint: Optional[Literal["Send unavailable: no live channel for this session"]] = Field(
+        default=None, description="Fixed hint shown when the session has no live channel."
+    )
 
     @field_validator("execution_id", "dispatch_id")
     @classmethod
@@ -719,8 +846,9 @@ class SessionProgressSnapshotDAO(BaseModel):
 
         Raises:
             ValueError: If the parent names an execution, the abort target names a
-                different session or incarnation, a removal carries content or
-                completion, or a final read is not readable.
+                different session or incarnation, a removal carries content, completion
+                or a header, the header's parent is the session itself, or a final read
+                is not readable.
         """
         if self.key.is_parent and self.execution_id:
             raise ValueError("parent progress has no execution identity")
@@ -731,7 +859,39 @@ class SessionProgressSnapshotDAO(BaseModel):
             raise ValueError("removed membership carries no content, completion or authority")
         if self.final_read_complete and self.availability not in {"available", "empty"}:
             raise ValueError("final read requires a readable source")
+        if self.membership_removed and self.header != SessionProgressHeaderDAO():
+            raise ValueError("removed membership carries the default header")
+        if self.header.parent_session_id == self.key.session_id:
+            raise ValueError("a session cannot be its own parent")
+        if not self.key.is_sidebar and (
+            self.sidebar is not None
+            or self.sidebar_can_ask
+            or self.sidebar_send_action != "none"
+            or self.sidebar_send_turn_id is not None
+            or self.sidebar_send_hint is not None
+        ):
+            raise ValueError("sidebar facts require a sidebar key")
+        if (self.sidebar_send_action != "none") != (self.sidebar_send_turn_id is not None):
+            raise ValueError("a send action and its turn ID go together")
         return self
+
+
+SidebarMode: TypeAlias = Literal["live", "history"]
+"""How the shared progress modal shows a sidebar: a live discussion or a read-only reread."""
+
+
+class SidebarViewDAO(BaseModel):
+    """What the shared progress modal needs to open a sidebar view at once (118.a.2 §2).
+
+    Attributes:
+        mode (SidebarMode): ``live`` for the open discussion, ``history`` for a read-only reread.
+        sidebar_subject (str): The subject painted in the header before any read completes.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mode: SidebarMode = Field(description="Live discussion or read-only history view.")
+    sidebar_subject: str = Field(min_length=1, description="Subject shown in the header immediately.")
 
 
 class ProgressViewportDAO(BaseModel):

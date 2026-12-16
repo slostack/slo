@@ -295,6 +295,31 @@ class ChannelMessageDAO(BaseModel):
         """
         return participant_id in (self.sender_id, self.recipient_id)
 
+    def matches_envelope(self, *, new: NewMessageDAO) -> bool:
+        """Return whether this stored row carries exactly the envelope ``new`` would insert.
+
+        Compares the ten sender-supplied fields. ``sent_at`` is compared as a UTC
+        instant and ``force`` as ``forced_at is not None``.
+
+        Args:
+            new (NewMessageDAO): The envelope a sender wants stored under this row's id.
+
+        Returns:
+            bool: ``True`` only when every envelope field is equal.
+        """
+        return (
+            self.id == new.id
+            and self.sender_id == new.sender_id
+            and self.recipient_id == new.recipient_id
+            and self.message_contents == new.message_contents
+            and self.message_type == new.message_type
+            and self.in_reply_to_id == new.in_reply_to_id
+            and self.channel_id == new.channel_id
+            and (self.forced_at is not None) == new.force
+            and self.coalesce_key == new.coalesce_key
+            and self.sent_at == new.sent_at
+        )
+
 
 class SessionSettingsDAO(BaseModel):
     """The settings a session runs its next turn with. Body of a ``configured`` row (113.a.2.5 §4.2)."""

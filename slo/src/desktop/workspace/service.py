@@ -22,7 +22,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import BinaryIO, Optional
+from typing import BinaryIO, Optional, Protocol
 
 from config.logger import log_info, log_warning
 from src.agents.tools._gitignore import GitignoreFilter
@@ -80,7 +80,7 @@ from src.desktop.workspace.tombstones import TombstoneSweeper, is_reserved_entry
 from src.desktop.workspace.trash import NodeTrash, TrashUnavailableError
 from src.utils.worktree_path import ConfinedPathDAO, WorktreeConfinement
 
-__all__ = ["WorkspaceFileService"]
+__all__ = ["FileVersionCache", "PositionalFile", "WorkspaceFileService", "read_chunk_from_file"]
 
 _GIT_FOLDER_NAME: str = ".git"
 _HASH_BLOCK_BYTES: int = 1_048_576
@@ -118,7 +118,7 @@ class WorkspaceFileService:
         self._workdirs: WorkdirSource = workdirs
         self._clock: Callable[[], float] = clock
         self._git: GitRunner = git
-        self._versions: _FileVersionCache = _FileVersionCache()
+        self._versions: FileVersionCache = FileVersionCache()
         self._renamer: NoReplaceRenamer = renamer if renamer is not None else NoReplaceRenamer()
         self._trash: NodeTrash = trash if trash is not None else NodeTrash(renamer=self._renamer)
         self._tombstones: TombstoneSweeper = tombstones if tombstones is not None else TombstoneSweeper()
@@ -543,31 +543,15 @@ class WorkspaceFileService:
         if not confined.absolute.is_file():
             raise DesktopRequestError(code="not_a_file", message="That path is a folder, not a file.")
         with confined.absolute.open("rb") as file:
-            status: os.stat_result = os.fstat(file.fileno())
-            stamp: FileStampDAO = FileStampDAO(mtime_ns=status.st_mtime_ns, size_bytes=status.st_size)
-            head: bytes = file.read(LINE_ENDING_SNIFF_BYTES)
-            version: FileVersionDAO = self._versions.version_of(
-                path=confined.absolute, stamp=stamp, file=file
+            return read_chunk_from_file(
+                file=_OpenBinaryFile(file=file),
+                relative_path=confined.relative,
+                cache_key=confined.absolute,
+                versions=self._versions,
+                offset_bytes=payload.offset_bytes,
+                max_bytes=payload.max_bytes,
+                include_binary=payload.include_binary,
             )
-            is_binary: bool = b"\x00" in head[:BINARY_SNIFF_BYTES]
-            readable_bytes: int = min(stamp.size_bytes, OPEN_MAX_BYTES)
-            omit_binary: bool = is_binary and not payload.include_binary
-            chunk_size: int = (
-                0 if omit_binary else max(0, min(payload.max_bytes, readable_bytes - payload.offset_bytes))
-            )
-            file.seek(payload.offset_bytes)
-            chunk: bytes = file.read(chunk_size)
-        return WorkspaceReadResultDAO(
-            path=confined.relative,
-            version=version,
-            total_bytes=stamp.size_bytes,
-            offset_bytes=payload.offset_bytes,
-            chunk_base64=base64.b64encode(chunk).decode("ascii"),
-            is_last=omit_binary or payload.offset_bytes + len(chunk) >= readable_bytes,
-            is_binary=is_binary,
-            read_only_reason=_read_only_reason(is_binary=is_binary, size_bytes=stamp.size_bytes),
-            line_ending="none" if is_binary else _line_ending_of(head=head),
-        )
 
     def _write_sync(
         self,
@@ -706,20 +690,77 @@ class _WalkDeadline:
         return self._clock() - self._started_at > WALK_DEADLINE_SECONDS
 
 
-class _FileVersionCache:
+class PositionalFile(Protocol):
+    """One open file with a captured stat and reads that do not move a cursor."""
+
+    @property
+    def status(self) -> os.stat_result: ...
+
+    def read(self, *, offset: int, size: int) -> bytes: ...
+
+
+class _OpenBinaryFile:
+    """Borrow the worktree's pathname-opened file for positional reads."""
+
+    def __init__(self, *, file: BinaryIO) -> None:
+        self._fd: int = file.fileno()
+        self.status: os.stat_result = os.fstat(self._fd)
+
+    def read(self, *, offset: int, size: int) -> bytes:
+        """Borrow the open fd without changing its position."""
+        return os.pread(self._fd, size, offset)
+
+
+def read_chunk_from_file(
+    *,
+    file: PositionalFile,
+    relative_path: str,
+    cache_key: Path,
+    versions: FileVersionCache,
+    offset_bytes: int,
+    max_bytes: int,
+    include_binary: bool,
+) -> WorkspaceReadResultDAO:
+    """Build a versioned chunk from a file the worktree or library caller already opened.
+
+    The caller owns the file. The relative path is for display; only the cache
+    key identifies the file to the version cache.
+    """
+    stamp = FileStampDAO(mtime_ns=file.status.st_mtime_ns, size_bytes=file.status.st_size)
+    head: bytes = file.read(offset=0, size=LINE_ENDING_SNIFF_BYTES)
+    version: FileVersionDAO = versions.version_of(path=cache_key, stamp=stamp, file=file)
+    is_binary: bool = b"\x00" in head[:BINARY_SNIFF_BYTES]
+    readable_bytes: int = min(stamp.size_bytes, OPEN_MAX_BYTES)
+    omit_binary: bool = is_binary and not include_binary
+    chunk_size: int = 0 if omit_binary else max(0, min(max_bytes, readable_bytes - offset_bytes))
+    chunk: bytes = file.read(offset=offset_bytes, size=chunk_size) if chunk_size else b""
+    return WorkspaceReadResultDAO(
+        path=relative_path,
+        version=version,
+        total_bytes=stamp.size_bytes,
+        offset_bytes=offset_bytes,
+        chunk_base64=base64.b64encode(chunk).decode("ascii"),
+        is_last=omit_binary or offset_bytes + len(chunk) >= readable_bytes,
+        is_binary=is_binary,
+        read_only_reason=_read_only_reason(is_binary=is_binary, size_bytes=stamp.size_bytes),
+        line_ending="none" if is_binary else _line_ending_of(head=head),
+    )
+
+
+class FileVersionCache:
     """Remembers the hash of the last few files read, keyed by path and valid while the stamp is unchanged."""
 
     def __init__(self) -> None:
         """Start empty."""
         self._entries: OrderedDict[Path, FileVersionDAO] = OrderedDict()
 
-    def version_of(self, *, path: Path, stamp: FileStampDAO, file: BinaryIO) -> FileVersionDAO:
+    def version_of(self, *, path: Path, stamp: FileStampDAO, file: PositionalFile) -> FileVersionDAO:
         """Return the file's version, hashing its first ``min(size, 5 MiB)`` bytes unless the stamp is unchanged.
 
         Args:
             path (Path): Resolved file path, the cache key.
             stamp (FileStampDAO): Stamp of the open handle.
-            file (BinaryIO): Open handle; read from the start when hashing. The caller seeks afterwards.
+            file (PositionalFile): Open handle; read from the start when hashing.
 
         Returns:
             FileVersionDAO: Stamp plus hash.
@@ -896,24 +937,23 @@ def _entry_from_status(*, confined: ConfinedPathDAO, status: os.stat_result) -> 
     )
 
 
-def _sha256_of_prefix(*, file: BinaryIO) -> str:
+def _sha256_of_prefix(*, file: PositionalFile) -> str:
     """Hash the first OPEN_MAX_BYTES of an open file.
 
     Args:
-        file (BinaryIO): Open handle; read from the start.
+        file (PositionalFile): Open handle; read from the start.
 
     Returns:
         str: Hex sha256.
     """
     digest = hashlib.sha256()
-    file.seek(0)
-    remaining_bytes: int = OPEN_MAX_BYTES
-    while remaining_bytes > 0:
-        block: bytes = file.read(min(_HASH_BLOCK_BYTES, remaining_bytes))
+    offset: int = 0
+    while offset < OPEN_MAX_BYTES:
+        block: bytes = file.read(offset=offset, size=min(_HASH_BLOCK_BYTES, OPEN_MAX_BYTES - offset))
         if not block:
             break
         digest.update(block)
-        remaining_bytes -= len(block)
+        offset += len(block)
     return digest.hexdigest()
 
 

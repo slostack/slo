@@ -8,7 +8,7 @@ from src.bridges.claude.sdk.response import NativeResponseAssembly
 
 def test_protocol_failure_has_fixed_payload_free_message() -> None:
     """Callers obtain the same bounded failure without supplying native content."""
-    error: ClaudeBridgeError = ClaudeBridgeError.protocol_error()
+    error: ClaudeBridgeError = ClaudeBridgeError.protocol_error(reason="validation_owner_probe")
     assert error.code == "stream_protocol_failed"
     assert str(error) == "Malformed or unfinished Claude response."
 

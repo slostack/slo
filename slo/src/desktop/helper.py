@@ -28,6 +28,7 @@ from src.desktop.auth.dao import SignInUpdateDAO
 from src.desktop.auth.service import DesktopAuthenticationService
 from src.desktop.history.dao import HistoryFollowUpdateDAO, HistoryPageDAO
 from src.desktop.history.reader import SessionHistoryReader
+from src.desktop.language_servers.catalog import LanguageServerCatalog
 from src.desktop.project_folders.dao import (
     CheckProjectFolderPayloadDAO,
     CreateProjectFolderPayloadDAO,
@@ -53,6 +54,7 @@ from src.desktop.protocol import (
     GetSessionSettingsPayloadDAO,
     GetSettingsReceiptPayloadDAO,
     JsonObject,
+    LanguageServersStatusPayloadDAO,
     ProjectFolderDeletePayloadDAO,
     ProjectFolderDeletePreviewPayloadDAO,
     ReadSessionHistoryPayloadDAO,
@@ -181,6 +183,7 @@ class DesktopHelper:
         models: DesktopModelCatalog,
         authentication: DesktopAuthenticationService,
         workspace: WorkspaceFileService,
+        language_servers: Optional[LanguageServerCatalog] = None,
         slash_commands: Optional[DesktopSlashCommandCatalog] = None,
         slo_settings: Optional[SloSettingsService] = None,
         user_skills: Optional[UserSkillCatalog] = None,
@@ -203,6 +206,8 @@ class DesktopHelper:
             settings (DesktopSettingsSender): Serves get_session_settings, request_session_settings
                 and get_settings_receipt.
             models (DesktopModelCatalog): Serves list_models. Required.
+            language_servers (Optional[LanguageServerCatalog]): Serves language_servers_status.
+                Defaults to the shipped catalog on the first status request.
             authentication (DesktopAuthenticationService): Serves the provider sign-in operations,
                 and cancels its running attempt when the helper stops.
             workspace (WorkspaceFileService): Serves the workspace operations (114.a.4 reads, 114.a.5 writes,
@@ -235,6 +240,7 @@ class DesktopHelper:
         self._prompts: DesktopPromptSender = prompts
         self._settings: DesktopSettingsSender = settings
         self._models: DesktopModelCatalog = models
+        self._language_servers: Optional[LanguageServerCatalog] = language_servers
         self._authentication: DesktopAuthenticationService = authentication
         self._workspace: WorkspaceFileService = workspace
         self._slash_commands: DesktopSlashCommandCatalog = (
@@ -538,6 +544,11 @@ class DesktopHelper:
                         payload=_payload_of(model=WorkspaceHeadTextPayloadDAO, request=request)
                     )
                 ).model_dump(mode="json")
+            case "language_servers_status":
+                _payload_of(model=LanguageServersStatusPayloadDAO, request=request)
+                if self._language_servers is None:
+                    self._language_servers = LanguageServerCatalog.for_this_process()
+                return self._language_servers.status().model_dump(mode="json")
             case "list_slash_commands":
                 return self._slash_commands.list_commands().model_dump(mode="json")
             case "workspace_git_status":

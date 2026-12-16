@@ -1,5 +1,110 @@
 # Changelog
 
+## [0.38.1] — 2026-12-15
+
+Changes since v0.38.0. This patch release stops Claude bridge runs from failing when
+a tool argument contains a Unicode escape.
+
+### Fixes
+
+- Claude bridge: a run no longer stops with "Malformed or unfinished Claude response"
+  when the model writes a literal Unicode escape (a backslash, `u` and four hex
+  digits) in a tool argument (MR !211). The Claude CLI decodes these escapes before it
+  returns the tool call, and Slo treated the changed text as a protocol error. Slo now
+  accepts exactly that rewrite, in both the echoed response and the tool callback. Any
+  other difference in the arguments, the tool name or the call ID is still refused.
+
+### Diagnostics
+
+- Claude bridge protocol errors now log a fixed reason code,
+  `claude_bridge protocol_error reason=<code>`. The log line contains no message or
+  tool content.
+
+### Tests
+
+- The desktop language-server, worktree cancellation and git-deadline tests now wait
+  on real process state instead of fixed delays, which makes CI less flaky.
+
+## [0.38.0] — 2026-12-15
+
+Changes since v0.37.0. This release adds language servers and code navigation for
+Slo Desktop, and lets the desktop helper manage project folders, worktree files and
+sessions on a node.
+
+**Compatibility:** Slo Desktop v0.43.0 language servers need Slo v0.38.0 or later.
+
+### Desktop — language servers and code navigation (MR !206, specs 07.a.3 and 07.a.4)
+
+- New `language_servers_status` helper operation. It reports a catalog of two
+  servers: basedpyright (Python) and gopls (Go). vtsls (TypeScript) is dropped; a
+  request naming `vtsls` or `typescript` is refused like any unknown value (exit 2).
+  The contract is `proxy_protocol` 1 and `catalog_version` 1.
+- New `slo lsp-proxy` command. It speaks LSP framing (Content-Length headers), maps
+  server and launch failures to fixed error codes, and runs each language server in
+  its own owned process group: stop sends SIGTERM, waits, then SIGKILL. A silence
+  watchdog stops servers that stop responding, a per-key lock allows only one owner
+  per server instance, and on Linux a parent-death signal stops the server if the
+  proxy dies.
+- New `slo lsp-install` command. It installs a catalog server through an installer
+  and step runner and prints progress lines, each capped at 4,096 characters
+  including the "…".
+- Go-to-definition into library code: the proxy answers a proxy-local
+  `slo/readExternalFile` request. Library roots are derived from the toolchain:
+  the Python standard library, the virtualenv's site-packages, basedpyright's
+  bundled stubs, GOROOT/src and GOMODCACHE. `ExternalSourceConfinement` only
+  allows reads under those roots. A GOROOT of `/` is refused
+  (`goroot_mismatch`).
+- `read_chunk_from_file` was extracted from the workspace service and is shared by
+  worktree reads and external library reads. Worktree reads behave as before.
+- Some process-cleanup checks (parts of A28 and A29) are Linux-only; they are
+  skipped on macOS and run at release gate G.3.
+- RESEARCH.md records the process-cleanup recipe, its residual risks (07.a.3) and
+  the library-read design (07.a.4).
+
+### Desktop — workspace entries, deletion, folder check and remote stop (MR !205)
+
+- New workspace entry operations: `workspace_create_file`,
+  `workspace_create_folder`, `workspace_rename` and `workspace_delete`
+  (mode `trash` or `permanent`). Every entry is resolved relative to an open
+  directory handle, so a swapped symlink cannot escape the worktree. Rename never
+  overwrites an existing entry. Trash deletes go to the node Trash and are recorded
+  as tombstones. `atomic_write` uses the same confined write path.
+- Session deletion: `session_delete`.
+- Project folder deletion: `project_folder_delete_preview` and
+  `project_folder_delete`. The target must be a direct child of the managed root
+  (checked by real path), and folders with running sessions are refused.
+- New `project_folder_check` operation (spec 08.a.1). It shares the existing-folder
+  rule with project folder create; its messages are fixed and contain no paths.
+- Remote stop: `session_host_shutdown` is forwarded to the host that owns the
+  session.
+- Symlink loops and similar filesystem errors map to fixed errors, so no filesystem
+  path leaks into logs or responses.
+- Desktop counterpart: slostack/slo-desktop MR !14 (slo-desktop v0.40.0).
+
+### Desktop — project folders, workspaces and Git worktrees (MR !204, spec 04)
+
+- New project folder operations on the desktop helper: `project_folder_create`,
+  `project_folder_get`, `project_folder_get_startable` and `project_folder_list`.
+  A project folder is a plain workspace or a Git worktree, provisioned and recorded
+  in a registry on the node.
+- New fixed errors: `project_folder_busy`, `project_folder_kind_unsupported`,
+  `project_folder_conflict`, `project_folder_snapshot_changed` and
+  `project_folder_unavailable`.
+- Live sessions now carry a display label taken from the session name, the topic
+  or the first line of the first user message (up to 80 characters), with
+  "Untitled discussion" as the fallback.
+
+### Fixes
+
+- Channel delivery: settling an aborted run no longer overwrites a resume queued
+  with `/queue`. An abort in a later run can still pause the queue.
+- herdr: if the 2-second close budget runs out during the optional display clear
+  after a confirmed release, the close result stays "safe" instead of becoming a
+  lasting "uncertain".
+- Desktop helper: on Python 3.11 the project folder provisioner could swallow the
+  shutdown cancel, so `close()` hung and the helper never exited. It now uses
+  `asyncio.timeout` and checks for cancellation before taking the next job.
+
 ## [0.37.0] — 2026-12-10
 
 Changes since v0.36.1. This release teaches agents to draw trading charts and lets

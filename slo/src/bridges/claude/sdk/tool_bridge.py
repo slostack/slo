@@ -147,9 +147,7 @@ class ClaudeToolBridge:
         if len(json.dumps(arguments).encode()) > 1024 * 1024 or len(self._callback_calls) >= 10000:
             self._fail(code="buffer_limit_exceeded")
         expected = self.expected_calls.get(tool_call_id)
-        if expected is not None and NativeResponseAssembly.json_identity(
-            value=expected.model_dump()
-        ) != NativeResponseAssembly.json_identity(value=call.model_dump()):
+        if expected is not None and not self._same_call(streamed=expected, received=call):
             self._fail()
         if len(set(self.expected_calls) | set(self._callback_calls) | {tool_call_id}) > 10000:
             self._fail(code="buffer_limit_exceeded")
@@ -190,12 +188,30 @@ class ClaudeToolBridge:
             if len(json.dumps(call.arguments).encode()) > 1024 * 1024:
                 self._fail(code="buffer_limit_exceeded")
             callback = self._callback_calls.get(call.tool_call_id)
-            if callback is not None and NativeResponseAssembly.json_identity(
-                value=callback.model_dump()
-            ) != NativeResponseAssembly.json_identity(value=call.model_dump()):
+            if callback is not None and not self._same_call(streamed=call, received=callback):
                 self._fail()
         self._batches[response_id] = ids
         self.expected_calls.update({c.tool_call_id: c for c in tool_calls})
+
+    @staticmethod
+    def _same_call(*, streamed: ClaudeToolCallDAO, received: ClaudeToolCallDAO) -> bool:
+        """Correlate a callback with the streamed call: exact id and name, tolerant arguments.
+
+        Args:
+            streamed: The call the model streamed; it alone is ever executed.
+            received: The CLI callback call, whose strings the CLI may have decoded.
+
+        Returns:
+            bool: True when ids and names match exactly and the arguments are equal or
+                differ only by the CLI's escape-token rewrite of the streamed arguments.
+        """
+        return (
+            streamed.tool_call_id == received.tool_call_id
+            and streamed.name == received.name
+            and NativeResponseAssembly.same_tool_arguments(
+                streamed=streamed.arguments, received=received.arguments
+            )
+        )
 
     def _freeze_call(self, *, call: ClaudeToolCallDAO) -> ClaudeToolCallDAO:
         """Validate finite JSON and detach correlation from borrowed nested arguments.

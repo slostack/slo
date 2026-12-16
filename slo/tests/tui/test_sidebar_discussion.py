@@ -888,7 +888,10 @@ async def test_sidebar_history_is_scoped_read_only_and_durable(tmp_path: Path) -
     record["sidebar"] = {"sidebar_subject": "", "reasoning_level": "nonsense"}
     invalid_path.write_text(json.dumps(record), encoding="utf-8")
     (history_root / ids["nolog"] / "events.jsonl").unlink(missing_ok=True)
-    before: dict[str, bytes] = {path.name: path.read_bytes() for path in history_root.glob("*/session.json")}
+    # Key by session id: every record is named session.json. The primary is excluded because app
+    # startup legitimately records its startup notice; the sidebar records must stay byte-identical.
+    sidebar_records: list[Path] = [history_root / session_id / "session.json" for session_id in ids.values()]
+    before: dict[str, bytes] = {path.parent.name: path.read_bytes() for path in sidebar_records}
 
     provider: FauxChatModel = answer(content="never asked")
     async with sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
@@ -938,7 +941,7 @@ async def test_sidebar_history_is_scoped_read_only_and_durable(tmp_path: Path) -
         await world.wait(description="closed", predicate=lambda: world.progress_screen() is None)
         assert len(provider.queue) == 1, "history never calls the model"
 
-    after: dict[str, bytes] = {path.name: path.read_bytes() for path in history_root.glob("*/session.json")}
+    after: dict[str, bytes] = {path.parent.name: path.read_bytes() for path in sidebar_records}
     assert after == before, "viewing history never rewrites a record"
 
     async with sidebar_world(tmp_path=tmp_path, models=[answer(content="x")], session_id=OTHER_ID) as other:

@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.40.0] — 2026-12-16
+
+Changes since v0.39.0. This release lets Slo Desktop open read-only files that are
+outside the session worktree, on the node that runs the session (spec 11).
+
+### Desktop — read-only files outside the worktree (MR !215, spec 11.a.2)
+
+- New `node_file_read` helper operation. Slo Desktop can open a file anywhere on
+  the session's node, read-only, under the node account's own OS permissions. It
+  has no write path, and `workspace_read` stays confined to the worktree.
+- The request takes an absolute POSIX path (no `~`, no control characters) and
+  optional byte bounds. The reply is the same chunk shape as `workspace_read`; its
+  `path` is the canonical absolute path, so symlink aliases open the real file.
+- Only regular files up to 5 MiB are served. Directories, FIFOs, sockets and
+  devices are refused with `not_a_file`; larger files with `file_too_large` (no
+  partial prefix is returned).
+- The file is resolved once and read through held descriptors. A file that is
+  swapped or changes during the read is refused with `file_changed`.
+- New fixed error code `file_permission_denied` ("Permission denied."). Every
+  refusal uses a fixed message with no path and no OS error text.
+- `workspace_read` now reports an OS permission error as `internal_error` with the
+  fixed message "Permission denied." instead of an unhandled error.
+
+### Tests
+
+- The scroll-anchor and reserve-budget tests now wait on real state instead of
+  runner speed (MR !214), which makes CI less flaky.
+
 ## [0.39.0] — 2026-12-16
 
 Changes since v0.38.1. This release adds sidebar discussions to the terminal UI

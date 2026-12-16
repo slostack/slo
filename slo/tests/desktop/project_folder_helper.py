@@ -59,7 +59,7 @@ async def main() -> int:
         history_reader=history_reader,
     )
     try:
-        deleter = SessionDeleter(finder=finder, history_store=history_store)
+        deleter = SessionDeleter(finder=finder.with_sidebar_lineage(), history_store=history_store)
         service = ProjectFolderService.create(
             desktop_home=args.desktop_home,
             make_workspace_directory=maker,

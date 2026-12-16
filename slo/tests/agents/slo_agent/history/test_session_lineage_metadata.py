@@ -11,10 +11,12 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from langchain_core.messages import AIMessage
 
 from src.agents.providers.faux import FauxChatModel
 from src.agents.slo_agent.agent import SloAgent
+from src.agents.slo_agent.history.dao import SidebarSessionDAO
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.history.tree_store import TreeBasedFilesystemSessionHistoryStore
 from src.agents.slo_agent.sessions.dao import SessionConfigDAO
@@ -178,3 +180,91 @@ class TestInteractiveSessionIsRecordedAsPrimary:
         metadata = await history_store.read_metadata(session_id=session_id)
         assert metadata.session_role == "primary"
         assert metadata.parent_session_id is None
+
+
+SidebarStores = FilesystemSessionHistoryStore | TreeBasedFilesystemSessionHistoryStore
+
+
+async def _sidebar(*, store: SidebarStores, tmp_path: Path, parent_session_id: str) -> str:
+    """Create one open sidebar record under ``parent_session_id`` and return its session ID."""
+    session_id: str = str(uuid4())
+    await store.ensure_session(
+        session_id=session_id,
+        workdir=tmp_path,
+        model_name="model-x",
+        parent_session_id=parent_session_id,
+        session_role="sub_agent",
+        sidebar=SidebarSessionDAO(sidebar_subject="Why?", reasoning_level="off"),
+    )
+    return session_id
+
+
+@pytest.mark.parametrize(
+    "store_class", [FilesystemSessionHistoryStore, TreeBasedFilesystemSessionHistoryStore]
+)
+async def test_list_sidebar_sessions_matches_the_parent_exactly_and_never_writes(
+    tmp_path: Path, store_class: type[SidebarStores]
+) -> None:
+    """118.a.2 Change 1: only this exact parent's valid sidebars are listed; the listing writes nothing."""
+    store: SidebarStores = store_class(root=tmp_path / "history")
+    parent: str = str(uuid4())
+    first: str = await _sidebar(store=store, tmp_path=tmp_path, parent_session_id=parent)
+    await _sidebar(store=store, tmp_path=tmp_path, parent_session_id=parent.upper())
+    await _sidebar(store=store, tmp_path=tmp_path, parent_session_id=str(uuid4()))
+    await store.ensure_session(
+        session_id=str(uuid4()),
+        workdir=tmp_path,
+        model_name="m",
+        parent_session_id=parent,
+        session_role="sub_agent",
+    )
+    malformed: str = await _sidebar(store=store, tmp_path=tmp_path, parent_session_id=parent)
+    malformed_path: Path = tmp_path / "history" / malformed / "session.json"
+    payload: dict[str, object] = json.loads(malformed_path.read_text(encoding="utf-8"))
+    malformed_path.write_text(json.dumps({**payload, "sidebar": {"status": "unknown"}}), encoding="utf-8")
+    before: dict[Path, bytes] = {
+        path: path.read_bytes() for path in (tmp_path / "history").rglob("*") if path.is_file()
+    }
+
+    listed = await store.list_sidebar_sessions(parent_session_id=parent)
+
+    assert [metadata.session_id for metadata in listed] == [first]
+    after: dict[Path, bytes] = {
+        path: path.read_bytes() for path in (tmp_path / "history").rglob("*") if path.is_file()
+    }
+    assert after == before
+
+
+@pytest.mark.parametrize(
+    "store_class", [FilesystemSessionHistoryStore, TreeBasedFilesystemSessionHistoryStore]
+)
+async def test_finalize_sidebar_session_moves_open_to_one_terminal_status(
+    tmp_path: Path, store_class: type[SidebarStores]
+) -> None:
+    """118.a.2 Change 1: open -> completed|failed once; the same status repeats as a no-op; others are refused."""
+    store: SidebarStores = store_class(root=tmp_path / "history")
+    parent: str = str(uuid4())
+    completed: str = await _sidebar(store=store, tmp_path=tmp_path, parent_session_id=parent)
+    failed: str = await _sidebar(store=store, tmp_path=tmp_path, parent_session_id=parent)
+
+    stored = await store.finalize_sidebar_session(
+        session_id=completed, parent_session_id=parent, status="completed"
+    )
+    repeated_bytes: bytes = (tmp_path / "history" / completed / "session.json").read_bytes()
+    repeated = await store.finalize_sidebar_session(
+        session_id=completed, parent_session_id=parent, status="completed"
+    )
+    ended = await store.finalize_sidebar_session(session_id=failed, parent_session_id=parent, status="failed")
+
+    assert stored.sidebar is not None and stored.sidebar.status == "completed"
+    assert repeated == stored
+    assert (tmp_path / "history" / completed / "session.json").read_bytes() == repeated_bytes
+    assert ended.sidebar is not None and ended.sidebar.status == "failed"
+    with pytest.raises(ValueError):
+        await store.finalize_sidebar_session(session_id=completed, parent_session_id=parent, status="failed")
+    with pytest.raises(ValueError):
+        await store.finalize_sidebar_session(
+            session_id=failed, parent_session_id=str(uuid4()), status="failed"
+        )
+    reread = await store.read_metadata(session_id=completed)
+    assert reread.sidebar is not None and reread.sidebar.status == "completed"

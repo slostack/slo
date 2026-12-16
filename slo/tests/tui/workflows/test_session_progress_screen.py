@@ -39,6 +39,7 @@ from src.tui.theme import SLO_DEFAULT_THEME
 from src.tui.workflows.dao import (
     ChildAbortTargetDAO,
     ProgressViewportDAO,
+    SessionProgressHeaderDAO,
     SessionProgressSnapshotDAO,
     WorkflowSessionKeyDAO,
 )
@@ -201,6 +202,7 @@ def _snapshot(
     status: str = "running",
     task_text: str = "Audit the [b]parser[/b]",
     abort_target: Optional[ChildAbortTargetDAO] = None,
+    header: Optional[SessionProgressHeaderDAO] = None,
 ) -> SessionProgressSnapshotDAO:
     """Build one progress snapshot for ``_KEY``.
 
@@ -213,11 +215,13 @@ def _snapshot(
         status (str, optional): Execution status. Defaults to ``"running"``.
         task_text (str, optional): Task text. Defaults to a markup-like string.
         abort_target (Optional[ChildAbortTargetDAO], optional): Target. Defaults to None.
+        header (Optional[SessionProgressHeaderDAO], optional): Verified header. Defaults to the empty header.
 
     Returns:
         SessionProgressSnapshotDAO: Snapshot.
     """
     return SessionProgressSnapshotDAO(
+        header=header or SessionProgressHeaderDAO(),
         key=_KEY,
         execution_id=_EXECUTION_ID,
         entries=entries,
@@ -972,6 +976,48 @@ class TestControls:
             assert "child-[b]1[/b]" in str(screen.query_one("#progress-heading", Static).render())
             assert str(screen.query_one("#task-description", Static).render()) == "Audit the [b]parser[/b]"
             assert "[i]running[/i]" in _state_text(app=app)
+
+    async def test_header_updates_without_transcript_revision_change(self) -> None:
+        """A new header at the same revision repaints the header rows and leaves the log untouched (118.a.1 A6)."""
+        app: _ScreenHost = _ScreenHost()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            entries: tuple[TranscriptEntryDAO, ...] = _entries(count=40)
+            await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=entries))
+            screen: SessionProgressScreen = app.screen_under_test
+            assert str(screen.query_one("#progress-model", Static).render()) == "Model · Unavailable"
+            assert str(screen.query_one("#progress-parent-session-id", Static).render()) == (
+                "Parent Session ID · —"
+            )
+            log: ProgressLog = _log(app=app)
+            log.scroll_to(y=7, animate=False, immediate=True)
+            await pilot.pause()
+            lines_before = list(log.lines)
+
+            await _paint(
+                app=app,
+                pilot=pilot,
+                snapshot=_snapshot(
+                    entries=entries,
+                    header=SessionProgressHeaderDAO(
+                        model_name="claude-bridge:claude-opus-5-5",
+                        parent_session_id="5f0c6a52-3d1e-4a57-9a3c-0d4f6e8b1c27",
+                        task_summary="Review and fix slice 07.a.2",
+                    ),
+                ),
+            )
+
+            assert str(screen.query_one("#progress-model", Static).render()) == (
+                "Model · claude-bridge:claude-opus-5-5"
+            )
+            assert str(screen.query_one("#progress-parent-session-id", Static).render()) == (
+                "Parent Session ID · 5f0c6a52-3d1e-4a57-9a3c-0d4f6e8b1c27"
+            )
+            assert str(screen.query_one("#subagent-task", Static).render()) == (
+                "Subagent Task · Review and fix slice 07.a.2"
+            )
+            assert list(log.lines) == lines_before
+            assert log.scroll_y == 7
 
     async def test_long_task_text_scrolls_independently_in_three_rows(self) -> None:
         """Full task text stays readable in a three-row scroll area above the log."""

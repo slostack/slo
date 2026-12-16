@@ -15,7 +15,7 @@ tell that the reader moved since the paint that scheduled it.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import TYPE_CHECKING, ClassVar, Optional
+from typing import TYPE_CHECKING, ClassVar, Literal, Optional
 
 from rich.text import Text
 from textual import events, on
@@ -28,10 +28,13 @@ from textual.screen import ModalScreen
 from textual.scrollbar import ScrollDown, ScrollLeft, ScrollRight, ScrollTo, ScrollUp
 from textual.widgets import Button, RichLog, Static
 
+from src.tui.sidebar.editor import SIDEBAR_EDITOR_HINT, SidebarEditor
 from src.tui.workflows.dao import (
     ChildAbortTargetDAO,
     ProgressViewportDAO,
+    SessionProgressHeaderDAO,
     SessionProgressSnapshotDAO,
+    SidebarViewDAO,
     WorkflowSessionKeyDAO,
 )
 from src.tui.workflows.transcript_renderer import WorkflowTranscriptRenderer
@@ -55,6 +58,25 @@ PROGRESS_RESET_VIEW_NOTICE: str = "Progress view reset; earlier position unavail
 
 NAVIGATION_HINT: str = "↑↓ scroll · ←→ pan · PgUp/PgDn · End latest · Esc minimize"
 """Fixed keyboard hint painted under the log."""
+
+SIDEBAR_LIVE_HINT: str = "↑↓ scroll · ←→ pan · PgUp/PgDn · End latest · Esc end sidebar"
+"""Keyboard hint of a live sidebar: Escape ends the discussion."""
+
+SIDEBAR_HISTORY_HINT: str = "↑↓ scroll · ←→ pan · PgUp/PgDn · End latest · Esc close history"
+"""Keyboard hint of a read-only sidebar reread."""
+
+SEND_LABEL: str = "Send to parent"
+RETRY_SEND_LABEL: str = "Retry send to parent"
+"""Labels of the one live-sidebar send control (118.a.3)."""
+
+SIDEBAR_PREPARING_NOTICE: str = "Preparing sidebar…"
+"""Shown by a live sidebar view until its first snapshot arrives."""
+
+_UNKNOWN_MODEL: str = "Unavailable"
+"""Painted after ``Model ·`` when no verified model is known."""
+
+_UNKNOWN_VALUE: str = "—"
+"""Painted when a header value (parent, task summary) is unknown."""
 
 _READABLE_AVAILABILITY: frozenset[str] = frozenset({"available", "empty"})
 """Snapshot availabilities whose entries are authoritative content to paint."""
@@ -240,12 +262,68 @@ class SessionProgressScreen(ModalScreen[None]):
             self.target: ChildAbortTargetDAO = target
             self.screen = screen
 
+    class SidebarPromptSubmitted(Message):
+        """Carry one local sidebar question; the owner decides whether it is admitted."""
+
+        def __init__(self, *, screen: SessionProgressScreen, key: WorkflowSessionKeyDAO, text: str) -> None:
+            """Capture the emitting screen and key so a queued intent cannot affect a successor.
+
+            Args:
+                screen (SessionProgressScreen): Emitting instance.
+                key (WorkflowSessionKeyDAO): Sidebar the question is addressed to.
+                text (str): The operator's draft.
+            """
+            super().__init__()
+            self.screen = screen
+            self.key: WorkflowSessionKeyDAO = key
+            self.text: str = text
+
+    class SidebarEndRequested(Message):
+        """Ask the owner to end the sidebar; Escape and **End sidebar** both post it."""
+
+        def __init__(self, *, screen: SessionProgressScreen, key: WorkflowSessionKeyDAO) -> None:
+            """Capture the emitting screen and key.
+
+            Args:
+                screen (SessionProgressScreen): Emitting instance.
+                key (WorkflowSessionKeyDAO): Sidebar to end.
+            """
+            super().__init__()
+            self.screen = screen
+            self.key: WorkflowSessionKeyDAO = key
+
+    class SidebarSendRequested(Message):
+        """Ask the owner to send the answer of one turn to the parent; the button is spent by it."""
+
+        def __init__(
+            self,
+            *,
+            screen: SessionProgressScreen,
+            key: WorkflowSessionKeyDAO,
+            turn_id: str,
+            action: Literal["send", "retry"],
+        ) -> None:
+            """Capture the emitting screen, key and the exact turn and action the button showed.
+
+            Args:
+                screen (SessionProgressScreen): Emitting instance.
+                key (WorkflowSessionKeyDAO): Sidebar the button belongs to.
+                turn_id (str): Turn the pressed button was bound to.
+                action (Literal["send", "retry"]): Action the pressed button offered.
+            """
+            super().__init__()
+            self.screen = screen
+            self.key: WorkflowSessionKeyDAO = key
+            self.turn_id: str = turn_id
+            self.action: Literal["send", "retry"] = action
+
     def __init__(
         self,
         *,
         key: WorkflowSessionKeyDAO,
         viewport: ProgressViewportDAO,
         composer: Optional["AgentComposerComponent"] = None,
+        sidebar_view: Optional[SidebarViewDAO] = None,
     ) -> None:
         """Bind observation identity, saved position and an optional agent composer.
 
@@ -254,16 +332,57 @@ class SessionProgressScreen(ModalScreen[None]):
             viewport (ProgressViewportDAO): Saved position or initial tail intent.
             composer (Optional[AgentComposerComponent]): Composer for the
                 orchestrator's own row (108.3 §5); child rows get none (108.4).
+            sidebar_view (Optional[SidebarViewDAO]): Sidebar mode and subject; ``None`` keeps the
+                workflow controls (Minimize, Abort child…).
         """
         super().__init__()
         self.key: WorkflowSessionKeyDAO = key
+        self._sidebar_view: Optional[SidebarViewDAO] = sidebar_view
         # Used for the first paint that has content; later paints capture live.
         self._initial_viewport: Optional[ProgressViewportDAO] = viewport
         self._composer: Optional["AgentComposerComponent"] = composer
         self._log: ProgressLog = ProgressLog()
         self._state: Static = Static(markup=False, id="session-state")
-        self._task_text: Static = Static(markup=False, id="task-description")
+        self._session_id_row: Static = Static(
+            content=self._heading_text(), markup=False, id="progress-heading", classes="heading"
+        )
+        self._model_row: Static = Static(
+            content=self._model_text(header=SessionProgressHeaderDAO()), markup=False, id="progress-model"
+        )
+        self._parent_session_row: Static = Static(
+            content=self._parent_text(header=SessionProgressHeaderDAO()),
+            markup=False,
+            id="progress-parent-session-id",
+        )
+        self._sidebar_subject_row: Optional[Static] = (
+            Static(content="Sidebar Subject", markup=False, id="sidebar-subject")
+            if sidebar_view is not None
+            else None
+        )
+        self._sidebar_editor: Optional[SidebarEditor] = (
+            SidebarEditor() if sidebar_view is not None and sidebar_view.mode == "live" else None
+        )
+        self._subagent_task_row: Optional[Static] = (
+            None
+            if self.key.is_parent or sidebar_view is not None
+            else Static(
+                content=self._task_summary_text(header=SessionProgressHeaderDAO()),
+                markup=False,
+                id="subagent-task",
+            )
+        )
+        self._task_text: Static = Static(
+            content=sidebar_view.sidebar_subject if sidebar_view is not None else "",
+            markup=False,
+            id="task-description",
+        )
         self._abort: Button = Button(label="Abort child…", id="abort-child", variant="error", disabled=True)
+        self._send_button: Button = Button(
+            label=SEND_LABEL, id="send-to-parent", variant="primary", disabled=True
+        )
+        self._send_hint: Static = Static(markup=False, id="sidebar-send-hint")
+        self._send_offer: Optional[tuple[str, Literal["send", "retry"]]] = None
+        self._spent_sends: set[tuple[str, str]] = set()
         self._snapshot: Optional[SessionProgressSnapshotDAO] = None
         self._last_readable: Optional[SessionProgressSnapshotDAO] = None
         self._paint_revision: int = 0
@@ -279,28 +398,57 @@ class SessionProgressScreen(ModalScreen[None]):
     def compose(self) -> ComposeResult:
         """Build the native modal once when the sink pushes it."""
         with Vertical(id="progress-box", classes="-with-composer" if self._composer is not None else ""):
-            yield Static(
-                content=f"Session progress · {self.key.session_id}",
-                markup=False,
-                id="progress-heading",
-                classes="heading",
-            )
+            with VerticalScroll(id="progress-header-scroll"):
+                yield self._session_id_row
+                yield self._model_row
+                yield self._parent_session_row
+                if self._subagent_task_row is not None:
+                    yield self._subagent_task_row
+                if self._sidebar_subject_row is not None:
+                    yield self._sidebar_subject_row
             with VerticalScroll(id="task-scroll"):
                 yield self._task_text
             yield self._state
             yield self._log
             if self._composer is not None:
                 yield self._composer
+            if self._sidebar_editor is not None:
+                yield Static(
+                    content=SIDEBAR_EDITOR_HINT, markup=False, classes="hint", id="sidebar-editor-hint"
+                )
+                yield self._sidebar_editor
             # Docked so overflowing content clips above the controls, never them.
             with Vertical(id="progress-footer"):
-                yield Static(content=NAVIGATION_HINT, markup=False, classes="hint")
+                if self._sidebar_editor is not None:
+                    yield self._send_hint
+                yield Static(content=self._navigation_hint(), markup=False, classes="hint")
                 with Horizontal(classes="actions"):
-                    yield Button(label="Minimize", id="minimize")
-                    yield self._abort
+                    yield from self._action_buttons()
+
+    def _navigation_hint(self) -> str:
+        """Return the footer hint for the current mode."""
+        if self._sidebar_view is None:
+            return NAVIGATION_HINT
+        return SIDEBAR_LIVE_HINT if self._sidebar_view.mode == "live" else SIDEBAR_HISTORY_HINT
+
+    def _action_buttons(self) -> ComposeResult:
+        """Yield the footer buttons for the current mode: no Minimize or Abort in a sidebar."""
+        if self._sidebar_view is None:
+            yield Button(label="Minimize", id="minimize")
+            yield self._abort
+        elif self._sidebar_view.mode == "live":
+            yield Button(label="End sidebar", id="end-sidebar", variant="warning")
+            yield self._send_button
+        else:
+            yield Button(label="Close history", id="close-history")
 
     def on_mount(self) -> None:
-        """Focus the log for keyboard reading and watch for user navigation."""
-        self._log.focus()
+        """Focus the editor (live sidebar) or the log, and watch for user navigation."""
+        if self._sidebar_editor is not None:
+            self._sidebar_editor.focus()
+            self._render_state()
+        else:
+            self._log.focus()
         self.watch(self._log, "navigation_revision", self._hide_reset_notice, init=False)
         self.watch(self._log, "virtual_size", self._retry_pending_restore, init=False)
         self.watch(self._log, "show_horizontal_scrollbar", self._retry_pending_restore, init=False)
@@ -317,7 +465,8 @@ class SessionProgressScreen(ModalScreen[None]):
     def apply_snapshot(self, *, snapshot: SessionProgressSnapshotDAO) -> None:
         """Paint safe status and changed content after coordinator freshness checks.
 
-        WHAT: Always refreshes task text, status line and Abort eligibility; paints
+        WHAT: Always refreshes the header, task text, status line and Abort eligibility,
+            even when the transcript revision is unchanged and without touching the log; paints
             content only for readable (available/empty) snapshots, so stale or
             unavailable results keep the last good content and position.
         WHO: The app's progress sink, for the screen object it still owns.
@@ -326,12 +475,71 @@ class SessionProgressScreen(ModalScreen[None]):
         Args:
             snapshot (SessionProgressSnapshotDAO): Bounded public progress result.
         """
+        self._paint_header(header=snapshot.header)
         self._task_text.update(content=snapshot.task_text)
         self._abort.disabled = snapshot.abort_target is None
         self._snapshot = snapshot
+        self._paint_send(snapshot=snapshot)
         if snapshot.availability in _READABLE_AVAILABILITY:
             self._apply_content(snapshot=snapshot)
         self._render_state()
+
+    def _paint_send(self, *, snapshot: SessionProgressSnapshotDAO) -> None:
+        """Bind the send control to the snapshot's one turn and action; a pressed one stays spent."""
+        self._send_hint.update(content=snapshot.sidebar_send_hint or "")
+        self._send_hint.display = snapshot.sidebar_send_hint is not None
+        action, turn_id = snapshot.sidebar_send_action, snapshot.sidebar_send_turn_id
+        if action == "none" or turn_id is None:
+            self._send_offer = None
+            self._spent_sends.clear()
+            self._send_button.label = SEND_LABEL
+            self._send_button.disabled = True
+            return
+        self._send_offer = (turn_id, action)
+        self._send_button.label = RETRY_SEND_LABEL if action == "retry" else SEND_LABEL
+        self._send_button.disabled = (turn_id, action) in self._spent_sends
+
+    @on(Button.Pressed, "#send-to-parent")
+    def _send_pressed(self) -> None:
+        """Spend the button, then ask the app to approve exactly the turn and action it showed."""
+        offer: Optional[tuple[str, Literal["send", "retry"]]] = self._send_offer
+        if offer is None or offer in self._spent_sends:
+            return
+        self._spent_sends.add(offer)
+        self._send_button.disabled = True
+        self.post_message(
+            self.SidebarSendRequested(screen=self, key=self.key, turn_id=offer[0], action=offer[1])
+        )
+
+    def _heading_text(self) -> str:
+        """Return the Session ID row."""
+        return f"Session ID · {self.key.session_id}"
+
+    @staticmethod
+    def _model_text(*, header: SessionProgressHeaderDAO) -> str:
+        """Return the Model row, with the placeholder for an unknown model."""
+        return f"Model · {header.model_name or _UNKNOWN_MODEL}"
+
+    @staticmethod
+    def _parent_text(*, header: SessionProgressHeaderDAO) -> str:
+        """Return the Parent Session ID row, with the placeholder for an unknown parent."""
+        return f"Parent Session ID · {header.parent_session_id or _UNKNOWN_VALUE}"
+
+    @staticmethod
+    def _task_summary_text(*, header: SessionProgressHeaderDAO) -> str:
+        """Return the Subagent Task row."""
+        return f"Subagent Task · {header.task_summary or _UNKNOWN_VALUE}"
+
+    def _paint_header(self, *, header: SessionProgressHeaderDAO) -> None:
+        """Repaint the header rows from the delivered header; the log and viewport are untouched.
+
+        Args:
+            header (SessionProgressHeaderDAO): Verified header of the accepted delivery.
+        """
+        self._model_row.update(content=self._model_text(header=header))
+        self._parent_session_row.update(content=self._parent_text(header=header))
+        if self._subagent_task_row is not None:
+            self._subagent_task_row.update(content=self._task_summary_text(header=header))
 
     @property
     def is_live(self) -> bool:
@@ -381,7 +589,31 @@ class SessionProgressScreen(ModalScreen[None]):
         self.dismiss()
 
     def action_minimize(self) -> None:
-        """Ask the app to minimize; never cancel a session or accepted request."""
+        """Ask the app to minimize, or to end a live sidebar; never cancel a workflow session."""
+        if self._sidebar_view is not None and self._sidebar_view.mode == "live":
+            self.post_message(self.SidebarEndRequested(screen=self, key=self.key))
+            return
+        self.post_message(self.Minimized(screen=self))
+
+    def clear_sidebar_editor(self) -> None:
+        """Empty the local editor after the owner accepted its question."""
+        if self._sidebar_editor is not None:
+            self._sidebar_editor.load_text("")
+
+    @on(SidebarEditor.Submitted)
+    def _sidebar_question_submitted(self, event: SidebarEditor.Submitted) -> None:
+        """Forward the draft to the app; the editor is cleared only once the owner accepts it."""
+        event.stop()
+        self.post_message(self.SidebarPromptSubmitted(screen=self, key=self.key, text=event.text))
+
+    @on(Button.Pressed, "#end-sidebar")
+    def _end_sidebar_pressed(self) -> None:
+        """Map mouse activation of **End sidebar** to the Escape semantic message."""
+        self.action_minimize()
+
+    @on(Button.Pressed, "#close-history")
+    def _close_history_pressed(self) -> None:
+        """Close the read-only reread without touching any session."""
         self.post_message(self.Minimized(screen=self))
 
     @on(Button.Pressed, "#minimize")
@@ -557,7 +789,7 @@ class SessionProgressScreen(ModalScreen[None]):
         """
         readable: Optional[SessionProgressSnapshotDAO] = self._last_readable
         if readable is None:
-            return ["Loading progress…"]
+            return [SIDEBAR_PREPARING_NOTICE if self._sidebar_editor is not None else "Loading progress…"]
         updated: str = datetime.fromisoformat(readable.observed_at).strftime("%H:%M:%S")
         return [readable.status, "Refresh every 5s", f"Updated {updated}"]
 

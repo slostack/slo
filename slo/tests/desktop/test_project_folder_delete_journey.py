@@ -606,3 +606,51 @@ async def test_delete_refuses_a_workspace_row_naming_the_project_workspaces_root
         helper.close_stdin()
         assert await helper.wait() == 0
     assert (sibling / "keep.txt").read_text(encoding="utf-8") == "untouched"
+
+
+async def test_folder_preview_and_delete_include_sidebar_descendant(
+    tmp_path: Path,
+    session_history_store: FilesystemSessionHistoryStore,
+) -> None:
+    """A sidebar under a folder session is previewed and deleted with its parent."""
+    from src.agents.slo_agent.history.dao import SidebarSessionDAO
+
+    project: Path = tmp_path / "atlas"
+    project.mkdir()
+    folder_id: str = str(uuid4())
+    parent_id: str = str(uuid4())
+    sidebar_id: str = str(uuid4())
+    async with desktop_helper_process(
+        argv=helper_argv(desktop=tmp_path / "desktop"), stderr_path=tmp_path / "h.stderr"
+    ) as helper:
+        folder = await create_ready_folder(
+            helper, folder_id=folder_id, kind="workspace", project=project, name="Notes"
+        )
+        folder_path: Path = Path(folder["folder_path"])
+        await register_session_metadata(
+            history_store=session_history_store, session_id=parent_id, workdir=folder_path
+        )
+        await session_history_store.ensure_session(
+            session_id=sidebar_id,
+            workdir=folder_path,
+            model_name="model-x",
+            parent_session_id=parent_id,
+            session_role="sub_agent",
+            sidebar=SidebarSessionDAO(sidebar_subject="why", reasoning_level="medium"),
+        )
+
+        preview = await helper.request(
+            operation="project_folder_delete_preview", payload={"folder_id": folder_id}
+        )
+        assert preview["outcome"] == "ok", preview
+        assert sorted(preview["payload"]["session_ids"]) == sorted([parent_id, sidebar_id])
+
+        deleted = await helper.request(
+            operation="project_folder_delete",
+            payload={"folder_id": folder_id, "delete_sessions": True},
+        )
+        assert deleted["outcome"] == "ok", deleted
+        assert set(deleted["payload"]["deleted_session_ids"]) == {parent_id, sidebar_id}
+        assert not (session_history_store.root / sidebar_id).exists()
+        helper.close_stdin()
+        assert await helper.wait() == 0

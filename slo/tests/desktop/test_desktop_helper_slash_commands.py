@@ -16,8 +16,10 @@ class TestListSlashCommandsJourney:
     """The helper answers with the registry: order, aliases, argument modes and choices."""
 
     async def test_helper_lists_the_tui_registry_in_display_order(self, tmp_path: Path) -> None:
-        """WHEN the desktop asks for the commands THEN every registry command comes back in display order."""
-        registry_commands: list[SlashCommandSpecDAO] = build_default_registry().ordered_commands()
+        """WHEN the desktop asks for the commands THEN every non-TUI-only registry command comes back in display order."""
+        registry_commands: list[SlashCommandSpecDAO] = [
+            command for command in build_default_registry().ordered_commands() if not command.tui_only
+        ]
 
         async with desktop_helper_process(argv=HELPER_ARGV, stderr_path=tmp_path / "helper.stderr") as helper:
             response: JsonFrame = await helper.request(operation="list_slash_commands")

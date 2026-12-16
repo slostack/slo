@@ -24,7 +24,7 @@ class ProgressUpdatedDAO(BaseModel):
     snapshot: SessionProgressSnapshotDAO
 
 
-class MinimizeProgressDAO(BaseModel):
+class DismissProgressDAO(BaseModel):
     """Release presentation without cancelling execution."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -53,7 +53,7 @@ class ConfirmAbortDAO(BaseModel):
 WorkflowProgressUpdate: TypeAlias = (
     SessionsUpdatedDAO
     | ProgressUpdatedDAO
-    | MinimizeProgressDAO
+    | DismissProgressDAO
     | MembershipRemovedDAO
     | ObservationFailedDAO
     | ConfirmAbortDAO

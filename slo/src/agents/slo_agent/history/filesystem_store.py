@@ -24,7 +24,7 @@ from collections import deque
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterator, Optional
+from typing import Any, BinaryIO, Callable, Iterator, Literal, Optional
 
 from pydantic import ValidationError
 
@@ -42,6 +42,7 @@ from src.agents.slo_agent.history.dao import (
     SessionHistoryEventPayloadDAO,
     SessionHistoryMetadataDAO,
     SessionRole,
+    SidebarSessionDAO,
 )
 
 # ``history`` owns persistence and accepts ``CompactionResult`` as a command
@@ -61,6 +62,11 @@ _DIR_MODE: int = 0o700
 _FILE_MODE: int = 0o600
 _COMPACTION_ARCHIVE_PREFIX: str = "events.pre-"
 _EVENTS_FILE_NAME: str = "events.jsonl"
+_SIDEBAR_METADATA_MAX_BYTES: int = 2 * 1024 * 1024
+"""Largest ``session.json`` ``list_sidebar_sessions`` will read."""
+
+SidebarScope = Literal["include", "omit"]
+"""Whether a metadata listing keeps sidebar discussions (``include``, the default) or hides them."""
 # Open failures that mean "no readable active log right now" rather than an I/O fault:
 # missing file or directory, a non-directory component, or a refused symlink.
 _OBSERVATION_UNAVAILABLE_ERRNOS: frozenset[int] = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP})
@@ -316,6 +322,7 @@ class FilesystemSessionHistoryStore:
         workspace_file: Optional[Path] = None,
         parent_session_id: Optional[str] = None,
         session_role: SessionRole = "primary",
+        sidebar: Optional[SidebarSessionDAO] = None,
     ) -> SessionHistoryMetadataDAO:
         """Create the per-session directory and metadata file if needed.
 
@@ -333,6 +340,8 @@ class FilesystemSessionHistoryStore:
                 session, or None. Persisted only when the metadata is created.
             session_role (SessionRole): Who launched the session. Defaults to
                 ``primary``. Persisted only when the metadata is created.
+            sidebar (Optional[SidebarSessionDAO]): Sidebar-discussion facts (118.a.2).
+                Persisted only when the metadata is created.
 
         Returns:
             SessionHistoryMetadataDAO: The persisted (or newly created)
@@ -347,6 +356,7 @@ class FilesystemSessionHistoryStore:
                 workspace_file=workspace_file,
                 parent_session_id=parent_session_id,
                 session_role=session_role,
+                sidebar=sidebar,
             )
 
     async def read_metadata(self, *, session_id: str) -> SessionHistoryMetadataDAO:
@@ -367,7 +377,9 @@ class FilesystemSessionHistoryStore:
                 session_id=session_id,
             )
 
-    async def list_session_metadata(self, *, limit: int) -> list[SessionHistoryMetadataDAO]:
+    async def list_session_metadata(
+        self, *, limit: int, sidebar_scope: SidebarScope = "include"
+    ) -> list[SessionHistoryMetadataDAO]:
         """Return the metadata of the most recently updated sessions, newest first.
 
         WHAT: Reads every ``session.json`` under the history root, skips a file that is missing,
@@ -379,6 +391,8 @@ class FilesystemSessionHistoryStore:
 
         Args:
             limit (int): Maximum number of records to return. Must be at least 1.
+            sidebar_scope (SidebarScope): ``include`` (default) keeps sidebar discussions, as before;
+                ``omit`` hides them before the limit applies (118.a.2).
 
         Returns:
             list[SessionHistoryMetadataDAO]: At most ``limit`` records, newest ``updated_at`` first.
@@ -392,6 +406,56 @@ class FilesystemSessionHistoryStore:
             return await asyncio.to_thread(
                 self._list_session_metadata_sync,
                 limit=limit,
+                sidebar_scope=sidebar_scope,
+            )
+
+    async def list_sidebar_sessions(self, *, parent_session_id: str) -> tuple[SessionHistoryMetadataDAO, ...]:
+        """Return the sidebar discussions whose parent is exactly ``parent_session_id``.
+
+        WHAT: Reads each ``session.json`` once, never following a symlink, refusing a file over
+            2 MiB, and never writes. An unreadable or non-sidebar record is skipped.
+        WHO: The sidebar owner lists a primary's ``[Sidebar]`` rows with it.
+        WHEN: Once per mount, and on demand.
+
+        Args:
+            parent_session_id (str): The primary session's identifier, matched exactly.
+
+        Returns:
+            tuple[SessionHistoryMetadataDAO, ...]: Sidebar records, oldest ``created_at`` first.
+        """
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._list_sidebar_sessions_sync,
+                parent_session_id=parent_session_id,
+            )
+
+    async def finalize_sidebar_session(
+        self,
+        *,
+        session_id: str,
+        parent_session_id: str,
+        status: Literal["completed", "failed"],
+    ) -> SessionHistoryMetadataDAO:
+        """Move one sidebar from ``open`` to a terminal status, atomically.
+
+        Args:
+            session_id (str): The sidebar session.
+            parent_session_id (str): The parent the record must name.
+            status (Literal["completed", "failed"]): The terminal status to store.
+
+        Returns:
+            SessionHistoryMetadataDAO: The stored record. When the identical terminal status is
+                already stored, nothing is written.
+
+        Raises:
+            ValueError: When the session is not a sidebar of that parent, or holds another terminal status.
+        """
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._finalize_sidebar_session_sync,
+                session_id=session_id,
+                parent_session_id=parent_session_id,
+                status=status,
             )
 
     async def write_metadata(self, *, metadata: SessionHistoryMetadataDAO) -> None:
@@ -925,6 +989,7 @@ class FilesystemSessionHistoryStore:
         workspace_file: Optional[Path],
         parent_session_id: Optional[str],
         session_role: SessionRole,
+        sidebar: Optional[SidebarSessionDAO] = None,
     ) -> SessionHistoryMetadataDAO:
         """Synchronously ensure the per-session directory + metadata.
 
@@ -943,6 +1008,7 @@ class FilesystemSessionHistoryStore:
             workspace_file=workspace_file,
             parent_session_id=parent_session_id,
             session_role=session_role,
+            sidebar=sidebar,
         )
         self._write_metadata_sync(metadata=metadata)
         events_path: Path = self._events_path(session_id=session_id)
@@ -1322,11 +1388,14 @@ class FilesystemSessionHistoryStore:
         """
         return [self._read_metadata_file_sync(path=path) for path in self._iter_metadata_paths()]
 
-    def _list_session_metadata_sync(self, *, limit: int) -> list[SessionHistoryMetadataDAO]:
+    def _list_session_metadata_sync(
+        self, *, limit: int, sidebar_scope: SidebarScope = "include"
+    ) -> list[SessionHistoryMetadataDAO]:
         """Synchronously read the readable metadata records and keep the newest ``limit``.
 
         Args:
             limit (int): Maximum number of records to return.
+            sidebar_scope (SidebarScope): ``omit`` drops sidebar discussions before the limit applies.
 
         Returns:
             list[SessionHistoryMetadataDAO]: At most ``limit`` records, newest ``updated_at`` first.
@@ -1337,8 +1406,80 @@ class FilesystemSessionHistoryStore:
                 readable_metadata.append(self._read_metadata_file_sync(path=path))
             except (OSError, ValueError):
                 log_warning(msg="session_metadata_skipped", path=str(path))
+        if sidebar_scope == "omit":
+            readable_metadata = [metadata for metadata in readable_metadata if metadata.sidebar is None]
         readable_metadata.sort(key=lambda metadata: metadata.updated_at, reverse=True)
         return readable_metadata[:limit]
+
+    def _list_sidebar_sessions_sync(self, *, parent_session_id: str) -> tuple[SessionHistoryMetadataDAO, ...]:
+        """Read every contained, bounded ``session.json`` once and keep this parent's sidebars.
+
+        Args:
+            parent_session_id (str): The parent to match exactly.
+
+        Returns:
+            tuple[SessionHistoryMetadataDAO, ...]: Matching records, oldest ``created_at`` first.
+        """
+        if not self._root.is_dir():
+            return ()
+        matches: list[SessionHistoryMetadataDAO] = []
+        for session_dir in sorted(self._root.iterdir()):
+            metadata: Optional[SessionHistoryMetadataDAO] = self._read_contained_metadata_sync(
+                session_dir=session_dir
+            )
+            if metadata is not None and metadata.sidebar is not None:
+                if metadata.parent_session_id == parent_session_id:
+                    matches.append(metadata)
+        return tuple(sorted(matches, key=lambda metadata: metadata.created_at))
+
+    @staticmethod
+    def _read_contained_metadata_sync(*, session_dir: Path) -> Optional[SessionHistoryMetadataDAO]:
+        """Read one session's ``session.json`` without following a symlink, within the size bound.
+
+        Args:
+            session_dir (Path): A direct child of the history root.
+
+        Returns:
+            Optional[SessionHistoryMetadataDAO]: The record, or ``None`` when it is missing, linked,
+                not a regular file, too large or unreadable.
+        """
+        try:
+            if session_dir.is_symlink() or not session_dir.is_dir():
+                return None
+            descriptor: int = os.open(
+                session_dir / "session.json",
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            )
+        except OSError:
+            return None
+        try:
+            status: os.stat_result = os.fstat(descriptor)
+            if not stat.S_ISREG(status.st_mode) or status.st_size > _SIDEBAR_METADATA_MAX_BYTES:
+                return None
+            with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                payload: Any = json.loads(stream.read(_SIDEBAR_METADATA_MAX_BYTES + 1))
+            return SessionHistoryMetadataDAO.model_validate(payload)
+        except (OSError, ValueError):
+            return None
+        finally:
+            os.close(descriptor)
+
+    def _finalize_sidebar_session_sync(
+        self, *, session_id: str, parent_session_id: str, status: Literal["completed", "failed"]
+    ) -> SessionHistoryMetadataDAO:
+        """Store a terminal sidebar status once; see ``finalize_sidebar_session``."""
+        metadata: SessionHistoryMetadataDAO = self._read_metadata_sync(session_id=session_id)
+        sidebar: Optional[SidebarSessionDAO] = metadata.sidebar
+        if sidebar is None or metadata.parent_session_id != parent_session_id:
+            raise ValueError(f"{session_id} is not a sidebar of {parent_session_id}")
+        if sidebar.status == status:
+            return metadata
+        if sidebar.status != "open":
+            raise ValueError(f"sidebar {session_id} is already {sidebar.status}")
+        metadata.sidebar = sidebar.with_status(status=status)
+        metadata.updated_at = datetime.now(timezone.utc)
+        self._write_metadata_sync(metadata=metadata)
+        return metadata
 
     @staticmethod
     def _read_metadata_file_sync(*, path: Path) -> SessionHistoryMetadataDAO:

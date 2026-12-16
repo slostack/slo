@@ -3,7 +3,7 @@
 from src.tui.components.workflow_progress.events import (
     WorkflowProgressUpdate,
     MembershipRemovedDAO,
-    MinimizeProgressDAO,
+    DismissProgressDAO,
     ObservationFailedDAO,
     ProgressUpdatedDAO,
     SessionsUpdatedDAO,
@@ -206,6 +206,7 @@ async def test_feedback_readiness_waits_for_both_committed_groups(tmp_path: Path
         history_store: Optional[SessionHistoryStoreProtocol],
         attached_abort: Optional[AttachedChildAbort],
         attached_capability: Optional[Callable[[], Optional[ChildControlCapabilityDAO]]],
+        attached_model_name: Callable[[], str],
     ) -> DetachedWorkflowAppService:
         """Compose real observation with a gated real-file loader at its constructor seam."""
         services.service = DetachedWorkflowAppService(
@@ -215,6 +216,7 @@ async def test_feedback_readiness_waits_for_both_committed_groups(tmp_path: Path
             history_store=history,
             attached_abort=services.abort,
             attached_capability=attached_capability,
+            attached_model_name=attached_model_name,
             loader_factory=build_loader,
         )
         return services.service

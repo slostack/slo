@@ -334,3 +334,33 @@ def test_cli_run_when_saved_model_unknown_continues_all_history(
     ]
     metadata = asyncio.run(store.read_metadata(session_id="resumed"))
     assert metadata.model_name == "gpt-5.4"
+
+
+@pytest.mark.parametrize("command", [["--resume"], ["run", "--prompt", "hi", "--resume"]])
+@pytest.mark.parametrize("by_name", [False, True])
+def test_cli_refuses_sidebar_resume_by_id_or_name(tmp_path: Path, command: list[str], by_name: bool) -> None:
+    """A sidebar discussion is never resumed from the CLI, by id or by name (118.a.2 Change 8)."""
+    from src.agents.slo_agent.history.dao import SidebarSessionDAO
+
+    store = FilesystemSessionHistoryStore(root=tmp_path / "history")
+    parent_id, sidebar_id = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+    asyncio.run(store.ensure_session(session_id=parent_id, workdir=tmp_path, model_name="gpt-5.4"))
+    asyncio.run(
+        store.ensure_session(
+            session_id=sidebar_id,
+            workdir=tmp_path,
+            model_name="gpt-5.4",
+            parent_session_id=parent_id,
+            session_role="sub_agent",
+            sidebar=SidebarSessionDAO(sidebar_subject="why", reasoning_level="medium"),
+        )
+    )
+    asyncio.run(store.rename_session(session_id=sidebar_id, session_name="side-talk"))
+    reference = "side-talk" if by_name else sidebar_id
+    with patch("src.cli.typer_dispatch.FilesystemSessionHistoryStore", return_value=store):
+        result = CliRunner().invoke(app=app, args=[*command, reference])
+    assert result.exit_code == 2, result.output
+    assert (
+        f"{sidebar_id} is a sidebar discussion; open it from its parent session's [Sidebar] row."
+        in result.output
+    )

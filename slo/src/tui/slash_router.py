@@ -13,9 +13,11 @@ from src.schedules.service import ScheduleService
 from src.agents.slo_agent.preferences.dao import UserPreferencesDAO, UserPreferencesStoreCorruptError
 from src.agents.slo_agent.preferences.service import UserPreferencesStore
 from src.agents.slo_agent.sessions.dao import (
+    SIDEBAR_USAGE,
     ContextWindowSnapshotDAO,
     ManualCompactionResultDAO,
     ManualCompactionStatus,
+    SidebarRequestDAO,
 )
 from src.agents.slo_agent.sessions.service import SloAgentSession
 from src.agents.slo_agent.sessions.usage import SessionUsageSnapshotDAO
@@ -155,6 +157,9 @@ class SlashCommandResultDAO(BaseModel):
     resumed_workflow_id: Optional[str] = Field(default=None, description="Workflow whose relaunch succeeded.")
     tui_visibility: Optional[WorkflowListVisibilityRequestDAO] = Field(
         default=None, description="Local workflow display intent."
+    )
+    sidebar_request: Optional[SidebarRequestDAO] = Field(
+        default=None, description="Parsed /sidebar request for the TUI to open; the router never executes it."
     )
 
     @model_validator(mode="after")
@@ -353,8 +358,8 @@ class SlashRouter:
         """
         return cls._REGISTRY
 
-    @staticmethod
-    def _parse_line(*, line: str) -> tuple[str, str]:
+    @classmethod
+    def _parse_line(cls, *, line: str) -> tuple[str, str]:
         """Split a slash-command line into token and trailing argument text.
 
         Args:
@@ -365,10 +370,11 @@ class SlashRouter:
         """
         token: str
         rest: str
-        parts = line[1:].strip().split(maxsplit=1)
-        token = parts[0] if parts else ""
-        rest = parts[1] if len(parts) > 1 else ""
-        return token, rest
+        token, rest = cls._REGISTRY.split_command_token(line=line.strip())
+        command: Optional[SlashCommandSpecDAO] = cls._REGISTRY.resolve(token=token)
+        if command is not None and command.tui_only:
+            return token, rest.strip(" \r\n")
+        return token, rest.strip()
 
     @classmethod
     def _handler_for(cls, *, command_name: str) -> SlashHandler:
@@ -404,6 +410,7 @@ class SlashRouter:
             "plugins": cls._handle_plugins,
             "workflows": cls._handle_workflows,
             "schedules": cls._handle_schedules,
+            "sidebar": cls._handle_sidebar,
         }
         return handlers[command_name]
 
@@ -627,6 +634,23 @@ class SlashRouter:
             rendered="(forced message queued — joins the current run at the next boundary)",
             forced_prompt_text=rest,
         )
+
+    @classmethod
+    async def _handle_sidebar(cls, *, rest: str, session: SloAgentSession) -> SlashCommandResultDAO:
+        """Parse a ``/sidebar`` draft into a request; opening it belongs to the TUI.
+
+        Args:
+            rest (str): Text after the command token.
+            session (SloAgentSession): Active session, unused.
+
+        Returns:
+            SlashCommandResultDAO: The parsed request, or the usage line when the draft is refused.
+        """
+        del session
+        try:
+            return SlashCommandResultDAO(sidebar_request=SidebarRequestDAO.parse(arguments=rest))
+        except ValueError:
+            return SlashCommandResultDAO(rendered=SIDEBAR_USAGE)
 
     @classmethod
     async def _handle_code(cls, *, rest: str, session: SloAgentSession) -> SlashCommandResultDAO:

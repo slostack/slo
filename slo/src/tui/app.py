@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from time import monotonic
-from typing import Awaitable, Callable, Optional, Protocol, cast
+from typing import Any, Awaitable, Callable, Optional, Protocol, cast
 from uuid import UUID
 
 from textual import events
@@ -34,7 +34,7 @@ from src.agents.slo_agent.sessions.ownership import (
     SessionOwnershipLeaseStore,
 )
 from src.agents.slo_agent.sessions.service import SloAgentSession
-from src.agents.slo_agent.sessions.dao import SessionConfigDAO
+from src.agents.slo_agent.sessions.dao import SessionConfigDAO, SidebarRequestDAO
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
 from src.auth.browser_host import BrowserHost
 from src.auth.credential_dao import CredentialDAO, ProviderName
@@ -104,12 +104,15 @@ from src.tui.widgets.tree_markdown_exporter import TreeMarkdownExporter
 from src.tui.widgets.tree_viewer import SessionTreeViewer
 from src.tui.widgets.usage_status_bar import UsageStatusBar
 from src.tui.widgets.user_message_block import UserMessageBlock
+from src.tui.sidebar.discussion import SidebarDiscussion
+from src.tui.sidebar.errors import SidebarAdmissionError, SidebarDeliveryError
 from src.tui.workflows.dao import (
     ChildAbortTargetDAO,
     DetachedWorkflowUiEffectDAO,
     LiveWorkflowLabelDAO,
     ProgressViewportDAO,
     SessionProgressSnapshotDAO,
+    SidebarViewDAO,
     WorkflowListVisibilityOutcomeDAO,
     WorkflowListVisibilityRequestDAO,
     WorkflowSessionKeyDAO,
@@ -165,6 +168,7 @@ class WorkflowAppServiceFactory(Protocol):
         history_store: Optional[SessionHistoryStoreProtocol],
         attached_abort: Optional[AttachedChildAbort],
         attached_capability: Optional[Callable[[], Optional[ChildControlCapabilityDAO]]],
+        attached_model_name: Callable[[], str],
     ) -> DetachedWorkflowAppService:
         """Bind the supplied owner and borrowed adapters without starting reads.
 
@@ -175,6 +179,7 @@ class WorkflowAppServiceFactory(Protocol):
             history_store: Optional bounded history source.
             attached_abort: Optional pool child-abort gateway.
             attached_capability: Optional current abort capability supplier.
+            attached_model_name: Live routed model of the session that owns the attached batch.
 
         Returns:
             DetachedWorkflowAppService: Fresh session-owned observation service.
@@ -403,6 +408,13 @@ class SloTUI(App):
         # adapter, rebuilt together with the service for every owning session.
         self._workflow_progress_coordinator: Optional[WorkflowProgressCoordinator] = None
         self._workflow_progress_updates_adapter: Optional[WorkflowProgressSink] = None
+        # Sidebar discussion (118.a.2): the mounted owner of the one live sidebar of the selected
+        # session, built and closed together with the observation trio so no state crosses sessions.
+        self._sidebar: Optional[SidebarDiscussion] = None
+        self._focus_prompt_after_progress: bool = False
+        self._ui_tasks: set[asyncio.Task[None]] = set()
+        """Retained app-level background tasks (view dismissal, manual compaction), joined at shutdown."""
+        self._manual_compaction_task: Optional[asyncio.Task[None]] = None
         # Session the observation trio is bound to; None while unbound. Recorded
         # only after the coordinator's no-await start completes, and cleared first
         # on close, so a matching session ID alone never proves a healthy binding:
@@ -973,6 +985,7 @@ class SloTUI(App):
             await self._connector_confirmation_gate.close()
         except Exception as exc:  # noqa: BLE001 — shutdown must continue
             log_error(msg=f"connector confirmation shutdown failed: {exc}")
+        await self._join_sidebar_before_delivery_retires()
         try:
             await self._stop_channel_delivery(reason="session_closed")
         except Exception as exc:  # noqa: BLE001 — shutdown must continue
@@ -1005,6 +1018,7 @@ class SloTUI(App):
             await HerdrTaskJoin.wait(task=replacement)
         await self._shutdown_step(cleanup=self._drain_editor_launches)
         await self._shutdown_step(cleanup=self._cancel_visualizer_launches)
+        await self._shutdown_step(cleanup=self._join_ui_tasks)
         async with self._prompt_submission_lock:
             session = self._session
             session.begin_external_reporting_close()
@@ -1346,12 +1360,15 @@ class SloTUI(App):
             return
         try:
             self._workflow_progress_updates_adapter = self._workflow_progress.bind_observation()
+            self._sidebar = SidebarDiscussion(session=self._session, port=self)
+            self._workflow_app_service.bind_sidebar_source(source=self._sidebar)
             self._workflow_progress_coordinator = self._workflow_coordinator_factory(
                 service=self._workflow_app_service,
                 sink=self._workflow_progress_updates_adapter,
                 schedule=self._schedule_workflow_refresh,
             )
             self._workflow_progress_coordinator.start()
+            self._retain_ui_task(coroutine=self._sidebar.load_sidebar_sessions())
         except BaseException as startup_error:
             # The initiating startup error is the one the caller must see. Join the
             # shared close barrier so the partially acquired owner (service, sink
@@ -1428,11 +1445,27 @@ class SloTUI(App):
         coordinator: Optional[WorkflowProgressCoordinator] = self._workflow_progress_coordinator
         service: Optional[DetachedWorkflowAppService] = self._workflow_app_service
         sink: Optional[WorkflowProgressSink] = self._workflow_progress_updates_adapter
+        sidebar: Optional[SidebarDiscussion] = self._sidebar
         self._workflow_progress_coordinator = None
         self._workflow_app_service = None
         self._workflow_progress_updates_adapter = None
-        if coordinator is None and service is None and sink is None:
-            return
+        self._sidebar = None
+        try:
+            # The sidebar is sealed and joined first, so no write outlives its binding.
+            if sidebar is not None:
+                await sidebar.close()
+        finally:
+            if coordinator is not None or service is not None or sink is not None:
+                await self._dispose_observation_trio(coordinator=coordinator, service=service, sink=sink)
+
+    async def _dispose_observation_trio(
+        self,
+        *,
+        coordinator: Optional[WorkflowProgressCoordinator],
+        service: Optional[DetachedWorkflowAppService],
+        sink: Optional[WorkflowProgressSink],
+    ) -> None:
+        """Close the coordinator, service and sink in order, each despite the previous failing."""
         try:
             if coordinator is not None:
                 await coordinator.close()
@@ -1457,6 +1490,7 @@ class SloTUI(App):
             self._workflow_handle_store = WorkflowHandleStore(
                 history_root=cast(Path, self._session.history_root)
             )
+        session: SloAgentSession = self._session
         return self._workflow_service_factory(
             workflow_handle_store=self._workflow_handle_store if history_backed else None,
             owner_session_id=self._session.session_id,
@@ -1464,6 +1498,7 @@ class SloTUI(App):
             history_store=self._session.history_store if history_backed else None,
             attached_abort=self._session.abort_child,
             attached_capability=self._session.child_control_capability,
+            attached_model_name=lambda: session.routed_model_name,
         )
 
     def _schedule_workflow_refresh(self, seconds: float, callback: Callable[[], None]) -> Timer:
@@ -1813,7 +1848,8 @@ class SloTUI(App):
         if self._input is not None and not self._input.is_prompt_intent_current(event=event):
             return
         text: str = (event.text or "").strip()
-        if self._input is not None:
+        # A /sidebar draft stays in the editor until the sidebar is accepted (118.a.2 Change 2).
+        if self._input is not None and not self._is_sidebar_draft(line=text):
             await self._input.handle(command=ClearSubmissionDAO())
             if not self._input.is_prompt_intent_current(event=event):
                 return
@@ -1827,6 +1863,22 @@ class SloTUI(App):
             await self._dispatch_slash_command(line=text)
             return
         await self._submit_or_queue_prompt(text=text, force=event.force)
+
+    @staticmethod
+    def _is_sidebar_draft(*, line: str) -> bool:
+        """Return whether ``line`` is a ``/sidebar`` command, by the registry's own token split."""
+        if not line.startswith("/"):
+            return False
+        token, _rest = SlashRouter.registry().split_command_token(line=line)
+        command = SlashRouter.registry().resolve(token=token)
+        return command is not None and command.name == "sidebar"
+
+    @staticmethod
+    def _is_manual_compaction(*, line: str) -> bool:
+        """Return whether ``line`` is the manual ``/compact`` command."""
+        token, _rest = SlashRouter.registry().split_command_token(line=line)
+        command = SlashRouter.registry().resolve(token=token)
+        return command is not None and command.name == "compact"
 
     async def _submit_or_queue_prompt(self, *, text: str, force: bool = False) -> None:
         """Record an ordinary prompt and enqueue it as a channel queue row (108.1).
@@ -2487,6 +2539,55 @@ class SloTUI(App):
                     command=TranscriptNoticeDAO(content="Model preparation required.", classes="tool-result")
                 )
             return
+        if self._is_manual_compaction(line=line):
+            await self._schedule_manual_compaction(
+                line=line, admission=admission, original_draft=queue_edit_original_draft
+            )
+            return
+        await self._run_admitted_slash(
+            line=line, admission=admission, queue_edit_original_draft=queue_edit_original_draft
+        )
+
+    async def _schedule_manual_compaction(
+        self, *, line: str, admission: SlashCommandAdmissionDAO, original_draft: Optional[str]
+    ) -> None:
+        """Run manual ``/compact`` as one retained task so sidebars and the editor never wait for it.
+
+        Args:
+            line (str): The full ``/compact`` line.
+            admission (SlashCommandAdmissionDAO): Admission already decided for this line.
+            original_draft (Optional[str]): Editor text before dispatch.
+        """
+        running: Optional[asyncio.Task[None]] = self._manual_compaction_task
+        if running is not None and not running.done():
+            if self._chat_transcript is not None:
+                await self._chat_transcript.handle(
+                    command=TranscriptNoticeDAO(
+                        content="compaction is already running", classes="tool-result"
+                    )
+                )
+            return
+        self._manual_compaction_task = self._retain_ui_task(
+            coroutine=self._run_admitted_slash(
+                line=line, admission=admission, queue_edit_original_draft=original_draft
+            )
+        )
+
+    async def _join_ui_tasks(self) -> None:
+        """Join every retained app task (view dismissal, manual compaction) before teardown continues."""
+        for task in tuple(self._ui_tasks):
+            await HerdrTaskJoin.wait(task=task)
+
+    async def _run_admitted_slash(
+        self, *, line: str, admission: SlashCommandAdmissionDAO, queue_edit_original_draft: Optional[str]
+    ) -> None:
+        """Dispatch one admitted slash line and apply its typed effects.
+
+        Args:
+            line (str): The full input line including the leading slash.
+            admission (SlashCommandAdmissionDAO): Admission decided for this line.
+            queue_edit_original_draft (Optional[str]): Editor text before dispatch.
+        """
         mounted_activity: bool = await self._mount_slash_activity(line=line)
         session = self._session
         previous_model = session.active_model_name
@@ -2511,6 +2612,9 @@ class SloTUI(App):
         finally:
             if mounted_activity:
                 await self._unmount_spinner()
+        if isinstance(result.sidebar_request, SidebarRequestDAO):
+            await self._open_sidebar(request=result.sidebar_request, line=line)
+            return
         if isinstance(result.code_path, str):
             self._schedule_editor_launch(argument=result.code_path)
             return
@@ -2570,6 +2674,27 @@ class SloTUI(App):
             self._push_connector_modal(connector_id=result.connector_modal_target_id)
         if result.should_exit:
             self.exit()
+
+    async def _open_sidebar(self, *, request: SidebarRequestDAO, line: str) -> None:
+        """Admit a sidebar and open its modal at once; clear the draft only on acceptance.
+
+        A refusal leaves the draft in the editor, shows the fixed local notice and writes nothing
+        to the transcript, history, queue or recall.
+
+        Args:
+            request (SidebarRequestDAO): Parsed subject and excerpt.
+            line (str): The submitted line, used to clear exactly that draft.
+        """
+        sidebar: Optional[SidebarDiscussion] = self._sidebar
+        try:
+            if sidebar is None:
+                raise SidebarAdmissionError(reason="not_ready")
+            sidebar.start_sidebar(sidebar_request=request)
+        except SidebarAdmissionError as error:
+            self.show_sidebar_notice(message=error.notice)
+            return
+        if self._input is not None and self._input.text.strip() == line:
+            await self._input.handle(command=ClearSubmissionDAO())
 
     async def _apply_queue_command_intent(
         self, *, result: SlashCommandResultDAO, original_draft: Optional[str]
@@ -2756,6 +2881,16 @@ class SloTUI(App):
         async with self._prompt_submission_lock:
             if self._app_closing or self._session_transitioning:
                 return
+            compaction: Optional[asyncio.Task[None]] = self._manual_compaction_task
+            if compaction is not None and not compaction.done():
+                if self._chat_transcript is not None:
+                    await self._chat_transcript.handle(
+                        command=TranscriptNoticeDAO(
+                            content="cannot start a new session while compaction is running",
+                            classes="tool-result",
+                        )
+                    )
+                return
             if self._in_flight_task is not None or self._session.is_running:
                 if self._chat_transcript is not None:
                     await self._chat_transcript.handle(
@@ -2847,6 +2982,7 @@ class SloTUI(App):
                 classes="tool-result",
             )
             return
+        await self._join_sidebar_before_delivery_retires()
         await self._transfer_replacement_delivery(old_session=old_session)
         try:
             outcome = await old_session.close_external_reporting()
@@ -2861,6 +2997,20 @@ class SloTUI(App):
                 content="Previous subscription cleanup incomplete.", classes="tool-result"
             )
         await self._finish_replacement_ui()
+
+    async def _join_sidebar_before_delivery_retires(self) -> None:
+        """Seal the sidebar and join its admitted send while the parent's queue binding is still open.
+
+        A send admitted before the seal settles against the old parent; nothing is retargeted
+        to a successor (118.a.3 Change 5). The later observation close joins an empty owner.
+        """
+        sidebar: Optional[SidebarDiscussion] = self._sidebar
+        if sidebar is None:
+            return
+        try:
+            await sidebar.close()
+        except Exception as exc:  # noqa: BLE001 — retirement must continue
+            log_error(msg=f"sidebar close before delivery retirement failed: {exc}")
 
     async def _transfer_replacement_delivery(self, *, old_session: SloAgentSession) -> None:
         """Release the captured old binding before establishing any successor lease.
@@ -3231,7 +3381,58 @@ class SloTUI(App):
             or self.screen is not message.screen
         ):
             return
-        await self._workflow_progress_coordinator.minimize()
+        await self._workflow_progress_coordinator.dismiss_progress()
+
+    def on_session_progress_screen_sidebar_prompt_submitted(
+        self, message: SessionProgressScreen.SidebarPromptSubmitted
+    ) -> None:
+        """Schedule one local sidebar question; the editor clears only once the owner accepted it.
+
+        Args:
+            message (SessionProgressScreen.SidebarPromptSubmitted): Question for the exact sidebar key.
+        """
+        sidebar: Optional[SidebarDiscussion] = self._sidebar
+        if sidebar is None or not self._owns_progress_message(screen=message.screen, key=message.key):
+            return
+        try:
+            sidebar.submit_sidebar_prompt(key=message.key, text=message.text)
+        except SidebarAdmissionError as error:
+            self.show_sidebar_notice(message=error.notice)
+            return
+        message.screen.clear_sidebar_editor()
+
+    def on_session_progress_screen_sidebar_end_requested(
+        self, message: SessionProgressScreen.SidebarEndRequested
+    ) -> None:
+        """Seal the sidebar, dismiss its view and refocus the prompt, without awaiting.
+
+        Args:
+            message (SessionProgressScreen.SidebarEndRequested): End request for the exact sidebar key.
+        """
+        sidebar: Optional[SidebarDiscussion] = self._sidebar
+        if sidebar is None or not self._owns_progress_message(screen=message.screen, key=message.key):
+            return
+        sidebar.end_sidebar(key=message.key)
+
+    def on_session_progress_screen_sidebar_send_requested(
+        self, message: SessionProgressScreen.SidebarSendRequested
+    ) -> None:
+        """Approve the answer the pressed button was bound to; refusals show a fixed notice.
+
+        Args:
+            message (SessionProgressScreen.SidebarSendRequested): Send or retry intent for one turn.
+        """
+        sidebar: Optional[SidebarDiscussion] = self._sidebar
+        if sidebar is None or not self._owns_progress_message(screen=message.screen, key=message.key):
+            return
+        try:
+            sidebar.request_sidebar_send(key=message.key, turn_id=message.turn_id, action=message.action)
+        except SidebarDeliveryError as error:
+            self.show_sidebar_notice(message=error.notice)
+
+    def _owns_progress_message(self, *, screen: SessionProgressScreen, key: WorkflowSessionKeyDAO) -> bool:
+        """Return whether a screen intent still belongs to the active, live view of ``key``."""
+        return screen.is_live and self.screen is screen and screen.key == key
 
     async def on_session_progress_screen_abort_requested(
         self, message: SessionProgressScreen.AbortRequested
@@ -3283,8 +3484,9 @@ class SloTUI(App):
                 )
                 return
             outcome = service.apply_list_visibility(request=request)
+            snapshot = outcome.snapshot
             try:
-                painted = await coordinator.apply_local_snapshot(snapshot=outcome.snapshot)
+                painted = await coordinator.apply_local_snapshot(snapshot=snapshot)
             except Exception:
                 painted = False
             if (
@@ -3349,7 +3551,7 @@ class SloTUI(App):
                 TUI channel adapter targeting the row's agent, or ``None``.
         """
         adapter: Optional[TuiChannelAdapter] = self._channel_adapter
-        if adapter is None:
+        if adapter is None or key.is_sidebar:
             return None
         return AgentComposerComponent(
             target_agent_id=channel_participant_id_for_session(session_id=key.session_id),
@@ -3357,6 +3559,71 @@ class SloTUI(App):
             adapter=adapter,
             default_force=not key.is_parent,
         )
+
+    def sidebar_view_for(self, *, key: WorkflowSessionKeyDAO) -> Optional[SidebarViewDAO]:
+        """Return the sidebar mode and subject for a sidebar key, else ``None`` for workflow keys.
+
+        Args:
+            key (WorkflowSessionKeyDAO): Session row being opened.
+        """
+        if not key.is_sidebar or self._sidebar is None:
+            return None
+        return self._sidebar.sidebar_view_for(key=key)
+
+    # ---- Sidebar view port (118.a.2) --------------------------------------
+
+    def is_sidebar_binding_current(self) -> bool:
+        """Return whether the sidebar owner still serves the app's selected session.
+
+        A missing or quiesced channel binding does not matter: a sidebar never uses the queue.
+        """
+        return (
+            not (self._app_closing or self._session_transitioning)
+            and self._workflow_observation_session_id == self._session.session_id
+        )
+
+    def open_sidebar_view(self, *, key: WorkflowSessionKeyDAO) -> bool:
+        """Open the shared progress modal on a sidebar key at once; return whether it was accepted."""
+        coordinator: Optional[WorkflowProgressCoordinator] = self._workflow_progress_coordinator
+        return coordinator is not None and coordinator.select(key=key)
+
+    def request_sidebar_refresh(self) -> None:
+        """Ask the observation coordinator for one coalesced refresh; never awaits."""
+        self._request_workflow_refresh()
+
+    def close_sidebar_view(self, *, key: WorkflowSessionKeyDAO) -> None:
+        """Invalidate the selection now and dismiss the view in a retained task; focus returns to the prompt.
+
+        Args:
+            key (WorkflowSessionKeyDAO): Sidebar whose view ends; a view of another key is left alone.
+        """
+        coordinator: Optional[WorkflowProgressCoordinator] = self._workflow_progress_coordinator
+        if coordinator is None:
+            return
+        self._focus_prompt_after_progress = True
+        coordinator.invalidate_selection()
+        self._retain_ui_task(coroutine=coordinator.dismiss_progress())
+
+    def show_sidebar_notice(self, *, message: str) -> None:
+        """Show one fixed local sidebar notice; nothing is written to the transcript."""
+        self.notify(message=message, markup=False)
+
+    def sidebar_delivery_channel(self) -> Optional[TuiChannelAdapter]:
+        """Return the live TUI channel adapter a sidebar may send through, or ``None`` when unbound."""
+        if self._app_closing or self._session_transitioning:
+            return None
+        return self._channel_adapter
+
+    def _retain_ui_task(self, *, coroutine: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        """Run ``coroutine`` as a retained app task that shutdown joins.
+
+        Args:
+            coroutine (Coroutine[Any, Any, None]): Work that must not block a handler.
+        """
+        task: asyncio.Task[None] = asyncio.create_task(coroutine)
+        self._ui_tasks.add(task)
+        task.add_done_callback(self._ui_tasks.discard)
+        return task
 
     def present_confirmation(
         self, *, screen: AbortConfirmationScreen, on_closed: Callable[[Optional[bool]], None]
@@ -3394,6 +3661,10 @@ class SloTUI(App):
         WHEN: Only when no other modal remains above the base screen.
         """
         if len(self.screen_stack) > 1 or self._workflow_progress is None or self._input is None:
+            return
+        if self._focus_prompt_after_progress:
+            self._focus_prompt_after_progress = False
+            self._input.focus()
             return
         if self._workflow_progress.is_session_list_visible():
             self._workflow_progress.focus_sessions()

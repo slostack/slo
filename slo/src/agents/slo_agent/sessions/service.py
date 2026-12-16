@@ -110,6 +110,7 @@ from src.agents.slo_agent.history.dao import (
     SessionHistoryEventDAO,
     SessionHistoryEventPayloadDAO,
     SessionHistoryMetadataDAO,
+    SidebarSessionDAO,
     SlashCommandStatus,
 )
 from src.agents.slo_agent.workspace.dao import WorkspaceFolderDAO
@@ -158,7 +159,11 @@ from src.agents.slo_agent.sessions.dao import (
     PreflightBypassNoticeDAO,
     PreflightDecisionDAO,
     SessionConfigDAO,
+    SidebarModelDAO,
+    SidebarRequestDAO,
+    SidebarRunPolicyDAO,
 )
+from src.agents.slo_agent.sessions.sidebar_config import SidebarModelDriftError, SidebarSessionConfig
 from src.agents.slo_agent.sessions.usage import (
     SessionUsageSnapshotDAO,
     TokenUsageTotalsDAO,
@@ -344,6 +349,10 @@ class PromptAttemptPlanDAO(BaseModel):
         "initial", "overflow_retry", "stream_reconnect", "stream_continuation", "claude_unsent_retry"
     ] = Field(description="Whether this is the first attempt or a same-prompt retry after a failure.")
     text: str = Field(description="The user prompt text to send to the agent.")
+    display_text: Optional[str] = Field(
+        default=None,
+        description="Operator-visible text stored in history instead of text; None stores text.",
+    )
     persist_user_message: bool = Field(
         default=True,
         description="Whether this attempt should write a user_message event to durable history.",
@@ -1131,6 +1140,7 @@ class SloAgentSession:
             if extension_tools
             else None
         )
+        core_tools_enabled: bool = self._run_feature_enabled(flag="enable_core_tools")
         agent = SloAgent(
             model_name=self.active_model_name,
             connector_service=self._connector_service,
@@ -1143,7 +1153,8 @@ class SloAgentSession:
             cwd=str(self._config.workdir),
             workspace_file=resolved_workspace_file,
             session_id=self._session_id,
-            tools=all_tools,
+            tools=all_tools if core_tools_enabled else [],
+            discover_project_context=self._run_feature_enabled(flag="discover_project_context"),
             append_system_prompt=self._config.append_system_prompt,
             plugin_dispatcher=self._plugin_dispatcher,
             snapshot=self.catalog_snapshot,
@@ -1162,6 +1173,22 @@ class SloAgentSession:
             self._prepared_bridge_agent = agent
         return agent
 
+    def _run_policy(self) -> Optional[SidebarRunPolicyDAO]:
+        """Return the run-feature switches of this session; ``None`` keeps every feature on."""
+        return self._config.sidebar_run_policy if self._config is not None else None
+
+    def _run_feature_enabled(self, *, flag: str) -> bool:
+        """Return whether one run feature is on; every session without a policy keeps all on.
+
+        Args:
+            flag (str): ``SidebarRunPolicyDAO`` field name.
+
+        Returns:
+            bool: ``True`` when there is no policy or the policy keeps the feature on.
+        """
+        policy: Optional[SidebarRunPolicyDAO] = self._run_policy()
+        return True if policy is None else bool(getattr(policy, flag))
+
     def _load_plugins(self) -> None:
         """Load registered plugins and merge their safe contributions.
 
@@ -1169,6 +1196,8 @@ class SloAgentSession:
         WHO: The session constructor calls it before the first agent prompt.
         WHEN: During session construction and after an explicit plugin reload.
         """
+        if not self._run_feature_enabled(flag="discover_plugins"):
+            return
         from src.agents.slo_agent.plugins.loader import PluginLoader
 
         trust_store = PluginTrustStore(store_path=self._plugin_loader_kwargs.get("trust_store_path"))
@@ -1759,6 +1788,72 @@ class SloAgentSession:
             snapshot=view,
             auth_type=auth_type,
         )
+
+    def capture_sidebar_model(self) -> SidebarModelDAO:
+        """Capture the routed model and effective reasoning a sidebar will be pinned to.
+
+        Returns:
+            SidebarModelDAO: Routed model name, effective reasoning, catalog view and credential lane.
+        """
+        from src.channels.dao import SessionSettingsDAO
+
+        routed_model_name: str = self.routed_model_name
+        resolved: ResolvedReasoningConfigDAO = self.resolve_effective_reasoning(model_name=routed_model_name)
+        return SidebarModelDAO(
+            settings=SessionSettingsDAO(model_name=routed_model_name, reasoning_level=resolved.active_level),
+            snapshot=self.catalog_snapshot,
+            auth_type=self._find_presentation_auth_type(
+                model_name=routed_model_name, snapshot=self.catalog_snapshot
+            ),
+        )
+
+    async def build_sidebar(
+        self,
+        *,
+        sidebar_session_id: str,
+        sidebar_request: SidebarRequestDAO,
+        sidebar_model: SidebarModelDAO,
+    ) -> "SloAgentSession":
+        """Create the sidebar's history and a fresh pinned, tool-less session for it.
+
+        Args:
+            sidebar_session_id (str): Canonical UUID allocated for the sidebar.
+            sidebar_request (SidebarRequestDAO): Subject and excerpt the operator asked about.
+            sidebar_model (SidebarModelDAO): Route and effective reasoning pinned at open.
+
+        Returns:
+            SloAgentSession: Sidebar session with its history already created.
+
+        Raises:
+            SidebarModelDriftError: The built route or effective reasoning differs from the pinned values.
+            RuntimeError: This session has no persisted history to nest the sidebar under.
+        """
+        history_root: Optional[Path] = self.history_root
+        if history_root is None:
+            raise RuntimeError("A sidebar needs the parent session's persisted history.")
+        pinned = sidebar_model.settings
+        config: SessionConfigDAO = SidebarSessionConfig.build(
+            parent=self,
+            sidebar_session_id=sidebar_session_id,
+            sidebar=SidebarSessionDAO(
+                sidebar_subject=sidebar_request.sidebar_subject, reasoning_level=pinned.reasoning_level
+            ),
+            sidebar_model=sidebar_model,
+            history_root=history_root,
+        )
+        sidebar: SloAgentSession = SloAgentSession.build(
+            config=config, catalog_snapshot=sidebar_model.snapshot
+        )
+        if (
+            sidebar.routed_model_name != pinned.model_name
+            or sidebar.active_reasoning_level != pinned.reasoning_level
+        ):
+            raise SidebarModelDriftError(
+                f"Sidebar route {sidebar.routed_model_name}/{sidebar.active_reasoning_level} "
+                f"differs from pinned {pinned.model_name}/{pinned.reasoning_level}."
+            )
+        await sidebar._ensure_history_session()
+        return sidebar
 
     def _find_presentation_auth_type(
         self, *, model_name: str, snapshot: Optional[ModelCatalogSnapshotDAO]
@@ -4385,6 +4480,7 @@ class SloAgentSession:
         self,
         *,
         text: str,
+        display_text: Optional[str] = None,
         channel_message_id: Optional[UUID] = None,
         history: Optional[list[dict]] = None,
     ) -> AsyncGenerator[AgentStreamEventDAO, None]:
@@ -4417,7 +4513,10 @@ class SloAgentSession:
         ``run_aborted``, or ``run_failed``.
 
         Args:
-            text (str): User prompt text for this submission.
+            text (str): User prompt text sent to the provider.
+            display_text (Optional[str]): Text recorded in durable history in
+                place of ``text`` (a sidebar sends an envelope but records the
+                operator's question). ``None`` records ``text``.
             channel_message_id (Optional[UUID]): Channel queue message id this
                 submission runs (108.1); written onto the ``user_message``
                 history event metadata when present.
@@ -4451,6 +4550,7 @@ class SloAgentSession:
         async with self._session_run_scope():
             plan: PromptAttemptPlanDAO = self._build_initial_attempt_plan(
                 text=text,
+                display_text=display_text,
                 channel_message_id=channel_message_id,
             )
             pending_session_events: list[AgentStreamEventDAO] = []
@@ -4608,6 +4708,7 @@ class SloAgentSession:
         self,
         *,
         text: str,
+        display_text: Optional[str] = None,
         channel_message_id: Optional[UUID] = None,
     ) -> PromptAttemptPlanDAO:
         """Return the plan for the first attempt of a prompt submission.
@@ -4631,9 +4732,12 @@ class SloAgentSession:
         return PromptAttemptPlanDAO(
             attempt_kind="initial",
             text=text,
+            display_text=display_text,
             persist_user_message=True,
             excluded_turn_ids=frozenset(),
-            preflight_compaction_mode="respect_dirty_flag",
+            preflight_compaction_mode=(
+                "respect_dirty_flag" if self._run_feature_enabled(flag="enable_compaction") else "skip"
+            ),
             source_failed_turn_id=None,
             submission_attempt_number=1,
             max_submission_attempts=provider_stream_continuation_max_attempts(),
@@ -4980,7 +5084,7 @@ class SloAgentSession:
                 kind="run_started",
                 turn_id=turn_id,
                 payload=SessionHistoryEventPayloadDAO(
-                    content=plan.text,
+                    content=plan.display_text or plan.text,
                     model_name=self._resolve_active_model_name(),
                 ),
             ),
@@ -4993,7 +5097,7 @@ class SloAgentSession:
                 turn_id=turn_id,
                 payload=SessionHistoryEventPayloadDAO(
                     role="user",
-                    content=plan.text,
+                    content=plan.display_text or plan.text,
                     metadata=(
                         {"channel_message_id": plan.channel_message_id}
                         if plan.channel_message_id is not None
@@ -5002,7 +5106,7 @@ class SloAgentSession:
                 ),
             ),
         )
-        await self._write_orchestrator_context(user_prompt=plan.text)
+        await self._write_orchestrator_context(user_prompt=plan.display_text or plan.text)
 
     def _record_attempt_stream_event(
         self,
@@ -5372,6 +5476,8 @@ class SloAgentSession:
         )
         if stream_reconnect_plan is not None:
             return stream_reconnect_plan
+        if not self._run_feature_enabled(flag="enable_continuations"):
+            return None
         stream_continuation_plan: Optional[PromptAttemptPlanDAO] = (
             await self._derive_stream_continuation_attempt_plan(
                 plan=plan,
@@ -5984,7 +6090,9 @@ class SloAgentSession:
             None if is_bridge else self._build_iteration_retry_policy(policy=policy)
         )
         iteration_recovery_policy: Optional[IterationRecoveryPolicy] = (
-            None if is_bridge else self._build_iteration_recovery_policy()
+            None
+            if is_bridge or not self._run_feature_enabled(flag="enable_continuations")
+            else self._build_iteration_recovery_policy()
         )
         stream_timeout_seconds: float = _stream_inactivity_timeout_seconds()
         self.agent._plugin_dispatcher = self._plugin_dispatcher
@@ -6852,6 +6960,7 @@ class SloAgentSession:
             workspace_file=(self._config.workspace_file if self._config is not None else None),
             parent_session_id=(self._config.parent_session_id if self._config is not None else None),
             session_role=(self._config.session_role if self._config is not None else "primary"),
+            sidebar=(self._config.sidebar if self._config is not None else None),
         )
         self._history_session_ensured = True
         self._adopt_herdr_capture(capture=self._capture_herdr_restore())
@@ -6873,6 +6982,8 @@ class SloAgentSession:
                 session has no completed turns yet.
         """
         if not self._enable_history or self._history_store is None:
+            return []
+        if not self._run_feature_enabled(flag="replay_history"):
             return []
         events: list[SessionHistoryEventDAO] = await self._history_store.load_events(
             session_id=self._session_id,
@@ -6951,6 +7062,8 @@ class SloAgentSession:
             force (bool, optional): When ``True``, bypass the threshold check
                 and compact immediately. Defaults to ``False``.
         """
+        if not self._run_feature_enabled(flag="enable_compaction"):
+            return False
         if not self._enable_history or self._history_store is None:
             return False
         if self._agent is None or self._agent.llm is None:

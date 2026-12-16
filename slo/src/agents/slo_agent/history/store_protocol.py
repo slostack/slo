@@ -14,7 +14,7 @@ calls the methods listed here.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional, Protocol, runtime_checkable
+from typing import Literal, Optional, Protocol, runtime_checkable
 
 from src.agents.slo_agent.history.dao import (
     HISTORY_OBSERVATION_MAX_BYTES,
@@ -23,6 +23,7 @@ from src.agents.slo_agent.history.dao import (
     SessionHistoryEventDAO,
     SessionHistoryMetadataDAO,
     SessionRole,
+    SidebarSessionDAO,
 )
 from src.agents.slo_agent.compaction.compacter import CompactionResult
 
@@ -47,6 +48,7 @@ class SessionHistoryStoreProtocol(Protocol):
         workspace_file: Optional[Path] = None,
         parent_session_id: Optional[str] = None,
         session_role: SessionRole = "primary",
+        sidebar: Optional[SidebarSessionDAO] = None,
     ) -> SessionHistoryMetadataDAO:
         """Create the per-session directory and metadata file if needed.
 
@@ -60,9 +62,45 @@ class SessionHistoryStoreProtocol(Protocol):
             workspace_file (Optional[Path]): Optional workspace file.
             parent_session_id (Optional[str]): Canonical UUID of the launching session, or None.
             session_role (SessionRole): Who launched the session. Defaults to ``primary``.
+            sidebar (Optional[SidebarSessionDAO]): Sidebar-discussion facts, persisted at creation only.
 
         Returns:
             SessionHistoryMetadataDAO: Persisted (or existing) metadata.
+        """
+        ...
+
+    async def list_sidebar_sessions(self, *, parent_session_id: str) -> tuple[SessionHistoryMetadataDAO, ...]:
+        """Return the sidebar discussions whose parent is exactly ``parent_session_id`` (never writes).
+
+        Args:
+            parent_session_id (str): The primary session's identifier.
+
+        Returns:
+            tuple[SessionHistoryMetadataDAO, ...]: Sidebar records, oldest first.
+        """
+        ...
+
+    async def finalize_sidebar_session(
+        self,
+        *,
+        session_id: str,
+        parent_session_id: str,
+        status: Literal["completed", "failed"],
+    ) -> SessionHistoryMetadataDAO:
+        """Atomically move a sidebar from ``open`` to ``completed`` or ``failed``.
+
+        Repeating the identical terminal status is a no-op; any other stored state is refused.
+
+        Args:
+            session_id (str): The sidebar session.
+            parent_session_id (str): The parent the record must name.
+            status (Literal["completed", "failed"]): Terminal status to store.
+
+        Returns:
+            SessionHistoryMetadataDAO: The stored record.
+
+        Raises:
+            ValueError: When the session is not that parent's sidebar or holds a different terminal status.
         """
         ...
 

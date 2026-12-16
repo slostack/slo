@@ -20,7 +20,7 @@ from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHisto
 from src.agents.slo_agent.orchestrator.dao import ChildAbortRequestDAO
 from src.agents.slo_agent.orchestrator.pool import SubAgentPool
 from src.agents.slo_agent.sessions.service import PromptAttemptPlanDAO, SloAgentSession
-from src.agents.slo_agent.sessions.dao import SessionConfigDAO
+from src.agents.slo_agent.sessions.dao import SessionConfigDAO, SidebarRequestDAO
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
 from src.agents.providers.faux import FauxChatModel
 from src.auth.credential_dao import AuthType, CredentialDAO, ProviderName
@@ -2573,3 +2573,224 @@ class TestAstraBoundedSessionContracts:
                 follow_up_events.append(event)
 
         assert [event.kind for event in follow_up_events] == ["run_completed"]
+
+
+class TestSidebarSession:
+    """The pinned, tool-less sidebar session (118.a.2 §4, Change 4)."""
+
+    @pytest.fixture(autouse=True)
+    def _credentials(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Give the catalog route a fixture credential and a stable default model."""
+        monkeypatch.setenv("DEFAULT_MODEL_NAME", "gpt-5.4")
+        monkeypatch.setattr(
+            "src.agents.slo_agent.sessions.service.CredentialResolver.require",
+            lambda *, provider: CredentialDAO(
+                provider=provider, auth_type=AuthType.API_KEY, access_token="fixture"
+            ),
+        )
+
+    @staticmethod
+    def _parent(*, tmp_path: Path) -> SloAgentSession:
+        """Build a real configured primary session with history under ``tmp_path``."""
+        return SloAgentSession.build(
+            config=SessionConfigDAO(
+                workdir=tmp_path,
+                model_name="gpt-5.4",
+                reasoning_level="high",
+                history_root=tmp_path / "history",
+                session_id=str(uuid4()),
+            )
+        )
+
+    @staticmethod
+    def _request() -> SidebarRequestDAO:
+        """Return a valid sidebar request."""
+        return SidebarRequestDAO(sidebar_subject="Why did the build fail?")
+
+    async def _sidebar(self, *, tmp_path: Path) -> tuple[SloAgentSession, SloAgentSession]:
+        """Return ``(parent, sidebar)`` built through the public entry points."""
+        parent: SloAgentSession = self._parent(tmp_path=tmp_path)
+        sidebar: SloAgentSession = await parent.build_sidebar(
+            sidebar_session_id=str(uuid4()),
+            sidebar_request=self._request(),
+            sidebar_model=parent.capture_sidebar_model(),
+        )
+        return parent, sidebar
+
+    def test_capture_reports_routed_model_and_effective_reasoning(self, tmp_path: Path) -> None:
+        """Capture is synchronous and carries the routed model and the effective level."""
+        parent: SloAgentSession = self._parent(tmp_path=tmp_path)
+
+        captured = parent.capture_sidebar_model()
+
+        assert captured.settings.model_name == parent.routed_model_name == "gpt-5.4"
+        assert captured.settings.reasoning_level == parent.resolve_effective_reasoning().active_level
+
+    @pytest.mark.asyncio
+    async def test_build_sets_the_pinned_tool_less_config(self, tmp_path: Path) -> None:
+        """The sidebar config holds exactly the values Change 4 lists."""
+        from src.agents.slo_agent.sessions.sidebar_config import SIDEBAR_SYSTEM_PROMPT
+
+        parent, sidebar = await self._sidebar(tmp_path=tmp_path)
+        config: SessionConfigDAO | None = sidebar._config
+        assert config is not None
+
+        assert config.model_name == "gpt-5.4"
+        assert config.reasoning_level == parent.capture_sidebar_model().settings.reasoning_level
+        assert config.model_pool_dao is None
+        assert config.system_prompt == SIDEBAR_SYSTEM_PROMPT
+        assert config.extra_tools == [] and config.plugin_paths == []
+        assert config.workspace_file is None
+        assert config.parent_session_id == parent.session_id
+        assert config.session_role == "sub_agent"
+        assert config.workdir == parent.workdir
+        assert config.sidebar_run_policy is not None
+        assert config.sidebar_run_policy.model_dump() == {
+            "enable_core_tools": False,
+            "discover_project_context": False,
+            "discover_plugins": False,
+            "enable_compaction": False,
+            "enable_continuations": False,
+            "replay_history": False,
+        }
+        assert sidebar.session_id != parent.session_id
+
+    @pytest.mark.asyncio
+    async def test_build_creates_sidebar_history_with_lineage(self, tmp_path: Path) -> None:
+        """Building writes the sidebar's session.json under its parent."""
+        parent, sidebar = await self._sidebar(tmp_path=tmp_path)
+
+        assert sidebar.history_store is not None
+        metadata = await sidebar.history_store.read_metadata(session_id=sidebar.session_id)
+
+        assert metadata.parent_session_id == parent.session_id
+        assert metadata.session_role == "sub_agent"
+        assert (tmp_path / "history" / sidebar.session_id).exists()
+
+    @pytest.mark.asyncio
+    async def test_pinned_reasoning_that_the_route_cannot_honour_fails_locally(self, tmp_path: Path) -> None:
+        """A pinned reasoning level the built route clamps away fails; there is no fallback."""
+        from src.agents.slo_agent.sessions.sidebar_config import SidebarModelDriftError
+        from src.channels.dao import SessionSettingsDAO
+
+        parent: SloAgentSession = self._parent(tmp_path=tmp_path)
+        captured = parent.capture_sidebar_model()
+        drifted = captured.model_copy(
+            update={
+                "settings": SessionSettingsDAO(model_name="gpt-5.4", reasoning_level="max"),
+            }
+        )
+        with patch(
+            "src.agents.slo_agent.sessions.service.clamp_reasoning_level",
+            return_value="low",
+        ):
+            with pytest.raises(SidebarModelDriftError):
+                await parent.build_sidebar(
+                    sidebar_session_id=str(uuid4()),
+                    sidebar_request=self._request(),
+                    sidebar_model=drifted,
+                )
+
+    @pytest.mark.asyncio
+    async def test_policy_off_skips_plugin_discovery(self, tmp_path: Path) -> None:
+        """A sidebar never loads plugins; a primary still does."""
+        parent, sidebar = await self._sidebar(tmp_path=tmp_path)
+
+        assert sidebar._plugin_registry is None
+        assert parent._plugin_registry is not None
+
+    @pytest.mark.asyncio
+    async def test_policy_off_builds_agent_without_core_tools_or_project_context(
+        self, tmp_path: Path
+    ) -> None:
+        """The sidebar's agent has no tools and no discovered project context."""
+        (tmp_path / ".git").mkdir()
+        (tmp_path / "SLO.md").write_text("Sidebar must never see this.")
+        parent, sidebar = await self._sidebar(tmp_path=tmp_path)
+        faux: FauxChatModel = FauxChatModel(responses=[])
+
+        with patch(
+            "src.agents.slo_agent.graph.LLMFactory.create",
+            return_value=LLMBuildResult(llm=faux, supports_explicit_caching=False),
+        ):
+            sidebar_agent: SloAgent = sidebar.agent
+            primary_agent: SloAgent = parent.agent
+
+        assert sidebar_agent.tools == []
+        assert sidebar_agent.context_files == []
+        assert primary_agent.tools != []
+        assert any("Sidebar must never see this." in entry.content for entry in primary_agent.context_files)
+
+    @pytest.mark.asyncio
+    async def test_policy_off_disables_compaction(self, tmp_path: Path) -> None:
+        """No compaction, forced or not, and the first attempt skips preflight compaction."""
+        _, sidebar = await self._sidebar(tmp_path=tmp_path)
+
+        forced: bool = await sidebar._run_compaction_if_needed(turn_id="t", force=True)
+        plan: PromptAttemptPlanDAO = sidebar._build_initial_attempt_plan(text="hi")
+
+        assert forced is False
+        assert plan.preflight_compaction_mode == "skip"
+
+    @pytest.mark.asyncio
+    async def test_policy_off_disables_overflow_and_stream_continuation_plans(self, tmp_path: Path) -> None:
+        """An overflow failure yields no recovery plan and no compaction for a sidebar."""
+        from src.agents.slo_agent.sessions.service import PromptAttemptResultDAO
+
+        parent, sidebar = await self._sidebar(tmp_path=tmp_path)
+        plan = PromptAttemptPlanDAO(attempt_kind="initial", text="hello")
+        result = PromptAttemptResultDAO(
+            turn_id="t-failed",
+            terminal_kind="run_failed",
+            final_response="",
+            aborted=False,
+            error=RuntimeError("context_length_exceeded"),
+            overflow_recovery_eligible=True,
+        )
+
+        assert await sidebar._derive_next_attempt_plan(plan=plan, result=result) is None
+        assert parent._build_initial_attempt_plan(text="hi").preflight_compaction_mode == "respect_dirty_flag"
+
+    @pytest.mark.asyncio
+    async def test_each_turn_sends_system_plus_one_human_and_stores_operator_text(
+        self, tmp_path: Path
+    ) -> None:
+        """Turn 2 sends [System, Human(envelope)]; history keeps the operator's question."""
+        from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+
+        seen: list[list[BaseMessage]] = []
+
+        class RecordingFaux(FauxChatModel):
+            """Faux model that records every prompt the provider would receive."""
+
+            def __init__(self, *, responses: list[AIMessage]) -> None:
+                """Store the scripted responses on the faux base model."""
+                super().__init__(responses=responses)
+
+            async def _astream(self, messages, stop=None, run_manager=None, **kwargs):  # type: ignore[no-untyped-def]
+                seen.append(list(messages))
+                async for chunk in super()._astream(messages, stop, run_manager, **kwargs):
+                    yield chunk
+
+        _, sidebar = await self._sidebar(tmp_path=tmp_path)
+        faux: FauxChatModel = RecordingFaux(
+            responses=[
+                FauxChatModel.assistant_message(content="first answer"),
+                FauxChatModel.assistant_message(content="second answer"),
+            ]
+        )
+        with patch(
+            "src.agents.slo_agent.graph.LLMFactory.create",
+            return_value=LLMBuildResult(llm=faux, supports_explicit_caching=False),
+        ):
+            for envelope, question in (("ENVELOPE-1", "Why?"), ("ENVELOPE-2", "And then?")):
+                async for _ in sidebar.invoke(text=envelope, display_text=question):
+                    pass
+
+        assert [type(m) for m in seen[1]] == [SystemMessage, HumanMessage]
+        assert seen[1][1].content == "ENVELOPE-2"
+        assert sidebar.history_store is not None
+        events = await sidebar.history_store.load_events(session_id=sidebar.session_id)
+        stored: list[str | None] = [e.payload.content for e in events if e.kind == "user_message"]
+        assert stored == ["Why?", "And then?"]
+        assert all("ENVELOPE" not in (e.payload.content or "") for e in events)

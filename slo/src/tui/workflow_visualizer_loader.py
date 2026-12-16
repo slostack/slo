@@ -40,6 +40,7 @@ from src.agents.slo_agent.history.dao import (
     HistoryObservationWindowDAO,
     SessionHistoryEventDAO,
     SessionHistoryMetadataDAO,
+    SidebarSessionDAO,
 )
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.history.store_protocol import SessionHistoryStoreProtocol
@@ -70,7 +71,9 @@ from src.tui.jsonl_tail import JsonlTail
 from src.tui.tree_export_format import TreeExportFormat
 from src.tui.workflows.dao import (
     SessionProgressAvailability,
+    SessionProgressHeaderDAO,
     SessionProgressSnapshotDAO,
+    WorkflowSessionKeyDAO,
     WorkflowSessionRowDAO,
 )
 
@@ -349,6 +352,8 @@ class _ProgressSourceDAO(BaseModel):
         task_text (str): Full task from matching context, else the row text.
         task_text_complete (bool): Whether ``task_text`` is the full task.
         pending_abort (bool): Verified abort before the incarnation ever ran.
+        header (SessionProgressHeaderDAO): Candidate header built from the same verified
+            evidence as the task text; re-checked after the reads.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -363,6 +368,9 @@ class _ProgressSourceDAO(BaseModel):
     task_text: str
     task_text_complete: bool
     pending_abort: bool = False
+    header: SessionProgressHeaderDAO = Field(
+        default_factory=SessionProgressHeaderDAO, description="Candidate header from verified evidence."
+    )
 
 
 class _ProgressContentDAO(BaseModel):
@@ -516,8 +524,9 @@ class WorkflowVisualizerLoader:
             canonical replay when terminal (matching terminal capture when history
             is absent); canonical history substitutes for a missing live capture
             with an explicit notice. Sources are alternatives, never concatenated.
-            Modern child evidence is re-verified after the read; a changed
-            incarnation discards the content as stale. Pending children return
+            Modern child evidence and the header are re-verified once, after every read;
+            a changed incarnation discards the content as stale and clears the header,
+            and a changed header alone clears only the header. Pending children return
             empty with their task preview. Read failures become an unavailable
             snapshot with a fixed notice. ``abort_target`` is always None here.
         WHO: Called by DetachedWorkflowAppService.load_session_progress and the
@@ -537,12 +546,89 @@ class WorkflowVisualizerLoader:
         try:
             source: _ProgressSourceDAO = await asyncio.to_thread(self._progress_source, row=row)
             content: _ProgressContentDAO = await self._read_progress(source=source)
+            content, header = await self._accept_if_current(row=row, source=source, content=content)
         except (OSError, ValueError, RecursionError):
             log_warning(msg="progress_read_unavailable", session_id=row.key.session_id)
             return self._snapshot(
-                row=row, source=self._row_source(row=row, mode="live"), content=_UNAVAILABLE
+                row=row,
+                source=self._row_source(row=row, mode="live"),
+                content=_UNAVAILABLE,
+                header=SessionProgressHeaderDAO(),
             )
-        return self._snapshot(row=row, source=source, content=content)
+        return self._snapshot(row=row, source=source, content=content, header=header)
+
+    async def load_sidebar_progress(
+        self, *, key: WorkflowSessionKeyDAO, sidebar: SidebarSessionDAO
+    ) -> SessionProgressSnapshotDAO:
+        """Read one sidebar discussion's bounded ``events.jsonl`` as public progress (118.a.2 §4).
+
+        WHAT: Verifies off-loop that ``session.json`` names this parent and carries sidebar
+            facts, reads one bounded canonical window and projects it with
+            ``ReplayEntryProjector``; the progress modal paints the entries. A missing, refused
+            or changing log, or a record of another parent, is an unavailable snapshot with the
+            fixed notice. Read-only; it never writes the record or calls a model.
+        WHO: ``SidebarDiscussion.load_sidebar_progress`` for live and history modes.
+        WHEN: On modal open and each refresh while a sidebar key is selected.
+
+        Args:
+            key (WorkflowSessionKeyDAO): Sidebar key; its parent is the exact owner.
+            sidebar (SidebarSessionDAO): Stored facts of the discussion being read.
+
+        Returns:
+            SessionProgressSnapshotDAO: At most 2,000 entries / 2 MiB public text.
+        """
+        metadata: Optional[SessionHistoryMetadataDAO] = await asyncio.to_thread(
+            self._read_session_metadata, session_id=key.session_id
+        )
+        if (
+            metadata is None
+            or metadata.sidebar is None
+            or (metadata.parent_session_id != key.orchestrator_session_id)
+        ):
+            return self._sidebar_snapshot(key=key, sidebar=sidebar, content=_UNAVAILABLE)
+        window: HistoryObservationWindowDAO = await self._observe_history(session_id=key.session_id)
+        if window.availability == "unavailable":
+            return self._sidebar_snapshot(key=key, sidebar=sidebar, content=_UNAVAILABLE, metadata=metadata)
+        projected: list[TranscriptEntryDAO] = ReplayEntryProjector.build_entries(events=list(window.events))
+        entries, dropped = _bounded_entries(entries=projected)
+        content: _ProgressContentDAO = _ProgressContentDAO(
+            entries=entries,
+            revision=f"sidebar:{window.revision}",
+            source_generation=f"sidebar:{key.session_id}:{':'.join(window.revision.split(':')[:2])}",
+            availability="available" if entries else "empty",
+            notices=(PROGRESS_OMITTED_NOTICE,) if window.truncated or dropped else (),
+            final=sidebar.status != "open",
+        )
+        return self._sidebar_snapshot(key=key, sidebar=sidebar, content=content, metadata=metadata)
+
+    @staticmethod
+    def _sidebar_snapshot(
+        *,
+        key: WorkflowSessionKeyDAO,
+        sidebar: SidebarSessionDAO,
+        content: _ProgressContentDAO,
+        metadata: Optional[SessionHistoryMetadataDAO] = None,
+    ) -> SessionProgressSnapshotDAO:
+        """Assemble a sidebar snapshot from stored facts and one bounded content read."""
+        return SessionProgressSnapshotDAO(
+            key=key,
+            entries=content.entries,
+            revision=content.revision,
+            source_generation=content.source_generation,
+            availability=content.availability,
+            observed_at=datetime.now(tz=timezone.utc).isoformat(),
+            notice=" ".join(content.notices) or None,
+            task_text=sidebar.sidebar_subject,
+            task_text_complete=True,
+            status="running" if sidebar.status == "open" else sidebar.status,
+            final_read_complete=content.final and content.availability in {"available", "empty"},
+            header=SessionProgressHeaderDAO.from_evidence(
+                own_session_id=key.session_id,
+                model_name=metadata.model_name if metadata is not None else None,
+                parent_session_id=key.orchestrator_session_id,
+            ),
+            sidebar=sidebar,
+        )
 
     def load_orchestrator_context(
         self,
@@ -870,14 +956,89 @@ class WorkflowVisualizerLoader:
         """
         if row.key.is_parent:
             return self._row_source(row=row, mode=self._mode_for(status=row.status)).model_copy(
-                update={"capture_path": self._parent_capture_path(session_id=row.key.session_id)}
+                update={
+                    "capture_path": self._parent_capture_path(session_id=row.key.session_id),
+                    "header": self._parent_header(row=row),
+                }
             )
         incarnation: _ChildIncarnationDAO = self._resolve_row_incarnation(row=row)
         if incarnation.modern_identity_missing:
             return self._row_source(row=row, mode="unavailable")
         if self._awaits_incarnation(incarnation=incarnation):
-            return self._row_source(row=row, mode="waiting")
+            return self._row_source(row=row, mode="waiting").model_copy(
+                update={"header": self._child_header(row=row, incarnation=incarnation, context=None)}
+            )
         return self._child_source(row=row, incarnation=incarnation)
+
+    def _read_session_metadata(self, *, session_id: str) -> Optional[SessionHistoryMetadataDAO]:
+        """Read one session's ``session.json`` through the contained, bounded reader.
+
+        Args:
+            session_id (str): Session whose metadata is read.
+
+        Returns:
+            Optional[SessionHistoryMetadataDAO]: Metadata of exactly that session, or None
+                when absent, refused, oversized, malformed or naming another session.
+        """
+        metadata: Optional[SessionHistoryMetadataDAO] = self._read_optional_model(
+            path=self._store.root / session_id / "session.json", model=SessionHistoryMetadataDAO
+        )
+        return metadata if metadata is not None and metadata.session_id == session_id else None
+
+    def _parent_header(self, *, row: WorkflowSessionRowDAO) -> SessionProgressHeaderDAO:
+        """Build an orchestrator's header from its own metadata only.
+
+        Args:
+            row (WorkflowSessionRowDAO): Orchestrator row.
+
+        Returns:
+            SessionProgressHeaderDAO: Stored model and stored lineage; no task label.
+        """
+        metadata: Optional[SessionHistoryMetadataDAO] = self._read_session_metadata(
+            session_id=row.key.session_id
+        )
+        return SessionProgressHeaderDAO.from_evidence(
+            own_session_id=row.key.session_id,
+            model_name=metadata.model_name if metadata is not None else None,
+            parent_session_id=metadata.parent_session_id if metadata is not None else None,
+        )
+
+    def _child_header(
+        self,
+        *,
+        row: WorkflowSessionRowDAO,
+        incarnation: _ChildIncarnationDAO,
+        context: Optional[SpawnContextDAO],
+    ) -> SessionProgressHeaderDAO:
+        """Build a child's header from evidence admitted for exactly this incarnation.
+
+        A modern child's model is only its digest-verified spawn context's model. A legacy
+        child's is its ``session.json`` model, then its trusted legacy spawn context's.
+        The parent is the stored lineage when one is stored, otherwise the verified
+        membership parent. An unverified, stale or replaced incarnation shows nothing.
+
+        Args:
+            row (WorkflowSessionRowDAO): Validated child row.
+            incarnation (_ChildIncarnationDAO): Legacy or verified incarnation.
+            context (Optional[SpawnContextDAO]): Context admitted for that incarnation.
+
+        Returns:
+            SessionProgressHeaderDAO: Verified header, or the empty header.
+        """
+        if not incarnation.is_legacy and incarnation.evidence is None:
+            return SessionProgressHeaderDAO()
+        metadata: Optional[SessionHistoryMetadataDAO] = self._read_session_metadata(
+            session_id=row.key.session_id
+        )
+        stored_model: Optional[str] = metadata.model_name if metadata is not None else None
+        context_model: Optional[str] = context.model if context is not None else None
+        stored_parent: Optional[str] = metadata.parent_session_id if metadata is not None else None
+        return SessionProgressHeaderDAO.from_evidence(
+            own_session_id=row.key.session_id,
+            model_name=(stored_model or context_model) if incarnation.is_legacy else context_model,
+            parent_session_id=stored_parent or row.key.orchestrator_session_id,
+            task_summary=row.task_summary or TASK_SUMMARY_FALLBACK,
+        )
 
     @staticmethod
     def _awaits_incarnation(*, incarnation: _ChildIncarnationDAO) -> bool:
@@ -934,6 +1095,7 @@ class WorkflowVisualizerLoader:
             task_text=context.prompt if context is not None else row.task_text,
             task_text_complete=context is not None or row.task_text_complete,
             pending_abort=incarnation.confirms_pending_abort,
+            header=self._child_header(row=row, incarnation=incarnation, context=context),
         )
 
     @staticmethod
@@ -1017,7 +1179,7 @@ class WorkflowVisualizerLoader:
         content: _ProgressContentDAO = self._capture_content(
             source=source, observation=observation, final=False
         )
-        return await self._accept_if_current(source=source, content=content)
+        return content
 
     async def _live_fallback(self, *, source: _ProgressSourceDAO) -> _ProgressContentDAO:
         """Substitute labelled canonical history when no live capture can be read.
@@ -1032,9 +1194,7 @@ class WorkflowVisualizerLoader:
         if not fallback.entries:
             return _UNAVAILABLE
         notices: tuple[str, ...] = (LIVE_CAPTURE_UNAVAILABLE_NOTICE, *fallback.notices[1:])
-        return await self._accept_if_current(
-            source=source, content=fallback.model_copy(update={"final": False, "notices": notices})
-        )
+        return fallback.model_copy(update={"final": False, "notices": notices})
 
     async def _load_terminal_progress(self, *, source: _ProgressSourceDAO) -> _ProgressContentDAO:
         """Prefer canonical replay; else a confirmed pending abort or the matching capture.
@@ -1047,18 +1207,16 @@ class WorkflowVisualizerLoader:
         """
         canonical: _ProgressContentDAO = await self._canonical_content(source=source)
         if canonical.entries:
-            return await self._accept_if_current(source=source, content=canonical)
+            return canonical
         if source.pending_abort:
-            return await self._accept_if_current(
-                source=source, content=_ProgressContentDAO(availability="empty", final=True)
-            )
+            return _ProgressContentDAO(availability="empty", final=True)
         observation: Optional[_CaptureObservationDAO] = await self._observe_capture(source=source)
         if observation is None:
             return _UNAVAILABLE
         content: _ProgressContentDAO = self._capture_content(
             source=source, observation=observation, final=observation.terminal_seen
         )
-        return await self._accept_if_current(source=source, content=content)
+        return content
 
     async def _observe_capture(self, *, source: _ProgressSourceDAO) -> Optional[_CaptureObservationDAO]:
         """Read the source's trusted capture through its cached view.
@@ -1156,32 +1314,44 @@ class WorkflowVisualizerLoader:
         )
 
     async def _accept_if_current(
-        self, *, source: _ProgressSourceDAO, content: _ProgressContentDAO
-    ) -> _ProgressContentDAO:
-        """Discard content read across an incarnation change of a modern child.
+        self, *, row: WorkflowSessionRowDAO, source: _ProgressSourceDAO, content: _ProgressContentDAO
+    ) -> tuple[_ProgressContentDAO, SessionProgressHeaderDAO]:
+        """Confirm, once after every read, that content and header still describe the source.
+
+        A changed modern incarnation discards the content as stale and clears the header.
+        If only the header evidence changed, only the header is cleared.
 
         Args:
-            source (_ProgressSourceDAO): Source decided before the read.
+            row (WorkflowSessionRowDAO): Requested member row.
+            source (_ProgressSourceDAO): Source (and candidate header) decided before reading.
             content (_ProgressContentDAO): Content read from it.
 
         Returns:
-            _ProgressContentDAO: The content, or stale with no entries.
+            tuple[_ProgressContentDAO, SessionProgressHeaderDAO]: The content, or stale with
+                no entries, and the confirmed header or the empty header.
         """
-        if source.evidence is None:
-            return content
-        current: _ChildIncarnationDAO = await asyncio.to_thread(
-            self._resolve_current_incarnation,
-            parent_session_id=self._observation_parent_id(),
-            child_session_id=source.session_id,
-            execution_id=source.evidence.execution_id,
-        )
-        if current.evidence == source.evidence:
-            return content
-        return _ProgressContentDAO(availability="stale", notices=(PROGRESS_CHANGED_NOTICE,))
+        if source.evidence is not None:
+            current: _ChildIncarnationDAO = await asyncio.to_thread(
+                self._resolve_current_incarnation,
+                parent_session_id=self._observation_parent_id(),
+                child_session_id=source.session_id,
+                execution_id=source.evidence.execution_id,
+            )
+            if current.evidence != source.evidence:
+                stale = _ProgressContentDAO(availability="stale", notices=(PROGRESS_CHANGED_NOTICE,))
+                return stale, SessionProgressHeaderDAO()
+        if source.header == SessionProgressHeaderDAO():
+            return content, source.header
+        fresh: _ProgressSourceDAO = await asyncio.to_thread(self._progress_source, row=row)
+        return content, source.header if fresh.header == source.header else SessionProgressHeaderDAO()
 
     @staticmethod
     def _snapshot(
-        *, row: WorkflowSessionRowDAO, source: _ProgressSourceDAO, content: _ProgressContentDAO
+        *,
+        row: WorkflowSessionRowDAO,
+        source: _ProgressSourceDAO,
+        content: _ProgressContentDAO,
+        header: SessionProgressHeaderDAO,
     ) -> SessionProgressSnapshotDAO:
         """Assemble the public snapshot; read-only consumers get no abort target.
 
@@ -1189,6 +1359,7 @@ class WorkflowVisualizerLoader:
             row (WorkflowSessionRowDAO): Requested row.
             source (_ProgressSourceDAO): Decided source.
             content (_ProgressContentDAO): Bounded content read.
+            header (SessionProgressHeaderDAO): Header confirmed after the reads.
 
         Returns:
             SessionProgressSnapshotDAO: Snapshot for the coordinator and viewers.
@@ -1207,6 +1378,7 @@ class WorkflowVisualizerLoader:
             task_text_complete=source.task_text_complete,
             status=source.status,
             final_read_complete=content.final and content.availability in {"available", "empty"},
+            header=header,
         )
 
     # ── bounded group assembly ───────────────────────────────────────────────

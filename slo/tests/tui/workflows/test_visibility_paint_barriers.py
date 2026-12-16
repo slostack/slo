@@ -76,7 +76,7 @@ async def test_repeated_close_cancellation_joins_one_paint(fail: bool) -> None:
     assert sink.settled.is_set()
     assert await coordinator.apply_local_snapshot(snapshot=_sessions()) is False
     before = list(sink.events)
-    await coordinator.minimize()
+    await coordinator.dismiss_progress()
     assert sink.events == before
 
 

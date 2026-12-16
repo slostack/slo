@@ -132,7 +132,7 @@ class WorkspaceReadResultDAO(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    path: str = Field(description="Normalised posix path relative to the root.")
+    path: str = Field(description="POSIX path relative to the root; canonical absolute for node_file_read.")
     version: FileVersionDAO = Field(description="Version of the file at this request; equal across chunks.")
     total_bytes: int = Field(ge=0, description="Size of the whole file, which may exceed what is sent.")
     offset_bytes: int = Field(ge=0, description="First byte of this chunk.")

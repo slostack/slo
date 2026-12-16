@@ -196,12 +196,16 @@ class WorkspaceFileService:
             WorkspaceReadResultDAO: The chunk; empty and last for a binary file unless it opts in.
 
         Raises:
-            DesktopRequestError: A confinement code, or ``not_a_file`` for a folder.
+            DesktopRequestError: A confinement code, ``not_a_file`` for a folder, or ``internal_error``
+                with a fixed permission message when access is denied.
         """
-        confinement: WorktreeConfinement = await self._confinement_for(session_id=payload.session_id)
-        chunk: WorkspaceReadResultDAO = await asyncio.to_thread(
-            self._read_chunk_sync, confinement=confinement, payload=payload
-        )
+        try:
+            confinement: WorktreeConfinement = await self._confinement_for(session_id=payload.session_id)
+            chunk: WorkspaceReadResultDAO = await asyncio.to_thread(
+                self._read_chunk_sync, confinement=confinement, payload=payload
+            )
+        except PermissionError:
+            raise DesktopRequestError(code="internal_error", message="Permission denied.") from None
         log_info(
             msg="desktop_workspace_read",
             session_id=payload.session_id,

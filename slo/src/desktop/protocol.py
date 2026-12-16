@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from src.agents.model_catalog.dao import ReasoningLevel
 from src.auth.credential_dao import ProviderName
-from src.desktop.workspace.limits import READ_CHUNK_MAX_BYTES, STAT_MAX_PATHS
+from src.desktop.workspace.limits import OPEN_MAX_BYTES, PATH_MAX_CHARS, READ_CHUNK_MAX_BYTES, STAT_MAX_PATHS
 
 __all__ = [
     "DESKTOP_HELPER_PROTOCOL_VERSION",
@@ -41,6 +41,7 @@ __all__ = [
     "GetSettingsReceiptPayloadDAO",
     "JsonObject",
     "LanguageServersStatusPayloadDAO",
+    "NodeFileReadPayloadDAO",
     "ProjectFolderDeletePayloadDAO",
     "ProjectFolderDeletePreviewPayloadDAO",
     "ReadSessionHistoryPayloadDAO",
@@ -107,6 +108,8 @@ DesktopOperation = Literal[
     "workspace_list",
     "workspace_list_files",
     "workspace_read",
+    # Read-only node files (11.a.2)
+    "node_file_read",
     # Workspace, write side (114.a.5)
     "workspace_write",
     # Workspace entry operations (07.a.1)
@@ -176,6 +179,8 @@ DesktopErrorCode = Literal[
     "file_not_found",
     "not_a_file",
     "workspace_unavailable",
+    # Read-only node files (11.a.2)
+    "file_permission_denied",
     # Workspace writes (114.a.5 §2.3)
     "file_too_large",
     "file_read_only",
@@ -539,6 +544,27 @@ class WorkspaceReadPayloadDAO(BaseModel):
         ge=1,
         le=READ_CHUNK_MAX_BYTES,
         description="Largest chunk to return.",
+    )
+
+
+class NodeFileReadPayloadDAO(BaseModel):
+    """Payload of ``node_file_read``: one read-only chunk of an absolute path on the node."""
+
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid", hide_input_in_errors=True)
+
+    absolute_path: str = Field(
+        min_length=1,
+        max_length=PATH_MAX_CHARS,
+        pattern=r"^/(?:[^/\x00-\x1f\x7f][^\x00-\x1f\x7f]*)?$",
+        description="POSIX path on the node with one leading slash and no ASCII controls.",
+        repr=False,
+    )
+    offset_bytes: int = Field(default=0, ge=0, le=OPEN_MAX_BYTES, description="First byte of the chunk.")
+    max_bytes: int = Field(
+        default=READ_CHUNK_MAX_BYTES,
+        ge=1,
+        le=READ_CHUNK_MAX_BYTES,
+        description="Maximum bytes in this chunk.",
     )
 
 

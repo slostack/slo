@@ -57,7 +57,16 @@ def test_make_selects_worker_mode(
     environment: dict[str, str] = {
         name: value
         for name, value in os.environ.items()
-        if name not in {"MAKEFLAGS", "MAKEOVERRIDES", "MFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "PYTEST_WORKERS"}
+        if name
+        not in {
+            "MAKEFLAGS",
+            "MAKEOVERRIDES",
+            "MFLAGS",
+            "GNUMAKEFLAGS",
+            "MAKELEVEL",
+            "PYTEST_WORKERS",
+            "PYTEST_MARKERS",
+        }
     }
     environment.update(worker_environment)
     completed = subprocess.run(

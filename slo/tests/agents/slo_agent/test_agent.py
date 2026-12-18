@@ -1935,19 +1935,3 @@ class TestProviderStreamProgressDeadlines:
                 idle_timeout_seconds=0.01,
             ):
                 pass
-
-
-def test_project_context_discovery_can_be_switched_off(tmp_path: Path) -> None:
-    """With discovery off the agent keeps no project context and the prompt omits it."""
-    (tmp_path / ".git").mkdir()
-    (tmp_path / "SLO.md").write_text("Always run make test before commit.")
-
-    agent = SloAgent(
-        llm=FauxChatModel(responses=[FauxChatModel.assistant_message(content="ok")]),
-        tools=[],
-        cwd=str(tmp_path),
-        discover_project_context=False,
-    )
-
-    assert agent.context_files == []
-    assert "Always run make test before commit." not in agent._system_prompt

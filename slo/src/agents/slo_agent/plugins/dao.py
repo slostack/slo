@@ -20,6 +20,7 @@ __all__ = [
     "PluginHealthDAO",
     "PluginRegistrationDAO",
     "PluginRendererFn",
+    "LoadedPluginsDAO",
     "PluginStatus",
     "PluginStatusSetter",
     "ToolOutputUpdateHandler",
@@ -107,3 +108,13 @@ class PluginRegistrationDAO(BaseModel):
     after_tool_result_handlers: list[Callable[..., Any]] = Field(default_factory=list)
     before_agent_turn_handlers: list[Callable[..., Any]] = Field(default_factory=list)
     health: PluginHealthDAO
+
+
+class LoadedPluginsDAO(BaseModel):
+    """The loaded plugin state one session lends to another session in the same process."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True, frozen=True, extra="forbid")
+
+    registry: Any = Field(description="The loaded PluginRegistry.")
+    dispatcher: Any = Field(description="The PluginDispatcher bound to the registry.")
+    trust_store: Any = Field(description="The PluginTrustStore the plugins were loaded under.")

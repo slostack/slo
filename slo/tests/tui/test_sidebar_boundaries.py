@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import BinaryIO, Optional
 
@@ -21,7 +22,11 @@ from src.agents.slo_agent.history.dao import (
     SessionHistoryEventDAO,
     SessionHistoryEventPayloadDAO,
 )
-from src.agents.slo_agent.history.sidebar_context import SidebarContext, SidebarContextDAO
+from src.agents.slo_agent.history.sidebar_context import (
+    SIDEBAR_REQUEST_MAX_BYTES,
+    SidebarContext,
+    SidebarOpeningDAO,
+)
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.sessions.dao import SIDEBAR_USAGE, SidebarRequestDAO
 from src.channels.dao import ChannelMessageDAO
@@ -172,63 +177,32 @@ async def _clipping_store(*, tmp_path: Path) -> FilesystemSessionHistoryStore:
     return store
 
 
-# (excerpt, envelope E, allowance A, kept user, head, tail, omitted, final bytes): 118.a.2 section 7.
-CLIPPING_ROWS: list[tuple[Optional[str], int, int, int, int, int, int, int]] = [
-    (None, 99, 12_288, 1_536, 3_564, 7_128, 69_308, 12_386),
-    ('"' * 8_192, 16_481, 8_095, 1_011, 2_340, 4_684, 72_976, 24_575),
-]
-
-
 def _utf8(text: str) -> int:
     """Return a string's UTF-8 byte count."""
     return len(text.encode("utf-8"))
 
 
-@pytest.mark.parametrize(
-    ("excerpt", "envelope", "allowance", "user", "head", "tail", "omitted", "final"),
-    CLIPPING_ROWS,
-    ids=["plain", "quotes"],
-)
-async def test_sidebar_context_budget_and_generation(
-    tmp_path: Path,
-    excerpt: Optional[str],
-    envelope: int,
-    allowance: int,
-    user: int,
-    head: int,
-    tail: int,
-    omitted: int,
-    final: int,
+@pytest.mark.parametrize("excerpt", [None, '"' * 8_192], ids=["plain", "quotes"])
+async def test_sidebar_opening_fills_its_budget_by_clipping_the_newest_pair(
+    tmp_path: Path, excerpt: Optional[str]
 ) -> None:
-    """A9: the newest pair is clipped to exact bytes on character boundaries; the older pair is excluded."""
+    """The newest pair is clipped on character boundaries to fill the budget; the older pair is dropped."""
     store: FilesystemSessionHistoryStore = await _clipping_store(tmp_path=tmp_path)
     request: SidebarRequestDAO = SidebarRequestDAO(sidebar_subject="Test", excerpt=excerpt)
-    empty: dict[str, object] = {
-        "sidebar_subject": "Test",
-        "excerpt": excerpt,
-        "question": None,
-        "sidebar_history": [],
-        "primary_context": [],
-    }
-    assert _utf8(json.dumps(empty, ensure_ascii=False, separators=(",", ":"))) == envelope
-    sidebar_context: SidebarContext = SidebarContext(history_store=store)
-    fork: SidebarContextDAO = await sidebar_context.capture(
+
+    opening: SidebarOpeningDAO = await SidebarContext(history_store=store).build_opening(
         parent_session_id=PRIMARY_ID, sidebar_request=request
     )
-    items: list[dict[str, str]] = json.loads(fork.text)
-    assert (fork.availability, fork.truncated, len(items)) == ("available", True, 1)
-    assert "older" not in fork.text
-    assert _utf8(json.dumps(items[0], ensure_ascii=False, separators=(",", ":"))) + 1 == allowance
-    kept_head, kept_tail = items[0]["assistant"].split(f"\n[\u2026 {omitted} bytes omitted \u2026]\n")
-    assert items[0]["user"] == "u" * user
-    assert kept_head == "\u00e9" * (head // 2)
-    assert kept_tail == chr(0x1F642) * (tail // 4)
-    prompt: str = await sidebar_context.build_prompt(
-        session_id=SIDEBAR_ID, sidebar_request=request, sidebar_context=fork, question=None
-    )
-    assert _utf8(prompt) == final
-    assert json.loads(prompt)["primary_context"] == items
-    assert "\ufffd" not in prompt
+
+    assert (opening.availability, opening.truncated) == ("available", True)
+    assert SIDEBAR_REQUEST_MAX_BYTES - 4 <= _utf8(opening.text) <= SIDEBAR_REQUEST_MAX_BYTES
+    assert "older question" not in opening.text and "older answer" not in opening.text
+    (items,) = [json.loads(line) for line in opening.text.splitlines() if line.startswith("[{")]
+    (pair,) = items
+    assert pair["user"].startswith("uuu") and len(pair["user"]) < 4_096
+    head, tail = re.split(r"\n\[\u2026 \d+ bytes omitted \u2026\]\n", pair["assistant"])
+    assert set(head) == {"\u00e9"} and set(tail) == {chr(0x1F642)}
+    assert "\ufffd" not in opening.text
 
 
 async def _generation_copies(*, tmp_path: Path, count: int) -> list[Path]:
@@ -281,13 +255,13 @@ async def test_sidebar_context_retries_one_changed_generation(
         root=tmp_path / "history", generations=generations, reads=reads
     )
     request: SidebarRequestDAO = SidebarRequestDAO(sidebar_subject="Test")
-    fork: SidebarContextDAO = await SidebarContext(history_store=store).capture(
+    opening: SidebarOpeningDAO = await SidebarContext(history_store=store).build_opening(
         parent_session_id=PRIMARY_ID, sidebar_request=request
     )
     assert len(reads) == 2
-    assert fork.availability == availability
-    assert "first" not in fork.text
+    assert opening.availability == availability
+    assert "first question" not in opening.text
     if availability == "available":
-        assert json.loads(fork.text) == [{"user": "rotated question", "assistant": "rotated answer"}]
+        assert '{"user":"rotated question","assistant":"rotated answer"}' in opening.text
     else:
-        assert (fork.text, fork.truncated) == ("[]", False)
+        assert "could not be read" in opening.text and not opening.truncated

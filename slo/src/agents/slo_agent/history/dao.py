@@ -86,6 +86,9 @@ HistoryEventKind = Literal[
     # by construction (no run envelope). Payload: content = the note text;
     # metadata carries {"workflow_id": …, "inbox_message_id": …} (idempotency key).
     "workflow_update",
+    # The first message of a sidebar's own history: subject, excerpt and a copy of parent exchanges.
+    # No turn_id, so no turn outcome can remove it. Payload: content = text; metadata = availability, truncated.
+    "sidebar_opening",
 ]
 
 

@@ -203,38 +203,88 @@ class BashTool:
             except OSError as exc:
                 return f"Error: failed to spawn shell: {exc}"
 
-            snapshotter: _OutputSnapshotter = _OutputSnapshotter(tool_call_id=tool_call_id)
             try:
-                await cls._read_output_incrementally(
+                return await cls._run_to_completion(
                     process=process,
                     timeout=effective_timeout,
-                    snapshotter=snapshotter,
+                    tool_call_id=tool_call_id,
                     on_update=on_update,
                 )
-            except asyncio.TimeoutError:
-                await cls._terminate_process_group(process=process)
-                await cls._emit_snapshot(
-                    process=process,
-                    snapshotter=snapshotter,
-                    on_update=on_update,
-                )
-                return f"Error: command exceeded {effective_timeout}s timeout"
-
-            result: str = await run_blocking_tool_call(
-                func=cls._format_result,
-                process=process,
-                stdout_bytes=snapshotter.raw_bytes(),
-            )
-            if on_update is not None:
-                cls._schedule_snapshot(
-                    process=process,
-                    snapshotter=snapshotter,
-                    on_update=on_update,
-                )
-            return result
+            except asyncio.CancelledError:
+                # The turn was cancelled: the command must not outlive it.
+                await cls._finish_termination(process=process)
+                raise
         except Exception as exc:  # noqa: BLE001 — surface to model, never raise into the graph
             log_error(msg=f"BashTool failed for command: {command[:80]!r}", e=exc, stack_trace=False)
             return f"Error: bash failed: {exc}"
+
+    @classmethod
+    async def _run_to_completion(
+        cls,
+        *,
+        process: asyncio.subprocess.Process,
+        timeout: Optional[float],
+        tool_call_id: str,
+        on_update: Callable[..., Awaitable[None]] | None,
+    ) -> str:
+        """Read the spawned command to the end and frame its result.
+
+        Args:
+            process (asyncio.subprocess.Process): The spawned shell process.
+            timeout (Optional[float]): Effective timeout ceiling.
+            tool_call_id (str): Stable executor call identity.
+            on_update (Callable[..., Awaitable[None]] | None): Optional display sink.
+
+        Returns:
+            str: Framed output, or the timeout error text.
+        """
+        snapshotter: _OutputSnapshotter = _OutputSnapshotter(tool_call_id=tool_call_id)
+        try:
+            await cls._read_output_incrementally(
+                process=process,
+                timeout=timeout,
+                snapshotter=snapshotter,
+                on_update=on_update,
+            )
+        except asyncio.TimeoutError:
+            await cls._terminate_process_group(process=process)
+            await cls._emit_snapshot(
+                process=process,
+                snapshotter=snapshotter,
+                on_update=on_update,
+            )
+            return f"Error: command exceeded {timeout}s timeout"
+
+        result: str = await run_blocking_tool_call(
+            func=cls._format_result,
+            process=process,
+            stdout_bytes=snapshotter.raw_bytes(),
+        )
+        if on_update is not None:
+            cls._schedule_snapshot(
+                process=process,
+                snapshotter=snapshotter,
+                on_update=on_update,
+            )
+        return result
+
+    @classmethod
+    async def _finish_termination(cls, *, process: asyncio.subprocess.Process) -> None:
+        """Kill and reap the group even if the caller is cancelled again while waiting.
+
+        Called by ``invoke`` when its task is cancelled. The kill runs in its own
+        task behind ``asyncio.shield``, so repeated cancellation cannot interrupt
+        it. A process that already exited is harmless: the kill ignores it.
+
+        Args:
+            process (asyncio.subprocess.Process): The process group leader.
+        """
+        termination: asyncio.Task[None] = asyncio.ensure_future(cls._terminate_process_group(process=process))
+        while not termination.done():
+            try:
+                await asyncio.shield(termination)
+            except asyncio.CancelledError:
+                continue
 
     @classmethod
     def _resolve_effective_timeout(cls, *, timeout: Optional[float]) -> Optional[float]:

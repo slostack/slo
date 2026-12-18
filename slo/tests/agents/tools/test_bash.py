@@ -273,3 +273,86 @@ class TestBashProcessGroupTermination:
             await asyncio.sleep(0.1)
         else:
             pytest.fail(f"process group {pgid} still had live members after teardown")
+
+
+def _process_is_gone(*, pid: int) -> bool:
+    """Return True when ``pid`` no longer runs; a zombie awaiting reap counts as gone."""
+    try:
+        stat_text: str = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    state: str = stat_text.rsplit(")", 1)[1].split()[0]
+    return state in {"Z", "X"}
+
+
+async def _wait_for_pid_file(*, pid_file: Path, timeout_seconds: float = 10.0) -> int:
+    """Wait until the command has written its PID file, then return the PID."""
+    deadline: float = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if pid_file.exists() and pid_file.read_text().strip():
+            return int(pid_file.read_text().strip())
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"command never wrote {pid_file}")
+
+
+async def _wait_until_gone(*, pids: list[int], timeout_seconds: float = 10.0) -> None:
+    """Wait until every PID is gone, failing with the survivors."""
+    deadline: float = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if all(_process_is_gone(pid=pid) for pid in pids):
+            return
+        await asyncio.sleep(0.02)
+    alive: list[int] = [pid for pid in pids if not _process_is_gone(pid=pid)]
+    raise AssertionError(f"processes still running: {alive}")
+
+
+def _pid_recording_command(*, tmp_path: Path) -> str:
+    """Build a command that records its shell PID and a long-lived child PID."""
+    return (
+        f"echo $$ > {shlex.quote(str(tmp_path / 'shell.pid'))}; "
+        f"sleep 300 & echo $! > {shlex.quote(str(tmp_path / 'child.pid'))}; wait"
+    )
+
+
+async def _start_recorded_command(*, tmp_path: Path) -> tuple["asyncio.Task[str]", list[int]]:
+    """Start the PID-recording command and wait until both PIDs are known."""
+    task: asyncio.Task[str] = asyncio.create_task(
+        BashTool.invoke(command=_pid_recording_command(tmp_path=tmp_path))
+    )
+    pids: list[int] = [
+        await _wait_for_pid_file(pid_file=tmp_path / "shell.pid"),
+        await _wait_for_pid_file(pid_file=tmp_path / "child.pid"),
+    ]
+    return task, pids
+
+
+@pytest.mark.asyncio
+async def test_cancelled_command_leaves_no_process(tmp_path: Path) -> None:
+    """Cancelling the invoking task kills the shell and its child."""
+    task, pids = await _start_recorded_command(tmp_path=tmp_path)
+    try:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await _wait_until_gone(pids=pids)
+    finally:
+        for pid in pids:
+            if not _process_is_gone(pid=pid):
+                os.kill(pid, 9)
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancellation_still_kills_the_group(tmp_path: Path) -> None:
+    """A second cancellation during the kill does not leave the group running."""
+    task, pids = await _start_recorded_command(tmp_path=tmp_path)
+    try:
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await _wait_until_gone(pids=pids)
+    finally:
+        for pid in pids:
+            if not _process_is_gone(pid=pid):
+                os.kill(pid, 9)

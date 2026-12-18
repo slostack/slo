@@ -1,8 +1,11 @@
 # Changelog
 
-## [Unreleased]
+## [0.40.2] — 2026-12-18
 
-### The sidebar is a full Slo session (spec 120)
+Changes since v0.40.1. This release turns the sidebar into a full Slo session, shows
+Claude's thinking, and fixes turns that could not be stopped cleanly (spec 120).
+
+### The sidebar is a full Slo session
 
 - `/sidebar` opens a session with the same tools, prompt, plugins, history replay
   and compaction as the main session. Only its conversation is separate: it starts

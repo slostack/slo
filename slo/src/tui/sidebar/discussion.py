@@ -13,17 +13,26 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Coroutine
+from functools import partial
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional, Protocol
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from config.logger import log_error
+from src.agents.slo_agent.channel_delivery.turn_runner import (
+    FAILED_RUN_EVENT_KINDS,
+    TurnOutcomeDAO,
+    TurnOutcomeTracker,
+)
+from src.agents.slo_agent.events.stream import AgentStreamEventDAO
 from src.agents.slo_agent.history.dao import (
     HistoryObservationWindowDAO,
     SessionHistoryEventDAO,
     SessionHistoryMetadataDAO,
     SidebarSessionDAO,
+    TURN_TERMINAL_EVENT_KINDS,
 )
+from src.agents.slo_agent.history.transcript import ReplayEntryProjector, TranscriptEntryDAO
 from src.agents.slo_agent.history.sidebar_context import (
     SIDEBAR_REQUEST_MAX_BYTES,
     SidebarContext,
@@ -67,7 +76,6 @@ SIDEBAR_ABORT_GRACE_SECONDS: float = 2.0
 """How long the finalizer lets an aborted sidebar run settle before it cancels the task."""
 
 SIDEBAR_FINALIZE_FAILED_NOTICE: str = "Sidebar could not be finalized; it stays sealed."
-SIDEBAR_TURN_FAILED_NOTICE: str = "Sidebar answer failed."
 SIDEBAR_PROMPT_TOO_LARGE_NOTICE: str = "The sidebar question is too large for one request."
 SIDEBAR_START_FAILED_NOTICE: str = "Sidebar could not start."
 SIDEBAR_CONTEXT_UNAVAILABLE_NOTICE: str = "Primary context unavailable; using subject and excerpt."
@@ -116,7 +124,21 @@ class SidebarViewPort(Protocol):
         ...
 
     def request_sidebar_refresh(self) -> None:
-        """Ask for one coalesced modal refresh; never awaits."""
+        """Ask for one coalesced modal refresh of the sidebar's status; never awaits."""
+        ...
+
+    async def begin_sidebar_turn(self, *, key: WorkflowSessionKeyDAO, text: str) -> None:
+        """Show the operator's text and the activity line in the view of ``key``, if one is open."""
+        ...
+
+    async def present_sidebar_event(self, *, key: WorkflowSessionKeyDAO, event: AgentStreamEventDAO) -> None:
+        """Paint one live event in the view of ``key``, if one is open; history already has it."""
+        ...
+
+    async def end_sidebar_turn(
+        self, *, key: WorkflowSessionKeyDAO, outcome: TurnOutcomeDAO, failure_already_shown: bool
+    ) -> None:
+        """End the turn in the view of ``key``, if one is open, and tell it the sidebar's new status."""
         ...
 
     def close_sidebar_view(self, *, key: WorkflowSessionKeyDAO) -> None:
@@ -158,6 +180,16 @@ class _Approval:
     def is_unresolved(self) -> bool:
         """Return whether the approval is in flight or waits for a retry."""
         return self.state in {"sending", "unconfirmed"}
+
+
+class _TurnProgress:
+    """What the running turn has done so far, for the view's closing call."""
+
+    def __init__(self) -> None:
+        """Start with nothing begun, started or failed."""
+        self.begun: bool = False
+        self.started: bool = False
+        self.saw_failed_event: bool = False
 
 
 class _LiveSidebar:
@@ -208,6 +240,7 @@ class SidebarDiscussion:
         self._stored: dict[str, SessionHistoryMetadataDAO] = {}
         self._stored_listed: bool = False
         self._loader: Optional["WorkflowVisualizerLoader"] = None
+        self._status_serial: int = 0
 
     # ---- admission (synchronous, no I/O) -------------------------------------
 
@@ -325,7 +358,51 @@ class SidebarDiscussion:
         facts: Optional[SidebarSessionDAO] = self._facts_for(key=key)
         if mode is None or facts is None:
             return None
-        return SidebarViewDAO(mode=mode, sidebar_subject=facts.sidebar_subject)
+        return SidebarViewDAO(
+            mode=mode,
+            sidebar_subject=facts.sidebar_subject,
+            history_reader=partial(
+                self._read_transcript,
+                key=key,
+                finished_before=datetime.now(timezone.utc) if mode == "live" else None,
+            ),
+        )
+
+    async def _read_transcript(
+        self, *, key: WorkflowSessionKeyDAO, finished_before: Optional[datetime]
+    ) -> list[TranscriptEntryDAO]:
+        """Read the stored entries of a sidebar; the pane shows them before any live event.
+
+        Args:
+            key (WorkflowSessionKeyDAO): Sidebar whose stored log is read.
+            finished_before (Optional[datetime]): When a live view was opened. Only turns that
+                had ended by then come from the log: every later turn reaches the view as live
+                events, even when it ends before this read runs. ``None`` reads every turn.
+
+        Returns:
+            list[TranscriptEntryDAO]: Completed entries in order; empty when nothing is stored.
+        """
+        store: Optional[SessionHistoryStoreProtocol] = self._session.history_store
+        if store is None or not await store.session_exists(session_id=key.session_id):
+            return []
+        events: list[SessionHistoryEventDAO] = await store.load_events(session_id=key.session_id)
+        return await asyncio.to_thread(self._build_entries, events=events, finished_before=finished_before)
+
+    @staticmethod
+    def _build_entries(
+        *, events: list[SessionHistoryEventDAO], finished_before: Optional[datetime]
+    ) -> list[TranscriptEntryDAO]:
+        """Project the events, leaving out turns that had not ended by ``finished_before``."""
+        if finished_before is None:
+            return ReplayEntryProjector.build_entries(events=events)
+        finished: set[Optional[str]] = {
+            event.turn_id
+            for event in events
+            if event.kind in TURN_TERMINAL_EVENT_KINDS and event.recorded_at < finished_before
+        }
+        return ReplayEntryProjector.build_entries(
+            events=[event for event in events if event.turn_id is None or event.turn_id in finished]
+        )
 
     def _facts_for(self, *, key: WorkflowSessionKeyDAO) -> Optional[SidebarSessionDAO]:
         """Return the live or stored facts of ``key``, else ``None``."""
@@ -383,12 +460,14 @@ class SidebarDiscussion:
         )
 
     async def load_sidebar_progress(self, *, key: WorkflowSessionKeyDAO) -> SessionProgressSnapshotDAO:
-        """Return the bounded transcript of a live or stored sidebar, or a removal for any other key."""
+        """Return the status and header of a live or stored sidebar, or a removal for any other key."""
         facts: Optional[SidebarSessionDAO] = self._facts_for(key=key)
         loader: Optional["WorkflowVisualizerLoader"] = self._history_loader()
         if facts is None or loader is None:
             return self._removed_snapshot(key=key)
-        snapshot: SessionProgressSnapshotDAO = await loader.load_sidebar_progress(key=key, sidebar=facts)
+        snapshot: SessionProgressSnapshotDAO = await loader.load_sidebar_progress(
+            key=key, sidebar=facts, is_live=self.sidebar_mode_for(key=key) == "live"
+        )
         live: Optional[_LiveSidebar] = self._live
         if live is None or live.key != key:
             return self._as_stored(snapshot=snapshot)
@@ -427,6 +506,7 @@ class SidebarDiscussion:
         pinned = sidebar.model.settings
         preparing: bool = snapshot.availability == "unavailable" and sidebar.phase == "preparing"
         offer: _SendOffer = self._send_offer(sidebar=sidebar)
+        serial: int = self._status_serial
         states: str = ",".join(f"{turn}={item.state}" for turn, item in sidebar.approvals.items())
         return snapshot.model_copy(
             update={
@@ -444,6 +524,7 @@ class SidebarDiscussion:
                 "sidebar_send_action": offer.action,
                 "sidebar_send_turn_id": offer.turn_id,
                 "sidebar_send_hint": SIDEBAR_UNBOUND_HINT if offer.unbound else None,
+                "sidebar_serial": serial,
             }
         )
 
@@ -462,7 +543,7 @@ class SidebarDiscussion:
             return
         for metadata in listed:
             self._remember_stored(metadata=metadata)
-        self._port.request_sidebar_refresh()
+        self._announce_status()
 
     def _remember_stored(self, *, metadata: SessionHistoryMetadataDAO) -> None:
         """Keep a listed record of this primary that carries sidebar facts."""
@@ -525,7 +606,7 @@ class SidebarDiscussion:
         sidebar.sealed = True
         sidebar.phase = "ending" if sidebar.phase != "failed" else "failed"
         sidebar.finalizer = self._retain(coroutine=self._finalize(sidebar=sidebar))
-        self._port.request_sidebar_refresh()
+        self._announce_status()
 
     # ---- background work -----------------------------------------------------
 
@@ -554,7 +635,7 @@ class SidebarDiscussion:
             sidebar.startup_failed = True
             sidebar.phase = "failed"
             self._port.show_sidebar_notice(message=SIDEBAR_START_FAILED_NOTICE)
-            self._port.request_sidebar_refresh()
+            self._announce_status()
             return
         await self._answer(sidebar=sidebar, question=None)
 
@@ -563,10 +644,12 @@ class SidebarDiscussion:
         await self._answer(sidebar=sidebar, question=question)
 
     async def _answer(self, *, sidebar: _LiveSidebar, question: Optional[str]) -> None:
-        """Build the bounded request and stream one turn; no model call once sealed."""
+        """Build the bounded request and stream one turn into the view; no model call once sealed."""
         session: Optional[SloAgentSession] = sidebar.session
         if not sidebar.sealed:
             sidebar.phase = "answering"
+        tracker: TurnOutcomeTracker = TurnOutcomeTracker()
+        turn: _TurnProgress = _TurnProgress()
         try:
             if session is None or sidebar.sealed:
                 return
@@ -578,22 +661,35 @@ class SidebarDiscussion:
             )
             if sidebar.sealed:
                 return
-            self._port.request_sidebar_refresh()
+            self._announce_status()
             operator_text: str = question if question is not None else sidebar.request.sidebar_subject
-            async for _event in session.invoke(text=prompt, display_text=operator_text):
-                self._port.request_sidebar_refresh()
+            await self._port.begin_sidebar_turn(key=sidebar.key, text=operator_text)
+            turn.begun = True
+            async for event in session.invoke(text=prompt, display_text=operator_text):
+                turn.started = True
+                turn.saw_failed_event = turn.saw_failed_event or event.kind in FAILED_RUN_EVENT_KINDS
+                tracker.observe(event=event)
+                await self._port.present_sidebar_event(key=sidebar.key, event=event)
         except asyncio.CancelledError:
             raise
         except SidebarPromptTooLargeError:
             self._port.show_sidebar_notice(message=SIDEBAR_PROMPT_TOO_LARGE_NOTICE)
-        except Exception:  # noqa: BLE001 - one failed answer never ends the sidebar or touches the primary
+        except Exception as error:  # noqa: BLE001 - one failed answer never ends the sidebar
             log_error(msg="sidebar_answer_failed")
-            if not sidebar.sealed:
-                self._port.show_sidebar_notice(message=SIDEBAR_TURN_FAILED_NOTICE)
+            tracker.record_error(started=turn.started, error=error)
         finally:
             if not sidebar.sealed and sidebar.phase == "answering":
                 sidebar.phase = "ready"
-            self._port.request_sidebar_refresh()
+            self._announce_status()
+            if turn.begun and not sidebar.sealed:
+                await self._port.end_sidebar_turn(
+                    key=sidebar.key, outcome=tracker.outcome(), failure_already_shown=turn.saw_failed_event
+                )
+
+    def _announce_status(self) -> None:
+        """Tell the view the sidebar's status changed; a later snapshot carries a higher serial."""
+        self._status_serial += 1
+        self._port.request_sidebar_refresh()
 
     def _context(self) -> SidebarContext:
         """Return the fork builder bound to the primary's history store."""
@@ -612,7 +708,7 @@ class SidebarDiscussion:
         finally:
             if self._live is sidebar:
                 self._live = None
-            self._port.request_sidebar_refresh()
+            self._announce_status()
 
     async def _join_sends(self, *, sidebar: _LiveSidebar) -> None:
         """Wait for every admitted send to settle; a committed row stays in the queue."""
@@ -700,7 +796,7 @@ class SidebarDiscussion:
         approval.state = "sending"
         sidebar.approvals[turn_id] = approval
         approval.task = self._retain(coroutine=self._deliver(sidebar=sidebar, approval=approval))
-        self._port.request_sidebar_refresh()
+        self._announce_status()
 
     def _freeze(
         self, *, sidebar: _LiveSidebar, channel: SidebarDeliveryChannel, answer: SidebarAnswerDAO
@@ -778,7 +874,7 @@ class SidebarDiscussion:
             notice: str = self._admission_notice(error=error)
             await self._settle_uncertain(approval=approval, channel=channel, notice=notice)
         finally:
-            self._port.request_sidebar_refresh()
+            self._announce_status()
 
     async def _is_answer_unchanged(self, *, sidebar: _LiveSidebar, approval: _Approval) -> bool:
         """Return whether the stored sidebar history still ends in exactly the approved answer."""

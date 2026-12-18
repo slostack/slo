@@ -17,7 +17,7 @@ from src.tui.components.chat_transcript.commands import (
 )
 
 from src.tui.components.chat_transcript.commands import TranscriptNoticeDAO
-from src.agents.slo_agent.events.stream import AgentStreamEventDAO
+from src.agents.slo_agent.events.stream import AgentStreamEventDAO, StreamEventKind
 from src.agents.slo_agent.history.dao import (
     HistoryEventKind,
     SessionHistoryEventDAO,
@@ -1134,3 +1134,81 @@ async def test_notice_after_clear_snapshot_survives_removal() -> None:
         assert [str(child.render()) for child in transcript.query_one("#transcript-content").children] == [
             "surviving notice"
         ]
+
+
+_WRITTEN_CALL_ANSWER: str = 'Checking.\n<invoke name="Bash">\n</invoke>'
+
+
+def read_mounted_order(*, transcript: ChatTranscriptComponent) -> list[str]:
+    """Name each mounted transcript child in display order."""
+    names: list[str] = []
+    for child in transcript.query_one("#transcript-content").children:
+        if isinstance(child, AssistantStreamBlock):
+            names.append(f"answer:{child.answer_text.splitlines()[0]}")
+        elif isinstance(child, Static) and "written as text" in str(child.render()):
+            names.append("warning")
+        else:
+            names.append(type(child).__name__)
+    return names
+
+
+@pytest.mark.parametrize("terminal_kind", ["run_completed", "run_failed", "run_aborted"])
+async def test_written_calls_are_flagged_directly_below_each_live_answer(
+    terminal_kind: StreamEventKind,
+) -> None:
+    """Every iteration's answer gets one warning below it, above later tools and thinking."""
+
+    async def empty_history() -> list[TranscriptEntryDAO]:
+        """Supply an empty canonical history boundary."""
+        return []
+
+    transcript = ChatTranscriptComponent(history_reader=empty_history)
+    events: list[AgentStreamEventDAO] = [
+        AgentStreamEventDAO(kind="text_delta", delta=_WRITTEN_CALL_ANSWER, iteration=0),
+        AgentStreamEventDAO(kind="tool_call_start", tool_call_id="c", tool_name="read", iteration=0),
+        AgentStreamEventDAO(kind="text_end", content=_WRITTEN_CALL_ANSWER, iteration=0),
+        AgentStreamEventDAO(kind="tool_result", tool_call_id="c", tool_name="read", content="x", iteration=0),
+        AgentStreamEventDAO(kind="text_delta", delta=_WRITTEN_CALL_ANSWER, iteration=1),
+        AgentStreamEventDAO(kind="thinking_delta", delta="hmm", block_id="t", iteration=1),
+        # A completed run may carry no final text; the streamed answer still stands.
+        AgentStreamEventDAO(kind=terminal_kind, content="", iteration=1),
+    ]
+    async with TranscriptTestApp(transcript=transcript).run_test() as pilot:
+        for event in events:
+            await transcript.present_event(event=event)
+        await pilot.pause()
+        assert read_mounted_order(transcript=transcript) == [
+            "answer:Checking.",
+            "warning",
+            "ToolExecutionBlock",
+            "answer:Checking.",
+            "warning",
+            "AssistantStreamThinkingBlock",
+        ]
+
+
+async def test_written_calls_stay_below_their_answer_when_older_pages_load(tmp_path: Path) -> None:
+    """A prepended page keeps reasoning, answer, warning order without moving its neighbours."""
+    entries = await seed_history(root=tmp_path / "history", count=33)
+    entries[1] = TranscriptEntryDAO(kind="assistant", reasoning="why", answer=_WRITTEN_CALL_ANSWER)
+
+    async def reader() -> list[TranscriptEntryDAO]:
+        """Serve one page of 30 and an older page of 3."""
+        return entries
+
+    transcript = ChatTranscriptComponent(history_reader=reader)
+    async with TranscriptTestApp(transcript=transcript).run_test() as pilot:
+        await transcript.hydrate()
+        await transcript.load_older()
+        await pilot.pause()
+        order = read_mounted_order(transcript=transcript)
+        start = order.index("answer:entry-00")
+        assert order[start : start + 6] == [
+            "answer:entry-00",
+            "AssistantStreamThinkingBlock",
+            "answer:Checking.",
+            "warning",
+            "answer:entry-02",
+            "answer:entry-03",
+        ]
+        assert order.count("warning") == 1

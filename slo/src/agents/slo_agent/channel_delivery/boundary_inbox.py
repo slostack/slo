@@ -20,7 +20,10 @@ from src.agents.slo_agent.channel_delivery.note_display import ChannelNoteDispla
 from src.channels.dao import ChannelMessageDAO
 from src.channels.gateway import ChannelGateway
 
-__all__ = ["ChannelBoundaryInbox"]
+__all__ = ["OPERATOR_SENDER_LABEL", "ChannelBoundaryInbox"]
+
+OPERATOR_SENDER_LABEL: str = "you"
+"""Transcript label of a row the session's own operator sent."""
 
 
 class ChannelBoundaryInbox:
@@ -94,6 +97,22 @@ class ChannelBoundaryInbox:
             message_id (UUID): The row whose run finished.
         """
         self._reserved_ids.discard(message_id)
+
+    def in_flight_ids(self) -> frozenset[UUID]:
+        """Return the rows taken at a boundary whose context write is not confirmed yet.
+
+        Returns:
+            frozenset[UUID]: Ids the agent already holds; they are no longer queued.
+        """
+        return frozenset(self._in_flight_ids)
+
+    def release_in_flight(self, *, message_ids: frozenset[UUID]) -> None:
+        """Forget taken rows whose run ended without confirming them.
+
+        Args:
+            message_ids (frozenset[UUID]): Rows the caller settled or returns to the queue.
+        """
+        self._in_flight_ids -= message_ids
 
     def has_forced(self) -> bool:
         """Return whether the snapshot holds an unreserved forced prompt row.
@@ -183,7 +202,7 @@ class ChannelBoundaryInbox:
         so the transcript can credit external senders.
         """
         if self._operator_participant_id is not None and sender_id == self._operator_participant_id:
-            return "you"
+            return OPERATOR_SENDER_LABEL
         return sender_name
 
     async def confirm(self, *, deliveries: list[BoundaryDeliveryDAO]) -> None:

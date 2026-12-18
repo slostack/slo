@@ -14,6 +14,7 @@ from src.tui.components.chat_transcript.commands import (
 )
 from src.agents.slo_agent.history.transcript import TranscriptEntryDAO
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
+from src.agents.slo_agent.unexecuted_tool_calls import UnexecutedToolCalls
 from src.agents.tools.tool_output import ToolOutputUpdateDAO
 from src.tui.event_renderer import format_tool_call_headline, format_tool_result_line
 from src.tui.widgets.assistant_stream_block import AssistantStreamBlock
@@ -91,6 +92,10 @@ class TranscriptMountHost(Protocol):
         """Write an append-only line to the transcript and logical log."""
         ...
 
+    def get_index_below(self, *, block: AssistantStreamBlock) -> Optional[int]:
+        """Return the child index just below an answer, or ``None`` to append."""
+        ...
+
     def record_transcript_line(self, *, content: str, classes: str) -> None:
         """Record a logical transcript line without rendering a duplicate widget line."""
         ...
@@ -121,6 +126,8 @@ class TranscriptProjectionAdapter:
         self._projection_version = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._assistant_blocks: dict[int, AssistantStreamBlock] = {}
+        self._checked_answer_iterations: set[int] = set()
+        """Iterations whose finished answer was already checked for written tool calls."""
         self._thinking_blocks: dict[str, AssistantStreamThinkingBlock] = {}
         """Normalized thinking ``block_id`` to mounted widget for this prompt."""
         self._thinking_block_iterations: dict[str, int] = {}
@@ -233,6 +240,7 @@ class TranscriptProjectionAdapter:
     def _reset_for_new_run(self) -> None:
         """Clear per-run tracking before the next prompt starts."""
         self._assistant_blocks.clear()
+        self._checked_answer_iterations.clear()
         self._thinking_blocks.clear()
         self._thinking_block_iterations.clear()
         self._open_thinking_block_ids.clear()
@@ -554,6 +562,9 @@ class TranscriptProjectionAdapter:
         block: AssistantStreamBlock = await self._host.mount_assistant_block(before=before)
         content, classes = self._finalize_replay_assistant(block=block, entry=entry)
         self._host.record_transcript_line(content=content, classes=classes)
+        await self._mount_unexecuted_calls_warning(
+            answer_text=entry.answer or "", before=None if before is None else before + 1
+        )
 
     async def _project_replay_note(
         self,
@@ -719,10 +730,10 @@ class TranscriptProjectionAdapter:
             return block
         block = await self._host.mount_assistant_block()
         self._assistant_blocks[iteration] = block
-        self._seal_stale_assistant_blocks(except_iteration=iteration)
+        await self._seal_stale_assistant_blocks(except_iteration=iteration)
         return block
 
-    def _seal_stale_assistant_blocks(self, *, except_iteration: int) -> None:
+    async def _seal_stale_assistant_blocks(self, *, except_iteration: int) -> None:
         """Mark all tracked answer blocks finished except the specified iteration.
 
         Do this when a newer iteration starts and when a run ends. Finishing an
@@ -732,6 +743,7 @@ class TranscriptProjectionAdapter:
             if iteration == except_iteration:
                 continue
             block.seal()
+            await self._flag_unexecuted_calls(iteration=iteration, block=block, answer_text=block.answer_text)
 
     async def _mount_tool_block(self, *, tool_call_id: str, tool_name: str) -> ToolExecutionBlock:
         """Mount and remember the live block for one newly requested call.
@@ -863,7 +875,10 @@ class TranscriptProjectionAdapter:
             # text already received. Do not create an empty block.
             if block is not None:
                 block.seal()
-            self._seal_stale_assistant_blocks(except_iteration=iteration)
+                await self._flag_unexecuted_calls(
+                    iteration=iteration, block=block, answer_text=block.answer_text
+                )
+            await self._seal_stale_assistant_blocks(except_iteration=iteration)
             return
         # When final text is available, create a block if needed and finish it
         # with that text instead of the partial text received earlier.
@@ -871,7 +886,47 @@ class TranscriptProjectionAdapter:
             block = await self._get_or_create_assistant_block(iteration=iteration)
         block.finalize(final_text=content)
         self._host.record_transcript_line(content=content, classes="assistant-final")
-        self._seal_stale_assistant_blocks(except_iteration=iteration)
+        await self._flag_unexecuted_calls(iteration=iteration, block=block, answer_text=content)
+        await self._seal_stale_assistant_blocks(except_iteration=iteration)
+
+    async def _flag_unexecuted_calls(
+        self, *, iteration: int, block: AssistantStreamBlock, answer_text: str
+    ) -> None:
+        """Check one finished live answer once, placing any warning directly below it.
+
+        Tool and thinking blocks of the same iteration may already follow the answer.
+
+        Args:
+            iteration: Assistant iteration that produced the answer.
+            block: The mounted answer.
+            answer_text: The answer's finished or partial text.
+        """
+        if iteration in self._checked_answer_iterations:
+            return
+        self._checked_answer_iterations.add(iteration)
+        await self._mount_unexecuted_calls_warning(
+            answer_text=answer_text, before=self._host.get_index_below(block=block)
+        )
+
+    async def _mount_unexecuted_calls_warning(
+        self, *, answer_text: str, before: Optional[int] = None
+    ) -> None:
+        """Show one warning below an answer that holds tool calls written as text.
+
+        The count is derived from the answer, so live view and replay always agree.
+
+        Args:
+            answer_text: The finished or partial answer text.
+            before: Child index to insert at; ``None`` appends.
+        """
+        count: int = UnexecutedToolCalls.count(answer_text=answer_text)
+        if count == 0:
+            return
+        await self._host.mount_transcript_line(
+            content=UnexecutedToolCalls.warning(count=count),
+            classes="assistant-aborted",
+            before=before,
+        )
 
     async def _finalize_aborted_run(self, *, iteration: int) -> None:
         """Mark the current answer cancelled, or show a notice if no answer exists.
@@ -885,14 +940,15 @@ class TranscriptProjectionAdapter:
                 content="(aborted)",
                 classes="assistant-aborted",
             )
-            self._seal_stale_assistant_blocks(except_iteration=iteration)
+            await self._seal_stale_assistant_blocks(except_iteration=iteration)
             return
         block.mark_aborted()
         self._host.record_transcript_line(
             content="(aborted)",
             classes="assistant-aborted",
         )
-        self._seal_stale_assistant_blocks(except_iteration=iteration)
+        await self._flag_unexecuted_calls(iteration=iteration, block=block, answer_text=block.answer_text)
+        await self._seal_stale_assistant_blocks(except_iteration=iteration)
 
     async def _finalize_failed_run(self, *, iteration: int, error_message: str) -> None:
         """Mark the current answer failed, or show an error notice if no answer exists.
@@ -907,14 +963,15 @@ class TranscriptProjectionAdapter:
                 content=rendered_error,
                 classes="assistant-aborted",
             )
-            self._seal_stale_assistant_blocks(except_iteration=iteration)
+            await self._seal_stale_assistant_blocks(except_iteration=iteration)
             return
         block.mark_failed(error_message=error_message)
         self._host.record_transcript_line(
             content=rendered_error,
             classes="assistant-aborted",
         )
-        self._seal_stale_assistant_blocks(except_iteration=iteration)
+        await self._flag_unexecuted_calls(iteration=iteration, block=block, answer_text=block.answer_text)
+        await self._seal_stale_assistant_blocks(except_iteration=iteration)
 
     @staticmethod
     def _best_effort_parse_tool_input(*, raw_arguments: str) -> dict[str, object]:

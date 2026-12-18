@@ -265,6 +265,11 @@ class FakeHost:
         del before
         self.lines.append((content, classes))
 
+    def get_index_below(self, *, block: AssistantStreamBlock) -> int | None:
+        """Append every line: this fake records content, not positions."""
+        del block
+        return None
+
     def record_transcript_line(self, *, content: str, classes: str) -> None:
         self.recorded.append((content, classes))
 
@@ -808,7 +813,7 @@ class TestTranscriptProjectionAdapter:
             event=AgentStreamEventDAO(kind="text_delta", delta="c", iteration=2),
         )
 
-        projector._seal_stale_assistant_blocks(except_iteration=2)  # type: ignore[attr-defined]
+        await projector._seal_stale_assistant_blocks(except_iteration=2)  # type: ignore[attr-defined]
 
         assert host.blocks[0].sealed is True
         assert host.blocks[1].sealed is True
@@ -826,7 +831,7 @@ class TestTranscriptProjectionAdapter:
             event=AgentStreamEventDAO(kind="text_delta", delta="a", iteration=0),
         )
 
-        projector._seal_stale_assistant_blocks(except_iteration=0)  # type: ignore[attr-defined]
+        await projector._seal_stale_assistant_blocks(except_iteration=0)  # type: ignore[attr-defined]
 
         assert host.blocks[0].sealed is False
 
@@ -1907,3 +1912,56 @@ class TestTranscriptProjectionToolCallLifecycle:
         )
         assert host.tool_blocks["call_b"].tool_input == {}
         assert host.tool_blocks["call_b"].result_output is None
+
+
+class TestUnexecutedToolCallsAreFlagged:
+    """An answer holding tool calls written as text is marked, live and on replay."""
+
+    _ANSWER: str = 'Checking.\n<invoke name="Bash">\n<parameter name="command">ls</parameter>\n</invoke>\n'
+    _WARNING: str = (
+        "⚠ 1 tool call in this answer was written as text. "
+        "It never ran, so treat any result in it as invented."
+    )
+
+    @pytest.mark.asyncio
+    async def test_unexecuted_tool_calls_are_flagged(self) -> None:
+        """The same single warning appears when the answer is shown live and when replayed."""
+        live_host = FakeHost()
+        live = TranscriptProjectionAdapter.register(host=live_host)
+        await live.handle(event=AgentStreamEventDAO(kind="text_delta", delta="x", iteration=0))
+        await live.handle(event=AgentStreamEventDAO(kind="run_completed", content=self._ANSWER, iteration=0))
+
+        replay_host = FakeHost()
+        replay = TranscriptProjectionAdapter.register(host=replay_host)
+        await replay.handle(event=ProjectReplayEntryDAO(entry=_assistant_entry(answer=self._ANSWER)))
+
+        assert live_host.lines == [(self._WARNING, "assistant-aborted")]
+        assert replay_host.lines == live_host.lines
+
+    @pytest.mark.asyncio
+    async def test_warning_also_follows_failed_and_aborted_answers(self) -> None:
+        """Partial answers that wrote calls are marked too, in both views."""
+        for kind in ("run_failed", "run_aborted"):
+            host = FakeHost()
+            projector = TranscriptProjectionAdapter.register(host=host)
+            await projector.handle(
+                event=AgentStreamEventDAO(kind="text_delta", delta=self._ANSWER, iteration=0)
+            )
+            await projector.handle(event=AgentStreamEventDAO(kind=kind, content="boom", iteration=0))
+            assert (self._WARNING, "assistant-aborted") in host.lines, kind
+            assert [line for line, _ in host.lines].count(self._WARNING) == 1, kind
+
+        for note in ("aborted", "boom"):
+            host = FakeHost()
+            projector = TranscriptProjectionAdapter.register(host=host)
+            await projector.handle(
+                event=ProjectReplayEntryDAO(entry=_assistant_entry(answer=self._ANSWER, terminal_note=note))
+            )
+            assert host.lines == [(self._WARNING, "assistant-aborted")], note
+
+    @pytest.mark.asyncio
+    async def test_plain_answer_has_no_warning(self) -> None:
+        host = FakeHost()
+        projector = TranscriptProjectionAdapter.register(host=host)
+        await projector.handle(event=ProjectReplayEntryDAO(entry=_assistant_entry(answer="all good")))
+        assert host.lines == []

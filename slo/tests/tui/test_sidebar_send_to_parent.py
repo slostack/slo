@@ -34,14 +34,15 @@ from src.tui.workflows.session_progress_screen import SessionProgressScreen
 
 
 def queue_rows(*, world: SidebarWorld) -> list[tuple[str, str, int]]:
-    """Read every prompt row (id, text, accepted flag) through a fresh SQLite connection."""
+    """Read every prompt row addressed to the parent (id, text, accepted flag) through a fresh SQLite connection."""
     connection: sqlite3.Connection = sqlite3.connect(str(world.history_root.parent / "channels.db"))
     try:
         return [
             (str(row[0]), str(row[1]), int(row[2] is not None))
             for row in connection.execute(
                 "SELECT id, message_contents, accepted_at FROM messages"
-                " WHERE message_type = 'prompt' ORDER BY message_index"
+                " WHERE message_type = 'prompt' AND recipient_id = ? ORDER BY message_index",
+                (world.session.session_id,),
             )
         ]
     finally:
@@ -49,12 +50,15 @@ def queue_rows(*, world: SidebarWorld) -> list[tuple[str, str, int]]:
 
 
 def recipient_ids(*, world: SidebarWorld) -> list[str]:
-    """Read every prompt row's recipient through a fresh SQLite connection."""
+    """Read the recipient of every prompt row not sent by a sidebar's own operator."""
     connection: sqlite3.Connection = sqlite3.connect(str(world.history_root.parent / "channels.db"))
     try:
         return [
             str(row[0])
-            for row in connection.execute("SELECT recipient_id FROM messages WHERE message_type = 'prompt'")
+            for row in connection.execute(
+                "SELECT recipient_id FROM messages"
+                " WHERE message_type = 'prompt' AND sender_name NOT LIKE 'sidebar %'"
+            )
         ]
     finally:
         connection.close()
@@ -87,7 +91,7 @@ async def test_private_discussion_end_and_reopen_do_not_send(tmp_path: Path) -> 
             description="second answer",
             predicate=lambda: world.completed_runs(session_id=key.session_id) == 2,
         )
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
         await world.wait(
             description="sidebar finalized",
@@ -116,7 +120,7 @@ async def wait_can_ask(*, world: SidebarWorld, screen: SessionProgressScreen) ->
     """Wait until the painted snapshot says the sidebar accepts a question again."""
     await world.wait(
         description="sidebar accepts a question",
-        predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_can_ask,
+        predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_phase == "ready",
     )
 
 
@@ -278,7 +282,9 @@ def cancelled_flags(*, world: SidebarWorld) -> list[bool]:
     connection: sqlite3.Connection = sqlite3.connect(str(world.history_root.parent / "channels.db"))
     try:
         rows = connection.execute(
-            "SELECT cancelled_at IS NOT NULL FROM messages WHERE message_type = 'prompt' ORDER BY message_index"
+            "SELECT cancelled_at IS NOT NULL FROM messages"
+            " WHERE message_type = 'prompt' AND recipient_id = ? ORDER BY message_index",
+            (world.session.session_id,),
         ).fetchall()
         return [bool(row[0]) for row in rows]
     finally:

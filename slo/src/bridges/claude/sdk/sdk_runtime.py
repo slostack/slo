@@ -308,7 +308,11 @@ class ClaudeSDKRuntime:
                     code="cancelled", safe_message="Claude bridge invocation cancelled."
                 )
                 completion = None
-            elif failure is not None and not isinstance(failure, ClaudeQuotaExceededError):
+            elif (
+                failure is not None
+                and not isinstance(failure, ClaudeQuotaExceededError)
+                and not (isinstance(failure, ClaudeBridgeError) and failure.code == "response_refused")
+            ):
                 if not self._query_attempted:
                     failure = ClaudeSubmissionNotStartedError(
                         safe_message="Claude prompt was not submitted. Check native login/connectivity and retry explicitly if recovery is exhausted.",
@@ -358,7 +362,11 @@ class ClaudeSDKRuntime:
             cwd=session_options.working_directory,
             system_prompt={"type": "preset", "preset": "claude_code", "append": session_options.instructions},
             effort=session_options.effort,
-            thinking={"type": "adaptive"} if session_options.effort is not None else {"type": "disabled"},
+            thinking=(
+                {"type": "adaptive", "display": "summarized"}
+                if session_options.effort is not None
+                else {"type": "disabled"}
+            ),
             tools=[],
             allowed_tools=[f"mcp__slo__{tool.name}" for tool in session_options.tools],
             mcp_servers={},
@@ -476,8 +484,7 @@ class ClaudeSDKRuntime:
             self._tool_bridge.validate_terminal()
         return self._validate_result(
             message=message,
-            text=assembly.text,
-            response_id=assembly.response_id,
+            assembly=assembly,
         )
 
     def _interpret_stream_event(self, *, message: StreamEvent, assembly: NativeResponseAssembly) -> None:
@@ -576,7 +583,7 @@ class ClaudeSDKRuntime:
         )
 
     def _validate_result(
-        self, *, message: ResultMessage, text: str, response_id: str
+        self, *, message: ResultMessage, assembly: NativeResponseAssembly
     ) -> ClaudeResponseCompletedDAO:
         """Require explicit successful native result and consistent final echo."""
         if message.is_error or message.subtype != "success":
@@ -601,14 +608,11 @@ class ClaudeSDKRuntime:
                     "Check native model access, login and quota outside Slo; no fallback was attempted."
                 ),
             )
-        if message.result is not None and message.result != text:
-            raise ClaudeBridgeError(
-                code="stream_protocol_failed", safe_message="Claude result contradicted streamed text."
-            )
+        assembly.validate_result_text(result=message.result)
         return ClaudeResponseCompletedDAO(
             stop_reason="length" if message.stop_reason == "max_tokens" else "stop",
             # Native message_stop already published this response's usage. The
             # result only authorizes terminal context after successful cleanup.
             usage=None,
-            **self._event_binding(response_id=response_id).model_dump(),
+            **self._event_binding(response_id=assembly.response_id).model_dump(),
         )

@@ -25,7 +25,7 @@ import pytest  # noqa: E402
 
 import httpx
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk
 from langchain_core.tools import BaseTool
 from pydantic import Field, PrivateAttr
@@ -50,7 +50,16 @@ class GatedFauxChatModel(FauxChatModel):
         default_factory=list,
         description="Provider messages recorded across tool-bound clones.",
     )
+    pause_after_first_chunk: Optional[asyncio.Event] = Field(
+        default=None,
+        description="When set, the first call holds after its first chunk until this event is released.",
+    )
+    fail_after_first_chunk: Optional[str] = Field(
+        default=None,
+        description="When set, the first call raises RuntimeError with this text after its first chunk.",
+    )
     _first_call_gate_consumed: bool = PrivateAttr(default=False)
+    _mid_stream_consumed: bool = PrivateAttr(default=False)
 
     def __init__(
         self,
@@ -58,6 +67,9 @@ class GatedFauxChatModel(FauxChatModel):
         responses: Sequence[AIMessage],
         first_call_release: asyncio.Event,
         provider_calls: Optional[list[list[str]]] = None,
+        chunk_scripts: Optional[Sequence[Sequence[AIMessageChunk]]] = None,
+        pause_after_first_chunk: Optional[asyncio.Event] = None,
+        fail_after_first_chunk: Optional[str] = None,
     ) -> None:
         """Store the scripted responses and the event releasing the first call.
 
@@ -67,11 +79,20 @@ class GatedFauxChatModel(FauxChatModel):
                 first held model call proceed.
             provider_calls (Optional[list[list[str]]]): Shared call log; a fresh
                 list when omitted.
+            chunk_scripts (Optional[Sequence[Sequence[AIMessageChunk]]]): Per-response
+                streaming chunks, so a test can stream thinking and text in pieces.
+            pause_after_first_chunk (Optional[asyncio.Event]): Holds the first call
+                between its first and second chunk until the test releases it.
+            fail_after_first_chunk (Optional[str]): Makes the first call fail between
+                its first and second chunk with this message.
         """
         super().__init__(
             responses=responses,
+            chunk_scripts=chunk_scripts,
             first_call_release=first_call_release,
             provider_calls=provider_calls if provider_calls is not None else [],
+            pause_after_first_chunk=pause_after_first_chunk,
+            fail_after_first_chunk=fail_after_first_chunk,
         )
 
     def bind_tools(
@@ -93,11 +114,16 @@ class GatedFauxChatModel(FauxChatModel):
         """
         clone: GatedFauxChatModel = GatedFauxChatModel(
             responses=list(self.queue),
+            chunk_scripts=list(self.chunk_queue),
             first_call_release=self.first_call_release,
             provider_calls=self.provider_calls,
+            pause_after_first_chunk=self.pause_after_first_chunk,
+            fail_after_first_chunk=self.fail_after_first_chunk,
         )
         clone.bound_tools = list(tools)
+        clone.provider_calls = self.provider_calls  # validation copies the list; the log must stay shared
         clone._first_call_gate_consumed = self._first_call_gate_consumed
+        clone._mid_stream_consumed = self._mid_stream_consumed
         return clone
 
     async def _astream(
@@ -122,8 +148,22 @@ class GatedFauxChatModel(FauxChatModel):
         if not self._first_call_gate_consumed:
             self._first_call_gate_consumed = True
             await self.first_call_release.wait()
+        streamed: int = 0
         async for chunk in super()._astream(messages=messages, stop=stop, run_manager=run_manager, **kwargs):
             yield chunk
+            streamed += 1
+            if streamed == 1:
+                await self._hold_or_fail_between_chunks()
+
+    async def _hold_or_fail_between_chunks(self) -> None:
+        """Pause or fail once, between the first and second chunk of the first call."""
+        if self._mid_stream_consumed:
+            return
+        self._mid_stream_consumed = True
+        if self.pause_after_first_chunk is not None:
+            await self.pause_after_first_chunk.wait()
+        if self.fail_after_first_chunk is not None:
+            raise RuntimeError(self.fail_after_first_chunk)
 
 
 @pytest.fixture

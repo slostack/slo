@@ -40,7 +40,7 @@ from src.auth.browser_host import BrowserHost
 from src.auth.credential_dao import CredentialDAO, ProviderName
 from src.auth.credential_resolver import CredentialResolver
 from src.auth.provider_for_model import provider_for_model
-from src.channels.dao import ChannelMessageDAO
+from src.channels.dao import ChannelDAO, ChannelMessageDAO
 from src.channels.gateway import ChannelGateway
 from src.connectors.service import ConnectorService
 from src.connectors.permissions.confirmation import ActionConfirmationRequestDAO, ApprovalResultDAO
@@ -48,7 +48,7 @@ from src.tui.connectors.confirmation_screen import ConnectorActionConfirmationSc
 from src.tui.channel.adapter import TuiChannelAdapter, TuiDisplaySink
 from src.tui.components.agent_composer.component import AgentComposerComponent
 from src.agents.slo_agent.channel_delivery.poller import ChannelPoller, channel_participant_id_for_session
-from src.agents.slo_agent.channel_delivery.turn_runner import format_turn_error
+from src.agents.slo_agent.channel_delivery.turn_runner import TurnOutcomeDAO, format_turn_error
 from src.tui.channel.runner import TuiTurnRunner
 from src.tui.keyboard_capability import ctrl_enter_hint_line
 from src.tui.components.chat_transcript.component import ChatTranscriptComponent
@@ -112,6 +112,7 @@ from src.tui.workflows.dao import (
     LiveWorkflowLabelDAO,
     ProgressViewportDAO,
     SessionProgressSnapshotDAO,
+    SidebarPhase,
     SidebarViewDAO,
     WorkflowListVisibilityOutcomeDAO,
     WorkflowListVisibilityRequestDAO,
@@ -125,7 +126,9 @@ from src.tui.workflows.progress_coordinator import (
 )
 from src.tui.workflows.renderer import DetachedWorkflowRenderer
 from src.tui.workflows.service import AttachedChildAbort, DetachedWorkflowAppService
+from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore, default_history_root
 from src.agents.slo_agent.history.store_protocol import SessionHistoryStoreProtocol
+from src.tui.sidebar.workflow_observation import SidebarWorkflowObservation
 from src.agents.slo_agent.orchestrator.dao import AttachedDispatchSnapshotDAO, ChildControlCapabilityDAO
 from src.tui.workflows.abort_confirmation_screen import AbortConfirmationScreen
 from src.tui.workflows.session_progress_screen import SessionProgressScreen
@@ -426,6 +429,7 @@ class SloTUI(App):
         self._session_owner_id: str = SessionOwnershipLeaseStore.default_owner_id()
         self._lease_timer: Optional[Timer] = None
         self._channel_adapter: Optional[TuiChannelAdapter] = None
+        self._sidebar_channel_id: Optional[UUID] = None
         self._queued_refresh_timer: Optional[Timer] = None
         self._queued_refresh_failure_reported: bool = False
         self._queued_rows_snapshot: Callable[[], Awaitable[tuple[list[ChannelMessageDAO], bool]]] = (
@@ -1360,7 +1364,11 @@ class SloTUI(App):
             return
         try:
             self._workflow_progress_updates_adapter = self._workflow_progress.bind_observation()
-            self._sidebar = SidebarDiscussion(session=self._session, port=self)
+            self._sidebar = SidebarDiscussion(
+                session=self._session,
+                port=self,
+                workflow_observation=self._build_sidebar_workflow_observation(),
+            )
             self._workflow_app_service.bind_sidebar_source(source=self._sidebar)
             self._workflow_progress_coordinator = self._workflow_coordinator_factory(
                 service=self._workflow_app_service,
@@ -1499,6 +1507,46 @@ class SloTUI(App):
             attached_abort=self._session.abort_child,
             attached_capability=self._session.child_control_capability,
             attached_model_name=lambda: session.routed_model_name,
+        )
+
+    def _build_sidebar_workflow_observation(self) -> SidebarWorkflowObservation:
+        """Build the observation of the workflows sidebars launch.
+
+        The launch and status tools write handles under the default history root, so sidebar
+        observation reads that same root, whatever root the session itself uses.
+        """
+        return SidebarWorkflowObservation(
+            service_factory=self._build_sidebar_workflow_service, history_root=default_history_root()
+        )
+
+    def _build_sidebar_workflow_service(
+        self, *, sidebar_session_id: str, session: Optional[SloAgentSession] = None
+    ) -> DetachedWorkflowAppService:
+        """Build the workflow service owned by one sidebar.
+
+        A live sidebar uses its own session's attached suppliers, so the sub-agents it starts are
+        listed, opened and aborted like the main session's. A stored sidebar has none.
+
+        Args:
+            sidebar_session_id (str): The sidebar that owns the workflows.
+            session (Optional[SloAgentSession]): The live sidebar session, or ``None`` when stored.
+        """
+        root: Path = default_history_root()
+        history_store: Optional[SessionHistoryStoreProtocol] = (
+            self._session.history_store
+            if self._session.history_root == root
+            else FilesystemSessionHistoryStore(root=root)
+        )
+        return self._workflow_service_factory(
+            workflow_handle_store=WorkflowHandleStore(history_root=root),
+            owner_session_id=sidebar_session_id,
+            attached_snapshot=(
+                AttachedDispatchSnapshotDAO.empty if session is None else session.attached_dispatch_snapshot
+            ),
+            history_store=history_store,
+            attached_abort=None if session is None else session.abort_child,
+            attached_capability=None if session is None else session.child_control_capability,
+            attached_model_name=(lambda: "") if session is None else (lambda: session.routed_model_name),
         )
 
     def _schedule_workflow_refresh(self, seconds: float, callback: Callable[[], None]) -> Timer:
@@ -2198,7 +2246,15 @@ class SloTUI(App):
         marker; an idle ``^C`` exits the app instead.
         WHO: Textual invokes it for the ``ctrl+c`` key binding.
         WHEN: Whenever the operator presses ``^C`` while the TUI is mounted.
+
+        A live sidebar owns the key first: it stops the sidebar's turn or shows a hint, and
+        the parent session is never touched, even when a dialog is open above the sidebar.
         """
+        sidebar_screen: Optional[SessionProgressScreen] = self._live_sidebar_screen()
+        if sidebar_screen is not None:
+            if sidebar_screen is self.screen:
+                sidebar_screen.request_interrupt()
+            return
         if self._channel_poller_busy():
             self._session.abort()
             poller = self._session.channel_poller
@@ -2228,6 +2284,17 @@ class SloTUI(App):
             await self._chat_transcript.handle(
                 command=TranscriptNoticeDAO(content="(aborting…)", classes="tool-result")
             )
+
+    def _live_sidebar_screen(self) -> Optional[SessionProgressScreen]:
+        """Return the topmost live sidebar modal on the screen stack, even under another dialog."""
+        return next(
+            (
+                screen
+                for screen in reversed(self.screen_stack)
+                if isinstance(screen, SessionProgressScreen) and screen.is_live_sidebar
+            ),
+            None,
+        )
 
     def _channel_poller_busy(self) -> bool:
         """Return whether the channel poller currently owns a run (108.1).
@@ -3401,6 +3468,19 @@ class SloTUI(App):
             return
         message.screen.clear_sidebar_editor()
 
+    def on_session_progress_screen_sidebar_turn_stop_requested(
+        self, message: SessionProgressScreen.SidebarTurnStopRequested
+    ) -> None:
+        """Stop the sidebar's running turn and keep the sidebar open, without awaiting.
+
+        Args:
+            message (SessionProgressScreen.SidebarTurnStopRequested): Stop request for the exact key.
+        """
+        sidebar: Optional[SidebarDiscussion] = self._sidebar
+        if sidebar is None or not self._owns_progress_message(screen=message.screen, key=message.key):
+            return
+        sidebar.stop_sidebar_turn(key=message.key)
+
     def on_session_progress_screen_sidebar_end_requested(
         self, message: SessionProgressScreen.SidebarEndRequested
     ) -> None:
@@ -3575,7 +3655,7 @@ class SloTUI(App):
     def is_sidebar_binding_current(self) -> bool:
         """Return whether the sidebar owner still serves the app's selected session.
 
-        A missing or quiesced channel binding does not matter: a sidebar never uses the queue.
+        A missing channel binding does not matter: the sidebar opens its own queue on the app's channel.
         """
         return (
             not (self._app_closing or self._session_transitioning)
@@ -3590,6 +3670,83 @@ class SloTUI(App):
     def request_sidebar_refresh(self) -> None:
         """Ask the observation coordinator for one coalesced refresh; never awaits."""
         self._request_workflow_refresh()
+
+    def push_sidebar_state(
+        self, *, key: WorkflowSessionKeyDAO, phase: SidebarPhase, waiting_messages: int, serial: int
+    ) -> None:
+        """Give the open view of ``key`` the sidebar's phase now, without waiting for a snapshot."""
+        screen: Optional[SessionProgressScreen] = self._sidebar_screen_for(key=key)
+        if screen is not None:
+            screen.apply_sidebar_state(phase=phase, waiting_messages=waiting_messages, serial=serial)
+
+    def restore_sidebar_draft(self, *, key: WorkflowSessionKeyDAO, text: str) -> None:
+        """Put text a stopped turn never took back in the editor of the view of ``key``."""
+        screen: Optional[SessionProgressScreen] = self._sidebar_screen_for(key=key)
+        if screen is not None:
+            screen.restore_draft(text=text)
+
+    async def begin_sidebar_turn(self, *, key: WorkflowSessionKeyDAO, text: str) -> None:
+        """Start a turn in the view of ``key``; with no such view open, history already has it."""
+        screen: Optional[SessionProgressScreen] = self._sidebar_screen_for(key=key)
+        if screen is None:
+            return
+        await screen.begin_sidebar_turn(text=text)
+        await self._tell_sidebar_screen_status(key=key, screen=screen)
+
+    async def present_sidebar_event(self, *, key: WorkflowSessionKeyDAO, event: AgentStreamEventDAO) -> None:
+        """Paint one live event in the view of ``key``; with no such view open, history already has it."""
+        screen: Optional[SessionProgressScreen] = self._sidebar_screen_for(key=key)
+        if screen is None:
+            return
+        await screen.present_sidebar_event(event=event)
+
+    async def present_sidebar_note(self, *, key: WorkflowSessionKeyDAO, text: str) -> None:
+        """Write one workflow note into the view of ``key``; with no such view open, history already has it."""
+        screen: Optional[SessionProgressScreen] = self._sidebar_screen_for(key=key)
+        if screen is None:
+            return
+        await screen.present_sidebar_note(text=text)
+
+    async def end_sidebar_turn(
+        self, *, key: WorkflowSessionKeyDAO, outcome: TurnOutcomeDAO, failure_already_shown: bool
+    ) -> None:
+        """End the turn in the view of ``key``, then tell it the sidebar's new status at once."""
+        screen: Optional[SessionProgressScreen] = self._sidebar_screen_for(key=key)
+        if screen is None:
+            return
+        await screen.end_sidebar_turn(outcome=outcome, failure_already_shown=failure_already_shown)
+        await self._tell_sidebar_screen_status(key=key, screen=screen)
+
+    def _sidebar_screen_for(self, *, key: WorkflowSessionKeyDAO) -> Optional[SessionProgressScreen]:
+        """Return the open progress view of the sidebar ``key``, even one still mounting."""
+        return next(
+            (
+                screen
+                for screen in reversed(self.screen_stack)
+                if isinstance(screen, SessionProgressScreen) and screen.key == key
+            ),
+            None,
+        )
+
+    async def _tell_sidebar_screen_status(
+        self, *, key: WorkflowSessionKeyDAO, screen: SessionProgressScreen
+    ) -> None:
+        """Hand the view the sidebar's current status directly.
+
+        The coordinator drops a refresh requested during its second read, which could leave the
+        final ``ready`` state and the Send button unseen for one tick. The view keeps the newest
+        status by serial, so this and the coordinator's own delivery cannot undo each other.
+        """
+        sidebar: Optional[SidebarDiscussion] = self._sidebar
+        if sidebar is None:
+            return
+        try:
+            snapshot: SessionProgressSnapshotDAO = await sidebar.load_sidebar_progress(key=key)
+        except Exception:  # noqa: BLE001 - a missed direct update is repaired by the next refresh
+            log_error(msg="sidebar_status_push_failed")
+            return
+        if screen.is_live and not snapshot.membership_removed:
+            screen.apply_snapshot(snapshot=snapshot)
 
     def close_sidebar_view(self, *, key: WorkflowSessionKeyDAO) -> None:
         """Invalidate the selection now and dismiss the view in a retained task; focus returns to the prompt.
@@ -3607,6 +3764,41 @@ class SloTUI(App):
     def show_sidebar_notice(self, *, message: str) -> None:
         """Show one fixed local sidebar notice; nothing is written to the transcript."""
         self.notify(message=message, markup=False)
+
+    def attach_sidebar_capabilities(self, *, session: SloAgentSession, gateway: ChannelGateway) -> None:
+        """Give a sidebar session its own confirmation gate, then the main session's tools and prompt."""
+        session.set_connector_confirmation_gate(gate=TuiConfirmationGate(presenter=self))
+        self._attach_pool_to_session(session=session, channel_gateway=gateway)
+
+    async def open_sidebar_gateway(self) -> ChannelGateway:
+        """Return the app's open gateway, opening it and registering the TUI channel when needed.
+
+        A main session without a queue keeps none: starting its channel adapter here would
+        accept main prompts that no poller runs.
+
+        Raises:
+            SidebarAdmissionError: ``queue_unavailable`` when the queue or its channel cannot open.
+        """
+        if self._channel_gateway is None:
+            self._channel_gateway = ChannelGateway.at_default_path()
+        gateway: ChannelGateway = self._channel_gateway
+        if self._channel_adapter is not None:
+            self._sidebar_channel_id = self._channel_adapter.channel.id
+            return gateway
+        try:
+            await gateway.open()
+            channel: ChannelDAO = await TuiChannelAdapter(app=self, gateway=gateway).register_channel()
+        except Exception:  # noqa: BLE001 - the sidebar reports one refusal, whatever failed
+            log_error(msg="sidebar_queue_open_failed")
+            raise SidebarAdmissionError(reason="queue_unavailable") from None
+        self._sidebar_channel_id = channel.id
+        return gateway
+
+    def sidebar_channel_id(self) -> UUID:
+        """Return the TUI channel id sidebar prompts travel through."""
+        if self._sidebar_channel_id is None:
+            raise SidebarAdmissionError(reason="queue_unavailable")
+        return self._sidebar_channel_id
 
     def sidebar_delivery_channel(self) -> Optional[TuiChannelAdapter]:
         """Return the live TUI channel adapter a sidebar may send through, or ``None`` when unbound."""

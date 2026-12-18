@@ -35,7 +35,6 @@ __all__ = [
     "SessionConfigDAO",
     "SidebarModelDAO",
     "SidebarRequestDAO",
-    "SidebarRunPolicyDAO",
 ]
 
 
@@ -201,21 +200,6 @@ class SidebarModelDAO(BaseModel):
     )
 
 
-class SidebarRunPolicyDAO(BaseModel):
-    """Which optional run features a session keeps; every flag is off for a sidebar (118.a.2 §4)."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    enable_core_tools: bool = Field(description="Whether the built-in tool bundle is passed to the agent.")
-    discover_project_context: bool = Field(description="Whether project context files are discovered.")
-    discover_plugins: bool = Field(description="Whether plugins are discovered and loaded.")
-    enable_compaction: bool = Field(description="Whether automatic compaction may run.")
-    enable_continuations: bool = Field(description="Whether continuation attempts may be derived.")
-    replay_history: bool = Field(
-        description="Whether prior turns are replayed to the provider; off keeps each turn to prompt plus input.",
-    )
-
-
 class SessionConfigDAO(BaseModel):
     """Caller-supplied config for ``SloAgentSession.build``.
 
@@ -288,11 +272,6 @@ class SessionConfigDAO(BaseModel):
         description="Sidebar-discussion facts persisted when this session's metadata is first created.",
     )
     """Sidebar-discussion facts persisted when this session's metadata is first created (118.a.2)."""
-    sidebar_run_policy: Optional[SidebarRunPolicyDAO] = Field(
-        default=None,
-        description="Run-feature switches for a sidebar session; None keeps every feature on.",
-    )
-    """Run-feature switches for a sidebar session; ``None`` keeps every feature on."""
 
     @model_validator(mode="after")
     def _align_model_name_with_pool_primary(self) -> "SessionConfigDAO":

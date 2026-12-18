@@ -813,7 +813,7 @@ class TestTranscriptProjectionAdapter:
             event=AgentStreamEventDAO(kind="text_delta", delta="c", iteration=2),
         )
 
-        projector._seal_stale_assistant_blocks(except_iteration=2)  # type: ignore[attr-defined]
+        await projector._seal_stale_assistant_blocks(except_iteration=2)  # type: ignore[attr-defined]
 
         assert host.blocks[0].sealed is True
         assert host.blocks[1].sealed is True
@@ -831,7 +831,7 @@ class TestTranscriptProjectionAdapter:
             event=AgentStreamEventDAO(kind="text_delta", delta="a", iteration=0),
         )
 
-        projector._seal_stale_assistant_blocks(except_iteration=0)  # type: ignore[attr-defined]
+        await projector._seal_stale_assistant_blocks(except_iteration=0)  # type: ignore[attr-defined]
 
         assert host.blocks[0].sealed is False
 

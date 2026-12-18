@@ -48,7 +48,7 @@ from src.tui.connectors.confirmation_screen import ConnectorActionConfirmationSc
 from src.tui.channel.adapter import TuiChannelAdapter, TuiDisplaySink
 from src.tui.components.agent_composer.component import AgentComposerComponent
 from src.agents.slo_agent.channel_delivery.poller import ChannelPoller, channel_participant_id_for_session
-from src.agents.slo_agent.channel_delivery.turn_runner import format_turn_error
+from src.agents.slo_agent.channel_delivery.turn_runner import TurnOutcomeDAO, format_turn_error
 from src.tui.channel.runner import TuiTurnRunner
 from src.tui.keyboard_capability import ctrl_enter_hint_line
 from src.tui.components.chat_transcript.component import ChatTranscriptComponent
@@ -3590,6 +3590,62 @@ class SloTUI(App):
     def request_sidebar_refresh(self) -> None:
         """Ask the observation coordinator for one coalesced refresh; never awaits."""
         self._request_workflow_refresh()
+
+    async def begin_sidebar_turn(self, *, key: WorkflowSessionKeyDAO, text: str) -> None:
+        """Start a turn in the view of ``key``; with no such view open, history already has it."""
+        screen: Optional[SessionProgressScreen] = self._sidebar_screen_for(key=key)
+        if screen is None:
+            return
+        await screen.begin_sidebar_turn(text=text)
+        await self._tell_sidebar_screen_status(key=key, screen=screen)
+
+    async def present_sidebar_event(self, *, key: WorkflowSessionKeyDAO, event: AgentStreamEventDAO) -> None:
+        """Paint one live event in the view of ``key``; with no such view open, history already has it."""
+        screen: Optional[SessionProgressScreen] = self._sidebar_screen_for(key=key)
+        if screen is None:
+            return
+        await screen.present_sidebar_event(event=event)
+
+    async def end_sidebar_turn(
+        self, *, key: WorkflowSessionKeyDAO, outcome: TurnOutcomeDAO, failure_already_shown: bool
+    ) -> None:
+        """End the turn in the view of ``key``, then tell it the sidebar's new status at once."""
+        screen: Optional[SessionProgressScreen] = self._sidebar_screen_for(key=key)
+        if screen is None:
+            return
+        await screen.end_sidebar_turn(outcome=outcome, failure_already_shown=failure_already_shown)
+        await self._tell_sidebar_screen_status(key=key, screen=screen)
+
+    def _sidebar_screen_for(self, *, key: WorkflowSessionKeyDAO) -> Optional[SessionProgressScreen]:
+        """Return the open progress view of the sidebar ``key``, even one still mounting."""
+        return next(
+            (
+                screen
+                for screen in reversed(self.screen_stack)
+                if isinstance(screen, SessionProgressScreen) and screen.key == key
+            ),
+            None,
+        )
+
+    async def _tell_sidebar_screen_status(
+        self, *, key: WorkflowSessionKeyDAO, screen: SessionProgressScreen
+    ) -> None:
+        """Hand the view the sidebar's current status directly.
+
+        The coordinator drops a refresh requested during its second read, which could leave the
+        final ``ready`` state and the Send button unseen for one tick. The view keeps the newest
+        status by serial, so this and the coordinator's own delivery cannot undo each other.
+        """
+        sidebar: Optional[SidebarDiscussion] = self._sidebar
+        if sidebar is None:
+            return
+        try:
+            snapshot: SessionProgressSnapshotDAO = await sidebar.load_sidebar_progress(key=key)
+        except Exception:  # noqa: BLE001 - a missed direct update is repaired by the next refresh
+            log_error(msg="sidebar_status_push_failed")
+            return
+        if screen.is_live and not snapshot.membership_removed:
+            screen.apply_snapshot(snapshot=snapshot)
 
     def close_sidebar_view(self, *, key: WorkflowSessionKeyDAO) -> None:
         """Invalidate the selection now and dismiss the view in a retained task; focus returns to the prompt.

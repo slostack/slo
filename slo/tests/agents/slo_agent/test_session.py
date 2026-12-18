@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -2794,3 +2795,115 @@ class TestSidebarSession:
         stored: list[str | None] = [e.payload.content for e in events if e.kind == "user_message"]
         assert stored == ["Why?", "And then?"]
         assert all("ENVELOPE" not in (e.payload.content or "") for e in events)
+
+
+class TestAgentBuiltOffTheEventLoop:
+    """The lazy agent build runs on a worker thread, once, whatever happens to its caller."""
+
+    @pytest.fixture(autouse=True)
+    def _credentials(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Give the OpenAI route a fixture credential."""
+        monkeypatch.setattr(
+            "src.agents.slo_agent.sessions.service.CredentialResolver.require",
+            lambda *, provider: CredentialDAO(
+                provider=provider, auth_type=AuthType.API_KEY, access_token="fixture"
+            ),
+        )
+
+    @staticmethod
+    def _gated_factory(
+        *, entered: "threading.Event", release: "threading.Event", build_threads: list[str]
+    ) -> Callable[..., LLMBuildResult]:
+        """Return a factory stand-in that records its thread and blocks until released."""
+
+        def _create(**_: object) -> LLMBuildResult:
+            build_threads.append(threading.current_thread().name)
+            entered.set()
+            release.wait(timeout=10.0)
+            return LLMBuildResult(llm=FauxChatModel(responses=[]), supports_explicit_caching=False)
+
+        return _create
+
+    @pytest.mark.asyncio
+    async def test_build_runs_off_the_loop_thread_and_the_loop_stays_responsive(self, tmp_path: Path) -> None:
+        """While the build is held, the event loop still runs other coroutines."""
+        entered, release = threading.Event(), threading.Event()
+        build_threads: list[str] = []
+        session: SloAgentSession = SloAgentSession.build(config=SessionConfigDAO(workdir=tmp_path))
+        loop_thread: str = threading.current_thread().name
+        factory = self._gated_factory(entered=entered, release=release, build_threads=build_threads)
+        with patch("src.agents.slo_agent.graph.LLMFactory.create", side_effect=factory):
+            build: asyncio.Task[None] = asyncio.create_task(session._ensure_agent_ready())
+            try:
+                async with asyncio.timeout(10.0):
+                    while not entered.is_set():
+                        await asyncio.sleep(0.01)
+                ticks: int = 0
+                for _ in range(3):
+                    await asyncio.sleep(0.01)
+                    ticks += 1
+                assert ticks == 3 and not build.done()
+            finally:
+                release.set()
+            await build
+        assert build_threads and build_threads[0] != loop_thread
+        assert session._agent is not None
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_caller_neither_restarts_the_build_nor_leaks_the_agent(
+        self, tmp_path: Path
+    ) -> None:
+        """The next caller joins the running build; exactly one agent is built and adopted."""
+        entered, release = threading.Event(), threading.Event()
+        build_threads: list[str] = []
+        session: SloAgentSession = SloAgentSession.build(config=SessionConfigDAO(workdir=tmp_path))
+        factory = self._gated_factory(entered=entered, release=release, build_threads=build_threads)
+        with patch("src.agents.slo_agent.graph.LLMFactory.create", side_effect=factory):
+            first: asyncio.Task[None] = asyncio.create_task(session._ensure_agent_ready())
+            try:
+                async with asyncio.timeout(10.0):
+                    while not entered.is_set():
+                        await asyncio.sleep(0.01)
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+                second: asyncio.Task[None] = asyncio.create_task(session._ensure_agent_ready())
+                await asyncio.sleep(0.05)
+            finally:
+                release.set()
+            await second
+        assert len(build_threads) == 1
+        assert session._agent is not None
+
+    @pytest.mark.asyncio
+    async def test_disposing_after_a_cancelled_build_closes_the_orphan_agent(self, tmp_path: Path) -> None:
+        """A build that finishes after its caller left is closed by disposal, not adopted."""
+        entered, release = threading.Event(), threading.Event()
+        build_threads: list[str] = []
+        session: SloAgentSession = SloAgentSession.build(config=SessionConfigDAO(workdir=tmp_path))
+        factory = self._gated_factory(entered=entered, release=release, build_threads=build_threads)
+        closed: list[SloAgent] = []
+        real_close = SloAgent.close
+
+        async def _spy_close(agent: SloAgent) -> None:
+            closed.append(agent)
+            await real_close(agent)
+
+        with (
+            patch("src.agents.slo_agent.graph.LLMFactory.create", side_effect=factory),
+            patch.object(SloAgent, "close", _spy_close),
+        ):
+            first: asyncio.Task[None] = asyncio.create_task(session._ensure_agent_ready())
+            try:
+                async with asyncio.timeout(10.0):
+                    while not entered.is_set():
+                        await asyncio.sleep(0.01)
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+            finally:
+                release.set()
+            await session.close_agent_resources()
+        assert len(build_threads) == 1
+        assert session._agent is None
+        assert len(closed) == 1

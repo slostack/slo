@@ -488,6 +488,9 @@ class Compacter:
             if event.kind == "user_message":
                 lines.append(f"user: {payload.content or ''}")
 
+            elif event.kind == "sidebar_opening":
+                lines.append(f"user (sidebar opening): {payload.content or ''}")
+
             elif event.kind == "steering_message":
                 lines.append(f"system (steering): {payload.content or ''}")
 

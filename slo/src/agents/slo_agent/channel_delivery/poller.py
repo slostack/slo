@@ -112,6 +112,8 @@ class ChannelPoller:
         note_display: Optional[ChannelNoteDisplay] = None,
         settings_applier: Optional[SessionSettingsApplier] = None,
         topic_namer: Optional[SessionTopicNamer] = None,
+        operator_participant_id: Optional[UUID] = None,
+        reply_to_operator: bool = True,
     ) -> None:
         """Compose the poller around its injected collaborators.
 
@@ -154,7 +156,13 @@ class ChannelPoller:
             topic_namer (Optional[SessionTopicNamer]): Names an unnamed session
                 after a completed run, in its own task (113.a.2.7); cancelled on
                 ``stop``. ``None`` leaves sessions unnamed.
+            operator_participant_id (Optional[UUID]): The operator's user participant id.
+            reply_to_operator (bool): ``False`` settles a finished run whose prompt came from
+                ``operator_participant_id`` without writing a reply row (the operator's pane
+                already shows the answer). Prompts from any other sender still get a reply.
         """
+        self._operator_participant_id: Optional[UUID] = operator_participant_id
+        self._reply_to_operator: bool = reply_to_operator
         self._gateway: ChannelGateway = gateway
         self._session: "SloAgentSession" = session
         self._runner: TurnRunner = runner
@@ -700,7 +708,8 @@ class ChannelPoller:
             await self._gateway.cancel(message_id=row.id, reason="start_failed")
         elif outcome is not None:
             try:
-                await self._replies.write(request=row, outcome=outcome)
+                if self._is_replied_to(row=row):
+                    await self._replies.write(request=row, outcome=outcome)
             except RecipientClosedError as error:
                 self._log_reply_refused_by_closed_sender(request=row, error=error)
             # No await between scheduling and releasing the run: an interrupted reply
@@ -712,6 +721,19 @@ class ChannelPoller:
         self._running_row_started = False
         self._resumed_aborted_run = None
         self._boundary_inbox.release(message_id=row.id)
+
+    def _is_replied_to(self, *, row: ChannelMessageDAO) -> bool:
+        """Return whether a finished run for this prompt row gets a reply row.
+
+        Args:
+            row (ChannelMessageDAO): The prompt row that ran.
+
+        Returns:
+            bool: ``False`` only for the operator's own prompts when operator replies are off.
+        """
+        if self._reply_to_operator:
+            return True
+        return row.sender_id != self._operator_participant_id
 
     def _log_reply_refused_by_closed_sender(
         self, *, request: ChannelMessageDAO, error: RecipientClosedError

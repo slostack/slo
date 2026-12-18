@@ -644,6 +644,8 @@ class DetachedWorkflowAppService:
                 if row.availability == "available"
             )
         await self._observe_abort_submissions(rows=evidence)
+        if self._sidebars is not None and not self._closed:
+            await self._sidebars.refresh_sidebar_workflows()
         return self.current_list_snapshot()
 
     def _observation_invalid(self, *, revision: int) -> bool:
@@ -1063,6 +1065,9 @@ class DetachedWorkflowAppService:
         """
         if key.is_sidebar:
             return await self._load_sidebar_progress(key=key)
+        sidebar_service: Optional[DetachedWorkflowAppService] = self._sidebar_service_for(key=key)
+        if sidebar_service is not None:
+            return await sidebar_service.load_session_progress(key=key)
         row: Optional[WorkflowSessionRowDAO] = None if self._closed else self._rows.get(key)
         if row is None:
             return self._progress_notice(key=key, removed=True)
@@ -1092,6 +1097,16 @@ class DetachedWorkflowAppService:
         return self._progress_invalidation(row=row, revision=revision) or self._with_live_model(
             snapshot=controlled, current=current
         )
+
+    def _sidebar_service_for(self, *, key: WorkflowSessionKeyDAO) -> Optional["DetachedWorkflowAppService"]:
+        """Return the sidebar's own service when ``key`` is a workflow row that sidebar launched.
+
+        Only this parent service asks the sidebars; a sidebar's service has no sidebar source, so
+        the lookup never recurses.
+        """
+        if self._closed or self._sidebars is None:
+            return None
+        return self._sidebars.find_workflow_service(key=key)
 
     async def _load_sidebar_progress(self, *, key: WorkflowSessionKeyDAO) -> SessionProgressSnapshotDAO:
         """Route a sidebar key to the sidebar owner; without one the key is no longer a member."""
@@ -1419,6 +1434,10 @@ class DetachedWorkflowAppService:
         Args:
             target (ChildAbortTargetDAO): Immutable identity captured at confirmation.
         """
+        owning: Optional[DetachedWorkflowAppService] = self._sidebar_service_for(key=target.key)
+        if owning is not None:
+            owning.begin_child_abort(target=target)
+            return
         tracked: Optional[ChildAbortSubmission] = self._tracked_submission(
             key=target.key, execution_id=target.execution_id
         )
@@ -1471,6 +1490,9 @@ class DetachedWorkflowAppService:
             ChildAbortOutcomeDAO: Requested after durable commit, the attached
                 pool's observed outcome, or a fixed refusal.
         """
+        owning: Optional[DetachedWorkflowAppService] = self._sidebar_service_for(key=target.key)
+        if owning is not None:
+            return await owning.request_child_abort(target=target)
         request: ChildAbortRequestDAO = self._request_for(target=target)
         try:
             await self._require_abort_authority(target=target)

@@ -126,7 +126,7 @@ async def test_reopened_sidebar_keeps_thinking(tmp_path: Path) -> None:
             description="first turn stored",
             predicate=lambda: world.completed_runs(session_id=key.session_id) == 1,
         )
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
         panel: SubAgentFleetPanel = world.app.query_one(SubAgentFleetPanel)
         await world.wait(
@@ -164,7 +164,7 @@ async def test_invoke_text_is_never_hidden(tmp_path: Path) -> None:
         text: str = painted(screen=screen)
         assert '<invoke name="bash">' in text
         assert 'name="command">ls</parameter>' in text
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
     assert await rendered_by_workflow_row(answer=answer) == answer.replace("\n", " ")
 
@@ -320,7 +320,7 @@ async def test_failed_turn_shows_its_reason(tmp_path: Path) -> None:
             description="second answer painted",
             predicate=lambda: "Second try works." in painted(screen=screen),
         )
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 

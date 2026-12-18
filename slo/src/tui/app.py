@@ -126,7 +126,9 @@ from src.tui.workflows.progress_coordinator import (
 )
 from src.tui.workflows.renderer import DetachedWorkflowRenderer
 from src.tui.workflows.service import AttachedChildAbort, DetachedWorkflowAppService
+from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore, default_history_root
 from src.agents.slo_agent.history.store_protocol import SessionHistoryStoreProtocol
+from src.tui.sidebar.workflow_observation import SidebarWorkflowObservation
 from src.agents.slo_agent.orchestrator.dao import AttachedDispatchSnapshotDAO, ChildControlCapabilityDAO
 from src.tui.workflows.abort_confirmation_screen import AbortConfirmationScreen
 from src.tui.workflows.session_progress_screen import SessionProgressScreen
@@ -1362,7 +1364,11 @@ class SloTUI(App):
             return
         try:
             self._workflow_progress_updates_adapter = self._workflow_progress.bind_observation()
-            self._sidebar = SidebarDiscussion(session=self._session, port=self)
+            self._sidebar = SidebarDiscussion(
+                session=self._session,
+                port=self,
+                workflow_observation=self._build_sidebar_workflow_observation(),
+            )
             self._workflow_app_service.bind_sidebar_source(source=self._sidebar)
             self._workflow_progress_coordinator = self._workflow_coordinator_factory(
                 service=self._workflow_app_service,
@@ -1501,6 +1507,46 @@ class SloTUI(App):
             attached_abort=self._session.abort_child,
             attached_capability=self._session.child_control_capability,
             attached_model_name=lambda: session.routed_model_name,
+        )
+
+    def _build_sidebar_workflow_observation(self) -> SidebarWorkflowObservation:
+        """Build the observation of the workflows sidebars launch.
+
+        The launch and status tools write handles under the default history root, so sidebar
+        observation reads that same root, whatever root the session itself uses.
+        """
+        return SidebarWorkflowObservation(
+            service_factory=self._build_sidebar_workflow_service, history_root=default_history_root()
+        )
+
+    def _build_sidebar_workflow_service(
+        self, *, sidebar_session_id: str, session: Optional[SloAgentSession] = None
+    ) -> DetachedWorkflowAppService:
+        """Build the workflow service owned by one sidebar.
+
+        A live sidebar uses its own session's attached suppliers, so the sub-agents it starts are
+        listed, opened and aborted like the main session's. A stored sidebar has none.
+
+        Args:
+            sidebar_session_id (str): The sidebar that owns the workflows.
+            session (Optional[SloAgentSession]): The live sidebar session, or ``None`` when stored.
+        """
+        root: Path = default_history_root()
+        history_store: Optional[SessionHistoryStoreProtocol] = (
+            self._session.history_store
+            if self._session.history_root == root
+            else FilesystemSessionHistoryStore(root=root)
+        )
+        return self._workflow_service_factory(
+            workflow_handle_store=WorkflowHandleStore(history_root=root),
+            owner_session_id=sidebar_session_id,
+            attached_snapshot=(
+                AttachedDispatchSnapshotDAO.empty if session is None else session.attached_dispatch_snapshot
+            ),
+            history_store=history_store,
+            attached_abort=None if session is None else session.abort_child,
+            attached_capability=None if session is None else session.child_control_capability,
+            attached_model_name=(lambda: "") if session is None else (lambda: session.routed_model_name),
         )
 
     def _schedule_workflow_refresh(self, seconds: float, callback: Callable[[], None]) -> Timer:
@@ -3653,6 +3699,13 @@ class SloTUI(App):
         if screen is None:
             return
         await screen.present_sidebar_event(event=event)
+
+    async def present_sidebar_note(self, *, key: WorkflowSessionKeyDAO, text: str) -> None:
+        """Write one workflow note into the view of ``key``; with no such view open, history already has it."""
+        screen: Optional[SessionProgressScreen] = self._sidebar_screen_for(key=key)
+        if screen is None:
+            return
+        await screen.present_sidebar_note(text=text)
 
     async def end_sidebar_turn(
         self, *, key: WorkflowSessionKeyDAO, outcome: TurnOutcomeDAO, failure_already_shown: bool

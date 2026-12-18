@@ -91,7 +91,7 @@ async def test_private_discussion_end_and_reopen_do_not_send(tmp_path: Path) -> 
             description="second answer",
             predicate=lambda: world.completed_runs(session_id=key.session_id) == 2,
         )
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
         await world.wait(
             description="sidebar finalized",

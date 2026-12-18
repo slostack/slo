@@ -459,7 +459,7 @@ async def test_sidebar_pins_route_and_bounds_provider_requests(tmp_path: Path, m
         assert second[-1] == "Which one first?"
         assert len([text for text in second if text.startswith("This is a sidebar discussion.")]) == 1
         assert world.completed_runs(session_id=PRIMARY_ID) == 3
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -719,7 +719,7 @@ async def test_sidebar_discusses_ends_and_reopens(tmp_path: Path) -> None:
             predicate=lambda: world.completed_runs(session_id=sidebar_id) == 2,
         )
         assert [str(button.label) for button in screen.query(Button)] == ["End sidebar", "Send to parent"]
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
         await world.wait(
             description="sidebar completed",

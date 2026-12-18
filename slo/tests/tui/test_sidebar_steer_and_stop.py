@@ -452,7 +452,8 @@ async def test_a_message_typed_while_stopping_runs_once_as_the_next_turn(tmp_pat
         await _end_and_wait(world=world)
 
 
-async def test_a_report_survives_a_stop(tmp_path: Path) -> None:
+@pytest.mark.parametrize("arrives", ["before-the-stop", "while-stopping"])
+async def test_a_report_survives_a_stop(tmp_path: Path, arrives: str) -> None:
     """Stopping returns only the operator's text; a waiting report then runs exactly once."""
     started, release = tmp_path / "started", tmp_path / "release"
     command: str = _held_command(started=started, release=release)
@@ -461,13 +462,17 @@ async def test_a_report_survives_a_stop(tmp_path: Path) -> None:
         try:
             screen = await open_sidebar(world=world)
             await world.wait(description="command running", predicate=started.exists)
-            await _send_report(world=world, text="REPORT-MARK")
+            if arrives == "before-the-stop":
+                await _send_report(world=world, text="REPORT-MARK")
             await ask(world=world, screen=screen, text="my message")
             await world.wait(
                 description="message waiting shown",
                 predicate=lambda: "1 message waiting" in painted(screen=screen),
             )
             await world.pilot.press("escape")
+            if arrives == "while-stopping":
+                assert _phase_is(screen=screen, phase="stopping")
+                await _send_report(world=world, text="REPORT-MARK")
             await world.wait(
                 description="report answered", predicate=lambda: "Report read." in painted(screen=screen)
             )
@@ -478,6 +483,37 @@ async def test_a_report_survives_a_stop(tmp_path: Path) -> None:
         assert len(provider.provider_calls) == 2
         assert _history_mentions(world=world, text="REPORT-MARK") == ["user_message"]
         assert _history_mentions(world=world, text="my message") == []
+        await _end_and_wait(world=world)
+
+
+async def test_a_report_behind_a_steered_message_runs_once_as_its_own_turn(tmp_path: Path) -> None:
+    """The steered message joins the running turn; the report queued beside it starts the next one."""
+    started, release = tmp_path / "started", tmp_path / "release"
+    command: str = _held_command(started=started, release=release)
+    provider = model(
+        responses=[
+            call(name="bash", args={"command": command}),
+            say(text="Steered."),
+            say(text="Report read."),
+        ]
+    )
+    async with sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
+        try:
+            screen = await open_sidebar(world=world)
+            await world.wait(description="command running", predicate=started.exists)
+            await _send_report(world=world, text="REPORT-MARK")
+            await ask(world=world, screen=screen, text="steer me")
+            await world.wait(
+                description="message waiting shown",
+                predicate=lambda: "1 message waiting" in painted(screen=screen),
+            )
+        finally:
+            release.write_text("go", encoding="utf-8")
+        await world.wait(description="both turns finished", predicate=lambda: completed(world=world) == 2)
+        await world.wait(description="ready", predicate=lambda: _phase_is(screen=screen, phase="ready"))
+        assert len(provider.provider_calls) == 3
+        assert _history_mentions(world=world, text="steer me") == ["steering_message"]
+        assert _history_mentions(world=world, text="REPORT-MARK") == ["user_message"]
         await _end_and_wait(world=world)
 
 

@@ -800,6 +800,15 @@ class SessionProgressScreen(ModalScreen[None]):
         if self._pane is not None:
             await self._pane.present_event(event=event)
 
+    async def present_sidebar_note(self, *, text: str) -> None:
+        """Write one workflow note line into the sidebar's transcript.
+
+        Args:
+            text (str): The finished note line.
+        """
+        if self._pane is not None:
+            await self._pane.present_note(text=text)
+
     async def end_sidebar_turn(self, *, outcome: TurnOutcomeDAO, failure_already_shown: bool) -> None:
         """End the turn's activity line and show its failure reason when no event did.
 

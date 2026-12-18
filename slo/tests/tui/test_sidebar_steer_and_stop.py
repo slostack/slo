@@ -646,7 +646,7 @@ class _SilentSession:
         """Hang before the first event, as a long preparation does."""
         self.entered.set()
         await asyncio.Event().wait()
-        yield AgentStreamEventDAO(kind="run_started")
+        yield AgentStreamEventDAO(kind="run_completed")
 
 
 class _QuietPresenter:

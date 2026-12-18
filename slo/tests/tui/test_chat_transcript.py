@@ -17,7 +17,7 @@ from src.tui.components.chat_transcript.commands import (
 )
 
 from src.tui.components.chat_transcript.commands import TranscriptNoticeDAO
-from src.agents.slo_agent.events.stream import AgentStreamEventDAO
+from src.agents.slo_agent.events.stream import AgentStreamEventDAO, StreamEventKind
 from src.agents.slo_agent.history.dao import (
     HistoryEventKind,
     SessionHistoryEventDAO,
@@ -1153,7 +1153,9 @@ def read_mounted_order(*, transcript: ChatTranscriptComponent) -> list[str]:
 
 
 @pytest.mark.parametrize("terminal_kind", ["run_completed", "run_failed", "run_aborted"])
-async def test_written_calls_are_flagged_directly_below_each_live_answer(terminal_kind: str) -> None:
+async def test_written_calls_are_flagged_directly_below_each_live_answer(
+    terminal_kind: StreamEventKind,
+) -> None:
     """Every iteration's answer gets one warning below it, above later tools and thinking."""
 
     async def empty_history() -> list[TranscriptEntryDAO]:

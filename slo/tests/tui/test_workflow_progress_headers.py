@@ -572,24 +572,28 @@ async def test_header_preserves_workflow_controls_and_viewport(tmp_path: Path) -
         world = HeaderWorld(app=app, pilot=pilot, files=files, tmp_path=tmp_path)
 
         first = await world.open_child(session_id=_CHILD, activation="enter")
+        first_log = first._log
+        assert first_log is not None
         await wait_for_condition(
             pilot=pilot,
-            predicate=lambda: first._log.max_scroll_y > 12,
+            predicate=lambda: first_log.max_scroll_y > 12,
             description="the transcript is painted",
         )
-        first._log.scroll_to(y=12, animate=False, immediate=True)
+        first_log.scroll_to(y=12, animate=False, immediate=True)
         await pilot.pause()
         await pilot.press("escape")
         await wait_for_condition(
             pilot=pilot, predicate=lambda: not first.is_live, description="Minimize closes the view"
         )
         reopened = await world.open_child(session_id=_CHILD, activation="enter")
+        reopened_log = reopened._log
+        assert reopened_log is not None
         await wait_for_condition(
             pilot=pilot,
-            predicate=lambda: reopened._log.max_scroll_y > 12,
+            predicate=lambda: reopened_log.max_scroll_y > 12,
             description="the transcript is repainted",
         )
-        assert reopened._log.scroll_y == 12
+        assert reopened_log.scroll_y == 12
         await world.close_view()
 
         attached = await world.open_child(session_id="attached-child", activation="click")

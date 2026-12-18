@@ -52,6 +52,7 @@ from src.tui.sidebar.errors import (
     SidebarAdmissionError,
     SidebarDeliveryError,
 )
+from src.tui.sidebar.workflow_observation import SidebarWorkflowObservation
 from src.tui.workflows.dao import (
     SessionProgressHeaderDAO,
     SessionProgressSnapshotDAO,
@@ -64,6 +65,7 @@ from src.tui.workflows.session_progress_screen import SIDEBAR_PREPARING_NOTICE
 
 if TYPE_CHECKING:
     from src.tui.workflow_visualizer_loader import WorkflowVisualizerLoader
+    from src.tui.workflows.service import DetachedWorkflowAppService
 
 __all__ = [
     "SIDEBAR_ABORT_GRACE_SECONDS",
@@ -225,13 +227,22 @@ class _LiveSidebar:
 class SidebarDiscussion:
     """Own, run and end the one live sidebar of a primary session."""
 
-    def __init__(self, *, session: SloAgentSession, port: SidebarViewPort) -> None:
+    def __init__(
+        self,
+        *,
+        session: SloAgentSession,
+        port: SidebarViewPort,
+        workflow_observation: Optional[SidebarWorkflowObservation] = None,
+    ) -> None:
         """Bind the primary and the UI seam; no work starts.
 
         Args:
             session (SloAgentSession): The primary this owner serves; never written to.
             port (SidebarViewPort): UI seam implemented by the app.
+            workflow_observation (Optional[SidebarWorkflowObservation]): Lists the workflows each
+                sidebar launched; ``None`` lists none. Closed with this owner. Defaults to None.
         """
+        self._workflow_observation: Optional[SidebarWorkflowObservation] = workflow_observation
         self._session: SloAgentSession = session
         self._port: SidebarViewPort = port
         self._live: Optional[_LiveSidebar] = None
@@ -423,7 +434,38 @@ class SidebarDiscussion:
         ]
         if live is not None:
             dated.append((live.created_at, self._live_row(sidebar=live)))
-        return tuple(row for _created, row in sorted(dated, key=lambda item: item[0]))
+        return tuple(
+            workflow_row
+            for _created, row in sorted(dated, key=lambda item: item[0])
+            for workflow_row in (row, *self._workflow_rows_below(row=row))
+        )
+
+    def _workflow_rows_below(self, *, row: WorkflowSessionRowDAO) -> tuple[WorkflowSessionRowDAO, ...]:
+        """Return the workflow rows that belong directly below one sidebar row."""
+        if self._workflow_observation is None:
+            return ()
+        return self._workflow_observation.rows_for(sidebar_session_id=row.key.session_id)
+
+    def find_workflow_service(self, *, key: WorkflowSessionKeyDAO) -> Optional["DetachedWorkflowAppService"]:
+        """Return the service of the sidebar that launched the workflow row ``key``, else ``None``."""
+        if self._workflow_observation is None:
+            return None
+        return self._workflow_observation.find_service(key=key)
+
+    async def refresh_sidebar_workflows(self) -> None:
+        """Observe the ended sidebars that own workflows, then re-read every sidebar's workflows."""
+        observation: Optional[SidebarWorkflowObservation] = self._workflow_observation
+        if observation is None or self._closed:
+            return
+        live: Optional[_LiveSidebar] = self._live
+        ended: tuple[str, ...] = tuple(
+            session_id for session_id in self._stored if live is None or session_id != live.key.session_id
+        )
+        try:
+            await observation.observe_ended_sidebars(sidebar_session_ids=ended)
+            await observation.refresh()
+        except Exception:  # noqa: BLE001 - unreadable workflows only hide their own rows
+            log_error(msg="sidebar_workflow_refresh_failed")
 
     def _live_row(self, *, sidebar: _LiveSidebar) -> WorkflowSessionRowDAO:
         """Return the row of the sidebar this owner runs."""
@@ -589,6 +631,8 @@ class SidebarDiscussion:
                 await asyncio.shield(asyncio.gather(*pending, return_exceptions=True))
             except asyncio.CancelledError:
                 cancelled = True
+        if self._workflow_observation is not None:
+            await self._workflow_observation.close()
         if cancelled:
             raise asyncio.CancelledError
 

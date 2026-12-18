@@ -2,6 +2,19 @@
 
 Distilled, durable project knowledge. Not an activity log.
 
+## Background processes never inherit stdin (spec 119)
+
+Every process started for background work gets an empty stdin
+(`stdin=asyncio.subprocess.DEVNULL` / `subprocess.DEVNULL`). Slo starts commands and
+workflows with `start_new_session=True` (needed for process-group abort), which removes
+the kernel's protection against background terminal reads — an inherited stdin lets the
+child take key presses meant for the Slo prompt. Reading `/dev/null` returns end of
+input at once, so prompting commands exit instead of hanging to the timeout, and piped
+or redirected input still wins. Applied to the bash tool (119.a.1) and to workflow and
+sub-agent launches (119.a.2). Deliberate stdin pipes (agent↔Claude transport, the
+capture writer's `read_fd`) are not inherited stdin and stay as they are; the plugin
+installer and Claude sign-in check name no stdin and are not yet examined (spec 119 §7).
+
 ## Release installer timeouts
 
 The 120-second pytest thread watchdog applies even while Python waits on a longer

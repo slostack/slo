@@ -60,6 +60,7 @@ async def test_detached_capture_redacts_real_split_fd_writes(
     async def spawn(
         *argv: str,
         start_new_session: bool,
+        stdin: int,
         stdout: IO[bytes],
         stderr: IO[bytes],
         env: dict[str, str],
@@ -104,6 +105,7 @@ async def test_detached_capture_redacts_real_split_fd_writes(
             "-c",
             script,
             start_new_session=start_new_session,
+            stdin=stdin,
             stdout=stdout,
             stderr=stderr,
             env=env,

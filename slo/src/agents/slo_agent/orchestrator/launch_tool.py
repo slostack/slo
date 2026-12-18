@@ -475,6 +475,7 @@ class LaunchWorkflowTool:
                     launch_policy=launch_policy,
                 ),
                 start_new_session=True,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=stdout_file,
                 stderr=stderr_file,
                 env=child_env,

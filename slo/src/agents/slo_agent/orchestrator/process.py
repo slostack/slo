@@ -151,13 +151,28 @@ class ManagedAgentSpawn(Protocol):
     async def __call__(
         self,
         *argv: str,
+        stdin: int,
         stdout: int,
         stderr: int,
         limit: int,
         cwd: Optional[str],
         env: dict[str, str],
     ) -> asyncio.subprocess.Process:
-        """Start the supplied command with pipes and task working directory."""
+        """Start the supplied command with pipes and task working directory.
+
+        Args:
+            *argv (str): Command and its arguments.
+            stdin (int): Child standard input endpoint, always ``DEVNULL`` so
+                background work never reads the user's keyboard.
+            stdout (int): Child standard output endpoint.
+            stderr (int): Child standard error endpoint.
+            limit (int): Stream read buffer limit.
+            cwd (Optional[str]): Task working directory.
+            env (dict[str, str]): Child environment.
+
+        Returns:
+            asyncio.subprocess.Process: The spawned child process.
+        """
         ...
 
 
@@ -591,6 +606,7 @@ class SubAgentProcess:
                 stdout_identity: Optional[StdoutCaptureIdentityDAO] = self._open_stdout_capture()
                 self._proc = await (self._spawn or asyncio.create_subprocess_exec)(
                     *self._build_argv(launch_policy=launch_policy),
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     limit=_STDOUT_STREAM_LIMIT,

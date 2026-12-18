@@ -94,7 +94,7 @@ async def test_child_and_parent_quota_failures_remain_actionable(tmp_path: Path)
     launches: list[tuple[str, ...]] = []
 
     async def child_wire_spawn(
-        *argv: str, stdout: int, stderr: int, limit: int, cwd: Optional[str], env: dict[str, str]
+        *argv: str, stdin: int, stdout: int, stderr: int, limit: int, cwd: Optional[str], env: dict[str, str]
     ) -> asyncio.subprocess.Process:
         """Replace external process I/O with a bounded real pipe carrying headless output."""
         launches.append(argv)
@@ -104,6 +104,7 @@ async def test_child_and_parent_quota_failures_remain_actionable(tmp_path: Path)
             "-c",
             "import pathlib,sys; print(pathlib.Path(sys.argv[1]).read_text(),end='');sys.exit(1)",
             str(capture),
+            stdin=stdin,
             stdout=stdout,
             stderr=stderr,
             limit=limit,

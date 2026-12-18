@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Shell commands run by agents no longer inherit the user's terminal stdin
+  (spec 119.a.1). The bash tool spawns commands with `stdin=/dev/null`, so a
+  background command that prompts (e.g. `psql` asking for a password) gets end
+  of input and ends at once instead of taking key presses meant for the Slo
+  prompt until its timeout. Piped and redirected input (`echo y | cmd`,
+  `cmd < file`) is unaffected, and the tool description now tells agents that
+  commands run without input.
+- Launched workflows, resumed workflows and sub-agents also start with
+  `stdin=/dev/null` (spec 119.a.2), so nothing they start can reach the
+  keyboard. Messages, results, abort and resume are unchanged; test spawn
+  stand-ins for `RelaunchSpawn` and `ManagedAgentSpawn` now take a required
+  `stdin` argument.
+
 ## [0.40.0] — 2026-12-16
 
 Changes since v0.39.0. This release lets Slo Desktop open read-only files that are

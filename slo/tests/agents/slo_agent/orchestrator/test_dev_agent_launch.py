@@ -30,7 +30,13 @@ class ImportOnlySpawn:
         self.env: dict[str, str] = {}
 
     async def __call__(
-        self, *argv: str, start_new_session: bool, stdout: IO[bytes], stderr: IO[bytes], env: dict[str, str]
+        self,
+        *argv: str,
+        start_new_session: bool,
+        stdin: int,
+        stdout: IO[bytes],
+        stderr: IO[bytes],
+        env: dict[str, str],
     ) -> asyncio.subprocess.Process:
         """Run imports, not a CLI agent, and reap the finite child even on timeout."""
         self.argv, self.env = argv, env
@@ -46,6 +52,7 @@ class ImportOnlySpawn:
             script,
             cwd=self.cwd,
             env=env,
+            stdin=stdin,
             stdout=stdout,
             stderr=stderr,
             start_new_session=start_new_session,
@@ -134,6 +141,7 @@ class ManagedImportSpawn:
     async def __call__(
         self,
         *argv: str,
+        stdin: int,
         stdout: int,
         stderr: int,
         limit: int,
@@ -151,6 +159,7 @@ class ManagedImportSpawn:
             "-B",
             "-c",
             script,
+            stdin=stdin,
             stdout=stdout,
             stderr=stderr,
             limit=limit,

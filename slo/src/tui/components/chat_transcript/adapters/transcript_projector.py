@@ -14,6 +14,7 @@ from src.tui.components.chat_transcript.commands import (
 )
 from src.agents.slo_agent.history.transcript import TranscriptEntryDAO
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
+from src.agents.slo_agent.unexecuted_tool_calls import UnexecutedToolCalls
 from src.agents.tools.tool_output import ToolOutputUpdateDAO
 from src.tui.event_renderer import format_tool_call_headline, format_tool_result_line
 from src.tui.widgets.assistant_stream_block import AssistantStreamBlock
@@ -554,6 +555,9 @@ class TranscriptProjectionAdapter:
         block: AssistantStreamBlock = await self._host.mount_assistant_block(before=before)
         content, classes = self._finalize_replay_assistant(block=block, entry=entry)
         self._host.record_transcript_line(content=content, classes=classes)
+        await self._mount_unexecuted_calls_warning(
+            answer_text=entry.answer or "", before=None if before is None else before + 1
+        )
 
     async def _project_replay_note(
         self,
@@ -871,7 +875,28 @@ class TranscriptProjectionAdapter:
             block = await self._get_or_create_assistant_block(iteration=iteration)
         block.finalize(final_text=content)
         self._host.record_transcript_line(content=content, classes="assistant-final")
+        await self._mount_unexecuted_calls_warning(answer_text=content)
         self._seal_stale_assistant_blocks(except_iteration=iteration)
+
+    async def _mount_unexecuted_calls_warning(
+        self, *, answer_text: str, before: Optional[int] = None
+    ) -> None:
+        """Show one warning below an answer that holds tool calls written as text.
+
+        The count is derived from the answer, so live view and replay always agree.
+
+        Args:
+            answer_text: The finished or partial answer text.
+            before: Child index to insert at during replay; ``None`` appends.
+        """
+        count: int = UnexecutedToolCalls.count(answer_text=answer_text)
+        if count == 0:
+            return
+        await self._host.mount_transcript_line(
+            content=UnexecutedToolCalls.warning(count=count),
+            classes="assistant-aborted",
+            before=before,
+        )
 
     async def _finalize_aborted_run(self, *, iteration: int) -> None:
         """Mark the current answer cancelled, or show a notice if no answer exists.
@@ -892,6 +917,7 @@ class TranscriptProjectionAdapter:
             content="(aborted)",
             classes="assistant-aborted",
         )
+        await self._mount_unexecuted_calls_warning(answer_text=block.answer_text)
         self._seal_stale_assistant_blocks(except_iteration=iteration)
 
     async def _finalize_failed_run(self, *, iteration: int, error_message: str) -> None:
@@ -914,6 +940,7 @@ class TranscriptProjectionAdapter:
             content=rendered_error,
             classes="assistant-aborted",
         )
+        await self._mount_unexecuted_calls_warning(answer_text=block.answer_text)
         self._seal_stale_assistant_blocks(except_iteration=iteration)
 
     @staticmethod

@@ -194,7 +194,9 @@ async def test_bridge_reasoning_reaches_native_effort(monkeypatch, tmp_path, lev
     assert captured[0].effort == effort
     options = ClaudeSDKRuntime._build_options(session_options=captured[0])
     assert options.effort == effort
-    assert options.thinking == {"type": "disabled" if effort is None else "adaptive"}
+    assert options.thinking == (
+        {"type": "disabled"} if effort is None else {"type": "adaptive", "display": "summarized"}
+    )
     assert "bare" not in options.extra_args
 
 
@@ -360,10 +362,17 @@ async def test_fable_reasoning_off_sends_low_effort_with_adaptive_thinking(
         route=route, reasoning_level="off", working_directory=tmp_path
     )
     assert sdk_options.effort == "low"
-    assert sdk_options.thinking == {"type": "adaptive"}
+    assert sdk_options.thinking == {"type": "adaptive", "display": "summarized"}
     argv = await native_cli_argv(session_options=host_options)
     effort_index: int = argv.index("--effort")
-    assert argv[effort_index : effort_index + 4] == ["--effort", "low", "--thinking", "adaptive"]
+    assert argv[effort_index : effort_index + 6] == [
+        "--effort",
+        "low",
+        "--thinking",
+        "adaptive",
+        "--thinking-display",
+        "summarized",
+    ]
     assert "disabled" not in argv
 
 
@@ -378,7 +387,7 @@ async def test_fable_route_never_sends_disabled_thinking_at_any_reasoning_level(
         route=route, reasoning_level=reasoning_level, working_directory=tmp_path
     )
     argv = await native_cli_argv(session_options=host_options)
-    assert sdk_options.thinking == {"type": "adaptive"}
+    assert sdk_options.thinking == {"type": "adaptive", "display": "summarized"}
     assert argv[argv.index("--thinking") + 1] == "adaptive"
     assert "disabled" not in argv
 

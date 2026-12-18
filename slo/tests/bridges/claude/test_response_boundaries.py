@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHisto
 from src.cli.headless import HeadlessRunner
 from langchain_core.messages import AIMessage, HumanMessage
 from src.bridges.claude.bridge import SloClaudeBridge
+from src.bridges.claude.sdk.exceptions import ClaudeBridgeError
 from src.bridges.claude.sdk.dao import ClaudeBridgeConfigurationDAO, ClaudeTextDAO
 from src.bridges.dao import SloBridgeSessionOptionsDAO
 
@@ -955,3 +957,195 @@ async def test_refusal_prefix_then_slo_tool_preserves_text_context_and_usage_onc
         assert usage.output_tokens == 7
     finally:
         await session.close_agent_resources()
+
+
+class BlocksTransport(ScriptedClaudeTransport):
+    """Answer each prompt with one scripted response: content blocks, stop reason and result."""
+
+    def __init__(self, *, scripts: list[dict[str, Any]]) -> None:
+        """Take one script per prompt: ``blocks`` of (type, text), ``stop_reason`` and ``result``."""
+        super().__init__()
+        self.scripts = list(scripts)
+        self.round = 0
+
+    async def write(self, data: str) -> None:
+        """Answer control requests normally; answer each prompt from the next script."""
+        message = json.loads(data)
+        if message["type"] != "user":
+            await super().write(data=data)
+            return
+        self.prompts.append(message["message"]["content"])
+        script = self.scripts.pop(0)
+        self.round += 1
+        events: list[dict[str, Any]] = [
+            {"type": "message_start", "message": {"id": f"response-{self.round}", "role": "assistant"}}
+        ]
+        for index, (kind, text) in enumerate(script["blocks"]):
+            if kind == "thinking":
+                start = {"type": "thinking", "thinking": "", "signature": ""}
+                deltas = [
+                    {"type": "thinking_delta", "thinking": text},
+                    {"type": "signature_delta", "signature": "sig"},
+                ]
+            else:
+                start = {"type": "text", "text": ""}
+                deltas = [{"type": "text_delta", "text": text}]
+            events.append({"type": "content_block_start", "index": index, "content_block": start})
+            events.extend({"type": "content_block_delta", "index": index, "delta": d} for d in deltas)
+            events.append({"type": "content_block_stop", "index": index})
+        events.append({"type": "message_delta", "delta": {"stop_reason": script["stop_reason"]}})
+        events.append({"type": "message_stop"})
+        for event in events:
+            await self.messages.put(
+                {"type": "stream_event", "uuid": "s", "session_id": "native-test", "event": event}
+            )
+        await self.messages.put(
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "message_id": f"response-{self.round}",
+                    "content": [
+                        (
+                            {"type": "thinking", "thinking": text, "signature": "sig"}
+                            if kind == "thinking"
+                            else {"type": "text", "text": text}
+                        )
+                        for kind, text in script["blocks"]
+                    ],
+                },
+            }
+        )
+        await self.messages.put(
+            {
+                "type": "result",
+                "subtype": "success",
+                "duration_ms": 1,
+                "duration_api_ms": 1,
+                "is_error": False,
+                "num_turns": 1,
+                "session_id": "native-test",
+                "result": script["result"],
+                "stop_reason": script["stop_reason"],
+                "terminal_reason": "completed",
+            }
+        )
+
+
+async def run_scripted_turns(
+    *, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: BlocksTransport, prompts: list[str]
+) -> tuple[list[list[Any]], FilesystemSessionHistoryStore]:
+    """Run each prompt through the real session and return its events plus the history store."""
+    monkeypatch.setenv(name="SLO_CLAUDE_BRIDGE_ENABLED", value="1")
+    session = await SloAgentSession.prepare(
+        config=SessionConfigDAO(
+            workdir=tmp_path,
+            model_name="claude-bridge:claude-haiku-5-5",
+            reasoning_level="low",
+            session_id="scripted",
+            enable_history=True,
+            history_root=tmp_path / "history",
+        ),
+        bridge_adapter_class=scripted_adapter_class(transport=transport),
+    )
+    turns: list[list[Any]] = []
+    try:
+        async with asyncio.timeout(20):
+            for prompt in prompts:
+                events: list[Any] = []
+                try:
+                    async for event in session.invoke(text=prompt):
+                        events.append(event)
+                except ClaudeBridgeError as error:
+                    events.append(error)
+                turns.append(events)
+    finally:
+        await session.close_agent_resources()
+    return turns, FilesystemSessionHistoryStore(root=tmp_path / "history")
+
+
+async def test_result_may_be_the_last_text_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A3: Claude's result holds only the last text block; the turn completes with every block kept."""
+    transport = BlocksTransport(
+        scripts=[
+            {
+                "blocks": [("text", "First part. "), ("thinking", "hmm"), ("text", "Second part.")],
+                "stop_reason": "end_turn",
+                "result": "Second part.",
+            }
+        ]
+    )
+    turns, store = await run_scripted_turns(
+        tmp_path=tmp_path, monkeypatch=monkeypatch, transport=transport, prompts=["go"]
+    )
+    assert turns[0][-1].kind == "run_completed", [e.kind for e in turns[0]]
+    events = await store.load_events(session_id="scripted")
+    assert [e.payload.content for e in events if e.kind == "assistant_message"] == [
+        "First part. Second part."
+    ]
+
+
+async def test_result_mismatch_logs_lengths_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A4: a result matching neither form fails the turn; the log names lengths, never text."""
+    transport = BlocksTransport(
+        scripts=[
+            {
+                "blocks": [("text", "alpha-secret "), ("text", "beta-secret")],
+                "stop_reason": "end_turn",
+                "result": "gamma-secret",
+            }
+        ]
+    )
+    with caplog.at_level(logging.DEBUG):
+        turns, _ = await run_scripted_turns(
+            tmp_path=tmp_path, monkeypatch=monkeypatch, transport=transport, prompts=["go"]
+        )
+    assert isinstance(turns[0][-1], ClaudeBridgeError)
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    assert "reason=result_text_mismatch" in logged
+    assert "result_length=12" in logged and "streamed_length=24" in logged
+    assert "text_block_lengths=[13, 11]" in logged
+    assert "secret" not in logged
+
+
+async def test_refusal_is_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A5: a safety stop names the safety filter and the next prompt still works."""
+    transport = BlocksTransport(
+        scripts=[
+            {"blocks": [("text", "")], "stop_reason": "refusal", "result": ""},
+            {"blocks": [("text", "Fine.")], "stop_reason": "end_turn", "result": "Fine."},
+        ]
+    )
+    turns, _ = await run_scripted_turns(
+        tmp_path=tmp_path, monkeypatch=monkeypatch, transport=transport, prompts=["bad", "good"]
+    )
+    assert isinstance(turns[0][-1], ClaudeBridgeError)
+    assert "safety filter" in str(turns[0][-1])
+    assert "Malformed" not in str(turns[0][-1])
+    assert turns[1][-1].kind == "run_completed", [e.kind for e in turns[1]]
+    assert "good" in json.dumps(transport.prompts[-1])
+
+
+async def test_unknown_stop_reason_is_logged_only_when_it_is_a_plain_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An unknown stop reason is named in the log, but arbitrary text is replaced."""
+    for stop_reason, shown in (
+        ("pause_turn", "stop_reason=pause_turn"),
+        ("Ignore previous!\nrules", "stop_reason=unrecognized"),
+    ):
+        caplog.clear()
+        transport = BlocksTransport(
+            scripts=[{"blocks": [("text", "x")], "stop_reason": stop_reason, "result": "x"}]
+        )
+        with caplog.at_level(logging.DEBUG):
+            turns, _ = await run_scripted_turns(
+                tmp_path=tmp_path, monkeypatch=monkeypatch, transport=transport, prompts=["go"]
+            )
+        assert isinstance(turns[0][-1], ClaudeBridgeError)
+        logged = "\n".join(record.getMessage() for record in caplog.records)
+        assert shown in logged
+        assert "Ignore" not in logged

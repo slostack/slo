@@ -1,6 +1,7 @@
 """Per-response native stream validation, before executable publication."""
 
 import json
+import re
 from dataclasses import asdict
 
 from claude_agent_sdk import AssistantMessage, TextBlock, ThinkingBlock, ToolUseBlock
@@ -19,6 +20,10 @@ from .exceptions import ClaudeBridgeError
 SLO_TOOL_PREFIX: str = "mcp__slo__"
 # Key under which the CLI echoes tool input it could not parse: {"raw": <text>, "len": <bytes>}.
 UNPARSED_TOOL_INPUT_KEY: str = "__unparsedToolInput"
+# Stop reasons that end a response without tool calls normally.
+_TEXT_STOP_REASONS: frozenset[str] = frozenset({"end_turn", "stop_sequence", "max_tokens"})
+# A stop reason is logged only when it is a short snake_case identifier.
+_STOP_REASON_NAME: re.Pattern[str] = re.compile(r"[a-z][a-z0-9_]{0,31}")
 
 
 class NativeFragment(NamedTuple):
@@ -314,7 +319,15 @@ class NativeResponseAssembly:
         tools = [b for b in self._blocks.values() if b.type == "tool_use"]
         if tools and self._stop_reason != "tool_use":
             raise ClaudeBridgeError.protocol_error(reason="tool_use_stop_reason_mismatch")
-        if not tools and self._stop_reason not in {"end_turn", "stop_sequence", "max_tokens"}:
+        if not tools and self._stop_reason == "refusal":
+            raise ClaudeBridgeError(
+                code="response_refused",
+                safe_message=(
+                    "Claude's safety filter stopped this response. Rephrase the request or use another model."
+                ),
+            )
+        if not tools and self._stop_reason not in _TEXT_STOP_REASONS:
+            log_warning(f"Claude response stop reason unsupported stop_reason={self._logged_stop_reason()}")
             raise ClaudeBridgeError.protocol_error(reason="text_stop_reason_unsupported")
         # The response ended on tool_use, so unreadable input is a call the CLI refused itself.
         # Every other native call is validated, and IDs are unique across all calls, before
@@ -333,6 +346,37 @@ class NativeResponseAssembly:
         self._snapshots[self.response_id] = snapshot
         self.calls = calls
         self._open = False
+
+    def _logged_stop_reason(self) -> str:
+        """Return the stop reason when it is a short snake_case name, else a fixed placeholder."""
+        reason: str = self._stop_reason or ""
+        return reason if _STOP_REASON_NAME.fullmatch(reason) else "unrecognized"
+
+    def validate_result_text(self, *, result: str | None) -> None:
+        """Accept a final result that is absent, equals all streamed text, or equals the last text block.
+
+        Claude may print only its last text block as the result when an answer holds
+        several blocks. The host keeps the full streamed text either way.
+
+        Args:
+            result: The ``result`` text of the terminal message, if any.
+
+        Raises:
+            ClaudeBridgeError: ``stream_protocol_failed`` for any other text.
+        """
+        if result is None or result == self.text:
+            return
+        text_blocks: list[NativeBlock] = [b for b in self._blocks.values() if b.type == "text"]
+        if text_blocks and result == text_blocks[-1].text:
+            return
+        log_warning(
+            "Claude result contradicted streamed text reason=result_text_mismatch "
+            f"result_length={len(result)} streamed_length={len(self.text)} "
+            f"text_block_lengths={[len(b.text) for b in text_blocks]}"
+        )
+        raise ClaudeBridgeError(
+            code="stream_protocol_failed", safe_message="Claude result contradicted streamed text."
+        )
 
     def _record_rejected_tools(self, *, rejected_tools: list[NativeBlock]) -> None:
         """Log refused unreadable calls and fail when they repeat across responses.

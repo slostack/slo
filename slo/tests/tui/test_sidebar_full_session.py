@@ -559,7 +559,7 @@ async def test_sidebar_needs_the_queue(tmp_path: Path) -> None:
             SIDEBAR_NOTICES["queue_unavailable"] == "Sidebar needs the message queue, which is unavailable."
         )
         assert provider.provider_calls == []
-        await world.pilot.click("#end-sidebar")
+        await world.pilot.press("escape")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
         sidebar_id: str = sidebar_id_of(world=world)
         await world.wait(
@@ -722,7 +722,7 @@ async def test_opening_the_sidebar_queue_leaves_the_main_session_as_it_was(tmp_p
             predicate=lambda: SIDEBAR_NOTICES["queue_unavailable"] in world.notices(),
         )
         assert transcript_lines(app=world.app) == before
-        await world.pilot.click("#end-sidebar")
+        await world.pilot.press("escape")
         await world.wait(
             description="first sidebar over",
             predicate=lambda: world.app._sidebar is not None and world.app._sidebar._live is None,

@@ -467,10 +467,11 @@ async def test_an_older_status_never_replaces_a_newer_one(tmp_path: Path) -> Non
         newest = screen._snapshot
         assert newest is not None and newest.sidebar_serial > 0
         older = newest.model_copy(
-            update={"sidebar_serial": newest.sidebar_serial - 1, "sidebar_can_ask": False}
+            update={"sidebar_serial": newest.sidebar_serial - 1, "sidebar_phase": "answering"}
         )
         screen.apply_snapshot(snapshot=older)
         assert screen._snapshot is newest
+        assert screen.sidebar_phase == "ready"
 
 
 async def test_a_turn_that_ends_while_history_loads_is_shown_once(tmp_path: Path) -> None:

@@ -10,7 +10,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from collections.abc import AsyncIterator
+from datetime import datetime, timezone
 from pathlib import Path
+from uuid import UUID, uuid4
 
 import pytest
 from textual.widgets import Button
@@ -30,6 +33,13 @@ from tests.tui.test_sidebar_full_session import (
 )
 from tests.tui.test_sidebar_live_transcript import painted
 from tests.tui.test_sidebar_send_to_parent import queue_rows
+from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_for_session
+from src.agents.slo_agent.channel_delivery.turn_runner import TurnOutcomeDAO
+from src.agents.slo_agent.events.stream import AgentStreamEventDAO
+from src.channels.dao import ChannelDAO, ChannelMessageDAO, NewMessageDAO, ParticipantDAO
+from src.channels.gateway import ChannelGateway
+from src.channels.repository import ChannelRepository
+from src.tui.sidebar.turn_runner import SidebarTurnRunner
 from src.tui.workflows.session_progress_screen import SessionProgressScreen
 
 
@@ -159,6 +169,8 @@ async def test_stop_before_the_first_event_ends_ready_with_the_queue_resumed(tmp
         await ask(world=world, screen=screen, text="again")
         await world.wait(description="next turn finished", predicate=lambda: completed(world=world) >= 1)
         await world.wait(description="ready again", predicate=lambda: _phase_is(screen=screen, phase="ready"))
+        assert len(provider.provider_calls) == 2
+        assert _history_mentions(world=world, text="again") == ["user_message"]
         await _end_and_wait(world=world)
 
 
@@ -382,3 +394,270 @@ async def test_message_at_turn_end_runs_once(tmp_path: Path) -> None:
         assert len(provider.provider_calls) == 3
         assert _history_mentions(world=world, text="idle message") == ["user_message"]
         await _end_and_wait(world=world)
+
+
+# ---------------------------------------------------------------------------
+# Messages and reports around a stop
+# ---------------------------------------------------------------------------
+
+
+async def _send_report(*, world: SidebarWorld, text: str, message_type: str = "prompt") -> ChannelMessageDAO:
+    """Queue one row for the sidebar from a sender that is not its operator, as a workflow does."""
+    gateway: ChannelGateway = world.app._channel_gateway  # type: ignore[assignment]
+    channel: ChannelDAO = await gateway.register_channel(kind="tui", name="reporter@testhost")
+    reporter: ParticipantDAO = await gateway.register_user(channel_id=channel.id, name="workflow wf-1")
+    return await gateway.send(
+        new=NewMessageDAO(
+            sender_id=reporter.id,
+            recipient_id=channel_participant_id_for_session(session_id=sidebar_id_of(world=world)),
+            message_contents=text,
+            channel_id=channel.id,
+            message_type=message_type,  # type: ignore[arg-type]
+        )
+    )
+
+
+async def test_a_message_typed_while_stopping_runs_once_as_the_next_turn(tmp_path: Path) -> None:
+    """Enter while a turn stops never joins the dying turn, returns to the editor or looks idle."""
+    gate: asyncio.Event = asyncio.Event()
+    provider = SwitchableModel(responses=[say(text="One."), say(text="Two.")], first_call_release=gate)
+    async with sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
+        try:
+            screen = await open_sidebar(world=world)
+            await world.wait(description="model reached", predicate=lambda: len(provider.provider_calls) == 1)
+            screen.post_message(SessionProgressScreen.SidebarTurnStopRequested(screen=screen, key=screen.key))
+            screen.post_message(
+                SessionProgressScreen.SidebarPromptSubmitted(
+                    screen=screen, key=screen.key, text="typed while stopping"
+                )
+            )
+            await world.wait(
+                description="stopping", predicate=lambda: _phase_is(screen=screen, phase="stopping")
+            )
+            phases: list[str] = []
+
+            def next_turn_called() -> bool:
+                """Record the phase on each look; a queued message must keep the sidebar busy."""
+                phases.append(str(screen.sidebar_phase))
+                return len(provider.provider_calls) == 2
+
+            await world.wait(description="next turn called", predicate=next_turn_called)
+            assert "ready" not in phases, phases
+        finally:
+            gate.set()
+        await world.wait(description="ready", predicate=lambda: _phase_is(screen=screen, phase="ready"))
+        assert len(provider.provider_calls) == 2
+        assert _history_mentions(world=world, text="typed while stopping") == ["user_message"]
+        assert screen.query_one("#sidebar-editor").text == ""  # type: ignore[attr-defined]
+        await _end_and_wait(world=world)
+
+
+async def test_a_report_survives_a_stop(tmp_path: Path) -> None:
+    """Stopping returns only the operator's text; a waiting report then runs exactly once."""
+    started, release = tmp_path / "started", tmp_path / "release"
+    command: str = _held_command(started=started, release=release)
+    provider = model(responses=[call(name="bash", args={"command": command}), say(text="Report read.")])
+    async with sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
+        try:
+            screen = await open_sidebar(world=world)
+            await world.wait(description="command running", predicate=started.exists)
+            await _send_report(world=world, text="REPORT-MARK")
+            await ask(world=world, screen=screen, text="my message")
+            await world.wait(
+                description="message waiting shown",
+                predicate=lambda: "1 message waiting" in painted(screen=screen),
+            )
+            await world.pilot.press("escape")
+            await world.wait(
+                description="report answered", predicate=lambda: "Report read." in painted(screen=screen)
+            )
+        finally:
+            release.write_text("go", encoding="utf-8")
+        await world.wait(description="ready", predicate=lambda: _phase_is(screen=screen, phase="ready"))
+        assert screen.query_one("#sidebar-editor").text == "my message"  # type: ignore[attr-defined]
+        assert len(provider.provider_calls) == 2
+        assert _history_mentions(world=world, text="REPORT-MARK") == ["user_message"]
+        assert _history_mentions(world=world, text="my message") == []
+        await _end_and_wait(world=world)
+
+
+class HeldMessageGateway(ChannelGateway):
+    """Real gateway that stores the message ``HELD`` only once it is released."""
+
+    HELD: str = "held message"
+
+    def __init__(self, *, repository: ChannelRepository) -> None:
+        """Start holding."""
+        super().__init__(repository=repository)
+        self.release: asyncio.Event = asyncio.Event()
+
+    async def send(self, *, new: NewMessageDAO) -> ChannelMessageDAO:
+        """Wait for the release before storing the held message; store any other at once."""
+        if new.message_contents == self.HELD:
+            await self.release.wait()
+        return await super().send(new=new)
+
+
+async def _held_message_gateway(*, tmp_path: Path) -> HeldMessageGateway:
+    """Open a holding gateway on the world's queue database."""
+    repository: ChannelRepository = ChannelRepository(db_path=tmp_path / "channels.db")
+    await repository.open()
+    return HeldMessageGateway(repository=repository)
+
+
+async def test_a_note_never_counts_as_the_waiting_message(tmp_path: Path) -> None:
+    """A workflow note the agent takes leaves the operator's own waiting message counted."""
+    first, second = tmp_path / "first", tmp_path / "second"
+    release_first, release_second = tmp_path / "release-first", tmp_path / "release-second"
+    provider = model(
+        responses=[
+            call(name="bash", args={"command": _held_command(started=first, release=release_first)}),
+            call(name="bash", args={"command": _held_command(started=second, release=release_second)}),
+            say(text="Done."),
+            say(text="Done again."),
+        ]
+    )
+    gateway: HeldMessageGateway = await _held_message_gateway(tmp_path=tmp_path)
+    async with sidebar_world(tmp_path=tmp_path, models=[provider], channel_gateway=gateway) as world:
+        try:
+            screen = await open_sidebar(world=world)
+            await world.wait(description="first command", predicate=first.exists)
+            await _send_report(world=world, text="[workflow wf-1] started", message_type="note")
+            await ask(world=world, screen=screen, text=HeldMessageGateway.HELD)
+            release_first.write_text("go", encoding="utf-8")
+            await world.wait(description="second command", predicate=second.exists)
+            assert any("[workflow wf-1] started" in text for text in provider.provider_calls[1])
+            assert "1 message waiting" in painted(screen=screen)
+        finally:
+            gateway.release.set()
+            release_first.write_text("go", encoding="utf-8")
+            release_second.write_text("go", encoding="utf-8")
+        await _end_and_wait(world=world)
+        assert len(_history_mentions(world=world, text=HeldMessageGateway.HELD)) == 1
+
+
+async def test_a_second_message_counts_as_waiting_when_the_first_turn_begins(tmp_path: Path) -> None:
+    """Two quick messages from idle: the first starts a turn and the second stays shown as waiting."""
+    started, release = tmp_path / "started", tmp_path / "release"
+    command: str = _held_command(started=started, release=release)
+    provider = model(
+        responses=[
+            say(text="Hello."),
+            call(name="bash", args={"command": command}),
+            say(text="Read."),
+            say(text="Read again."),
+        ]
+    )
+    gateway: HeldMessageGateway = await _held_message_gateway(tmp_path=tmp_path)
+    async with sidebar_world(tmp_path=tmp_path, models=[provider], channel_gateway=gateway) as world:
+        try:
+            screen = await open_sidebar(world=world)
+            await world.wait(description="ready", predicate=lambda: _phase_is(screen=screen, phase="ready"))
+            for text in ("first message", HeldMessageGateway.HELD):
+                screen.post_message(
+                    SessionProgressScreen.SidebarPromptSubmitted(screen=screen, key=screen.key, text=text)
+                )
+            await world.wait(description="command running", predicate=started.exists)
+            assert "1 message waiting" in painted(screen=screen)
+        finally:
+            gateway.release.set()
+            release.write_text("go", encoding="utf-8")
+        await _end_and_wait(world=world)
+        assert len(_history_mentions(world=world, text="first message")) == 1
+        assert len(_history_mentions(world=world, text=HeldMessageGateway.HELD)) == 1
+
+
+class RefusingSendGateway(ChannelGateway):
+    """Real gateway whose sends fail while ``refusing`` is set."""
+
+    refusing: bool = False
+
+    async def send(self, *, new: NewMessageDAO) -> ChannelMessageDAO:
+        """Refuse, or store the row as usual."""
+        if self.refusing:
+            raise OSError("the queue is unavailable")
+        return await super().send(new=new)
+
+
+async def test_an_unsent_message_returns_to_the_editor(tmp_path: Path) -> None:
+    """A message the queue refused is not lost, and the sidebar is ready for another try."""
+    repository: ChannelRepository = ChannelRepository(db_path=tmp_path / "channels.db")
+    await repository.open()
+    gateway: RefusingSendGateway = RefusingSendGateway(repository=repository)
+    provider = model(responses=[say(text="Hello."), say(text="unused")])
+    async with sidebar_world(tmp_path=tmp_path, models=[provider], channel_gateway=gateway) as world:
+        screen = await open_sidebar(world=world)
+        await world.wait(description="ready", predicate=lambda: _phase_is(screen=screen, phase="ready"))
+        gateway.refusing = True
+        await ask(world=world, screen=screen, text="keep me")
+        editor = screen.query_one("#sidebar-editor")
+        await world.wait(
+            description="refused and ready again",
+            predicate=lambda: bool(world.notices()) and _phase_is(screen=screen, phase="ready"),
+        )
+        assert editor.text == "keep me"  # type: ignore[attr-defined]
+        await _end_and_wait(world=world)
+
+
+class _SilentSession:
+    """Session double whose turn never yields a first event."""
+
+    def __init__(self) -> None:
+        """Report nothing until a turn is entered."""
+        self.entered: asyncio.Event = asyncio.Event()
+
+    async def invoke(self, *, text: str, channel_message_id: UUID) -> AsyncIterator[AgentStreamEventDAO]:
+        """Hang before the first event, as a long preparation does."""
+        self.entered.set()
+        await asyncio.Event().wait()
+        yield AgentStreamEventDAO(kind="run_started")
+
+
+class _QuietPresenter:
+    """Presenter double that shows nothing."""
+
+    async def begin_turn(self, *, text: str) -> None:
+        """Ignore the start."""
+
+    async def present_event(self, *, event: AgentStreamEventDAO) -> None:
+        """Ignore the event."""
+
+    async def end_turn(self, *, outcome: TurnOutcomeDAO, failure_already_shown: bool) -> None:
+        """Ignore the end."""
+
+
+async def test_a_turn_cancelled_before_its_first_event_is_not_run_again() -> None:
+    """The stopped prompt is accepted, so resuming the queue does not start it a second time."""
+    session: _SilentSession = _SilentSession()
+    accepted: list[bool] = []
+
+    async def accept() -> None:
+        """Record the acceptance."""
+        accepted.append(True)
+
+    message: ChannelMessageDAO = ChannelMessageDAO(
+        id=uuid4(),
+        message_index=1,
+        sender_id=uuid4(),
+        sender_name="operator",
+        recipient_id=uuid4(),
+        recipient_name="sidebar",
+        message_type="prompt",
+        message_contents="slow start",
+        sent_at=datetime.now(timezone.utc),
+        created_at=datetime.now(timezone.utc),
+        agent_session_id=uuid4(),
+        accepted_at=None,
+        forced_at=None,
+        in_reply_to_id=None,
+        channel_id=None,
+        cancelled_at=None,
+        cancel_reason=None,
+        coalesce_key=None,
+    )
+    runner: SidebarTurnRunner = SidebarTurnRunner(session=session, presenter=_QuietPresenter())  # type: ignore[arg-type]
+    turn: asyncio.Task[TurnOutcomeDAO] = asyncio.create_task(runner.run(message=message, on_started=accept))
+    await asyncio.wait_for(session.entered.wait(), timeout=10.0)
+    turn.cancel()
+    assert (await turn).status == "aborted"
+    assert accepted == [True]

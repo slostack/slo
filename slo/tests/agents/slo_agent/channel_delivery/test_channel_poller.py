@@ -1761,3 +1761,136 @@ class TestOperatorReplies:
         finally:
             await poller.stop(reason="test_done")
             await gateway.close()
+
+
+class HeldBoundaryReadGateway(ChannelGateway):
+    """Real gateway whose next pending read returns late: the rows are read, then held until released."""
+
+    def __init__(self, *, repository: ChannelRepository) -> None:
+        """Hold nothing until ``hold_next_read`` is set."""
+        super().__init__(repository=repository)
+        self.hold_next_read: bool = False
+        self.read_done: asyncio.Event = asyncio.Event()
+        self.read_release: asyncio.Event = asyncio.Event()
+
+    async def list_pending_inbound_messages(self, *, recipient_id: UUID) -> list[ChannelMessageDAO]:
+        """Read the rows as usual, then keep one caller waiting with them."""
+        rows: list[ChannelMessageDAO] = await super().list_pending_inbound_messages(recipient_id=recipient_id)
+        if self.hold_next_read:
+            self.hold_next_read = False
+            self.read_done.set()
+            await self.read_release.wait()
+        return rows
+
+
+class TestRowsTakenAtABoundary:
+    """A forced row belongs either to the queue or to the running agent, never to both or to neither."""
+
+    async def test_a_taken_row_is_neither_listed_nor_cancelled_until_confirmed(self, tmp_path: Path) -> None:
+        """Once the agent holds the row, the operator can no longer take it back."""
+        session: SloAgentSession = _build_session(
+            tmp_path=tmp_path, session_id=str(uuid4()), responses=[AIMessage(content="unused")]
+        )
+        gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
+        channel, user, agent = await _register_tui_participants(
+            gateway=gateway, session_id=UUID(session.session_id)
+        )
+        poller: ChannelPoller = _build_poller(gateway=gateway, session=session, runner=RecordingTurnRunner())
+        try:
+            row: ChannelMessageDAO = await _send_forced(
+                gateway=gateway, channel=channel, user=user, agent=agent
+            )
+            assert [pending.id for pending in await poller.pending_prompts()] == [row.id]
+
+            deliveries = await poller.boundary_inbox.take(iteration=1)
+
+            assert [delivery.message_id for delivery in deliveries] == [row.id]
+            assert await poller.pending_prompts() == []
+            assert await poller.cancel_queued(message_id=row.id) is False
+            await poller.boundary_inbox.confirm(deliveries=deliveries)
+            stored: Optional[ChannelMessageDAO] = await gateway.find_message(message_id=row.id)
+            assert stored is not None and stored.accepted_at is not None and stored.cancelled_at is None
+        finally:
+            await gateway.close()
+
+    async def test_a_cancelled_row_is_not_taken_by_a_boundary_read_that_started_earlier(
+        self, tmp_path: Path
+    ) -> None:
+        """Text returned to the operator never also reaches the model."""
+        session: SloAgentSession = _build_session(
+            tmp_path=tmp_path, session_id=str(uuid4()), responses=[AIMessage(content="unused")]
+        )
+        repository: ChannelRepository = ChannelRepository(db_path=tmp_path / "channels.db")
+        await repository.open()
+        gateway: HeldBoundaryReadGateway = HeldBoundaryReadGateway(repository=repository)
+        channel, user, agent = await _register_tui_participants(
+            gateway=gateway, session_id=UUID(session.session_id)
+        )
+        poller: ChannelPoller = _build_poller(gateway=gateway, session=session, runner=RecordingTurnRunner())
+        try:
+            row: ChannelMessageDAO = await _send_forced(
+                gateway=gateway, channel=channel, user=user, agent=agent
+            )
+            gateway.hold_next_read = True
+            taking = asyncio.create_task(poller.boundary_inbox.take(iteration=1))
+            await asyncio.wait_for(gateway.read_done.wait(), timeout=10.0)
+
+            assert await poller.cancel_queued(message_id=row.id) is True
+
+            gateway.read_release.set()
+            assert await taking == []
+        finally:
+            gateway.read_release.set()
+            await gateway.close()
+
+    @pytest.mark.parametrize("recorded", [False, True], ids=["not-in-history", "in-history"])
+    async def test_a_row_whose_run_died_before_confirming_is_settled(
+        self, tmp_path: Path, recorded: bool
+    ) -> None:
+        """It runs once when it never reached the context, and is only accepted when it did."""
+        session: SloAgentSession = _build_session(
+            tmp_path=tmp_path, session_id=str(uuid4()), responses=[AIMessage(content="applied")]
+        )
+        gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
+        channel, user, agent = await _register_tui_participants(
+            gateway=gateway, session_id=UUID(session.session_id)
+        )
+        runner: RecordingTurnRunner = RecordingTurnRunner()
+        poller: ChannelPoller = _build_poller(gateway=gateway, session=session, runner=runner)
+        try:
+            row: ChannelMessageDAO = await _send_forced(
+                gateway=gateway, channel=channel, user=user, agent=agent
+            )
+            await poller.boundary_inbox.take(iteration=1)
+            # The history scan of ``start`` would settle the row first, so it is recorded after it.
+            await poller.start()
+            poller.pause(reason="test")
+            if recorded:
+                async for _event in session.invoke(text="use pytest -x", channel_message_id=row.id):
+                    pass
+            poller.resume()
+            async with asyncio.timeout(10.0):
+                while (stored := await gateway.find_message(message_id=row.id)) is None or (
+                    stored.accepted_at is None
+                ):
+                    await asyncio.sleep(0.01)
+            await _wait_until(predicate=lambda: not poller.busy)
+            assert runner.ran == ([] if recorded else [row.id])
+        finally:
+            await poller.stop(reason="test_done")
+            await gateway.close()
+
+
+async def _send_forced(
+    *, gateway: ChannelGateway, channel: ChannelDAO, user: ParticipantDAO, agent: ParticipantDAO
+) -> ChannelMessageDAO:
+    """Queue one forced operator prompt."""
+    return await gateway.send(
+        new=NewMessageDAO(
+            sender_id=user.id,
+            recipient_id=agent.id,
+            message_contents="use pytest -x",
+            channel_id=channel.id,
+            force=True,
+        )
+    )

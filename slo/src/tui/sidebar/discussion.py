@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional, Protocol
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from config.logger import log_error
+from src.agents.slo_agent.channel_delivery.boundary_inbox import OPERATOR_SENDER_LABEL
 from src.agents.slo_agent.channel_delivery.poller import ChannelPoller
 from src.agents.slo_agent.channel_delivery.turn_runner import TurnOutcomeDAO
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
@@ -234,6 +235,8 @@ class _LiveSidebar:
         self.work: Optional[asyncio.Task[None]] = None
         self.stop_task: Optional[asyncio.Task[None]] = None
         self.waiting_messages: int = 0
+        self.prompt_starting: bool = False
+        self.send_order: asyncio.Lock = asyncio.Lock()
         self.finalizer: Optional[asyncio.Task[None]] = None
         self.created_at: datetime = datetime.now(timezone.utc)
         self.channel: Optional[SidebarDeliveryChannel] = None
@@ -361,13 +364,17 @@ class SidebarDiscussion:
         if not text.strip() or len(text) > SIDEBAR_SEND_MAX_CHARACTERS:
             raise SidebarAdmissionError(reason="invalid_local_question")
         joins_running_turn: bool = sidebar.phase != "ready"
+        stop_task: Optional[asyncio.Task[None]] = sidebar.stop_task if sidebar.phase == "stopping" else None
         if joins_running_turn:
             sidebar.waiting_messages += 1
         else:
             sidebar.phase = "answering"
+            sidebar.prompt_starting = True
         self._announce_status()
         sidebar.work = self._retain(
-            coroutine=self._run_question(sidebar=sidebar, question=text, waiting=joins_running_turn)
+            coroutine=self._run_question(
+                sidebar=sidebar, question=text, waiting=joins_running_turn, stop_task=stop_task
+            )
         )
 
     def stop_sidebar_turn(self, *, key: WorkflowSessionKeyDAO) -> None:
@@ -382,8 +389,12 @@ class SidebarDiscussion:
         if sidebar.phase != "answering":
             return
         sidebar.phase = "stopping"
+        sidebar.waiting_messages = 0
+        sidebar.prompt_starting = False
         self._announce_status()
-        sidebar.stop_task = self._retain(coroutine=self._stop_turn(sidebar=sidebar))
+        sidebar.stop_task = self._retain(
+            coroutine=self._stop_turn(sidebar=sidebar, pending_send=sidebar.work)
+        )
 
     def end_sidebar(self, *, key: WorkflowSessionKeyDAO) -> None:
         """Seal the sidebar, dismiss its view and focus the primary now; finalize in the background.
@@ -750,11 +761,20 @@ class SidebarDiscussion:
         self._port.show_sidebar_notice(message=notice)
         self._announce_status()
 
-    async def _run_question(self, *, sidebar: _LiveSidebar, question: str, waiting: bool) -> None:
-        """Queue one local question; a queue failure frees the sidebar for the next question."""
+    async def _run_question(
+        self,
+        *,
+        sidebar: _LiveSidebar,
+        question: str,
+        waiting: bool,
+        stop_task: Optional[asyncio.Task[None]],
+    ) -> None:
+        """Queue one local question; one typed while a turn stops is sent once that turn is over."""
+        if stop_task is not None:
+            await asyncio.wait({stop_task})
         await self._send(sidebar=sidebar, text=question, waiting=waiting)
 
-    async def _stop_turn(self, *, sidebar: _LiveSidebar) -> None:
+    async def _stop_turn(self, *, sidebar: _LiveSidebar, pending_send: Optional[asyncio.Task[None]]) -> None:
         """Abort the turn, give untaken text back, resume the queue and return to ``ready`` once settled."""
         session: Optional[SloAgentSession] = sidebar.session
         queue: Optional[SidebarPromptQueue] = sidebar.queue
@@ -763,22 +783,21 @@ class SidebarDiscussion:
         try:
             if session is not None and poller is not None and queue is not None:
                 run = self._abort_running_turn(session=session, poller=poller)
-                await self._join_pending_send(sidebar=sidebar)
+                await self._join_pending_send(pending_send=pending_send)
                 texts: list[str] = await queue.cancel_untaken(poller=poller)
-                if poller.current_run_task is not run:
+                if poller.current_run_task not in (None, run):
                     run = self._abort_running_turn(session=session, poller=poller)
-                sidebar.waiting_messages = 0
                 if texts:
                     self._port.restore_sidebar_draft(key=sidebar.key, text="\n\n".join(texts))
                 poller.resume()
-            if run is not None:
-                await asyncio.wait({run})
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - a failed stop must still leave the sidebar usable
             log_error(msg="sidebar_stop_failed")
             if poller is not None:
                 poller.resume()
+        if run is not None:
+            await asyncio.wait({run})
         self._return_to_ready(sidebar=sidebar)
 
     @staticmethod
@@ -793,37 +812,47 @@ class SidebarDiscussion:
         return run
 
     @staticmethod
-    async def _join_pending_send(*, sidebar: _LiveSidebar) -> None:
-        """Let the operator's latest message finish reaching the queue, so stopping can take it back."""
-        work: Optional[asyncio.Task[None]] = sidebar.work
-        if work is None or work.done() or work is asyncio.current_task():
+    async def _join_pending_send(*, pending_send: Optional[asyncio.Task[None]]) -> None:
+        """Let the messages typed before the stop finish reaching the queue, so stopping can take them back."""
+        if pending_send is None or pending_send.done():
             return
-        await asyncio.wait({work}, timeout=SIDEBAR_ABORT_GRACE_SECONDS)
+        await asyncio.wait({pending_send}, timeout=SIDEBAR_ABORT_GRACE_SECONDS)
 
     def _return_to_ready(self, *, sidebar: _LiveSidebar) -> None:
-        """Leave ``stopping`` for ``ready``; an end that won the race is left alone."""
+        """Leave ``stopping``: ``ready``, or still busy when a message typed meanwhile runs next."""
         if sidebar.sealed or sidebar.phase != "stopping":
             return
-        sidebar.phase = "ready"
+        sidebar.phase = "answering" if sidebar.waiting_messages > 0 else "ready"
         self._announce_status()
 
     async def _send(self, *, sidebar: _LiveSidebar, text: str, waiting: bool) -> None:
-        """Send one prompt to the sidebar's own queue; the poller runs it."""
+        """Send one prompt to the sidebar's own queue, in typing order; the poller runs it."""
         queue: Optional[SidebarPromptQueue] = sidebar.queue
         if queue is None or sidebar.sealed:
             return
         try:
-            await queue.send(text=text)
+            async with sidebar.send_order:
+                await queue.send(text=text)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - one unsent question never ends the sidebar
             log_error(msg="sidebar_prompt_send_failed")
-            if waiting:
-                sidebar.waiting_messages = max(0, sidebar.waiting_messages - 1)
-            elif not sidebar.sealed and sidebar.phase == "answering" and not sidebar.turn_begun:
-                sidebar.phase = "ready"
+            self._forget_unsent(sidebar=sidebar, waiting=waiting)
+            self._port.restore_sidebar_draft(key=sidebar.key, text=text)
             self._port.show_sidebar_notice(message=SIDEBAR_DELIVERY_NOTICES["queue_unavailable"])
             self._announce_status()
+
+    @staticmethod
+    def _forget_unsent(*, sidebar: _LiveSidebar, waiting: bool) -> None:
+        """Stop counting a message that never reached the queue; with nothing left to run, be ready."""
+        if sidebar.sealed or sidebar.phase != "answering":
+            return
+        if waiting:
+            sidebar.waiting_messages = max(0, sidebar.waiting_messages - 1)
+        else:
+            sidebar.prompt_starting = False
+        if not sidebar.turn_begun and not sidebar.prompt_starting and sidebar.waiting_messages == 0:
+            sidebar.phase = "ready"
 
     # ---- turn presentation (called by the sidebar's turn runner) -------------
 
@@ -831,18 +860,37 @@ class SidebarDiscussion:
         """A turn started, typed by the operator or not: the sidebar is answering."""
         if sidebar.sealed:
             return
-        sidebar.phase = "answering"
         sidebar.turn_begun = True
-        sidebar.waiting_messages = max(0, sidebar.waiting_messages - 1)
+        if sidebar.phase != "stopping":
+            sidebar.phase = "answering"
+            self._count_started_prompt(sidebar=sidebar)
         self._announce_status()
         await self._port.begin_sidebar_turn(key=sidebar.key, text=text)
+
+    @staticmethod
+    def _count_started_prompt(*, sidebar: _LiveSidebar) -> None:
+        """Stop counting the prompt that just started; one asked while idle was never counted as waiting."""
+        if sidebar.prompt_starting:
+            sidebar.prompt_starting = False
+            return
+        sidebar.waiting_messages = max(0, sidebar.waiting_messages - 1)
+
+    @staticmethod
+    def _is_operator_steering(*, event: AgentStreamEventDAO) -> bool:
+        """Return whether the agent just took a message the operator typed, not a workflow's report or note."""
+        return (
+            event.kind == "steering_applied"
+            and event.sub_agent_id is None
+            and event.delivery_kind == "forced_prompt"
+            and event.sender_name == OPERATOR_SENDER_LABEL
+        )
 
     async def _present_event(self, *, sidebar: _LiveSidebar, event: AgentStreamEventDAO) -> None:
         """Paint one live event; nothing is shown once the sidebar is sealed."""
         if sidebar.sealed:
             return
-        if event.kind == "steering_applied" and event.sub_agent_id is None and sidebar.waiting_messages > 0:
-            sidebar.waiting_messages -= 1
+        if sidebar.phase == "answering" and self._is_operator_steering(event=event):
+            sidebar.waiting_messages = max(0, sidebar.waiting_messages - 1)
             self._announce_status()
         await self._port.present_sidebar_event(key=sidebar.key, event=event)
 

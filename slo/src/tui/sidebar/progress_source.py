@@ -7,9 +7,12 @@ mounted owner.
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import TYPE_CHECKING, Optional, Protocol
 
 from src.tui.workflows.dao import SessionProgressSnapshotDAO, WorkflowSessionKeyDAO, WorkflowSessionRowDAO
+
+if TYPE_CHECKING:
+    from src.tui.workflows.service import DetachedWorkflowAppService
 
 __all__ = ["SidebarProgressSource"]
 
@@ -23,4 +26,12 @@ class SidebarProgressSource(Protocol):
 
     async def load_sidebar_progress(self, *, key: WorkflowSessionKeyDAO) -> SessionProgressSnapshotDAO:
         """Return one sidebar's bounded progress."""
+        ...
+
+    def find_workflow_service(self, *, key: WorkflowSessionKeyDAO) -> Optional["DetachedWorkflowAppService"]:
+        """Return the service of the sidebar that owns the workflow row ``key``, else ``None``."""
+        ...
+
+    async def refresh_sidebar_workflows(self) -> None:
+        """Re-read the workflows every sidebar launched; failures never reach the caller."""
         ...

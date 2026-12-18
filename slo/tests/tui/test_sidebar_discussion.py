@@ -32,7 +32,6 @@ from src.agents.slo_agent.history.dao import SessionHistoryEventDAO, SessionHist
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.sessions.dao import SessionConfigDAO
 from src.agents.slo_agent.sessions.service import SloAgentSession
-from src.agents.slo_agent.sessions.sidebar_config import SIDEBAR_SYSTEM_PROMPT
 from src.auth.credential_dao import AuthType, CredentialDAO, ProviderName
 from src.auth.credential_resolver import CredentialResolver
 from src.channels.gateway import ChannelGateway
@@ -92,6 +91,7 @@ class ToolRecordingFauxChatModel(GatedFauxChatModel):
             provider_calls=self.provider_calls,
         )
         clone.bound_tools = list(tools)  # type: ignore[arg-type]
+        clone.provider_calls = self.provider_calls
         clone.call_tools = self.call_tools
         clone._first_call_gate_consumed = self._first_call_gate_consumed
         return clone
@@ -382,30 +382,6 @@ async def test_sidebar_rejects_noncanonical_parent_id(tmp_path: Path, primary_id
         assert len(model.queue) == 1
 
 
-async def test_sidebar_opens_without_live_channel_binding(tmp_path: Path) -> None:
-    """With the channel queue unavailable, the sidebar still opens, answers and persists locally."""
-    blocker: Path = tmp_path / "not-a-directory"
-    blocker.write_text("a file where the channel database directory should be", encoding="utf-8")
-    unusable: ChannelGateway = ChannelGateway(repository=ChannelRepository(db_path=blocker / "channels.db"))
-    provider: FauxChatModel = answer(content="Local answer.")
-    async with sidebar_world(tmp_path=tmp_path, models=[provider], channel_gateway=unusable) as world:
-        assert world.app._channel_adapter is None
-        await world.submit(line=f"/sidebar {SUBJECT}")
-        await world.wait(description="sidebar modal", predicate=lambda: world.progress_screen() is not None)
-        await world.wait(
-            description="sidebar answered and persisted",
-            predicate=lambda: any(
-                event.get("kind") == "run_completed"
-                for sidebar_id in world.sidebar_ids()
-                for event in world.sidebar_events(sidebar_id=sidebar_id)
-            ),
-        )
-        (sidebar_id,) = world.sidebar_ids()
-        assert world.sidebar_record(sidebar_id=sidebar_id)["sidebar"]["sidebar_subject"] == SUBJECT  # type: ignore[index]
-        await world.pilot.press("escape")
-        await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
-
-
 # ---------------------------------------------------------------------------
 # A4
 # ---------------------------------------------------------------------------
@@ -415,7 +391,7 @@ _REQUEST_LIMIT_BYTES: int = 24_576
 
 @pytest.mark.parametrize("model_name", ["gpt-5.4", "claude-opus-4-8"], ids=["direct-openai", "claude-direct"])
 async def test_sidebar_pins_route_and_bounds_provider_requests(tmp_path: Path, model_name: str) -> None:
-    """The sidebar keeps the primary's route and reasoning, uses no tools, and bounds every request."""
+    """The sidebar keeps the primary's route and reasoning, has tools, and sends its bounded opening once."""
     primary_release: asyncio.Event = asyncio.Event()
     primary_release.set()
     primary: GatedFauxChatModel = gated(
@@ -470,25 +446,18 @@ async def test_sidebar_pins_route_and_bounds_provider_requests(tmp_path: Path, m
         assert record["session_role"] == "sub_agent"
         assert record["sidebar"]["reasoning_level"] == session.active_reasoning_level  # type: ignore[index]
         assert len(sidebar.provider_calls) == 2, "one provider call per turn: no summarizer, no continuation"
-        assert sidebar.call_tools == [[], []], "no sidebar provider request carries bound or passed tools"
+        assert all(sidebar.call_tools), "every sidebar provider request carries the session's tools"
         for call in sidebar.provider_calls:
-            assert (
-                len(call) == 2
-            ), "each turn is a fresh native conversation: one system and one human message"
-            system, human = call
-            assert SIDEBAR_SYSTEM_PROMPT in system
-            assert len(human.encode("utf-8")) <= _REQUEST_LIMIT_BYTES
-            assert set(json.loads(human)) <= {
-                "sidebar_subject",
-                "excerpt",
-                "question",
-                "sidebar_history",
-                "primary_context",
-            }
-        first, second = (json.loads(call[1]) for call in sidebar.provider_calls)
-        assert first["question"] is None and first["primary_context"]
-        assert second["question"] == "Which one first?"
-        assert len(second["sidebar_history"]) == 1
+            system, opening = call[0], call[1]
+            assert "sidebar" not in system.lower().split("\n", 1)[0]
+            assert opening.startswith("This is a sidebar discussion.")
+            assert len(opening.encode("utf-8")) <= _REQUEST_LIMIT_BYTES
+            assert f"Subject: {SUBJECT}" in opening
+        first, second = sidebar.provider_calls
+        assert first[1:] == second[1:3], "the opening and the subject are replayed unchanged"
+        assert first[2] == SUBJECT
+        assert second[-1] == "Which one first?"
+        assert len([text for text in second if text.startswith("This is a sidebar discussion.")]) == 1
         assert world.completed_runs(session_id=PRIMARY_ID) == 3
         await world.pilot.press("escape")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
@@ -785,17 +754,18 @@ async def test_sidebar_discusses_ends_and_reopens(tmp_path: Path) -> None:
         await world.pilot.press("escape")
         await world.wait(description="history closed", predicate=lambda: world.progress_screen() is None)
 
-        first_envelope, second_envelope = (json.loads(call[1]) for call in provider.provider_calls[:2])
-        assert first_envelope["question"] is None
-        first_operator_text: str = first_envelope["sidebar_subject"]
-        assert first_operator_text == "What are the options for?"
+        first_call, second_call = provider.provider_calls[:2]
+        first_operator_text: str = SUBJECT
+        assert first_call[1].startswith("This is a sidebar discussion.")
+        assert first_call[2] == first_operator_text
+        assert second_call[-1] == "And the second question?"
         stored_user_messages: list[str] = [
             str(event["payload"].get("content", ""))  # type: ignore[union-attr, attr-defined]
             for event in world.sidebar_events(sidebar_id=sidebar_id)
             if event.get("kind") == "user_message"
         ]
         assert stored_user_messages == [first_operator_text, "And the second question?"]
-        assert second_envelope["sidebar_history"][0]["user"] == first_operator_text
+        assert first_operator_text in second_call and "First answer." in second_call
 
 
 async def _seed_sidebar(

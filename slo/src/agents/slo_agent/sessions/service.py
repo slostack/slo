@@ -162,7 +162,6 @@ from src.agents.slo_agent.sessions.dao import (
     SessionConfigDAO,
     SidebarModelDAO,
     SidebarRequestDAO,
-    SidebarRunPolicyDAO,
 )
 from src.agents.slo_agent.sessions.sidebar_config import SidebarModelDriftError, SidebarSessionConfig
 from src.agents.slo_agent.sessions.usage import (
@@ -897,6 +896,16 @@ class SloAgentSession:
         """Return the retained construction seam, never a native lifecycle owner."""
         return self._bridge_adapter_class
 
+    @property
+    def configured_workspace_file(self) -> Optional[Path]:
+        """Return the workspace file this session was configured with, or ``None``."""
+        return self._config.workspace_file if self._config is not None else None
+
+    @property
+    def configured_plugin_paths(self) -> list[Path]:
+        """Return a copy of the explicit plugin paths this session was configured with."""
+        return list(self._plugin_paths)
+
     def get_connector_service(self) -> Optional[ConnectorService]:
         """Return the session-owned connector service, if agent tools initialized it.
 
@@ -1154,7 +1163,6 @@ class SloAgentSession:
             if extension_tools
             else None
         )
-        core_tools_enabled: bool = self._run_feature_enabled(flag="enable_core_tools")
         agent = SloAgent(
             model_name=self.active_model_name,
             connector_service=self._connector_service,
@@ -1167,8 +1175,7 @@ class SloAgentSession:
             cwd=str(self._config.workdir),
             workspace_file=resolved_workspace_file,
             session_id=self._session_id,
-            tools=all_tools if core_tools_enabled else [],
-            discover_project_context=self._run_feature_enabled(flag="discover_project_context"),
+            tools=all_tools,
             append_system_prompt=self._config.append_system_prompt,
             plugin_dispatcher=self._plugin_dispatcher,
             snapshot=self.catalog_snapshot,
@@ -1186,22 +1193,6 @@ class SloAgentSession:
         if self._prepared_bridge_adapter is not None:
             self._prepared_bridge_agent = agent
         return agent
-
-    def _run_policy(self) -> Optional[SidebarRunPolicyDAO]:
-        """Return the run-feature switches of this session; ``None`` keeps every feature on."""
-        return self._config.sidebar_run_policy if self._config is not None else None
-
-    def _run_feature_enabled(self, *, flag: str) -> bool:
-        """Return whether one run feature is on; every session without a policy keeps all on.
-
-        Args:
-            flag (str): ``SidebarRunPolicyDAO`` field name.
-
-        Returns:
-            bool: ``True`` when there is no policy or the policy keeps the feature on.
-        """
-        policy: Optional[SidebarRunPolicyDAO] = self._run_policy()
-        return True if policy is None else bool(getattr(policy, flag))
 
     def lend_loaded_plugins(self) -> LoadedPluginsDAO:
         """Hand out this session's loaded plugin state so another session can share it.
@@ -1235,8 +1226,6 @@ class SloAgentSession:
             A session that adopted another session's plugins never loads its own.
         """
         if self._plugin_source is not None:
-            return
-        if not self._run_feature_enabled(flag="discover_plugins"):
             return
         from src.agents.slo_agent.plugins.loader import PluginLoader
 
@@ -1854,7 +1843,7 @@ class SloAgentSession:
         sidebar_request: SidebarRequestDAO,
         sidebar_model: SidebarModelDAO,
     ) -> "SloAgentSession":
-        """Create the sidebar's history and a fresh pinned, tool-less session for it.
+        """Create the sidebar's history and a fresh pinned session for it that shares this one's plugins.
 
         Args:
             sidebar_session_id (str): Canonical UUID allocated for the sidebar.
@@ -1882,7 +1871,10 @@ class SloAgentSession:
             history_root=history_root,
         )
         sidebar: SloAgentSession = SloAgentSession.build(
-            config=config, catalog_snapshot=sidebar_model.snapshot
+            config=config,
+            catalog_snapshot=sidebar_model.snapshot,
+            bridge_adapter_class=self.bridge_adapter_class,
+            plugin_source=self,
         )
         if (
             sidebar.routed_model_name != pinned.model_name
@@ -4811,9 +4803,7 @@ class SloAgentSession:
             display_text=display_text,
             persist_user_message=True,
             excluded_turn_ids=frozenset(),
-            preflight_compaction_mode=(
-                "respect_dirty_flag" if self._run_feature_enabled(flag="enable_compaction") else "skip"
-            ),
+            preflight_compaction_mode="respect_dirty_flag",
             source_failed_turn_id=None,
             submission_attempt_number=1,
             max_submission_attempts=provider_stream_continuation_max_attempts(),
@@ -5552,8 +5542,6 @@ class SloAgentSession:
         )
         if stream_reconnect_plan is not None:
             return stream_reconnect_plan
-        if not self._run_feature_enabled(flag="enable_continuations"):
-            return None
         stream_continuation_plan: Optional[PromptAttemptPlanDAO] = (
             await self._derive_stream_continuation_attempt_plan(
                 plan=plan,
@@ -6166,9 +6154,7 @@ class SloAgentSession:
             None if is_bridge else self._build_iteration_retry_policy(policy=policy)
         )
         iteration_recovery_policy: Optional[IterationRecoveryPolicy] = (
-            None
-            if is_bridge or not self._run_feature_enabled(flag="enable_continuations")
-            else self._build_iteration_recovery_policy()
+            None if is_bridge else self._build_iteration_recovery_policy()
         )
         stream_timeout_seconds: float = _stream_inactivity_timeout_seconds()
         self.agent._plugin_dispatcher = self._plugin_dispatcher
@@ -7094,8 +7080,6 @@ class SloAgentSession:
         """
         if not self._enable_history or self._history_store is None:
             return []
-        if not self._run_feature_enabled(flag="replay_history"):
-            return []
         events: list[SessionHistoryEventDAO] = await self._history_store.load_events(
             session_id=self._session_id,
         )
@@ -7173,8 +7157,6 @@ class SloAgentSession:
             force (bool, optional): When ``True``, bypass the threshold check
                 and compact immediately. Defaults to ``False``.
         """
-        if not self._run_feature_enabled(flag="enable_compaction"):
-            return False
         if not self._enable_history or self._history_store is None:
             return False
         if self._agent is None or self._agent.llm is None:

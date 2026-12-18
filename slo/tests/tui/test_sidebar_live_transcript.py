@@ -261,36 +261,50 @@ def _completed():  # type: ignore[no-untyped-def]
 
 
 async def test_failed_turn_shows_its_reason(tmp_path: Path) -> None:
-    """A5: a mid-answer failure keeps the partial answer, shows the reason and accepts the next question."""
-    model = scripted(
-        scripts=[
-            [AIMessageChunk(content=[{"type": "text", "text": "Partial answer so far."}]), _tail("lost")],
-            [AIMessageChunk(content=[{"type": "text", "text": "Second try works."}])],
-        ],
-        fail_with="the provider dropped the stream",
+    """A5: a failure the session cannot recover from keeps the partial answer, shows the reason and frees the sidebar."""
+    failures_left: list[int] = [10_000]
+
+    class _FailsOnceWithAConfigurationError(GatedFauxChatModel):
+        """Streams one chunk, then fails every call, so the session's own recovery runs out."""
+
+        def bind_tools(self, tools, *, tool_choice=None, **kwargs):  # type: ignore[no-untyped-def, override]
+            """Return a clone of this class that shares the failure budget."""
+            clone = _FailsOnceWithAConfigurationError(
+                responses=list(self.queue),
+                chunk_scripts=list(self.chunk_queue),
+                first_call_release=self.first_call_release,
+                provider_calls=self.provider_calls,
+            )
+            clone.bound_tools = list(tools)
+            return clone
+
+        async def _hold_or_fail_between_chunks(self) -> None:
+            """Fail every streamed answer."""
+            if failures_left[0] > 0:
+                failures_left[0] -= 1
+                raise ValueError("the provider dropped the stream")
+
+    release: asyncio.Event = asyncio.Event()
+    release.set()
+    scripts = [
+        [AIMessageChunk(content=[{"type": "text", "text": "Partial answer so far."}]), _tail("lost")],
+        [AIMessageChunk(content=[{"type": "text", "text": "Second try works."}])],
+    ]
+    model = _FailsOnceWithAConfigurationError(
+        responses=[FauxChatModel.assistant_message(content="unused") for _ in scripts],
+        chunk_scripts=scripts,
+        first_call_release=release,
     )
     async with sidebar_world(tmp_path=tmp_path, models=[model]) as world:
         screen = await open_sidebar(world=world)
         await world.wait(
             description="reason painted",
-            predicate=lambda: "the provider dropped the stream" in painted(screen=screen),
+            predicate=lambda: "(could not recover automatically)" in painted(screen=screen),
         )
         assert "Partial answer so far." in painted(screen=screen)
         await world.wait(description="turn over", predicate=lambda: _can_ask(screen=screen))
-        assert painted(screen=screen).count("the provider dropped the stream") == 1
+        assert painted(screen=screen).count("(could not recover automatically)") == 1
         assert "Sidebar answer failed." not in world.notices()
-        await world.wait(
-            description="ready to ask",
-            predicate=lambda: screen._send_button is not None and _can_ask(screen=screen),
-        )
-        editor = screen.query_one("#sidebar-editor")
-        editor.load_text("Try again?")  # type: ignore[attr-defined]
-        editor.focus()
-        await world.pilot.press("enter")
-        await world.wait(
-            description="second answer painted",
-            predicate=lambda: "Second try works." in painted(screen=screen),
-        )
         await world.pilot.press("escape")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 

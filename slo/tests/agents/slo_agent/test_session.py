@@ -2628,10 +2628,8 @@ class TestSidebarSession:
         assert captured.settings.reasoning_level == parent.resolve_effective_reasoning().active_level
 
     @pytest.mark.asyncio
-    async def test_build_sets_the_pinned_tool_less_config(self, tmp_path: Path) -> None:
-        """The sidebar config holds exactly the values Change 4 lists."""
-        from src.agents.slo_agent.sessions.sidebar_config import SIDEBAR_SYSTEM_PROMPT
-
+    async def test_build_derives_a_normal_config_from_the_parent(self, tmp_path: Path) -> None:
+        """The sidebar config is the parent's, pinned to its model; prompt and extra tools stay unset."""
         parent, sidebar = await self._sidebar(tmp_path=tmp_path)
         config: SessionConfigDAO | None = sidebar._config
         assert config is not None
@@ -2639,21 +2637,13 @@ class TestSidebarSession:
         assert config.model_name == "gpt-5.4"
         assert config.reasoning_level == parent.capture_sidebar_model().settings.reasoning_level
         assert config.model_pool_dao is None
-        assert config.system_prompt == SIDEBAR_SYSTEM_PROMPT
-        assert config.extra_tools == [] and config.plugin_paths == []
-        assert config.workspace_file is None
+        assert config.system_prompt is None
+        assert not config.extra_tools
+        assert config.plugin_paths == parent.configured_plugin_paths
+        assert config.workspace_file == parent.configured_workspace_file
         assert config.parent_session_id == parent.session_id
         assert config.session_role == "sub_agent"
         assert config.workdir == parent.workdir
-        assert config.sidebar_run_policy is not None
-        assert config.sidebar_run_policy.model_dump() == {
-            "enable_core_tools": False,
-            "discover_project_context": False,
-            "discover_plugins": False,
-            "enable_compaction": False,
-            "enable_continuations": False,
-            "replay_history": False,
-        }
         assert sidebar.session_id != parent.session_id
 
     @pytest.mark.asyncio
@@ -2693,20 +2683,19 @@ class TestSidebarSession:
                 )
 
     @pytest.mark.asyncio
-    async def test_policy_off_skips_plugin_discovery(self, tmp_path: Path) -> None:
-        """A sidebar never loads plugins; a primary still does."""
+    async def test_sidebar_shares_the_parents_loaded_plugins(self, tmp_path: Path) -> None:
+        """A sidebar adopts the parent's plugin registry and dispatcher instead of loading its own."""
         parent, sidebar = await self._sidebar(tmp_path=tmp_path)
 
-        assert sidebar._plugin_registry is None
         assert parent._plugin_registry is not None
+        assert sidebar._plugin_registry is parent._plugin_registry
+        assert sidebar._plugin_dispatcher is parent._plugin_dispatcher
 
     @pytest.mark.asyncio
-    async def test_policy_off_builds_agent_without_core_tools_or_project_context(
-        self, tmp_path: Path
-    ) -> None:
-        """The sidebar's agent has no tools and no discovered project context."""
+    async def test_sidebar_agent_has_the_parents_tools_and_project_context(self, tmp_path: Path) -> None:
+        """The sidebar's agent is built like the parent's: same tools, same discovered context."""
         (tmp_path / ".git").mkdir()
-        (tmp_path / "SLO.md").write_text("Sidebar must never see this.")
+        (tmp_path / "SLO.md").write_text("Everyone sees this.")
         parent, sidebar = await self._sidebar(tmp_path=tmp_path)
         faux: FauxChatModel = FauxChatModel(responses=[])
 
@@ -2717,47 +2706,23 @@ class TestSidebarSession:
             sidebar_agent: SloAgent = sidebar.agent
             primary_agent: SloAgent = parent.agent
 
-        assert sidebar_agent.tools == []
-        assert sidebar_agent.context_files == []
-        assert primary_agent.tools != []
-        assert any("Sidebar must never see this." in entry.content for entry in primary_agent.context_files)
+        assert sidebar_agent.tools != []
+        assert [tool.name for tool in sidebar_agent.tools] == [tool.name for tool in primary_agent.tools]
+        assert any("Everyone sees this." in entry.content for entry in sidebar_agent.context_files)
 
     @pytest.mark.asyncio
-    async def test_policy_off_disables_compaction(self, tmp_path: Path) -> None:
-        """No compaction, forced or not, and the first attempt skips preflight compaction."""
+    async def test_sidebar_compacts_like_any_session(self, tmp_path: Path) -> None:
+        """The first attempt of a sidebar turn respects the compaction dirty flag."""
         _, sidebar = await self._sidebar(tmp_path=tmp_path)
 
-        forced: bool = await sidebar._run_compaction_if_needed(turn_id="t", force=True)
         plan: PromptAttemptPlanDAO = sidebar._build_initial_attempt_plan(text="hi")
 
-        assert forced is False
-        assert plan.preflight_compaction_mode == "skip"
+        assert plan.preflight_compaction_mode == "respect_dirty_flag"
 
     @pytest.mark.asyncio
-    async def test_policy_off_disables_overflow_and_stream_continuation_plans(self, tmp_path: Path) -> None:
-        """An overflow failure yields no recovery plan and no compaction for a sidebar."""
-        from src.agents.slo_agent.sessions.service import PromptAttemptResultDAO
-
-        parent, sidebar = await self._sidebar(tmp_path=tmp_path)
-        plan = PromptAttemptPlanDAO(attempt_kind="initial", text="hello")
-        result = PromptAttemptResultDAO(
-            turn_id="t-failed",
-            terminal_kind="run_failed",
-            final_response="",
-            aborted=False,
-            error=RuntimeError("context_length_exceeded"),
-            overflow_recovery_eligible=True,
-        )
-
-        assert await sidebar._derive_next_attempt_plan(plan=plan, result=result) is None
-        assert parent._build_initial_attempt_plan(text="hi").preflight_compaction_mode == "respect_dirty_flag"
-
-    @pytest.mark.asyncio
-    async def test_each_turn_sends_system_plus_one_human_and_stores_operator_text(
-        self, tmp_path: Path
-    ) -> None:
-        """Turn 2 sends [System, Human(envelope)]; history keeps the operator's question."""
-        from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+    async def test_each_turn_replays_everything_before_it(self, tmp_path: Path) -> None:
+        """Turn 2 sends the first question and answer again, ahead of the second question."""
+        from langchain_core.messages import AIMessage, BaseMessage
 
         seen: list[list[BaseMessage]] = []
 
@@ -2767,6 +2732,12 @@ class TestSidebarSession:
             def __init__(self, *, responses: list[AIMessage]) -> None:
                 """Store the scripted responses on the faux base model."""
                 super().__init__(responses=responses)
+
+            def bind_tools(self, tools, *, tool_choice=None, **kwargs):  # type: ignore[no-untyped-def, override]
+                """Keep recording after the agent binds its tools."""
+                clone = RecordingFaux(responses=list(self.queue))
+                clone.bound_tools = list(tools)
+                return clone
 
             async def _astream(self, messages, stop=None, run_manager=None, **kwargs):  # type: ignore[no-untyped-def]
                 seen.append(list(messages))
@@ -2784,17 +2755,15 @@ class TestSidebarSession:
             "src.agents.slo_agent.graph.LLMFactory.create",
             return_value=LLMBuildResult(llm=faux, supports_explicit_caching=False),
         ):
-            for envelope, question in (("ENVELOPE-1", "Why?"), ("ENVELOPE-2", "And then?")):
-                async for _ in sidebar.invoke(text=envelope, display_text=question):
+            for question in ("Why?", "And then?"):
+                async for _ in sidebar.invoke(text=question):
                     pass
 
-        assert [type(m) for m in seen[1]] == [SystemMessage, HumanMessage]
-        assert seen[1][1].content == "ENVELOPE-2"
-        assert sidebar.history_store is not None
-        events = await sidebar.history_store.load_events(session_id=sidebar.session_id)
-        stored: list[str | None] = [e.payload.content for e in events if e.kind == "user_message"]
-        assert stored == ["Why?", "And then?"]
-        assert all("ENVELOPE" not in (e.payload.content or "") for e in events)
+        assert [str(message.content) for message in seen[1][1:]] == [
+            "Why?",
+            "first answer",
+            "And then?",
+        ]
 
 
 class TestAgentBuiltOffTheEventLoop:

@@ -3575,7 +3575,7 @@ class SloTUI(App):
     def is_sidebar_binding_current(self) -> bool:
         """Return whether the sidebar owner still serves the app's selected session.
 
-        A missing or quiesced channel binding does not matter: a sidebar never uses the queue.
+        A missing channel binding does not matter: the sidebar opens its own queue on the app's channel.
         """
         return (
             not (self._app_closing or self._session_transitioning)
@@ -3663,6 +3663,30 @@ class SloTUI(App):
     def show_sidebar_notice(self, *, message: str) -> None:
         """Show one fixed local sidebar notice; nothing is written to the transcript."""
         self.notify(message=message, markup=False)
+
+    def attach_sidebar_capabilities(self, *, session: SloAgentSession, gateway: ChannelGateway) -> None:
+        """Give a sidebar session its own confirmation gate, then the main session's tools and prompt."""
+        session.set_connector_confirmation_gate(gate=TuiConfirmationGate(presenter=self))
+        self._attach_pool_to_session(session=session, channel_gateway=gateway)
+
+    async def open_sidebar_gateway(self) -> ChannelGateway:
+        """Return the app's open gateway, starting the TUI channel when the main session has none.
+
+        Raises:
+            SidebarAdmissionError: ``queue_unavailable`` when the queue or its channel cannot open.
+        """
+        await self._start_channel_delivery()
+        gateway: Optional[ChannelGateway] = self._channel_gateway
+        if gateway is None or self._channel_adapter is None:
+            raise SidebarAdmissionError(reason="queue_unavailable")
+        return gateway
+
+    def sidebar_channel_id(self) -> UUID:
+        """Return the TUI channel id sidebar prompts travel through."""
+        adapter: Optional[TuiChannelAdapter] = self._channel_adapter
+        if adapter is None:
+            raise SidebarAdmissionError(reason="queue_unavailable")
+        return adapter.channel.id
 
     def sidebar_delivery_channel(self) -> Optional[TuiChannelAdapter]:
         """Return the live TUI channel adapter a sidebar may send through, or ``None`` when unbound."""

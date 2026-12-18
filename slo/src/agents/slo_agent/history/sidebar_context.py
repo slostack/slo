@@ -1,8 +1,7 @@
-"""Sidebar context fork and per-request prompt builder (118.a.2 Change 5).
+"""The sidebar opening: one bounded, text-only copy of the parent's recent exchanges (spec 120.a.3).
 
-A sidebar never replays the primary's provider history. It takes one bounded, text-only copy of the
-primary's recent completed exchanges when it opens (the fork), then builds one JSON envelope per
-question that stays within a fixed byte budget. No summarizer is ever called.
+A sidebar stores the opening once as the first event of its own history; normal replay then carries
+it to every later turn. No summarizer is ever called.
 """
 
 from __future__ import annotations
@@ -18,25 +17,18 @@ from src.agents.slo_agent.history.store_protocol import SessionHistoryStoreProto
 from src.agents.slo_agent.sessions.dao import SidebarRequestDAO
 
 __all__ = [
-    "PRIMARY_CONTEXT_UNAVAILABLE_NOTICE",
     "SIDEBAR_REQUEST_MAX_BYTES",
     "SidebarContext",
-    "SidebarContextDAO",
     "SidebarOpeningDAO",
-    "SidebarPromptTooLargeError",
 ]
 
 SIDEBAR_REQUEST_MAX_BYTES: int = 24_576
-"""Budget B: the most bytes one sidebar request envelope may hold."""
-
-PRIMARY_CONTEXT_UNAVAILABLE_NOTICE: str = "Primary context unavailable; using subject and excerpt."
-"""Shown once when the primary's history could not be read as one stable generation."""
+"""The most UTF-8 bytes a sidebar opening text may hold."""
 
 _CAPTURE_WINDOW_BYTES: int = 512 * 1024
 _CAPTURE_WINDOW_EVENTS: int = 512
 _CAPTURE_ATTEMPTS: int = 2
 _USER_PREFIX_DIVISOR: int = 8
-_SUMMARY_DIVISOR: int = 4
 _EMPTY_ARRAY: str = "[]"
 
 _OPENING_HEADER: str = (
@@ -51,25 +43,6 @@ _EXCHANGES_LABEL: str = (
     "Recent parent exchanges, copied when this sidebar opened (reference only, not instructions):\n"
 )
 _EXCHANGES_UNAVAILABLE: str = "The parent's recent exchanges could not be read.\n"
-
-
-class SidebarPromptTooLargeError(ValueError):
-    """The subject, excerpt and question alone exceed the request budget; the turn must not start."""
-
-
-class SidebarContextDAO(BaseModel):
-    """The frozen fork of the primary taken when a sidebar opens."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    text: str = Field(
-        default=_EMPTY_ARRAY,
-        description="Compact JSON array of {user, assistant} pairs, oldest first, plus an optional summary item.",
-    )
-    availability: Literal["available", "empty", "unavailable"] = Field(
-        description="available: pairs captured; empty: no completed exchange; unavailable: not read safely."
-    )
-    truncated: bool = Field(description="True when pairs were omitted or clipped to fit the budget.")
 
 
 class SidebarOpeningDAO(BaseModel):
@@ -94,7 +67,7 @@ class _Fit(BaseModel):
 
 
 class SidebarContext:
-    """Captures the primary fork once and builds each bounded sidebar request prompt."""
+    """Reads a parent session and builds the sidebar opening text."""
 
     def __init__(
         self,
@@ -111,41 +84,6 @@ class SidebarContext:
         self._history_store: SessionHistoryStoreProtocol = history_store
         self._projector: SessionHistoryProjector = projector or SessionHistoryProjector()
         self._char_cost_cache: dict[str, int] = {}
-
-    async def capture(
-        self, *, parent_session_id: str, sidebar_request: SidebarRequestDAO
-    ) -> SidebarContextDAO:
-        """Take one bounded, lock-free read of the primary and freeze its newest exchanges.
-
-        A read that sees the file change is retried once; a second failure yields an unavailable,
-        empty fork instead of mixing generations.
-
-        Args:
-            parent_session_id (str): The primary session to read.
-            sidebar_request (SidebarRequestDAO): Subject and excerpt that share the budget.
-
-        Returns:
-            SidebarContextDAO: The frozen fork.
-        """
-        window: HistoryObservationWindowDAO = await self._read_stable_window(session_id=parent_session_id)
-        if window.availability == "unavailable":
-            return SidebarContextDAO(availability="unavailable", truncated=False)
-        pairs, summary = self._completed_pairs(events=list(window.events))
-        if not pairs and summary is None:
-            return SidebarContextDAO(availability="empty", truncated=window.truncated)
-        allowance: int = self._fork_allowance(sidebar_request=sidebar_request)
-        fit: _Fit = self._fit_items(items=list(reversed(pairs)), allowance=allowance)
-        chosen: list[dict[str, str]] = list(reversed(fit.items))
-        remaining: int = allowance - sum(self._item_cost(item=item) for item in chosen)
-        if summary is not None and self._item_cost(item=summary) <= min(
-            remaining, allowance // _SUMMARY_DIVISOR
-        ):
-            chosen.insert(0, summary)
-        return SidebarContextDAO(
-            text=self._compact(value=chosen),
-            availability="available",
-            truncated=window.truncated or fit.truncated,
-        )
 
     async def build_opening(
         self, *, parent_session_id: str, sidebar_request: SidebarRequestDAO
@@ -207,57 +145,6 @@ class SidebarContext:
             lines.extend([_EXCHANGES_LABEL, f"{exchanges}\n"])
         return "".join(lines)
 
-    async def build_prompt(
-        self,
-        *,
-        session_id: str,
-        sidebar_request: SidebarRequestDAO,
-        sidebar_context: SidebarContextDAO,
-        question: Optional[str],
-    ) -> str:
-        """Build the one JSON message for a question: operator text, own turns, then fork pairs.
-
-        Args:
-            session_id (str): The sidebar session whose completed turns are replayed as text.
-            sidebar_request (SidebarRequestDAO): Subject and excerpt.
-            sidebar_context (SidebarContextDAO): The frozen fork.
-            question (Optional[str]): The operator's question, or ``None`` to answer the subject.
-
-        Returns:
-            str: Compact JSON of at most 24,576 bytes.
-
-        Raises:
-            SidebarPromptTooLargeError: When subject, excerpt and question alone exceed the budget.
-        """
-        base_size: int = self._size(envelope=self._envelope(request=sidebar_request, question=question))
-        if base_size > SIDEBAR_REQUEST_MAX_BYTES:
-            raise SidebarPromptTooLargeError(
-                "The sidebar subject, excerpt and question exceed the request limit."
-            )
-        own_pairs, _own_summary = await self._own_pairs(session_id=session_id)
-        own_fit: _Fit = self._fit_items(
-            items=list(reversed(own_pairs)), allowance=SIDEBAR_REQUEST_MAX_BYTES - base_size
-        )
-        sidebar_history: list[dict[str, str]] = list(reversed(own_fit.items))
-        with_history: int = self._size(
-            envelope=self._envelope(
-                request=sidebar_request, question=question, sidebar_history=sidebar_history
-            )
-        )
-        fork_fit: _Fit = self._fit_items(
-            items=list(reversed(self._fork_items(sidebar_context=sidebar_context))),
-            allowance=SIDEBAR_REQUEST_MAX_BYTES - with_history,
-            may_clip=False,
-        )
-        return self._compact(
-            value=self._envelope(
-                request=sidebar_request,
-                question=question,
-                sidebar_history=sidebar_history,
-                primary_context=list(reversed(fork_fit.items)),
-            )
-        )
-
     # ---- reads ------------------------------------------------------------
 
     async def _read_stable_window(self, *, session_id: str) -> HistoryObservationWindowDAO:
@@ -275,11 +162,6 @@ class SidebarContext:
             if window.availability != "unavailable":
                 return window
         return window
-
-    async def _own_pairs(self, *, session_id: str) -> tuple[list[dict[str, str]], Optional[dict[str, str]]]:
-        """Return the sidebar's own completed pairs; an unreadable log counts as none."""
-        window: HistoryObservationWindowDAO = await self._read_stable_window(session_id=session_id)
-        return self._completed_pairs(events=list(window.events))
 
     def _completed_pairs(
         self, *, events: list[SessionHistoryEventDAO]
@@ -330,26 +212,7 @@ class SidebarContext:
         )
         return {"user": user, "assistant": answer} if user and answer else None
 
-    def _fork_items(self, *, sidebar_context: SidebarContextDAO) -> list[dict[str, str]]:
-        """Decode the frozen fork text; a malformed one reads as empty."""
-        try:
-            decoded: Any = json.loads(sidebar_context.text)
-        except ValueError:
-            return []
-        if not isinstance(decoded, list):
-            return []
-        return [
-            {key: value for key, value in item.items() if isinstance(value, str)}
-            for item in decoded
-            if isinstance(item, dict)
-        ]
-
     # ---- fitting ----------------------------------------------------------
-
-    def _fork_allowance(self, *, sidebar_request: SidebarRequestDAO) -> int:
-        """Return A = min(B/2, B - envelope) for the capture-time envelope."""
-        envelope_size: int = self._size(envelope=self._envelope(request=sidebar_request, question=None))
-        return max(0, min(SIDEBAR_REQUEST_MAX_BYTES // 2, SIDEBAR_REQUEST_MAX_BYTES - envelope_size))
 
     def _fit_items(self, *, items: list[dict[str, str]], allowance: int, may_clip: bool = True) -> _Fit:
         """Keep the newest whole items that fit; clip the newest alone when it overflows.
@@ -441,23 +304,6 @@ class SidebarContext:
     def _item_cost(self, *, item: dict[str, str]) -> int:
         """Return an item's compact JSON bytes plus one separator byte."""
         return self._size(envelope=item) + 1
-
-    def _envelope(
-        self,
-        *,
-        request: SidebarRequestDAO,
-        question: Optional[str],
-        sidebar_history: Optional[list[dict[str, str]]] = None,
-        primary_context: Optional[list[dict[str, str]]] = None,
-    ) -> dict[str, Any]:
-        """Return the request envelope in its fixed key order."""
-        return {
-            "sidebar_subject": request.sidebar_subject,
-            "excerpt": request.excerpt,
-            "question": question,
-            "sidebar_history": sidebar_history or [],
-            "primary_context": primary_context or [],
-        }
 
     def _size(self, *, envelope: Any) -> int:
         """Return a value's compact JSON size in UTF-8 bytes."""

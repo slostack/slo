@@ -1,7 +1,7 @@
 """``bash`` tool — cwd-bound shell with timeout + truncation + spill (sub-spec 01.d §4.4).
 
-Follows ``awesome-agi/build-agent-tools.md`` conventions. Description text is
-lifted verbatim from pi ``bash.ts:279``.
+Follows ``awesome-agi/build-agent-tools.md`` conventions. Description text
+follows pi ``bash.ts:279``, plus the no-input rule (spec 119).
 """
 
 from __future__ import annotations
@@ -263,6 +263,10 @@ class BashTool:
         ``_terminate_process_group`` later signals as a unit. Called once by
         ``invoke``.
 
+        ``stdin`` is ``/dev/null`` because the new session removes the kernel's
+        protection against background terminal reads: an inherited stdin would let the
+        command take key presses meant for the Slo prompt (spec 119).
+
         Args:
             command (str): Shell command line to execute.
 
@@ -274,6 +278,7 @@ class BashTool:
         """
         return await asyncio.create_subprocess_shell(
             command,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             cwd=os.getcwd(),
@@ -502,7 +507,7 @@ async def bash_tool(
     timeout: Optional[float] = None,
     config: RunnableConfig = None,  # type: ignore[assignment]
 ) -> str:
-    """Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 64KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.
+    """Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 64KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds. Commands run without input: a prompt receives end of input, so use non-interactive flags or pipe the answer in.
 
     Args:
         command (str): Shell command to execute under ``/bin/bash -c``.

@@ -77,6 +77,7 @@ class RecordingChildSpawn:
     async def __call__(
         self,
         *argv: str,
+        stdin: int,
         stdout: int,
         stderr: int,
         limit: int,
@@ -102,6 +103,7 @@ class HeldChildSpawn:
     async def __call__(
         self,
         *argv: str,
+        stdin: int,
         stdout: int,
         stderr: int,
         limit: int,
@@ -486,6 +488,7 @@ class ChannelChildSpawn:
     async def __call__(
         self,
         *argv: str,
+        stdin: int,
         stdout: int,
         stderr: int,
         limit: int,
@@ -746,6 +749,7 @@ class OwnedSleeperChildSpawn:
     async def __call__(
         self,
         *argv: str,
+        stdin: int,
         stdout: int,
         stderr: int,
         limit: int,
@@ -760,6 +764,7 @@ class OwnedSleeperChildSpawn:
             "import time; time.sleep(60)",
             "--session-id",
             session_id,
+            stdin=stdin,
             stdout=stdout,
             stderr=stderr,
             limit=limit,

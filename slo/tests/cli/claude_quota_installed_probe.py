@@ -150,6 +150,7 @@ async def main() -> None:
 
     async def spawn(
         *argv: str,
+        stdin: int,
         stdout: int,
         stderr: int,
         limit: int,
@@ -160,6 +161,7 @@ async def main() -> None:
 
         Args:
             argv (str): Production isolated CLI command; asserted before substitution.
+            stdin (int): Empty standard input setting borrowed from the real process owner.
             stdout (int): Pipe setting borrowed from the real process owner.
             stderr (int): Error pipe setting borrowed from the real process owner.
             limit (int): Stream reader buffer limit supplied by that owner.
@@ -184,6 +186,7 @@ async def main() -> None:
             str(checkout),
             "--child",
             *argv[4:],
+            stdin=stdin,
             stdout=stdout,
             stderr=stderr,
             limit=limit,

@@ -37,11 +37,25 @@ class RelaunchSpawn(Protocol):
         self,
         *argv: str,
         start_new_session: bool,
+        stdin: int,
         stdout: IO[bytes],
         stderr: IO[bytes],
         env: dict[str, str],
     ) -> asyncio.subprocess.Process:
-        """Create a workload with the supplied command and owned capture endpoints."""
+        """Create a workload with the supplied command and owned capture endpoints.
+
+        Args:
+            *argv (str): Command and its arguments.
+            start_new_session (bool): Whether the workload starts a new session.
+            stdin (int): Workload standard input endpoint, always ``DEVNULL`` so
+                background work never reads the user's keyboard.
+            stdout (IO[bytes]): Workload standard output capture endpoint.
+            stderr (IO[bytes]): Workload standard error capture endpoint.
+            env (dict[str, str]): Workload environment.
+
+        Returns:
+            asyncio.subprocess.Process: The spawned workload process.
+        """
         ...
 
 
@@ -133,6 +147,7 @@ class WorkflowRelauncher:
             process = await (spawn or asyncio.create_subprocess_exec)(
                 *cls._build_argv(handle=handle, launch_policy=launch_policy),
                 start_new_session=True,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=stdout_file,
                 stderr=stderr_file,
                 env=child_env,
@@ -310,6 +325,7 @@ class WorkflowRelauncher:
                 process = await (spawn or asyncio.create_subprocess_exec)(
                     *cls._build_argv(handle=handle, launch_policy=launch_policy),
                     start_new_session=True,
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=stdout_file,
                     stderr=stderr_file,
                     env=child_env,

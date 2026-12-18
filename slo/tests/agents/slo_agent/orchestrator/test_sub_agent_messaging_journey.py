@@ -70,6 +70,7 @@ class MessagingChildSpawn:
     async def __call__(
         self,
         *argv: str,
+        stdin: int,
         stdout: int,
         stderr: int,
         limit: int,

@@ -19,12 +19,9 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional, Protocol
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from config.logger import log_error
-from src.agents.slo_agent.channel_delivery.turn_runner import (
-    FAILED_RUN_EVENT_KINDS,
-    TurnOutcomeDAO,
-    TurnOutcomeTracker,
-)
+from src.agents.slo_agent.channel_delivery.turn_runner import TurnOutcomeDAO
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
+from src.agents.model_catalog.service import ModelPreparationRequiredError
 from src.agents.slo_agent.history.dao import (
     HistoryObservationWindowDAO,
     SessionHistoryEventDAO,
@@ -33,19 +30,18 @@ from src.agents.slo_agent.history.dao import (
     TURN_TERMINAL_EVENT_KINDS,
 )
 from src.agents.slo_agent.history.transcript import ReplayEntryProjector, TranscriptEntryDAO
-from src.agents.slo_agent.history.sidebar_context import (
-    SIDEBAR_REQUEST_MAX_BYTES,
-    SidebarContext,
-    SidebarContextDAO,
-    SidebarPromptTooLargeError,
-)
+from src.agents.slo_agent.history.sidebar_context import SidebarContext, SidebarOpeningDAO
 from src.agents.slo_agent.history.store_protocol import SessionHistoryStoreProtocol
 from src.agents.slo_agent.orchestrator.task_preview import TaskPreview
 from src.agents.slo_agent.sessions.dao import SidebarModelDAO, SidebarRequestDAO
 from src.agents.slo_agent.sessions.service import SloAgentSession
+from src.agents.slo_agent.unexecuted_tool_calls import UnexecutedToolCalls
+from src.channels.gateway import ChannelGateway
 from src.channels.dao import ChannelMessageDAO, NewMessageDAO
 from src.channels.errors import RecipientClosedError, UnknownParticipantError
 from src.tui.sidebar.dao import SidebarAnswerDAO
+from src.tui.sidebar.prompt_queue import SidebarPromptQueue
+from src.tui.sidebar.turn_runner import SidebarTurnRunner
 from src.tui.sidebar.errors import (
     SIDEBAR_DELIVERY_NOTICES,
     SIDEBAR_UNBOUND_HINT,
@@ -78,7 +74,7 @@ SIDEBAR_ABORT_GRACE_SECONDS: float = 2.0
 """How long the finalizer lets an aborted sidebar run settle before it cancels the task."""
 
 SIDEBAR_FINALIZE_FAILED_NOTICE: str = "Sidebar could not be finalized; it stays sealed."
-SIDEBAR_PROMPT_TOO_LARGE_NOTICE: str = "The sidebar question is too large for one request."
+SIDEBAR_UNEXECUTED_TOOL_CALLS_HINT: str = "This answer contains tool calls that never ran."
 SIDEBAR_START_FAILED_NOTICE: str = "Sidebar could not start."
 SIDEBAR_CONTEXT_UNAVAILABLE_NOTICE: str = "Primary context unavailable; using subject and excerpt."
 
@@ -88,7 +84,7 @@ SIDEBAR_SEND_RETENTION: timedelta = timedelta(days=30)
 _SidebarPhase = Literal["preparing", "ready", "answering", "ending", "failed"]
 _ApprovalState = Literal["sending", "queued", "accepted", "cancelled", "unconfirmed", "refused"]
 SIDEBAR_SEND_MAX_CHARACTERS: int = 65_536
-"""Largest queue message body; the attribution line counts toward it."""
+"""Largest queue message body; the attribution line counts toward it, and so does a typed question."""
 _SEND_NOTICES: dict[str, str] = {
     "queued": "Queued for parent",
     "accepted": "Accepted by parent",
@@ -155,6 +151,22 @@ class SidebarViewPort(Protocol):
         """Return the live channel binding of the selected session, or ``None`` when it has none."""
         ...
 
+    def attach_sidebar_capabilities(self, *, session: SloAgentSession, gateway: ChannelGateway) -> None:
+        """Give the sidebar session its own confirmation gate and the main session's tools; no I/O."""
+        ...
+
+    async def open_sidebar_gateway(self) -> ChannelGateway:
+        """Return the app's open gateway, opening the default one first when needed.
+
+        Raises:
+            SidebarAdmissionError: ``queue_unavailable`` when the queue cannot be opened.
+        """
+        ...
+
+    def sidebar_channel_id(self) -> UUID:
+        """Return the app's TUI channel id; valid after ``open_sidebar_gateway`` succeeded."""
+        ...
+
 
 class _SendOffer(NamedTuple):
     """What the modal may offer for the latest answer: an action bound to one turn, or the unbound hint."""
@@ -162,6 +174,7 @@ class _SendOffer(NamedTuple):
     action: Literal["none", "send", "retry"] = "none"
     turn_id: Optional[str] = None
     unbound: bool = False
+    hint: Optional[str] = None
 
 
 class _Approval:
@@ -184,16 +197,6 @@ class _Approval:
         return self.state in {"sending", "unconfirmed"}
 
 
-class _TurnProgress:
-    """What the running turn has done so far, for the view's closing call."""
-
-    def __init__(self) -> None:
-        """Start with nothing begun, started or failed."""
-        self.begun: bool = False
-        self.started: bool = False
-        self.saw_failed_event: bool = False
-
-
 class _LiveSidebar:
     """Mutable state of the one sidebar this owner runs; private to the owner."""
 
@@ -213,7 +216,8 @@ class _LiveSidebar:
         self.phase: _SidebarPhase = "preparing"
         self.sealed: bool = False
         self.session: Optional[SloAgentSession] = None
-        self.fork: SidebarContextDAO = SidebarContextDAO(availability="unavailable", truncated=False)
+        self.queue: Optional[SidebarPromptQueue] = None
+        self.turn_begun: bool = False
         self.history_created: bool = False
         self.startup_failed: bool = False
         self.work: Optional[asyncio.Task[None]] = None
@@ -222,6 +226,29 @@ class _LiveSidebar:
         self.channel: Optional[SidebarDeliveryChannel] = None
         self.latest_answer: Optional[SidebarAnswerDAO] = None
         self.approvals: dict[str, _Approval] = {}
+
+
+class _BoundPresenter:
+    """The ``SidebarTurnPresenter`` of one live sidebar; delegates to its owner."""
+
+    def __init__(self, *, owner: "SidebarDiscussion", sidebar: _LiveSidebar) -> None:
+        """Bind the owner and the sidebar whose turns are presented."""
+        self._owner: "SidebarDiscussion" = owner
+        self._sidebar: _LiveSidebar = sidebar
+
+    async def begin_turn(self, *, text: str) -> None:
+        """A turn started with this prompt text."""
+        await self._owner._begin_turn(sidebar=self._sidebar, text=text)
+
+    async def present_event(self, *, event: AgentStreamEventDAO) -> None:
+        """One live event of the running turn."""
+        await self._owner._present_event(sidebar=self._sidebar, event=event)
+
+    async def end_turn(self, *, outcome: TurnOutcomeDAO, failure_already_shown: bool) -> None:
+        """The turn ended."""
+        await self._owner._end_turn(
+            sidebar=self._sidebar, outcome=outcome, failure_already_shown=failure_already_shown
+        )
 
 
 class SidebarDiscussion:
@@ -327,7 +354,7 @@ class SidebarDiscussion:
             raise SidebarAdmissionError(reason="stale_binding")
         if sidebar.phase != "ready":
             raise SidebarAdmissionError(reason="busy")
-        if not text.strip() or len(text.encode("utf-8")) > SIDEBAR_REQUEST_MAX_BYTES:
+        if not text.strip() or len(text) > SIDEBAR_SEND_MAX_CHARACTERS:
             raise SidebarAdmissionError(reason="invalid_local_question")
         sidebar.phase = "answering"
         sidebar.work = self._retain(coroutine=self._run_question(sidebar=sidebar, question=text))
@@ -565,7 +592,7 @@ class SidebarDiscussion:
                 "sidebar_can_ask": sidebar.phase == "ready" and not sidebar.sealed,
                 "sidebar_send_action": offer.action,
                 "sidebar_send_turn_id": offer.turn_id,
-                "sidebar_send_hint": SIDEBAR_UNBOUND_HINT if offer.unbound else None,
+                "sidebar_send_hint": SIDEBAR_UNBOUND_HINT if offer.unbound else offer.hint,
                 "sidebar_serial": serial,
             }
         )
@@ -655,80 +682,130 @@ class SidebarDiscussion:
     # ---- background work -----------------------------------------------------
 
     async def _run_start(self, *, sidebar: _LiveSidebar) -> None:
-        """Build the sidebar session, take the fork, then answer the subject."""
+        """Build the sidebar session, give it the main session's capabilities, then ask the subject."""
         try:
-            if sidebar.sealed:
+            if not await self._start_session(sidebar=sidebar):
                 return
-            sidebar.session = await self._session.build_sidebar(
-                sidebar_session_id=sidebar.key.session_id,
-                sidebar_request=sidebar.request,
-                sidebar_model=sidebar.model,
-            )
-            sidebar.history_created = True
-            if sidebar.sealed:
-                return
-            sidebar.fork = await self._context().capture(
-                parent_session_id=sidebar.key.orchestrator_session_id, sidebar_request=sidebar.request
-            )
-            if sidebar.fork.availability == "unavailable" and not sidebar.sealed:
-                self._port.show_sidebar_notice(message=SIDEBAR_CONTEXT_UNAVAILABLE_NOTICE)
         except asyncio.CancelledError:
             raise
+        except SidebarAdmissionError as error:
+            log_error(msg="sidebar_start_refused")
+            self._fail_start(sidebar=sidebar, notice=error.notice)
+            return
+        except (ModelPreparationRequiredError, ValueError) as error:
+            log_error(msg="sidebar_prepare_failed")
+            self._fail_start(sidebar=sidebar, notice=str(error))
+            return
         except Exception:  # noqa: BLE001 - a failed start is reported locally, never to the primary
             log_error(msg="sidebar_start_failed")
-            sidebar.startup_failed = True
-            sidebar.phase = "failed"
-            self._port.show_sidebar_notice(message=SIDEBAR_START_FAILED_NOTICE)
-            self._announce_status()
+            self._fail_start(sidebar=sidebar, notice=SIDEBAR_START_FAILED_NOTICE)
             return
-        await self._answer(sidebar=sidebar, question=None)
+        await self._send(sidebar=sidebar, text=sidebar.request.sidebar_subject)
+
+    async def _start_session(self, *, sidebar: _LiveSidebar) -> bool:
+        """Run the start steps in order; return ``False`` when the sidebar was sealed meanwhile."""
+        if sidebar.sealed:
+            return False
+        session: SloAgentSession = await self._session.build_sidebar(
+            sidebar_session_id=sidebar.key.session_id,
+            sidebar_request=sidebar.request,
+            sidebar_model=sidebar.model,
+        )
+        sidebar.session = session
+        sidebar.history_created = True
+        if sidebar.sealed:
+            return False
+        try:
+            gateway: ChannelGateway = await self._port.open_sidebar_gateway()
+        except SidebarAdmissionError:
+            raise
+        except Exception:  # noqa: BLE001 - any failure to open the queue is one refusal
+            raise SidebarAdmissionError(reason="queue_unavailable") from None
+        self._port.attach_sidebar_capabilities(session=session, gateway=gateway)
+        await session.prepare_startup()
+        if sidebar.sealed:
+            return False
+        opening: SidebarOpeningDAO = await self._context().build_opening(
+            parent_session_id=sidebar.key.orchestrator_session_id, sidebar_request=sidebar.request
+        )
+        if opening.availability == "unavailable" and not sidebar.sealed:
+            self._port.show_sidebar_notice(message=SIDEBAR_CONTEXT_UNAVAILABLE_NOTICE)
+        await session.record_sidebar_opening(opening=opening)
+        if sidebar.sealed:
+            return False
+        sidebar.queue = await SidebarPromptQueue.open(
+            gateway=gateway,
+            channel_id=self._port.sidebar_channel_id(),
+            sidebar_session_id=sidebar.key.session_id,
+        )
+        if sidebar.sealed:
+            return False
+        await session.start_channel_delivery(
+            gateway=gateway,
+            runner=SidebarTurnRunner(session=session, presenter=_BoundPresenter(owner=self, sidebar=sidebar)),
+            operator_participant_id=sidebar.queue.operator_participant_id,
+            durable_inbox=False,
+            reply_to_operator=False,
+        )
+        return not sidebar.sealed
+
+    def _fail_start(self, *, sidebar: _LiveSidebar, notice: str) -> None:
+        """Mark a start that did not finish as failed and tell the operator why."""
+        sidebar.startup_failed = True
+        sidebar.phase = "failed"
+        self._port.show_sidebar_notice(message=notice)
+        self._announce_status()
 
     async def _run_question(self, *, sidebar: _LiveSidebar, question: str) -> None:
-        """Answer one local question."""
-        await self._answer(sidebar=sidebar, question=question)
+        """Queue one local question; a queue failure frees the sidebar for the next question."""
+        await self._send(sidebar=sidebar, text=question)
 
-    async def _answer(self, *, sidebar: _LiveSidebar, question: Optional[str]) -> None:
-        """Build the bounded request and stream one turn into the view; no model call once sealed."""
-        session: Optional[SloAgentSession] = sidebar.session
-        if not sidebar.sealed:
-            sidebar.phase = "answering"
-        tracker: TurnOutcomeTracker = TurnOutcomeTracker()
-        turn: _TurnProgress = _TurnProgress()
+    async def _send(self, *, sidebar: _LiveSidebar, text: str) -> None:
+        """Send one prompt to the sidebar's own queue; the poller runs it."""
+        queue: Optional[SidebarPromptQueue] = sidebar.queue
+        if queue is None or sidebar.sealed:
+            return
         try:
-            if session is None or sidebar.sealed:
-                return
-            prompt: str = await self._context().build_prompt(
-                session_id=sidebar.key.session_id,
-                sidebar_request=sidebar.request,
-                sidebar_context=sidebar.fork,
-                question=question,
-            )
-            if sidebar.sealed:
-                return
-            self._announce_status()
-            operator_text: str = question if question is not None else sidebar.request.sidebar_subject
-            await self._port.begin_sidebar_turn(key=sidebar.key, text=operator_text)
-            turn.begun = True
-            async for event in session.invoke(text=prompt, display_text=operator_text):
-                turn.started = True
-                turn.saw_failed_event = turn.saw_failed_event or event.kind in FAILED_RUN_EVENT_KINDS
-                tracker.observe(event=event)
-                await self._port.present_sidebar_event(key=sidebar.key, event=event)
+            await queue.send(text=text)
         except asyncio.CancelledError:
             raise
-        except SidebarPromptTooLargeError:
-            self._port.show_sidebar_notice(message=SIDEBAR_PROMPT_TOO_LARGE_NOTICE)
-        except Exception as error:  # noqa: BLE001 - one failed answer never ends the sidebar
-            log_error(msg="sidebar_answer_failed")
-            tracker.record_error(started=turn.started, error=error)
-        finally:
-            if not sidebar.sealed and sidebar.phase == "answering":
+        except Exception:  # noqa: BLE001 - one unsent question never ends the sidebar
+            log_error(msg="sidebar_prompt_send_failed")
+            if not sidebar.sealed and sidebar.phase == "answering" and not sidebar.turn_begun:
                 sidebar.phase = "ready"
+            self._port.show_sidebar_notice(message=SIDEBAR_DELIVERY_NOTICES["queue_unavailable"])
             self._announce_status()
-            if turn.begun and not sidebar.sealed:
-                await self._port.end_sidebar_turn(
-                    key=sidebar.key, outcome=tracker.outcome(), failure_already_shown=turn.saw_failed_event
-                )
+
+    # ---- turn presentation (called by the sidebar's turn runner) -------------
+
+    async def _begin_turn(self, *, sidebar: _LiveSidebar, text: str) -> None:
+        """A turn started, typed by the operator or not: the sidebar is answering."""
+        if sidebar.sealed:
+            return
+        sidebar.phase = "answering"
+        sidebar.turn_begun = True
+        self._announce_status()
+        await self._port.begin_sidebar_turn(key=sidebar.key, text=text)
+
+    async def _present_event(self, *, sidebar: _LiveSidebar, event: AgentStreamEventDAO) -> None:
+        """Paint one live event; nothing is shown once the sidebar is sealed."""
+        if sidebar.sealed:
+            return
+        await self._port.present_sidebar_event(key=sidebar.key, event=event)
+
+    async def _end_turn(
+        self, *, sidebar: _LiveSidebar, outcome: TurnOutcomeDAO, failure_already_shown: bool
+    ) -> None:
+        """A turn ended: the sidebar is ready again and the view closes the turn."""
+        was_begun: bool = sidebar.turn_begun
+        sidebar.turn_begun = False
+        if not sidebar.sealed and sidebar.phase == "answering":
+            sidebar.phase = "ready"
+        self._announce_status()
+        if was_begun and not sidebar.sealed:
+            await self._port.end_sidebar_turn(
+                key=sidebar.key, outcome=outcome, failure_already_shown=failure_already_shown
+            )
 
     def _announce_status(self) -> None:
         """Tell the view the sidebar's status changed; a later snapshot carries a higher serial."""
@@ -743,16 +820,28 @@ class SidebarDiscussion:
         return SidebarContext(history_store=store)
 
     async def _finalize(self, *, sidebar: _LiveSidebar) -> None:
-        """Abort and join the sidebar's work, close its session, store its terminal status, free the slot."""
+        """End a sealed sidebar in order; a failing step is logged and the next still runs."""
         try:
-            await self._join_sends(sidebar=sidebar)
-            await self._settle_work(sidebar=sidebar)
-            await self._close_session(sidebar=sidebar)
-            await self._store_terminal_status(sidebar=sidebar)
+            await self._guarded(step=self._join_sends(sidebar=sidebar), name="join_sends")
+            await self._guarded(step=self._settle_work(sidebar=sidebar), name="settle_work")
+            await self._guarded(step=self._stop_delivery(sidebar=sidebar), name="stop_delivery")
+            await self._guarded(step=self._close_queue(sidebar=sidebar), name="close_queue")
+            await self._guarded(step=self._close_session(sidebar=sidebar), name="close_session")
+            await self._guarded(step=self._store_terminal_status(sidebar=sidebar), name="store_status")
         finally:
             if self._live is sidebar:
                 self._live = None
             self._announce_status()
+
+    @staticmethod
+    async def _guarded(*, step: Coroutine[Any, Any, None], name: str) -> None:
+        """Run one end step; log its failure instead of raising."""
+        try:
+            await step
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - one failed step must not skip the next
+            log_error(msg=f"sidebar_end_step_failed step={name}")
 
     async def _join_sends(self, *, sidebar: _LiveSidebar) -> None:
         """Wait for every admitted send to settle; a committed row stays in the queue."""
@@ -762,10 +851,9 @@ class SidebarDiscussion:
         await asyncio.gather(*sends, return_exceptions=True)
 
     async def _settle_work(self, *, sidebar: _LiveSidebar) -> None:
-        """Abort the run, give it a grace period, then cancel the task and join it."""
+        """Abort the run and arm its hard cancel, then give the start task a grace period."""
+        self._abort_run(sidebar=sidebar)
         work: Optional[asyncio.Task[None]] = sidebar.work
-        if sidebar.session is not None:
-            sidebar.session.abort()
         if work is None or work.done():
             return
         await asyncio.wait({work}, timeout=SIDEBAR_ABORT_GRACE_SECONDS)
@@ -773,14 +861,35 @@ class SidebarDiscussion:
             work.cancel()
         await asyncio.gather(work, return_exceptions=True)
 
-    async def _close_session(self, *, sidebar: _LiveSidebar) -> None:
-        """Release the sidebar session's resources; a failure is logged, never raised."""
-        if sidebar.session is None:
+    @staticmethod
+    def _abort_run(*, sidebar: _LiveSidebar) -> None:
+        """Start no further queued prompt, abort the running one and arm its hard cancel."""
+        session: Optional[SloAgentSession] = sidebar.session
+        if session is None:
             return
-        try:
-            await sidebar.session.close_agent_resources()
-        except Exception:  # noqa: BLE001 - cleanup failure must not block the terminal status
-            log_error(msg="sidebar_close_resources_failed")
+        poller = session.channel_poller
+        if poller is not None:
+            poller.pause(reason="sidebar_closed")
+            poller.cancel_current_after(grace_seconds=SIDEBAR_ABORT_GRACE_SECONDS)
+        session.abort()
+
+    async def _stop_delivery(self, *, sidebar: _LiveSidebar) -> None:
+        """Stop the sidebar's poller; a run that slipped in during the settling is aborted too."""
+        session: Optional[SloAgentSession] = sidebar.session
+        if session is None or session.channel_poller is None:
+            return
+        self._abort_run(sidebar=sidebar)
+        await session.stop_channel_delivery(reason="sidebar_closed")
+
+    async def _close_queue(self, *, sidebar: _LiveSidebar) -> None:
+        """Close the operator's side of the sidebar's queue."""
+        if sidebar.queue is not None:
+            await sidebar.queue.close()
+
+    async def _close_session(self, *, sidebar: _LiveSidebar) -> None:
+        """Release the sidebar session's model, connectors and sub-agents."""
+        if sidebar.session is not None:
+            await sidebar.session.dispose_unmounted_session()
 
     async def _store_terminal_status(self, *, sidebar: _LiveSidebar) -> None:
         """Store ``completed`` or ``failed``; a storage failure leaves the sidebar sealed with a notice."""
@@ -886,6 +995,8 @@ class SidebarDiscussion:
         fits: bool = len(self._attributed(sidebar=sidebar, answer=answer)) <= SIDEBAR_SEND_MAX_CHARACTERS
         if not answer.text.strip() or not fits:
             return _SendOffer()
+        if UnexecutedToolCalls.count(answer_text=answer.text) > 0:
+            return _SendOffer(hint=SIDEBAR_UNEXECUTED_TOOL_CALLS_HINT)
         return _SendOffer(action="send", turn_id=answer.turn_id)
 
     @staticmethod
@@ -994,26 +1105,30 @@ class SidebarDiscussion:
 
     @staticmethod
     def _answer_of_latest_turn(*, events: list[SessionHistoryEventDAO]) -> Optional[SidebarAnswerDAO]:
-        """Return the last tool-less assistant text of the latest asked turn, if that turn completed."""
-        turns: dict[str, list[SessionHistoryEventDAO]] = {}
-        for event in events:
-            if event.turn_id is not None:
-                turns.setdefault(event.turn_id, []).append(event)
-        asked: list[str] = [
-            turn_id
-            for turn_id, turn_events in turns.items()
-            if any(event.kind == "user_message" for event in turn_events)
-        ]
-        if not asked or not any(event.kind == "run_completed" for event in turns[asked[-1]]):
+        """Return the last tool-less assistant text of the latest turn, if that turn completed.
+
+        The latest turn is the one that last started or ended. Its question is not required: a
+        retry after compaction stores none, and a long turn's may lie before the read window.
+        """
+        latest: Optional[SessionHistoryEventDAO] = next(
+            (
+                event
+                for event in reversed(events)
+                if event.kind == "run_started" or event.kind in TURN_TERMINAL_EVENT_KINDS
+            ),
+            None,
+        )
+        if latest is None or latest.kind != "run_completed" or latest.turn_id is None:
             return None
         text: Optional[str] = next(
             (
                 event.payload.content
-                for event in reversed(turns[asked[-1]])
-                if event.kind == "assistant_message"
+                for event in reversed(events)
+                if event.turn_id == latest.turn_id
+                and event.kind == "assistant_message"
                 and event.payload.content is not None
                 and not event.payload.tool_calls
             ),
             None,
         )
-        return None if text is None else SidebarAnswerDAO(turn_id=asked[-1], text=text)
+        return None if text is None else SidebarAnswerDAO(turn_id=latest.turn_id, text=text)

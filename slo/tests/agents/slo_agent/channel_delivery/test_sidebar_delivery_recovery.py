@@ -263,9 +263,14 @@ async def test_retry_reuses_the_same_envelope_only_when_unconfirmed(
         gateway.find_fails = False
         await press_send_when_enabled(world=world, screen=screen)
         await world.wait(description="retry stored", predicate=lambda: len(queue_rows(world=world)) == 1)
-        assert gateway.offered[-1] == gateway.offered[0]
-        stored = await gateway.find_message(message_id=gateway.offered[0].id)
-        assert stored is not None and stored.sent_at == gateway.offered[0].sent_at
+        to_parent = [
+            offered
+            for offered in gateway.offered
+            if offered.recipient_id == channel_participant_id_for_session(session_id=world.session.session_id)
+        ]
+        assert to_parent[-1] == to_parent[0]
+        stored = await gateway.find_message(message_id=to_parent[0].id)
+        assert stored is not None and stored.sent_at == to_parent[0].sent_at
 
 
 async def _insert_conflicting_row(

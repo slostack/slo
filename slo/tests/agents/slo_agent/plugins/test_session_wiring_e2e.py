@@ -259,3 +259,32 @@ def test_kill_switch_env_disables_session_plugin_loading(
 
     assert session.plugin_health_reports() == []
     assert "alpha_tools__deploy" not in session._runtime_tool_names()
+
+
+@pytest.mark.asyncio
+async def test_session_with_a_plugin_source_shares_its_plugins_and_reload_leaves_the_source_alone(
+    tmp_path: Path,
+) -> None:
+    """The sharing session adopts the source's registry and dispatcher; its reload changes nothing."""
+    plugin_path: Path = _write_plugin(
+        directory=tmp_path, name="shared_tools.py", body=_PLUGIN_WITH_TOOL_AND_HANDLER
+    )
+    source: SloAgentSession = _build_session(
+        workdir=tmp_path, responses=[AIMessage(content="unused")], plugin_path=plugin_path
+    )
+    sharing: SloAgentSession = SloAgentSession(
+        agent=SloAgent(llm=FauxChatModel(responses=[AIMessage(content="ok")]), cwd=str(tmp_path)),
+        workdir=tmp_path,
+        session_id="sharing-session",
+        plugin_source=source,
+    )
+
+    lent = source.lend_loaded_plugins()
+    assert sharing.lend_loaded_plugins().registry is lent.registry
+    assert sharing.lend_loaded_plugins().dispatcher is lent.dispatcher
+    await sharing.reload_plugins()
+    after = source.lend_loaded_plugins()
+    assert after.registry is lent.registry
+    assert after.dispatcher is lent.dispatcher
+    assert [report.status.value for report in source.plugin_health_reports()] == ["loaded"]
+    assert [report.status.value for report in sharing.plugin_health_reports()] == ["loaded"]

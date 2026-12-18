@@ -121,6 +121,7 @@ from src.agents.slo_agent.history.filesystem_store import (
 from src.agents.slo_agent.history.store_protocol import SessionHistoryStoreProtocol
 from src.agents.slo_agent.history.tree_store import TreeBasedFilesystemSessionHistoryStore
 from src.agents.slo_agent.history.projector import SessionHistoryProjector
+from src.agents.slo_agent.history.sidebar_context import SidebarOpeningDAO
 from src.agents.slo_agent.compaction.compaction_checker import CompactionChecker
 from src.agents.slo_agent.compaction.compacter import Compacter
 from src.agents.slo_agent.compaction.context_window import (
@@ -161,7 +162,6 @@ from src.agents.slo_agent.sessions.dao import (
     SessionConfigDAO,
     SidebarModelDAO,
     SidebarRequestDAO,
-    SidebarRunPolicyDAO,
 )
 from src.agents.slo_agent.sessions.sidebar_config import SidebarModelDriftError, SidebarSessionConfig
 from src.agents.slo_agent.sessions.usage import (
@@ -207,7 +207,7 @@ if TYPE_CHECKING:
     )
     from src.agents.slo_agent.orchestrator.pool import SubAgentPool
 
-from src.agents.slo_agent.plugins.dao import PluginHealthDAO, PluginRegistrationDAO
+from src.agents.slo_agent.plugins.dao import LoadedPluginsDAO, PluginHealthDAO, PluginRegistrationDAO
 from src.agents.slo_agent.plugins.dispatcher import PluginDispatcher
 from src.agents.slo_agent.plugins.registry import PluginRegistry
 from src.agents.slo_agent.plugins.trust import PluginTrustStore
@@ -646,10 +646,14 @@ class SloAgentSession:
         bridge_adapter_class: Optional[type[SloBridgeAdapterProtocol]] = None,
         recovery_clock: Optional[Callable[[], float]] = None,
         recovery_wait: Optional[Callable[[float], Awaitable[None]]] = None,
+        plugin_source: Optional["SloAgentSession"] = None,
     ) -> None:
         """Compose a session around a config (lazy) or a pre-built agent.
 
         Args:
+            plugin_source (Optional[SloAgentSession]): Session whose loaded plugins this one adopts.
+                When set, this session neither loads, registers renderers nor registers slash
+                commands, and its plugin reloads leave the source untouched.
             recovery_clock (Optional[Callable[[], float]]): Recovery-only elapsed
                 clock. Defaults to BOOTTIME with conservative portable fallback.
             recovery_wait (Optional[Callable[[float], Awaitable[None]]]): Recovery
@@ -757,6 +761,9 @@ class SloAgentSession:
         self._plugin_registry: Optional["PluginRegistry"] = None
         self._plugin_dispatcher: Optional["PluginDispatcher"] = None
         self._plugin_trust_store: Optional["PluginTrustStore"] = None
+        self._plugin_source: Optional["SloAgentSession"] = plugin_source
+        self._agent_build: Optional["asyncio.Future[SloAgent]"] = None
+        self._agent_build_key: tuple[object, ...] = ()
         self._subscribers: list[AgentEventSubscriber] = []
         self._is_running: bool = False
         self._lock: asyncio.Lock = asyncio.Lock()
@@ -783,7 +790,10 @@ class SloAgentSession:
             )
         self._history_projector: SessionHistoryProjector = history_projector or SessionHistoryProjector()
         self._history_session_ensured: bool = False
-        self._load_plugins()
+        if plugin_source is not None:
+            self._adopt_plugins(loaded=plugin_source.lend_loaded_plugins())
+        else:
+            self._load_plugins()
         # Marks that the effective context window may have shrunk or has not yet
         # been validated for the active model — set on every model switch and
         # initialized True so the first turn after build/resume runs one
@@ -838,6 +848,7 @@ class SloAgentSession:
         catalog_snapshot: Optional[ModelCatalogSnapshotDAO] = None,
         allow_pending_preparation: bool = False,
         bridge_adapter_class: Optional[type[SloBridgeAdapterProtocol]] = None,
+        plugin_source: Optional["SloAgentSession"] = None,
     ) -> "SloAgentSession":
         """Build a lazily initialized session from an already prepared config.
 
@@ -852,6 +863,8 @@ class SloAgentSession:
                 strict programmatic and headless construction remains the default.
             catalog_snapshot (Optional[ModelCatalogSnapshotDAO]): Prepared immutable
                 catalog generation, if the configured route needs one.
+            bridge_adapter_class (Optional[type[SloBridgeAdapterProtocol]]): Bridge adapter seam.
+            plugin_source (Optional[SloAgentSession]): Session whose loaded plugins the new one adopts.
 
         Returns:
             SloAgentSession: A fresh session ready for lazy agent construction.
@@ -876,12 +889,23 @@ class SloAgentSession:
             catalog_snapshot=catalog_snapshot,
             pending_preparation=pending_preparation,
             bridge_adapter_class=bridge_adapter_class,
+            plugin_source=plugin_source,
         )
 
     @property
     def bridge_adapter_class(self) -> Optional[type[SloBridgeAdapterProtocol]]:
         """Return the retained construction seam, never a native lifecycle owner."""
         return self._bridge_adapter_class
+
+    @property
+    def configured_workspace_file(self) -> Optional[Path]:
+        """Return the workspace file this session was configured with, or ``None``."""
+        return self._config.workspace_file if self._config is not None else None
+
+    @property
+    def configured_plugin_paths(self) -> list[Path]:
+        """Return a copy of the explicit plugin paths this session was configured with."""
+        return list(self._plugin_paths)
 
     def get_connector_service(self) -> Optional[ConnectorService]:
         """Return the session-owned connector service, if agent tools initialized it.
@@ -1140,7 +1164,6 @@ class SloAgentSession:
             if extension_tools
             else None
         )
-        core_tools_enabled: bool = self._run_feature_enabled(flag="enable_core_tools")
         agent = SloAgent(
             model_name=self.active_model_name,
             connector_service=self._connector_service,
@@ -1153,8 +1176,7 @@ class SloAgentSession:
             cwd=str(self._config.workdir),
             workspace_file=resolved_workspace_file,
             session_id=self._session_id,
-            tools=all_tools if core_tools_enabled else [],
-            discover_project_context=self._run_feature_enabled(flag="discover_project_context"),
+            tools=all_tools,
             append_system_prompt=self._config.append_system_prompt,
             plugin_dispatcher=self._plugin_dispatcher,
             snapshot=self.catalog_snapshot,
@@ -1173,21 +1195,28 @@ class SloAgentSession:
             self._prepared_bridge_agent = agent
         return agent
 
-    def _run_policy(self) -> Optional[SidebarRunPolicyDAO]:
-        """Return the run-feature switches of this session; ``None`` keeps every feature on."""
-        return self._config.sidebar_run_policy if self._config is not None else None
-
-    def _run_feature_enabled(self, *, flag: str) -> bool:
-        """Return whether one run feature is on; every session without a policy keeps all on.
-
-        Args:
-            flag (str): ``SidebarRunPolicyDAO`` field name.
+    def lend_loaded_plugins(self) -> LoadedPluginsDAO:
+        """Hand out this session's loaded plugin state so another session can share it.
 
         Returns:
-            bool: ``True`` when there is no policy or the policy keeps the feature on.
+            LoadedPluginsDAO: Registry, dispatcher and trust store; each is ``None`` when this
+                session has no plugins loaded.
         """
-        policy: Optional[SidebarRunPolicyDAO] = self._run_policy()
-        return True if policy is None else bool(getattr(policy, flag))
+        return LoadedPluginsDAO(
+            registry=self._plugin_registry,
+            dispatcher=self._plugin_dispatcher,
+            trust_store=self._plugin_trust_store,
+        )
+
+    def _adopt_plugins(self, *, loaded: LoadedPluginsDAO) -> None:
+        """Use another session's loaded plugins without loading or registering anything.
+
+        Args:
+            loaded (LoadedPluginsDAO): The source session's plugin state.
+        """
+        self._plugin_registry = loaded.registry
+        self._plugin_dispatcher = loaded.dispatcher
+        self._plugin_trust_store = loaded.trust_store
 
     def _load_plugins(self) -> None:
         """Load registered plugins and merge their safe contributions.
@@ -1195,8 +1224,9 @@ class SloAgentSession:
         WHAT: Builds the loader, registry, and dispatcher once for this session.
         WHO: The session constructor calls it before the first agent prompt.
         WHEN: During session construction and after an explicit plugin reload.
+            A session that adopted another session's plugins never loads its own.
         """
-        if not self._run_feature_enabled(flag="discover_plugins"):
+        if self._plugin_source is not None:
             return
         from src.agents.slo_agent.plugins.loader import PluginLoader
 
@@ -1814,7 +1844,7 @@ class SloAgentSession:
         sidebar_request: SidebarRequestDAO,
         sidebar_model: SidebarModelDAO,
     ) -> "SloAgentSession":
-        """Create the sidebar's history and a fresh pinned, tool-less session for it.
+        """Create the sidebar's history and a fresh pinned session for it that shares this one's plugins.
 
         Args:
             sidebar_session_id (str): Canonical UUID allocated for the sidebar.
@@ -1842,7 +1872,10 @@ class SloAgentSession:
             history_root=history_root,
         )
         sidebar: SloAgentSession = SloAgentSession.build(
-            config=config, catalog_snapshot=sidebar_model.snapshot
+            config=config,
+            catalog_snapshot=sidebar_model.snapshot,
+            bridge_adapter_class=self.bridge_adapter_class,
+            plugin_source=self,
         )
         if (
             sidebar.routed_model_name != pinned.model_name
@@ -1854,6 +1887,36 @@ class SloAgentSession:
             )
         await sidebar._ensure_history_session()
         return sidebar
+
+    async def record_sidebar_opening(self, *, opening: SidebarOpeningDAO) -> None:
+        """Append the sidebar's opening message as the first event of its own history.
+
+        The event has no turn id, so no turn outcome can remove it. It is recorded once.
+
+        Args:
+            opening (SidebarOpeningDAO): The text and its availability.
+
+        Raises:
+            RuntimeError: When this session has no history, or its history already holds an opening.
+        """
+        if not self._enable_history or self._history_store is None:
+            raise RuntimeError("A sidebar opening needs persisted history.")
+        await self._ensure_history_session()
+        events: list[SessionHistoryEventDAO] = await self._history_store.load_events(
+            session_id=self._session_id
+        )
+        if any(event.kind == "sidebar_opening" for event in events):
+            raise RuntimeError("The sidebar opening was already recorded.")
+        await self._history_store.append_event(
+            event=SessionHistoryEventDAO(
+                session_id=self._session_id,
+                kind="sidebar_opening",
+                payload=SessionHistoryEventPayloadDAO(
+                    content=opening.text,
+                    metadata={"availability": opening.availability, "truncated": opening.truncated},
+                ),
+            )
+        )
 
     def _find_presentation_auth_type(
         self, *, model_name: str, snapshot: Optional[ModelCatalogSnapshotDAO]
@@ -2024,6 +2087,7 @@ class SloAgentSession:
         on_settings_changed: Optional[Callable[[], None]] = None,
         handle_slash_commands: bool = False,
         editor_launcher: Optional["EditorLauncher"] = None,
+        reply_to_operator: bool = True,
     ) -> "ChannelPoller":
         """Start the one channel poller for this session (108.1).
 
@@ -2053,6 +2117,8 @@ class SloAgentSession:
                 are never sent to the model (113.a.2.6). Headless runs leave it off.
             editor_launcher (Optional[EditorLauncher]): Launches ``/code`` targets; ``None``
                 uses the default launcher. Used only with ``handle_slash_commands``.
+            reply_to_operator (bool): ``False`` stops the poller writing reply rows to
+                ``operator_participant_id``'s prompts; other senders still get replies.
 
         Returns:
             ChannelPoller: The started poller.
@@ -2104,6 +2170,8 @@ class SloAgentSession:
             topic_namer=(
                 SessionTopicNamer(session=self) if handle_slash_commands and topic_naming_enabled() else None
             ),
+            operator_participant_id=operator_participant_id,
+            reply_to_operator=reply_to_operator,
         )
         if handle_slash_commands:
             poller.attach_command_runner(
@@ -3462,6 +3530,7 @@ class SloAgentSession:
 
     async def _close_current_agent_resources(self) -> None:
         """Retire the current model without sealing an admitted replacement transition."""
+        await self._close_pending_agent_build()
         if self._agent is not None:
             await self._agent.close()
         if self._prepared_bridge_adapter is not None:
@@ -4735,9 +4804,7 @@ class SloAgentSession:
             display_text=display_text,
             persist_user_message=True,
             excluded_turn_ids=frozenset(),
-            preflight_compaction_mode=(
-                "respect_dirty_flag" if self._run_feature_enabled(flag="enable_compaction") else "skip"
-            ),
+            preflight_compaction_mode="respect_dirty_flag",
             source_failed_turn_id=None,
             submission_attempt_number=1,
             max_submission_attempts=provider_stream_continuation_max_attempts(),
@@ -5476,8 +5543,6 @@ class SloAgentSession:
         )
         if stream_reconnect_plan is not None:
             return stream_reconnect_plan
-        if not self._run_feature_enabled(flag="enable_continuations"):
-            return None
         stream_continuation_plan: Optional[PromptAttemptPlanDAO] = (
             await self._derive_stream_continuation_attempt_plan(
                 plan=plan,
@@ -6090,9 +6155,7 @@ class SloAgentSession:
             None if is_bridge else self._build_iteration_retry_policy(policy=policy)
         )
         iteration_recovery_policy: Optional[IterationRecoveryPolicy] = (
-            None
-            if is_bridge or not self._run_feature_enabled(flag="enable_continuations")
-            else self._build_iteration_recovery_policy()
+            None if is_bridge else self._build_iteration_recovery_policy()
         )
         stream_timeout_seconds: float = _stream_inactivity_timeout_seconds()
         self.agent._plugin_dispatcher = self._plugin_dispatcher
@@ -6557,17 +6620,89 @@ class SloAgentSession:
             None: The method refreshes credentials when needed and
                 ensures ``self._agent`` exists before returning.
         """
-        if self._agent is not None:
-            return
-        self._validate_configured_backend_eligibility()
-        await self._refresh_oauth_credential_if_needed()
-        with CredentialResolver.bind_build_credential(credential=self._admitted_openrouter_credential):
-            self._agent = self._build_agent()
-        self._agent_catalog_snapshot = self.catalog_snapshot
-        credential = self._admitted_openrouter_credential
-        self._agent_openrouter_fingerprint = (
-            credential_fingerprint(access_token=credential.access_token) if credential is not None else None
+        while self._agent is None:
+            self._validate_configured_backend_eligibility()
+            await self._refresh_oauth_credential_if_needed()
+            build_inputs: tuple[object, ...] = self._agent_build_inputs()
+            built: SloAgent = await self._build_agent_off_loop(build_inputs=build_inputs)
+            if self._agent_resources_closed:
+                raise RuntimeError("Session resources are closed.")
+            if self._agent is not None:
+                return
+            if build_inputs != self._agent_build_inputs():
+                continue
+            built.boundary_inbox = self._boundary_inbox
+            self._agent = built
+            self._agent_catalog_snapshot = self.catalog_snapshot
+            credential = self._admitted_openrouter_credential
+            self._agent_openrouter_fingerprint = (
+                credential_fingerprint(access_token=credential.access_token)
+                if credential is not None
+                else None
+            )
+
+    def _agent_build_inputs(self) -> tuple[object, ...]:
+        """Return the mutable state an agent is built from.
+
+        The loop keeps running during a build, so a model or reasoning switch can land meanwhile.
+        An agent is adopted only while these values still equal the ones it was built from.
+        """
+        return (
+            self._config,
+            self._active_model_name,
+            self._active_reasoning_level,
+            self.catalog_snapshot,
+            self._admitted_openrouter_credential,
+            self._prepared_bridge_adapter,
         )
+
+    async def _build_agent_off_loop(self, *, build_inputs: tuple[object, ...]) -> SloAgent:
+        """Build the agent on a worker thread, sharing one build between callers.
+
+        The build runs under the admitted credential binding (context variables are copied into
+        the thread). A caller that is cancelled while the thread runs does not cancel the build:
+        the next caller with the same inputs joins it, and ``_close_pending_agent_build`` closes
+        the agent if the session is disposed first. A left-over build that failed or was made
+        from other inputs is waited for, then replaced.
+
+        Args:
+            build_inputs (tuple[object, ...]): The caller's ``_agent_build_inputs``.
+
+        Returns:
+            SloAgent: The built agent.
+        """
+        leftover: Optional["asyncio.Future[SloAgent]"] = self._agent_build
+        if leftover is not None and (leftover.done() or self._agent_build_key != build_inputs):
+            await asyncio.wait({leftover})
+            if self._agent_build_key != build_inputs or leftover.exception() is not None:
+                self._agent_build = None
+        if self._agent_build is None:
+            with CredentialResolver.bind_build_credential(credential=self._admitted_openrouter_credential):
+                self._agent_build = asyncio.ensure_future(asyncio.to_thread(self._build_agent))
+            self._agent_build_key = build_inputs
+        build: "asyncio.Future[SloAgent]" = self._agent_build
+        try:
+            return await asyncio.shield(build)
+        finally:
+            if build.done() and self._agent_build is build:
+                self._agent_build = None
+
+    async def _close_pending_agent_build(self) -> None:
+        """Wait for an unadopted build and close the agent it produced.
+
+        Cancelling this wait keeps the build owned, so a later close still finds it.
+        """
+        build: Optional["asyncio.Future[SloAgent]"] = self._agent_build
+        if build is None:
+            return
+        await asyncio.wait({build})
+        if self._agent_build is build:
+            self._agent_build = None
+        if build.exception() is not None:
+            return
+        orphan: SloAgent = build.result()
+        if orphan is not self._agent:
+            await orphan.close()
 
     def _pool_providers(self) -> list[ProviderName]:
         """Return the distinct providers the session must keep credential-ready.
@@ -6983,8 +7118,6 @@ class SloAgentSession:
         """
         if not self._enable_history or self._history_store is None:
             return []
-        if not self._run_feature_enabled(flag="replay_history"):
-            return []
         events: list[SessionHistoryEventDAO] = await self._history_store.load_events(
             session_id=self._session_id,
         )
@@ -7062,8 +7195,6 @@ class SloAgentSession:
             force (bool, optional): When ``True``, bypass the threshold check
                 and compact immediately. Defaults to ``False``.
         """
-        if not self._run_feature_enabled(flag="enable_compaction"):
-            return False
         if not self._enable_history or self._history_store is None:
             return False
         if self._agent is None or self._agent.llm is None:

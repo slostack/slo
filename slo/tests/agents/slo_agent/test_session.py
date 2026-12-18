@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -2627,10 +2628,8 @@ class TestSidebarSession:
         assert captured.settings.reasoning_level == parent.resolve_effective_reasoning().active_level
 
     @pytest.mark.asyncio
-    async def test_build_sets_the_pinned_tool_less_config(self, tmp_path: Path) -> None:
-        """The sidebar config holds exactly the values Change 4 lists."""
-        from src.agents.slo_agent.sessions.sidebar_config import SIDEBAR_SYSTEM_PROMPT
-
+    async def test_build_derives_a_normal_config_from_the_parent(self, tmp_path: Path) -> None:
+        """The sidebar config is the parent's, pinned to its model; prompt and extra tools stay unset."""
         parent, sidebar = await self._sidebar(tmp_path=tmp_path)
         config: SessionConfigDAO | None = sidebar._config
         assert config is not None
@@ -2638,21 +2637,13 @@ class TestSidebarSession:
         assert config.model_name == "gpt-5.4"
         assert config.reasoning_level == parent.capture_sidebar_model().settings.reasoning_level
         assert config.model_pool_dao is None
-        assert config.system_prompt == SIDEBAR_SYSTEM_PROMPT
-        assert config.extra_tools == [] and config.plugin_paths == []
-        assert config.workspace_file is None
+        assert config.system_prompt is None
+        assert not config.extra_tools
+        assert config.plugin_paths == parent.configured_plugin_paths
+        assert config.workspace_file == parent.configured_workspace_file
         assert config.parent_session_id == parent.session_id
         assert config.session_role == "sub_agent"
         assert config.workdir == parent.workdir
-        assert config.sidebar_run_policy is not None
-        assert config.sidebar_run_policy.model_dump() == {
-            "enable_core_tools": False,
-            "discover_project_context": False,
-            "discover_plugins": False,
-            "enable_compaction": False,
-            "enable_continuations": False,
-            "replay_history": False,
-        }
         assert sidebar.session_id != parent.session_id
 
     @pytest.mark.asyncio
@@ -2692,20 +2683,19 @@ class TestSidebarSession:
                 )
 
     @pytest.mark.asyncio
-    async def test_policy_off_skips_plugin_discovery(self, tmp_path: Path) -> None:
-        """A sidebar never loads plugins; a primary still does."""
+    async def test_sidebar_shares_the_parents_loaded_plugins(self, tmp_path: Path) -> None:
+        """A sidebar adopts the parent's plugin registry and dispatcher instead of loading its own."""
         parent, sidebar = await self._sidebar(tmp_path=tmp_path)
 
-        assert sidebar._plugin_registry is None
         assert parent._plugin_registry is not None
+        assert sidebar._plugin_registry is parent._plugin_registry
+        assert sidebar._plugin_dispatcher is parent._plugin_dispatcher
 
     @pytest.mark.asyncio
-    async def test_policy_off_builds_agent_without_core_tools_or_project_context(
-        self, tmp_path: Path
-    ) -> None:
-        """The sidebar's agent has no tools and no discovered project context."""
+    async def test_sidebar_agent_has_the_parents_tools_and_project_context(self, tmp_path: Path) -> None:
+        """The sidebar's agent is built like the parent's: same tools, same discovered context."""
         (tmp_path / ".git").mkdir()
-        (tmp_path / "SLO.md").write_text("Sidebar must never see this.")
+        (tmp_path / "SLO.md").write_text("Everyone sees this.")
         parent, sidebar = await self._sidebar(tmp_path=tmp_path)
         faux: FauxChatModel = FauxChatModel(responses=[])
 
@@ -2716,47 +2706,23 @@ class TestSidebarSession:
             sidebar_agent: SloAgent = sidebar.agent
             primary_agent: SloAgent = parent.agent
 
-        assert sidebar_agent.tools == []
-        assert sidebar_agent.context_files == []
-        assert primary_agent.tools != []
-        assert any("Sidebar must never see this." in entry.content for entry in primary_agent.context_files)
+        assert sidebar_agent.tools != []
+        assert [tool.name for tool in sidebar_agent.tools] == [tool.name for tool in primary_agent.tools]
+        assert any("Everyone sees this." in entry.content for entry in sidebar_agent.context_files)
 
     @pytest.mark.asyncio
-    async def test_policy_off_disables_compaction(self, tmp_path: Path) -> None:
-        """No compaction, forced or not, and the first attempt skips preflight compaction."""
+    async def test_sidebar_compacts_like_any_session(self, tmp_path: Path) -> None:
+        """The first attempt of a sidebar turn respects the compaction dirty flag."""
         _, sidebar = await self._sidebar(tmp_path=tmp_path)
 
-        forced: bool = await sidebar._run_compaction_if_needed(turn_id="t", force=True)
         plan: PromptAttemptPlanDAO = sidebar._build_initial_attempt_plan(text="hi")
 
-        assert forced is False
-        assert plan.preflight_compaction_mode == "skip"
+        assert plan.preflight_compaction_mode == "respect_dirty_flag"
 
     @pytest.mark.asyncio
-    async def test_policy_off_disables_overflow_and_stream_continuation_plans(self, tmp_path: Path) -> None:
-        """An overflow failure yields no recovery plan and no compaction for a sidebar."""
-        from src.agents.slo_agent.sessions.service import PromptAttemptResultDAO
-
-        parent, sidebar = await self._sidebar(tmp_path=tmp_path)
-        plan = PromptAttemptPlanDAO(attempt_kind="initial", text="hello")
-        result = PromptAttemptResultDAO(
-            turn_id="t-failed",
-            terminal_kind="run_failed",
-            final_response="",
-            aborted=False,
-            error=RuntimeError("context_length_exceeded"),
-            overflow_recovery_eligible=True,
-        )
-
-        assert await sidebar._derive_next_attempt_plan(plan=plan, result=result) is None
-        assert parent._build_initial_attempt_plan(text="hi").preflight_compaction_mode == "respect_dirty_flag"
-
-    @pytest.mark.asyncio
-    async def test_each_turn_sends_system_plus_one_human_and_stores_operator_text(
-        self, tmp_path: Path
-    ) -> None:
-        """Turn 2 sends [System, Human(envelope)]; history keeps the operator's question."""
-        from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+    async def test_each_turn_replays_everything_before_it(self, tmp_path: Path) -> None:
+        """Turn 2 sends the first question and answer again, ahead of the second question."""
+        from langchain_core.messages import AIMessage, BaseMessage
 
         seen: list[list[BaseMessage]] = []
 
@@ -2766,6 +2732,12 @@ class TestSidebarSession:
             def __init__(self, *, responses: list[AIMessage]) -> None:
                 """Store the scripted responses on the faux base model."""
                 super().__init__(responses=responses)
+
+            def bind_tools(self, tools, *, tool_choice=None, **kwargs):  # type: ignore[no-untyped-def, override]
+                """Keep recording after the agent binds its tools."""
+                clone = RecordingFaux(responses=list(self.queue))
+                clone.bound_tools = list(tools)
+                return clone
 
             async def _astream(self, messages, stop=None, run_manager=None, **kwargs):  # type: ignore[no-untyped-def]
                 seen.append(list(messages))
@@ -2783,14 +2755,208 @@ class TestSidebarSession:
             "src.agents.slo_agent.graph.LLMFactory.create",
             return_value=LLMBuildResult(llm=faux, supports_explicit_caching=False),
         ):
-            for envelope, question in (("ENVELOPE-1", "Why?"), ("ENVELOPE-2", "And then?")):
-                async for _ in sidebar.invoke(text=envelope, display_text=question):
+            for question in ("Why?", "And then?"):
+                async for _ in sidebar.invoke(text=question):
                     pass
 
-        assert [type(m) for m in seen[1]] == [SystemMessage, HumanMessage]
-        assert seen[1][1].content == "ENVELOPE-2"
-        assert sidebar.history_store is not None
-        events = await sidebar.history_store.load_events(session_id=sidebar.session_id)
-        stored: list[str | None] = [e.payload.content for e in events if e.kind == "user_message"]
-        assert stored == ["Why?", "And then?"]
-        assert all("ENVELOPE" not in (e.payload.content or "") for e in events)
+        assert [str(message.content) for message in seen[1][1:]] == [
+            "Why?",
+            "first answer",
+            "And then?",
+        ]
+
+
+class TestAgentBuiltOffTheEventLoop:
+    """The lazy agent build runs on a worker thread, once, whatever happens to its caller."""
+
+    @pytest.fixture(autouse=True)
+    def _credentials(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Give the OpenAI route a fixture credential."""
+        monkeypatch.setattr(
+            "src.agents.slo_agent.sessions.service.CredentialResolver.require",
+            lambda *, provider: CredentialDAO(
+                provider=provider, auth_type=AuthType.API_KEY, access_token="fixture"
+            ),
+        )
+
+    @staticmethod
+    def _gated_factory(
+        *, entered: "threading.Event", release: "threading.Event", build_threads: list[str]
+    ) -> Callable[..., LLMBuildResult]:
+        """Return a factory stand-in that records its thread and blocks until released."""
+
+        def _create(**_: object) -> LLMBuildResult:
+            build_threads.append(threading.current_thread().name)
+            entered.set()
+            release.wait(timeout=10.0)
+            return LLMBuildResult(llm=FauxChatModel(responses=[]), supports_explicit_caching=False)
+
+        return _create
+
+    @pytest.mark.asyncio
+    async def test_build_runs_off_the_loop_thread_and_the_loop_stays_responsive(self, tmp_path: Path) -> None:
+        """While the build is held, the event loop still runs other coroutines."""
+        entered, release = threading.Event(), threading.Event()
+        build_threads: list[str] = []
+        session: SloAgentSession = SloAgentSession.build(config=SessionConfigDAO(workdir=tmp_path))
+        loop_thread: str = threading.current_thread().name
+        factory = self._gated_factory(entered=entered, release=release, build_threads=build_threads)
+        with patch("src.agents.slo_agent.graph.LLMFactory.create", side_effect=factory):
+            build: asyncio.Task[None] = asyncio.create_task(session._ensure_agent_ready())
+            try:
+                async with asyncio.timeout(10.0):
+                    while not entered.is_set():
+                        await asyncio.sleep(0.01)
+                ticks: int = 0
+                for _ in range(3):
+                    await asyncio.sleep(0.01)
+                    ticks += 1
+                assert ticks == 3 and not build.done()
+            finally:
+                release.set()
+            await build
+        assert build_threads and build_threads[0] != loop_thread
+        assert session._agent is not None
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_caller_neither_restarts_the_build_nor_leaks_the_agent(
+        self, tmp_path: Path
+    ) -> None:
+        """The next caller joins the running build; exactly one agent is built and adopted."""
+        entered, release = threading.Event(), threading.Event()
+        build_threads: list[str] = []
+        session: SloAgentSession = SloAgentSession.build(config=SessionConfigDAO(workdir=tmp_path))
+        factory = self._gated_factory(entered=entered, release=release, build_threads=build_threads)
+        with patch("src.agents.slo_agent.graph.LLMFactory.create", side_effect=factory):
+            first: asyncio.Task[None] = asyncio.create_task(session._ensure_agent_ready())
+            try:
+                async with asyncio.timeout(10.0):
+                    while not entered.is_set():
+                        await asyncio.sleep(0.01)
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+                second: asyncio.Task[None] = asyncio.create_task(session._ensure_agent_ready())
+                await asyncio.sleep(0.05)
+            finally:
+                release.set()
+            await second
+        assert len(build_threads) == 1
+        assert session._agent is not None
+
+    @pytest.mark.asyncio
+    async def test_disposing_after_a_cancelled_build_closes_the_orphan_agent(self, tmp_path: Path) -> None:
+        """A build that finishes after its caller left is closed by disposal, not adopted."""
+        entered, release = threading.Event(), threading.Event()
+        build_threads: list[str] = []
+        session: SloAgentSession = SloAgentSession.build(config=SessionConfigDAO(workdir=tmp_path))
+        factory = self._gated_factory(entered=entered, release=release, build_threads=build_threads)
+        closed: list[SloAgent] = []
+        real_close = SloAgent.close
+
+        async def _spy_close(agent: SloAgent) -> None:
+            closed.append(agent)
+            await real_close(agent)
+
+        with (
+            patch("src.agents.slo_agent.graph.LLMFactory.create", side_effect=factory),
+            patch.object(SloAgent, "close", _spy_close),
+        ):
+            first: asyncio.Task[None] = asyncio.create_task(session._ensure_agent_ready())
+            try:
+                async with asyncio.timeout(10.0):
+                    while not entered.is_set():
+                        await asyncio.sleep(0.01)
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+            finally:
+                release.set()
+            await session.close_agent_resources()
+        assert len(build_threads) == 1
+        assert session._agent is None
+        assert len(closed) == 1
+
+    @staticmethod
+    async def _wait_entered(*, entered: "threading.Event") -> None:
+        """Wait until the worker thread reached the model factory."""
+        async with asyncio.timeout(10.0):
+            while not entered.is_set():
+                await asyncio.sleep(0.01)
+
+    @pytest.mark.asyncio
+    async def test_a_reasoning_switch_during_the_build_is_not_lost(self, tmp_path: Path) -> None:
+        """The adopted agent carries the level chosen while the first build was still running."""
+        entered, release = threading.Event(), threading.Event()
+        built_levels: list[object] = []
+
+        def _create(**kwargs: object) -> LLMBuildResult:
+            built_levels.append(kwargs["reasoning_level"])
+            entered.set()
+            release.wait(timeout=10.0)
+            return LLMBuildResult(llm=FauxChatModel(responses=[]), supports_explicit_caching=False)
+
+        session: SloAgentSession = SloAgentSession.build(
+            config=SessionConfigDAO(workdir=tmp_path, model_name="gpt-5.4", reasoning_level="low")
+        )
+        with patch("src.agents.slo_agent.graph.LLMFactory.create", side_effect=_create):
+            build: asyncio.Task[None] = asyncio.create_task(session._ensure_agent_ready())
+            try:
+                await self._wait_entered(entered=entered)
+                session.switch_reasoning_level(reasoning_level="high")
+            finally:
+                release.set()
+            await build
+        assert built_levels == ["low", "high"]
+
+    @pytest.mark.asyncio
+    async def test_an_abort_during_the_build_stops_the_turn_before_the_model(self, tmp_path: Path) -> None:
+        """Stopping while the agent is built ends the turn as aborted; the model is never asked."""
+        entered, release = threading.Event(), threading.Event()
+        provider: FauxChatModel = FauxChatModel(
+            responses=[
+                FauxChatModel.assistant_message(content="never"),
+                FauxChatModel.assistant_message(content="next"),
+            ]
+        )
+
+        def _create(**_: object) -> LLMBuildResult:
+            entered.set()
+            release.wait(timeout=10.0)
+            return LLMBuildResult(llm=provider, supports_explicit_caching=False)
+
+        session: SloAgentSession = SloAgentSession.build(
+            config=SessionConfigDAO(workdir=tmp_path, model_name="gpt-5.4", enable_history=False)
+        )
+
+        async def _kinds(*, text: str) -> list[str]:
+            return [event.kind async for event in session.invoke(text=text)]
+
+        with patch("src.agents.slo_agent.graph.LLMFactory.create", side_effect=_create):
+            turn: asyncio.Task[list[str]] = asyncio.create_task(_kinds(text="stop me"))
+            try:
+                await self._wait_entered(entered=entered)
+                session.abort()
+            finally:
+                release.set()
+            assert await turn == ["run_aborted"]
+            assert (await _kinds(text="go on"))[-1] == "run_completed"
+
+    @pytest.mark.asyncio
+    async def test_closing_during_the_build_never_adopts_the_closed_agent(self, tmp_path: Path) -> None:
+        """A caller still waiting for the build is refused once the session's resources closed."""
+        entered, release = threading.Event(), threading.Event()
+        session: SloAgentSession = SloAgentSession.build(config=SessionConfigDAO(workdir=tmp_path))
+        factory = self._gated_factory(entered=entered, release=release, build_threads=[])
+        with patch("src.agents.slo_agent.graph.LLMFactory.create", side_effect=factory):
+            build: asyncio.Task[None] = asyncio.create_task(session._ensure_agent_ready())
+            try:
+                await self._wait_entered(entered=entered)
+                closing: asyncio.Task[None] = asyncio.create_task(session.close_agent_resources())
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+            await closing
+            with pytest.raises(RuntimeError, match="closed"):
+                await build
+        assert session._agent is None

@@ -413,6 +413,8 @@ class SessionHistoryProjector:
             return HumanMessage(content=payload.content or "")
         if event.kind == "recovery_observation":
             return HumanMessage(content=payload.content or "")
+        if event.kind == "sidebar_opening":
+            return HumanMessage(content=payload.content or "")
         if event.kind == "workflow_update":
             return HumanMessage(content=f"[workflow update] {payload.content or ''}")
         if event.kind == "assistant_message":

@@ -40,7 +40,7 @@ from src.auth.browser_host import BrowserHost
 from src.auth.credential_dao import CredentialDAO, ProviderName
 from src.auth.credential_resolver import CredentialResolver
 from src.auth.provider_for_model import provider_for_model
-from src.channels.dao import ChannelMessageDAO
+from src.channels.dao import ChannelDAO, ChannelMessageDAO
 from src.channels.gateway import ChannelGateway
 from src.connectors.service import ConnectorService
 from src.connectors.permissions.confirmation import ActionConfirmationRequestDAO, ApprovalResultDAO
@@ -426,6 +426,7 @@ class SloTUI(App):
         self._session_owner_id: str = SessionOwnershipLeaseStore.default_owner_id()
         self._lease_timer: Optional[Timer] = None
         self._channel_adapter: Optional[TuiChannelAdapter] = None
+        self._sidebar_channel_id: Optional[UUID] = None
         self._queued_refresh_timer: Optional[Timer] = None
         self._queued_refresh_failure_reported: bool = False
         self._queued_rows_snapshot: Callable[[], Awaitable[tuple[list[ChannelMessageDAO], bool]]] = (
@@ -3575,7 +3576,7 @@ class SloTUI(App):
     def is_sidebar_binding_current(self) -> bool:
         """Return whether the sidebar owner still serves the app's selected session.
 
-        A missing or quiesced channel binding does not matter: a sidebar never uses the queue.
+        A missing channel binding does not matter: the sidebar opens its own queue on the app's channel.
         """
         return (
             not (self._app_closing or self._session_transitioning)
@@ -3663,6 +3664,41 @@ class SloTUI(App):
     def show_sidebar_notice(self, *, message: str) -> None:
         """Show one fixed local sidebar notice; nothing is written to the transcript."""
         self.notify(message=message, markup=False)
+
+    def attach_sidebar_capabilities(self, *, session: SloAgentSession, gateway: ChannelGateway) -> None:
+        """Give a sidebar session its own confirmation gate, then the main session's tools and prompt."""
+        session.set_connector_confirmation_gate(gate=TuiConfirmationGate(presenter=self))
+        self._attach_pool_to_session(session=session, channel_gateway=gateway)
+
+    async def open_sidebar_gateway(self) -> ChannelGateway:
+        """Return the app's open gateway, opening it and registering the TUI channel when needed.
+
+        A main session without a queue keeps none: starting its channel adapter here would
+        accept main prompts that no poller runs.
+
+        Raises:
+            SidebarAdmissionError: ``queue_unavailable`` when the queue or its channel cannot open.
+        """
+        if self._channel_gateway is None:
+            self._channel_gateway = ChannelGateway.at_default_path()
+        gateway: ChannelGateway = self._channel_gateway
+        if self._channel_adapter is not None:
+            self._sidebar_channel_id = self._channel_adapter.channel.id
+            return gateway
+        try:
+            await gateway.open()
+            channel: ChannelDAO = await TuiChannelAdapter(app=self, gateway=gateway).register_channel()
+        except Exception:  # noqa: BLE001 - the sidebar reports one refusal, whatever failed
+            log_error(msg="sidebar_queue_open_failed")
+            raise SidebarAdmissionError(reason="queue_unavailable") from None
+        self._sidebar_channel_id = channel.id
+        return gateway
+
+    def sidebar_channel_id(self) -> UUID:
+        """Return the TUI channel id sidebar prompts travel through."""
+        if self._sidebar_channel_id is None:
+            raise SidebarAdmissionError(reason="queue_unavailable")
+        return self._sidebar_channel_id
 
     def sidebar_delivery_channel(self) -> Optional[TuiChannelAdapter]:
         """Return the live TUI channel adapter a sidebar may send through, or ``None`` when unbound."""

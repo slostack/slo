@@ -121,6 +121,7 @@ class GatedFauxChatModel(FauxChatModel):
             fail_after_first_chunk=self.fail_after_first_chunk,
         )
         clone.bound_tools = list(tools)
+        clone.provider_calls = self.provider_calls  # validation copies the list; the log must stay shared
         clone._first_call_gate_consumed = self._first_call_gate_consumed
         clone._mid_stream_consumed = self._mid_stream_consumed
         return clone

@@ -34,14 +34,15 @@ from src.tui.workflows.session_progress_screen import SessionProgressScreen
 
 
 def queue_rows(*, world: SidebarWorld) -> list[tuple[str, str, int]]:
-    """Read every prompt row (id, text, accepted flag) through a fresh SQLite connection."""
+    """Read every prompt row addressed to the parent (id, text, accepted flag) through a fresh SQLite connection."""
     connection: sqlite3.Connection = sqlite3.connect(str(world.history_root.parent / "channels.db"))
     try:
         return [
             (str(row[0]), str(row[1]), int(row[2] is not None))
             for row in connection.execute(
                 "SELECT id, message_contents, accepted_at FROM messages"
-                " WHERE message_type = 'prompt' ORDER BY message_index"
+                " WHERE message_type = 'prompt' AND recipient_id = ? ORDER BY message_index",
+                (world.session.session_id,),
             )
         ]
     finally:
@@ -49,12 +50,15 @@ def queue_rows(*, world: SidebarWorld) -> list[tuple[str, str, int]]:
 
 
 def recipient_ids(*, world: SidebarWorld) -> list[str]:
-    """Read every prompt row's recipient through a fresh SQLite connection."""
+    """Read the recipient of every prompt row not sent by a sidebar's own operator."""
     connection: sqlite3.Connection = sqlite3.connect(str(world.history_root.parent / "channels.db"))
     try:
         return [
             str(row[0])
-            for row in connection.execute("SELECT recipient_id FROM messages WHERE message_type = 'prompt'")
+            for row in connection.execute(
+                "SELECT recipient_id FROM messages"
+                " WHERE message_type = 'prompt' AND sender_name NOT LIKE 'sidebar %'"
+            )
         ]
     finally:
         connection.close()
@@ -278,7 +282,9 @@ def cancelled_flags(*, world: SidebarWorld) -> list[bool]:
     connection: sqlite3.Connection = sqlite3.connect(str(world.history_root.parent / "channels.db"))
     try:
         rows = connection.execute(
-            "SELECT cancelled_at IS NOT NULL FROM messages WHERE message_type = 'prompt' ORDER BY message_index"
+            "SELECT cancelled_at IS NOT NULL FROM messages"
+            " WHERE message_type = 'prompt' AND recipient_id = ? ORDER BY message_index",
+            (world.session.session_id,),
         ).fetchall()
         return [bool(row[0]) for row in rows]
     finally:

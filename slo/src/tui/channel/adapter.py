@@ -223,15 +223,24 @@ class TuiChannelAdapter:
                 conformance and unused: the TUI registers itself and sends
                 through ``send_prompt``. Defaults to ``None``.
         """
+        await self.register_channel()
+        await self._register_session_operator()
+        self._stopping = False
+        self._outbound_task = asyncio.create_task(self._outbound_loop())
+
+    async def register_channel(self) -> ChannelDAO:
+        """Register this install's TUI channel without starting delivery or an operator.
+
+        Returns:
+            ChannelDAO: The registered channel.
+        """
         channel_id: UUID = self._load_or_create_channel_id()
         self._channel = await self._gateway.register_channel(
             kind="tui",
             name=self.name,
             channel_id=channel_id,
         )
-        await self._register_session_operator()
-        self._stopping = False
-        self._outbound_task = asyncio.create_task(self._outbound_loop())
+        return self._channel
 
     async def rebind_operator_to_current_session(self) -> None:
         """Retire the old inbox and poll the adopted session's operator slot.

@@ -73,7 +73,7 @@ class TokenEstimator:
                 contribute to model context.
         """
         kind: str = event.kind
-        if kind in ("user_message", "steering_message"):
+        if kind in ("user_message", "steering_message", "sidebar_opening"):
             return len(event.payload.content or "")
         if kind == "assistant_message":
             return cls._count_assistant_message_chars(event=event)

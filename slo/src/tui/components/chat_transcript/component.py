@@ -1606,6 +1606,13 @@ class ChatTranscriptComponent(Vertical):
         """Add an adapter notice during an existing update without acquiring the same locks again."""
         await self._adapter.handle(event=TranscriptNoticeDAO(content=content, classes=classes, before=before))
 
+    def get_index_below(self, *, block: AssistantStreamBlock) -> Optional[int]:
+        """Return the child index just below an answer, or ``None`` when it is last or removed."""
+        children: list[Widget] = list(self._transcript_content.children)
+        if block not in children or block is children[-1]:
+            return None
+        return children.index(block) + 1
+
     def record_transcript_line(self, *, content: str, classes: str) -> None:
         """Save text that is already displayed without adding a second visible message."""
         if self._presentation_closed or not self.is_attached:

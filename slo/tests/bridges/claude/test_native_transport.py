@@ -153,6 +153,8 @@ async def test_custom_transport_official_sdk_wire_and_profile(
             "high",
             "--thinking",
             "adaptive",
+            "--thinking-display",
+            "summarized",
         )
         assert kwargs["cwd"] == tmp_path
         env = kwargs["env"]
@@ -228,3 +230,32 @@ async def test_synthetic_process_failures_and_partial_start_are_reaped(tmp_path:
         if runtime is not None:
             await runtime.cancel()
         await transport.force_close()
+
+
+@pytest.mark.parametrize(
+    argnames=("effort", "expected_tail"),
+    argvalues=[
+        ("high", ["--effort", "high", "--thinking", "adaptive", "--thinking-display", "summarized"]),
+        (None, ["--thinking", "disabled"]),
+    ],
+)
+def test_thinking_text_is_requested(tmp_path: Path, effort: Any, expected_tail: list[str]) -> None:
+    """Reasoning on asks Claude to return thinking text; reasoning off disables it with no display flag."""
+    options = ClaudeSDKRuntime._build_options(
+        session_options=ClaudeSessionOptionsDAO(
+            session_id="s",
+            model_id="claude-bridge:model",
+            native_model_id="model",
+            working_directory=tmp_path,
+            instructions="i",
+            effort=effort,
+            tools=(),
+        )
+    )
+    options.cli_path = "/synthetic-not-executed"
+    command: list[str] = ClaudeNativeTransport(options=options)._build_command()
+    assert command[-len(expected_tail) :] == expected_tail
+    assert ("--thinking-display" in command) is (effort is not None)
+    assert options.thinking == (
+        {"type": "adaptive", "display": "summarized"} if effort is not None else {"type": "disabled"}
+    )

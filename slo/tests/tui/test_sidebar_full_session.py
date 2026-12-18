@@ -154,7 +154,7 @@ async def test_sidebar_answers_from_a_real_tool_result(tmp_path: Path) -> None:
         assert any("MAGENTA-7" in text for text in provider.provider_calls[1])
         kinds: list[str] = event_kinds(world=world)
         assert "tool_call" in kinds and "tool_result" in kinds
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -176,7 +176,7 @@ async def test_sidebar_chains_tool_calls(tmp_path: Path) -> None:
         events = world.sidebar_events(sidebar_id=sidebar_id_of(world=world))
         called: list[str] = [str(e["payload"].get("tool_name")) for e in events if e["kind"] == "tool_call"]  # type: ignore[union-attr, attr-defined]
         assert called == ["grep", "read"]
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -201,7 +201,7 @@ async def test_sidebar_has_the_main_session_capabilities(tmp_path: Path) -> None
         )
         assert "spawn_sub_agents" in {tool.name for tool in sidebar_agent.tools}
         assert sidebar_agent._system_prompt == parent_agent._system_prompt
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -236,7 +236,7 @@ async def test_parent_context_stays_clean(tmp_path: Path) -> None:
             description="parent turn done",
             predicate=lambda: world.completed_runs(session_id=PRIMARY_ID) == 1,
         )
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
         await world.submit(line="parent again")
         await world.wait(
@@ -269,7 +269,7 @@ async def test_failed_turn_keeps_the_users_text(tmp_path: Path) -> None:
         await world.wait(description="first answer", predicate=lambda: "First." in painted(screen=screen))
         await world.wait(
             description="ready",
-            predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_can_ask,
+            predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_phase == "ready",
         )
         provider.state["failing"] = True
         await ask(world=world, screen=screen, text="PASTED-LOG-TEXT please explain")
@@ -280,7 +280,7 @@ async def test_failed_turn_keeps_the_users_text(tmp_path: Path) -> None:
         provider.state["failing"] = False
         await world.wait(
             description="ready again",
-            predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_can_ask,
+            predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_phase == "ready",
         )
         await ask(world=world, screen=screen, text="and now?")
         await world.wait(
@@ -288,7 +288,7 @@ async def test_failed_turn_keeps_the_users_text(tmp_path: Path) -> None:
             predicate=lambda: "After the failure." in painted(screen=screen),
         )
         assert any("PASTED-LOG-TEXT please explain" in text for text in provider.provider_calls[-1])
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -317,7 +317,7 @@ async def test_opening_is_replayed_once_and_compacted(tmp_path: Path) -> None:
         for turn, text in ((2, "second question"), (3, "third question")):
             await world.wait(
                 description="ready",
-                predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_can_ask,
+                predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_phase == "ready",
             )
             await ask(world=world, screen=screen, text=text)
             await world.wait(
@@ -335,7 +335,7 @@ async def test_opening_is_replayed_once_and_compacted(tmp_path: Path) -> None:
         assert result.status == "compacted", result.detail
         await world.wait(
             description="ready after compaction",
-            predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_can_ask,
+            predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_phase == "ready",
         )
         await ask(world=world, screen=screen, text="fourth question")
         await world.wait(
@@ -346,7 +346,7 @@ async def test_opening_is_replayed_once_and_compacted(tmp_path: Path) -> None:
         last: list[str] = provider.provider_calls[-1]
         assert not any(text.startswith(marker) for text in last)
         assert any("SUMMARY-TEXT" in text for text in last)
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -388,7 +388,7 @@ async def test_end_leaves_no_process(tmp_path: Path) -> None:
                 and bool(shell_pid.read_text().strip()),
             )
             pids = [int(shell_pid.read_text().strip()), int(child_pid.read_text().strip())]
-            await world.pilot.press("escape")
+            await world.pilot.click("#end-sidebar")
             await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
             sidebar_id: str = sidebar_id_of(world=world)
             await world.wait(
@@ -439,7 +439,7 @@ async def test_agent_is_built_off_the_ui_thread(tmp_path: Path) -> None:
                 description="answer painted", predicate=lambda: "Built." in painted(screen=screen)
             )
         assert build_threads and build_threads[0] != ui_thread
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -461,7 +461,7 @@ async def test_sidebar_cannot_message_the_parent(tmp_path: Path) -> None:
         await world.wait(description="answer painted", predicate=lambda: "Refused." in painted(screen=screen))
         assert any("not_allowed" in text for text in provider.provider_calls[1])
         assert queue_rows(world=world) == []
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -526,7 +526,7 @@ async def test_sidebar_reuses_loaded_plugins(tmp_path: Path) -> None:
             description="answer painted", predicate=lambda: "Plugin ok." in painted(screen=screen)
         )
         assert any("pong x" in text for text in provider.provider_calls[1])
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
         sidebar_id: str = sidebar_id_of(world=world)
         await world.wait(
@@ -587,7 +587,7 @@ async def test_unexecuted_tool_calls_offer_no_send(tmp_path: Path) -> None:
             and screen._snapshot.sidebar_send_hint == "This answer contains tool calls that never ran.",
         )
         assert screen._snapshot is not None and screen._snapshot.sidebar_send_action == "none"
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -673,7 +673,7 @@ async def test_a_prompt_stored_after_the_end_never_runs(tmp_path: Path) -> None:
             assert live is not None and live.session is not None
             poller = live.session.channel_poller
             assert poller is not None
-            await world.pilot.press("escape")
+            await world.pilot.click("#end-sidebar")
             await world.wait(description="delivery paused", predicate=lambda: poller.paused is not None)
             gateway.send_release.set()
             await world.wait(
@@ -733,7 +733,7 @@ async def test_opening_the_sidebar_queue_leaves_the_main_session_as_it_was(tmp_p
             description="answer painted", predicate=lambda: "Sidebar works." in painted(screen=screen)
         )
         assert world.app._channel_adapter is None
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 

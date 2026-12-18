@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_for_session
+from config.logger import log_error
+from src.agents.slo_agent.channel_delivery.poller import ChannelPoller, channel_participant_id_for_session
 from src.channels.dao import ChannelMessageDAO, NewMessageDAO, ParticipantDAO
 from src.channels.gateway import ChannelGateway
 
@@ -64,7 +65,7 @@ class SidebarPromptQueue:
         return self._operator.id
 
     async def send(self, *, text: str) -> ChannelMessageDAO:
-        """Queue one ordinary (not forced) prompt for the sidebar's agent.
+        """Queue one forced prompt: it joins a running turn at the next safe point, or starts one.
 
         Args:
             text (str): The prompt text.
@@ -78,9 +79,34 @@ class SidebarPromptQueue:
                 recipient_id=self._recipient_id,
                 message_contents=text,
                 channel_id=self._channel_id,
-                force=False,
+                force=True,
             )
         )
+
+    async def cancel_untaken(self, *, poller: ChannelPoller) -> list[str]:
+        """Cancel the operator's rows the agent has not taken, oldest first, and return their text.
+
+        Rows from other senders, such as workflow reports, stay queued. A row the agent already
+        took is not cancelled and so is not returned.
+
+        Args:
+            poller (ChannelPoller): The sidebar session's poller, which owns the queue's admission.
+
+        Returns:
+            list[str]: The exact text of each cancelled row, oldest first.
+        """
+        own_rows: list[ChannelMessageDAO] = sorted(
+            (row for row in await poller.pending_prompts() if row.sender_id == self._operator.id),
+            key=lambda row: row.message_index,
+        )
+        cancelled: list[str] = []
+        for row in own_rows:
+            try:
+                if await poller.cancel_queued(message_id=row.id):
+                    cancelled.append(row.message_contents)
+            except Exception:  # noqa: BLE001 - the texts cancelled so far must still reach the operator
+                log_error(msg="sidebar_prompt_cancel_failed")
+        return cancelled
 
     async def close(self) -> None:
         """Close the operator participant; stored rows stay for the queue to settle."""

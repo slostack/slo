@@ -36,6 +36,7 @@ __all__ = [
     "SessionProgressAvailability",
     "SessionProgressHeaderDAO",
     "SidebarMode",
+    "SidebarPhase",
     "SidebarViewDAO",
     "SessionProgressSnapshotDAO",
     "WorkflowLifecycleTarget",
@@ -762,6 +763,10 @@ class SessionProgressHeaderDAO(BaseModel):
             return cls()
 
 
+SidebarPhase: TypeAlias = Literal["preparing", "ready", "answering", "stopping", "ending", "failed"]
+"""Where a live sidebar is in its life; the modal's keys act on this and nothing older."""
+
+
 class SessionProgressSnapshotDAO(BaseModel):
     """Bounded public progress for one selected session (feature 94 a.3).
 
@@ -790,7 +795,8 @@ class SessionProgressSnapshotDAO(BaseModel):
         header (SessionProgressHeaderDAO): Verified model, parent and task label;
             the empty default when evidence is unknown or the snapshot reports removal.
         sidebar (Optional[SidebarSessionDAO]): Stored sidebar facts for a sidebar view.
-        sidebar_can_ask (bool): True only while a live sidebar accepts a local question.
+        sidebar_phase (Optional[SidebarPhase]): Live sidebar phase; ``None`` for other views.
+        sidebar_waiting_messages (int): Messages the live sidebar's agent has not taken yet.
         sidebar_send_action (Literal["none", "send", "retry"]): Send-to-parent affordance (118.a.3).
         sidebar_send_turn_id (Optional[str]): Sidebar turn the send action is bound to.
         sidebar_send_hint (Optional[str]): Fixed hint shown when the session has no live channel.
@@ -820,8 +826,11 @@ class SessionProgressSnapshotDAO(BaseModel):
     sidebar: Optional[SidebarSessionDAO] = Field(
         default=None, description="Stored sidebar facts when the key names a sidebar discussion."
     )
-    sidebar_can_ask: bool = Field(
-        default=False, description="True only while a live sidebar accepts a local question."
+    sidebar_phase: Optional[SidebarPhase] = Field(
+        default=None, description="Live sidebar phase; None for other views."
+    )
+    sidebar_waiting_messages: int = Field(
+        default=0, ge=0, description="Messages typed into the running turn that the agent has not taken yet."
     )
     sidebar_send_action: Literal["none", "send", "retry"] = Field(
         default="none", description="Send-to-parent affordance; 118.a.3 gives it meaning."
@@ -872,7 +881,8 @@ class SessionProgressSnapshotDAO(BaseModel):
             raise ValueError("a session cannot be its own parent")
         if not self.key.is_sidebar and (
             self.sidebar is not None
-            or self.sidebar_can_ask
+            or self.sidebar_phase is not None
+            or self.sidebar_waiting_messages != 0
             or self.sidebar_send_action != "none"
             or self.sidebar_send_turn_id is not None
             or self.sidebar_send_hint is not None

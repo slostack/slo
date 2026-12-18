@@ -88,6 +88,9 @@ class SidebarTurnRunner:
                 await self._presenter.present_event(event=event)
         except asyncio.CancelledError:
             tracker.record_cancelled()
+            if not started:
+                # The operator saw this prompt start and stopped it; left unaccepted it would run again.
+                await on_started()
         except Exception as error:  # noqa: BLE001 - one failed turn never ends the sidebar
             log_error(msg="sidebar_answer_failed")
             tracker.record_error(started=started, error=error)

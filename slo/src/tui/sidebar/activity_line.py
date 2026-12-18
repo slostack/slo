@@ -42,10 +42,17 @@ class SidebarActivityDAO(BaseModel):
     received_bytes: int = Field(
         ge=0, description="UTF-8 bytes of thinking and answer text received this turn."
     )
+    waiting_messages: int = Field(
+        default=0, ge=0, description="Messages the agent has not taken into the turn yet."
+    )
 
     def as_text(self) -> str:
         """Return the line as the operator reads it."""
-        return f"{self.step} · {self.elapsed_seconds} s · {self._received_text()} received"
+        line: str = f"{self.step} · {self.elapsed_seconds} s · {self._received_text()} received"
+        if self.waiting_messages == 0:
+            return line
+        noun: str = "message" if self.waiting_messages == 1 else "messages"
+        return f"{line} · {self.waiting_messages} {noun} waiting"
 
     def _received_text(self) -> str:
         """Return the byte count in B below one KiB and in KB above it."""
@@ -69,6 +76,7 @@ class SidebarActivityLine(Static):
         self._step: str = _WAITING_STEP
         self._tool_name: str = "tool"
         self._received_bytes: int = 0
+        self._waiting_messages: int = 0
         self._timer: Optional[Timer] = None
         self.display = False
 
@@ -95,9 +103,19 @@ class SidebarActivityLine(Static):
             self._step = step
         self._paint()
 
+    def show_waiting_messages(self, *, count: int) -> None:
+        """Show how many typed messages the agent has not taken yet.
+
+        Args:
+            count (int): Messages still waiting; ``0`` leaves them off the line.
+        """
+        self._waiting_messages = count
+        self._paint()
+
     def stop_turn(self) -> None:
         """Hide the line and stop its timer; the turn is over."""
         self._stop_timer()
+        self._waiting_messages = 0
         self.display = False
 
     def on_unmount(self) -> None:
@@ -108,7 +126,10 @@ class SidebarActivityLine(Static):
         """Return the activity as of the injected clock."""
         elapsed: int = max(0, int(self._read_clock() - self._started_at))
         return SidebarActivityDAO(
-            step=self._step, elapsed_seconds=elapsed, received_bytes=self._received_bytes
+            step=self._step,
+            elapsed_seconds=elapsed,
+            received_bytes=self._received_bytes,
+            waiting_messages=self._waiting_messages,
         )
 
     def _paint(self) -> None:

@@ -194,8 +194,9 @@ SessionProgressScreen.-progress-short #sidebar-editor {
     color: $text-dim;
 }
 
-SessionProgressScreen.-progress-narrow #sidebar-editor-hint {
-    display: none;
+/* What Enter and Escape do right now stays visible at every width. */
+#sidebar-editor-hint {
+    display: block;
 }
 
 /* Send to parent (118.a.3): the unbound hint stays visible at every size. */

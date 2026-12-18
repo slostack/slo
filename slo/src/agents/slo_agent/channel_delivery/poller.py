@@ -377,13 +377,13 @@ class ChannelPoller:
         return [row for row in rows if row.message_type == "prompt" and row.id not in taken_ids]
 
     def _taken_row_ids(self) -> set[UUID]:
-        """Return the still-unaccepted rows this poller already took: the run's and the commands'.
+        """Return the still-unaccepted rows already taken: the run's, the commands' and the boundary's.
 
         Returns:
             set[UUID]: Ids no queue read, cancellation or admission may treat as queued.
         """
         running_ids: set[UUID] = {self._running_row.id} if self._running_row is not None else set()
-        return running_ids | self._command_row_ids_in_flight
+        return running_ids | self._command_row_ids_in_flight | set(self._boundary_inbox.in_flight_ids())
 
     async def cancel_queued(self, *, message_id: UUID) -> bool:
         """Cancel a queued prompt as its recipient agent's operator.
@@ -403,20 +403,41 @@ class ChannelPoller:
         async with self._queue_admission_lock:
             if message_id in self._taken_row_ids():
                 return False
-            message: Optional[ChannelMessageDAO] = await self._gateway.find_message(message_id=message_id)
-            if (
-                message is None
-                or message.recipient_id != self._participant_id
-                or message.message_type != "prompt"
-                or message.accepted_at is not None
-                or message.cancelled_at is not None
-            ):
-                return False
-            return await self._gateway.cancel(
-                message_id=message_id,
-                by=self._participant_id,
-                reason="operator",
-            )
+            # Reserved before the first await, so a running agent's boundary cannot take the row
+            # while it is being cancelled. A cancelled row stays reserved: a boundary read that
+            # started earlier may still report it as pending.
+            self._boundary_inbox.reserve(message_id=message_id)
+            cancelled: bool = False
+            try:
+                cancelled = await self._cancel_if_still_queued(message_id=message_id)
+            finally:
+                if not cancelled:
+                    self._boundary_inbox.release(message_id=message_id)
+            return cancelled
+
+    async def _cancel_if_still_queued(self, *, message_id: UUID) -> bool:
+        """Cancel this agent's prompt row unless it was accepted or cancelled (admission lock held).
+
+        Args:
+            message_id (UUID): Reserved prompt to cancel.
+
+        Returns:
+            bool: ``True`` only when this call cancelled the row.
+        """
+        message: Optional[ChannelMessageDAO] = await self._gateway.find_message(message_id=message_id)
+        if (
+            message is None
+            or message.recipient_id != self._participant_id
+            or message.message_type != "prompt"
+            or message.accepted_at is not None
+            or message.cancelled_at is not None
+        ):
+            return False
+        return await self._gateway.cancel(
+            message_id=message_id,
+            by=self._participant_id,
+            reason="operator",
+        )
 
     async def force(self, *, message_id: UUID) -> bool:
         """Force one of this agent's pending rows into the current run (108.2).
@@ -568,6 +589,7 @@ class ChannelPoller:
             # display-and-accept, notes display-once and record when idle
             # (108.3 §5).
             try:
+                await self._settle_unconfirmed_boundary_rows()
                 await self._settle_display_rows()
             except asyncio.CancelledError:
                 raise
@@ -601,6 +623,22 @@ class ChannelPoller:
             # Drop the wake signal only now: anything sent during this tick
             # re-sets the event and makes the next wait return at once.
             wake.clear()
+
+    async def _settle_unconfirmed_boundary_rows(self) -> None:
+        """Settle rows a boundary took when the run died before confirming them.
+
+        A row already in history reached the context and is accepted; any other one is queued
+        again, so it is neither hidden forever nor applied twice. Nothing is touched while a run
+        may still confirm its own rows.
+        """
+        unconfirmed_ids: frozenset[UUID] = self._boundary_inbox.in_flight_ids()
+        if not unconfirmed_ids or not self._session_idle():
+            return
+        recorded_ids: set[str] = await self._session.channel_message_ids_in_history()
+        for message_id in unconfirmed_ids:
+            if str(message_id) in recorded_ids:
+                await self._gateway.accept(message_id=message_id)
+        self._boundary_inbox.release_in_flight(message_ids=unconfirmed_ids)
 
     async def _settle_display_rows(self) -> None:
         """Settle every pending ``notice`` and ``note`` row for this session.

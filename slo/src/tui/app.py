@@ -112,6 +112,7 @@ from src.tui.workflows.dao import (
     LiveWorkflowLabelDAO,
     ProgressViewportDAO,
     SessionProgressSnapshotDAO,
+    SidebarPhase,
     SidebarViewDAO,
     WorkflowListVisibilityOutcomeDAO,
     WorkflowListVisibilityRequestDAO,
@@ -2245,7 +2246,15 @@ class SloTUI(App):
         marker; an idle ``^C`` exits the app instead.
         WHO: Textual invokes it for the ``ctrl+c`` key binding.
         WHEN: Whenever the operator presses ``^C`` while the TUI is mounted.
+
+        A live sidebar owns the key first: it stops the sidebar's turn or shows a hint, and
+        the parent session is never touched, even when a dialog is open above the sidebar.
         """
+        sidebar_screen: Optional[SessionProgressScreen] = self._live_sidebar_screen()
+        if sidebar_screen is not None:
+            if sidebar_screen is self.screen:
+                sidebar_screen.request_interrupt()
+            return
         if self._channel_poller_busy():
             self._session.abort()
             poller = self._session.channel_poller
@@ -2275,6 +2284,17 @@ class SloTUI(App):
             await self._chat_transcript.handle(
                 command=TranscriptNoticeDAO(content="(aborting…)", classes="tool-result")
             )
+
+    def _live_sidebar_screen(self) -> Optional[SessionProgressScreen]:
+        """Return the topmost live sidebar modal on the screen stack, even under another dialog."""
+        return next(
+            (
+                screen
+                for screen in reversed(self.screen_stack)
+                if isinstance(screen, SessionProgressScreen) and screen.is_live_sidebar
+            ),
+            None,
+        )
 
     def _channel_poller_busy(self) -> bool:
         """Return whether the channel poller currently owns a run (108.1).
@@ -3448,6 +3468,19 @@ class SloTUI(App):
             return
         message.screen.clear_sidebar_editor()
 
+    def on_session_progress_screen_sidebar_turn_stop_requested(
+        self, message: SessionProgressScreen.SidebarTurnStopRequested
+    ) -> None:
+        """Stop the sidebar's running turn and keep the sidebar open, without awaiting.
+
+        Args:
+            message (SessionProgressScreen.SidebarTurnStopRequested): Stop request for the exact key.
+        """
+        sidebar: Optional[SidebarDiscussion] = self._sidebar
+        if sidebar is None or not self._owns_progress_message(screen=message.screen, key=message.key):
+            return
+        sidebar.stop_sidebar_turn(key=message.key)
+
     def on_session_progress_screen_sidebar_end_requested(
         self, message: SessionProgressScreen.SidebarEndRequested
     ) -> None:
@@ -3637,6 +3670,20 @@ class SloTUI(App):
     def request_sidebar_refresh(self) -> None:
         """Ask the observation coordinator for one coalesced refresh; never awaits."""
         self._request_workflow_refresh()
+
+    def push_sidebar_state(
+        self, *, key: WorkflowSessionKeyDAO, phase: SidebarPhase, waiting_messages: int, serial: int
+    ) -> None:
+        """Give the open view of ``key`` the sidebar's phase now, without waiting for a snapshot."""
+        screen: Optional[SessionProgressScreen] = self._sidebar_screen_for(key=key)
+        if screen is not None:
+            screen.apply_sidebar_state(phase=phase, waiting_messages=waiting_messages, serial=serial)
+
+    def restore_sidebar_draft(self, *, key: WorkflowSessionKeyDAO, text: str) -> None:
+        """Put text a stopped turn never took back in the editor of the view of ``key``."""
+        screen: Optional[SessionProgressScreen] = self._sidebar_screen_for(key=key)
+        if screen is not None:
+            screen.restore_draft(text=text)
 
     async def begin_sidebar_turn(self, *, key: WorkflowSessionKeyDAO, text: str) -> None:
         """Start a turn in the view of ``key``; with no such view open, history already has it."""

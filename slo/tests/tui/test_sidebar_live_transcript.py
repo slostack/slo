@@ -111,7 +111,7 @@ async def test_thinking_appears_before_the_answer(tmp_path: Path) -> None:
         )
         text: str = painted(screen=screen)
         assert text.index(THOUGHT) < text.index(ANSWER)
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -126,7 +126,7 @@ async def test_reopened_sidebar_keeps_thinking(tmp_path: Path) -> None:
             description="first turn stored",
             predicate=lambda: world.completed_runs(session_id=key.session_id) == 1,
         )
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
         panel: SubAgentFleetPanel = world.app.query_one(SubAgentFleetPanel)
         await world.wait(
@@ -164,7 +164,7 @@ async def test_invoke_text_is_never_hidden(tmp_path: Path) -> None:
         text: str = painted(screen=screen)
         assert '<invoke name="bash">' in text
         assert 'name="command">ls</parameter>' in text
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
     assert await rendered_by_workflow_row(answer=answer) == answer.replace("\n", " ")
 
@@ -320,7 +320,7 @@ async def test_failed_turn_shows_its_reason(tmp_path: Path) -> None:
             description="second answer painted",
             predicate=lambda: "Second try works." in painted(screen=screen),
         )
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -331,7 +331,7 @@ def _tail(text: str) -> AIMessageChunk:
 
 def _can_ask(*, screen: SessionProgressScreen) -> bool:
     """Return whether the last snapshot lets the operator ask again."""
-    return screen._snapshot is not None and screen._snapshot.sidebar_can_ask
+    return screen._snapshot is not None and screen._snapshot.sidebar_phase == "ready"
 
 
 async def test_early_events_are_held_not_dropped(tmp_path: Path) -> None:
@@ -410,7 +410,7 @@ async def test_both_sessions_stream_without_blocking_input(tmp_path: Path) -> No
         await world.wait(
             description="sidebar answer painted", predicate=lambda: ANSWER in painted(screen=screen)
         )
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -467,10 +467,11 @@ async def test_an_older_status_never_replaces_a_newer_one(tmp_path: Path) -> Non
         newest = screen._snapshot
         assert newest is not None and newest.sidebar_serial > 0
         older = newest.model_copy(
-            update={"sidebar_serial": newest.sidebar_serial - 1, "sidebar_can_ask": False}
+            update={"sidebar_serial": newest.sidebar_serial - 1, "sidebar_phase": "answering"}
         )
         screen.apply_snapshot(snapshot=older)
         assert screen._snapshot is newest
+        assert screen.sidebar_phase == "ready"
 
 
 async def test_a_turn_that_ends_while_history_loads_is_shown_once(tmp_path: Path) -> None:

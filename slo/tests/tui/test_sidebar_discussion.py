@@ -346,7 +346,7 @@ async def test_sidebar_uses_shared_progress_screen(tmp_path: Path, size: tuple[i
             assert [item.row.key for item in panel._rows] == [screen.key]
         finally:
             release.set()
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -459,7 +459,7 @@ async def test_sidebar_pins_route_and_bounds_provider_requests(tmp_path: Path, m
         assert second[-1] == "Which one first?"
         assert len([text for text in second if text.startswith("This is a sidebar discussion.")]) == 1
         assert world.completed_runs(session_id=PRIMARY_ID) == 3
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -516,17 +516,21 @@ async def test_sidebar_stays_responsive_during_independent_streams(tmp_path: Pat
             editor.load_text("Is anyone there?")  # type: ignore[attr-defined]
             editor.focus()
             await world.pilot.press("enter")
-            await world.wait(
-                description="busy notice", predicate=lambda: SIDEBAR_NOTICES["busy"] in world.notices()
-            )
-            assert editor.text == "Is anyone there?"  # type: ignore[attr-defined]
+            await world.wait(description="message accepted", predicate=lambda: editor.text == "")  # type: ignore[attr-defined]
+            assert SIDEBAR_NOTICES["busy"] not in world.notices()
 
             await world.pilot.press("escape")
+            await world.wait(
+                description="turn stopped, text returned",
+                predicate=lambda: editor.text == "Is anyone there?" and screen.sidebar_phase == "ready",  # type: ignore[attr-defined]
+            )
+            assert world.progress_screen() is screen, "Escape during a turn stops the turn, not the sidebar"
+
+            await world.pilot.click("#end-sidebar")
             await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
             assert isinstance(world.app.focused, PromptInputComponent)
             assert world.session.is_running, "ending a sidebar never aborts the primary"
             (sidebar_id,) = world.sidebar_ids()
-            assert world.sidebar_record(sidebar_id=sidebar_id)["sidebar"]["status"] == "open"  # type: ignore[index]
         finally:
             primary_release.set()
             sidebar_release.set()
@@ -600,7 +604,7 @@ async def test_sidebar_survives_compaction_and_joins_on_owner_change(tmp_path: P
                 description="sidebar stream held", predicate=lambda: len(sidebars[0].provider_calls) == 1
             )
             assert world.progress_screen() is not None
-            await world.pilot.press("escape")
+            await world.pilot.click("#end-sidebar")
             await world.wait(description="sidebar ended", predicate=lambda: world.progress_screen() is None)
             await world.submit(line="/compact")
             await world.wait(
@@ -631,7 +635,7 @@ async def test_sidebar_survives_compaction_and_joins_on_owner_change(tmp_path: P
         )
         (second_id,) = (identifier for identifier in world.sidebar_ids() if identifier != first_id)
         old_primary: str = world.session.session_id
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
         try:
             await world.wait(
@@ -715,7 +719,7 @@ async def test_sidebar_discusses_ends_and_reopens(tmp_path: Path) -> None:
             predicate=lambda: world.completed_runs(session_id=sidebar_id) == 2,
         )
         assert [str(button.label) for button in screen.query(Button)] == ["End sidebar", "Send to parent"]
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
         await world.wait(
             description="sidebar completed",

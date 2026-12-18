@@ -91,7 +91,7 @@ async def test_private_discussion_end_and_reopen_do_not_send(tmp_path: Path) -> 
             description="second answer",
             predicate=lambda: world.completed_runs(session_id=key.session_id) == 2,
         )
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
         await world.wait(
             description="sidebar finalized",
@@ -120,7 +120,7 @@ async def wait_can_ask(*, world: SidebarWorld, screen: SessionProgressScreen) ->
     """Wait until the painted snapshot says the sidebar accepts a question again."""
     await world.wait(
         description="sidebar accepts a question",
-        predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_can_ask,
+        predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_phase == "ready",
     )
 
 

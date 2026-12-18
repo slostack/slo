@@ -480,7 +480,7 @@ async def test_sidebar_owns_and_lists_its_workflow_in_the_tui(tmp_path: Path) ->
         assert rows[position + 1].key.session_id == handle["orchestrator_session_id"]
         assert rows[position + 1].role == "orchestrator"
         assert len(spawned.started) == 1
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -518,7 +518,7 @@ async def test_report_reaches_only_the_sidebar(tmp_path: Path) -> None:
         assert queue_rows(world=world) == parent_queue_before
         parent_log: Path = tmp_path / "history" / world.session.session_id / "events.jsonl"
         assert not parent_log.exists() or "SYNTHESIS-MARK" not in parent_log.read_text(encoding="utf-8")
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -530,7 +530,7 @@ async def test_workflow_outlives_its_sidebar_in_the_tui(tmp_path: Path) -> None:
         handle: dict[str, Any] = await _launched(world=world, screen=screen)
         await _snapshot(world=world)
 
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
         await world.wait(
             description="sidebar ended", predicate=lambda: world.app._sidebar._live is None  # type: ignore[union-attr]
@@ -558,7 +558,7 @@ async def test_late_report_reaches_nobody(tmp_path: Path) -> None:
         screen = await open_sidebar(world=world)
         handle: dict[str, Any] = await _launched(world=world, screen=screen)
         sidebar_id: str = sidebar_id_of(world=world)
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(
             description="sidebar ended", predicate=lambda: world.app._sidebar._live is None  # type: ignore[union-attr]
         )
@@ -594,7 +594,7 @@ async def test_finished_workflow_is_not_announced_and_never_delays_the_end(tmp_p
         folder: Path = default_history_root() / sidebar_id / "workflows"
         with (folder / f"{handle['workflow_id']}.json.lock").open("w") as lock_file:
             fcntl.flock(lock_file, fcntl.LOCK_EX)
-            await world.pilot.press("escape")
+            await world.pilot.click("#end-sidebar")
             await world.wait(
                 description="sidebar ended", predicate=lambda: world.app._sidebar._live is None  # type: ignore[union-attr]
             )
@@ -615,7 +615,7 @@ async def test_sub_agents_stop_with_the_sidebar(tmp_path: Path) -> None:
         await open_sidebar(world=world)
         await world.wait(description="sub-agent started", predicate=lambda: len(spawned.started) == 1)
 
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
         await world.wait(
             description="sidebar ended", predicate=lambda: world.app._sidebar._live is None  # type: ignore[union-attr]

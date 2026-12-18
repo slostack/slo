@@ -1123,7 +1123,9 @@ async def test_refusal_is_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         tmp_path=tmp_path, monkeypatch=monkeypatch, transport=transport, prompts=["bad", "good"]
     )
     assert isinstance(turns[0][-1], ClaudeBridgeError)
+    assert turns[0][-1].code == "response_refused"
     assert "safety filter" in str(turns[0][-1])
+    assert len(transport.prompts) == 2, "the refused prompt is never replayed automatically"
     assert "Malformed" not in str(turns[0][-1])
     assert turns[1][-1].kind == "run_completed", [e.kind for e in turns[1]]
     assert "good" in json.dumps(transport.prompts[-1])

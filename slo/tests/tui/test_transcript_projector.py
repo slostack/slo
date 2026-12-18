@@ -265,6 +265,11 @@ class FakeHost:
         del before
         self.lines.append((content, classes))
 
+    def get_index_below(self, *, block: AssistantStreamBlock) -> int | None:
+        """Append every line: this fake records content, not positions."""
+        del block
+        return None
+
     def record_transcript_line(self, *, content: str, classes: str) -> None:
         self.recorded.append((content, classes))
 

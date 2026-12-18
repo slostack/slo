@@ -361,18 +361,23 @@ class SidebarDiscussion:
         return SidebarViewDAO(
             mode=mode,
             sidebar_subject=facts.sidebar_subject,
-            history_reader=partial(self._read_transcript, key=key, finished_turns_only=mode == "live"),
+            history_reader=partial(
+                self._read_transcript,
+                key=key,
+                finished_before=datetime.now(timezone.utc) if mode == "live" else None,
+            ),
         )
 
     async def _read_transcript(
-        self, *, key: WorkflowSessionKeyDAO, finished_turns_only: bool
+        self, *, key: WorkflowSessionKeyDAO, finished_before: Optional[datetime]
     ) -> list[TranscriptEntryDAO]:
         """Read the stored entries of a sidebar; the pane shows them before any live event.
 
         Args:
             key (WorkflowSessionKeyDAO): Sidebar whose stored log is read.
-            finished_turns_only (bool): True for a live sidebar, whose running turn arrives as
-                live events and must not also come from the log.
+            finished_before (Optional[datetime]): When a live view was opened. Only turns that
+                had ended by then come from the log: every later turn reaches the view as live
+                events, even when it ends before this read runs. ``None`` reads every turn.
 
         Returns:
             list[TranscriptEntryDAO]: Completed entries in order; empty when nothing is stored.
@@ -381,17 +386,23 @@ class SidebarDiscussion:
         if store is None or not await store.session_exists(session_id=key.session_id):
             return []
         events: list[SessionHistoryEventDAO] = await store.load_events(session_id=key.session_id)
-        if finished_turns_only:
-            events = self._events_of_finished_turns(events=events)
-        return await asyncio.to_thread(ReplayEntryProjector.build_entries, events=events)
+        return await asyncio.to_thread(self._build_entries, events=events, finished_before=finished_before)
 
     @staticmethod
-    def _events_of_finished_turns(*, events: list[SessionHistoryEventDAO]) -> list[SessionHistoryEventDAO]:
-        """Drop the events of any turn that has not ended yet."""
+    def _build_entries(
+        *, events: list[SessionHistoryEventDAO], finished_before: Optional[datetime]
+    ) -> list[TranscriptEntryDAO]:
+        """Project the events, leaving out turns that had not ended by ``finished_before``."""
+        if finished_before is None:
+            return ReplayEntryProjector.build_entries(events=events)
         finished: set[Optional[str]] = {
-            event.turn_id for event in events if event.kind in TURN_TERMINAL_EVENT_KINDS
+            event.turn_id
+            for event in events
+            if event.kind in TURN_TERMINAL_EVENT_KINDS and event.recorded_at < finished_before
         }
-        return [event for event in events if event.turn_id is None or event.turn_id in finished]
+        return ReplayEntryProjector.build_entries(
+            events=[event for event in events if event.turn_id is None or event.turn_id in finished]
+        )
 
     def _facts_for(self, *, key: WorkflowSessionKeyDAO) -> Optional[SidebarSessionDAO]:
         """Return the live or stored facts of ``key``, else ``None``."""
@@ -449,12 +460,14 @@ class SidebarDiscussion:
         )
 
     async def load_sidebar_progress(self, *, key: WorkflowSessionKeyDAO) -> SessionProgressSnapshotDAO:
-        """Return the bounded transcript of a live or stored sidebar, or a removal for any other key."""
+        """Return the status and header of a live or stored sidebar, or a removal for any other key."""
         facts: Optional[SidebarSessionDAO] = self._facts_for(key=key)
         loader: Optional["WorkflowVisualizerLoader"] = self._history_loader()
         if facts is None or loader is None:
             return self._removed_snapshot(key=key)
-        snapshot: SessionProgressSnapshotDAO = await loader.load_sidebar_progress(key=key, sidebar=facts)
+        snapshot: SessionProgressSnapshotDAO = await loader.load_sidebar_progress(
+            key=key, sidebar=facts, is_live=self.sidebar_mode_for(key=key) == "live"
+        )
         live: Optional[_LiveSidebar] = self._live
         if live is None or live.key != key:
             return self._as_stored(snapshot=snapshot)
@@ -661,9 +674,7 @@ class SidebarDiscussion:
             raise
         except SidebarPromptTooLargeError:
             self._port.show_sidebar_notice(message=SIDEBAR_PROMPT_TOO_LARGE_NOTICE)
-        except (
-            Exception
-        ) as error:  # noqa: BLE001 - one failed answer never ends the sidebar or touches the primary
+        except Exception as error:  # noqa: BLE001 - one failed answer never ends the sidebar
             log_error(msg="sidebar_answer_failed")
             tracker.record_error(started=turn.started, error=error)
         finally:

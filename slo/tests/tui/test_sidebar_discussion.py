@@ -934,10 +934,13 @@ async def test_sidebar_history_is_scoped_read_only_and_durable(tmp_path: Path) -
         await world.wait(description="no-log opened", predicate=lambda: world.progress_screen() is not None)
         screen = world.progress_screen()  # type: ignore[assignment]
         await world.wait(
-            description="empty transcript",
-            predicate=lambda: screen._snapshot is not None and screen._snapshot.availability == "empty",
+            description="unavailable notice",
+            predicate=lambda: screen._snapshot is not None and screen._snapshot.availability == "unavailable",
         )
-        assert not screen._pane.transcript_text()  # type: ignore[union-attr]
+        await world.wait(
+            description="unavailable painted",
+            predicate=lambda: "Progress unavailable" in _log_text(screen=screen),
+        )
         await world.pilot.press("escape")
         await world.wait(description="closed", predicate=lambda: world.progress_screen() is None)
         assert len(provider.queue) == 1, "history never calls the model"

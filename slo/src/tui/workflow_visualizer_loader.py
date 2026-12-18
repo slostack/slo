@@ -558,14 +558,14 @@ class WorkflowVisualizerLoader:
         return self._snapshot(row=row, source=source, content=content, header=header)
 
     async def load_sidebar_progress(
-        self, *, key: WorkflowSessionKeyDAO, sidebar: SidebarSessionDAO
+        self, *, key: WorkflowSessionKeyDAO, sidebar: SidebarSessionDAO, is_live: bool
     ) -> SessionProgressSnapshotDAO:
         """Read one sidebar discussion's status and header; the transcript is not read here (120.a.2).
 
         WHAT: Verifies off-loop that ``session.json`` names this parent and carries sidebar
             facts, then returns the status, header and an empty entry list. The sidebar pane
             paints the transcript itself, from live events or from the stored log. A missing
-            record, or one of another parent, is an unavailable snapshot with the fixed notice.
+            record or log, or a record of another parent, is an unavailable snapshot with the fixed notice.
             Read-only; it never writes the record or calls a model.
         WHO: ``SidebarDiscussion.load_sidebar_progress`` for live and history modes.
         WHEN: On modal open and on each status change while a sidebar key is selected.
@@ -573,6 +573,8 @@ class WorkflowVisualizerLoader:
         Args:
             key (WorkflowSessionKeyDAO): Sidebar key; its parent is the exact owner.
             sidebar (SidebarSessionDAO): Stored facts of the discussion being read.
+            is_live (bool): True while the discussion runs here. Its log changes during a read,
+                which is not a fault, so only a stored log is checked.
 
         Returns:
             SessionProgressSnapshotDAO: Status and header with no entries.
@@ -586,6 +588,8 @@ class WorkflowVisualizerLoader:
             or (metadata.parent_session_id != key.orchestrator_session_id)
         ):
             return self._sidebar_snapshot(key=key, sidebar=sidebar, content=_UNAVAILABLE)
+        if not is_live and not await self._is_log_readable(session_id=key.session_id):
+            return self._sidebar_snapshot(key=key, sidebar=sidebar, content=_UNAVAILABLE, metadata=metadata)
         content: _ProgressContentDAO = _ProgressContentDAO(
             entries=(),
             revision=f"sidebar:{key.session_id}:{sidebar.status}",
@@ -595,6 +599,23 @@ class WorkflowVisualizerLoader:
             final=sidebar.status != "open",
         )
         return self._sidebar_snapshot(key=key, sidebar=sidebar, content=content, metadata=metadata)
+
+    async def _is_log_readable(self, *, session_id: str) -> bool:
+        """Return whether the session's log can be opened; reads one byte, never its content.
+
+        Args:
+            session_id (str): Session whose active log is probed.
+
+        Returns:
+            bool: False for a missing, refused or unreadable log.
+        """
+        try:
+            probe: HistoryObservationWindowDAO = await self._store.load_observation_window(
+                session_id=session_id, max_bytes=1, max_events=1
+            )
+        except (OSError, ValueError):
+            return False
+        return probe.availability != "unavailable"
 
     @staticmethod
     def _sidebar_snapshot(

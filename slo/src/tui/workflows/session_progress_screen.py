@@ -671,8 +671,18 @@ class SessionProgressScreen(ModalScreen[None]):
             self.run_worker(self._pane.toggle_details(), group="sidebar-details", exit_on_error=False)
 
     def action_copy_visible_text(self) -> None:
-        """Use the app's copy action for the focused block or the visible transcript."""
-        self.run_worker(self.app.action_copy_visible_text(), group="sidebar-copy", exit_on_error=False)  # type: ignore[attr-defined]
+        """Copy the focused block, the editor's selection, or this sidebar's transcript.
+
+        The app's own action falls back to the parent's prompt and conversation, so only its
+        clipboard is reused here.
+        """
+        if self._pane is None:
+            return
+        block_text: Optional[Callable[[], str]] = getattr(self.focused, "get_copyable_text", None)
+        selected: str = self._sidebar_editor.selected_text if self._sidebar_editor is not None else ""
+        text: str = (block_text() if block_text is not None else "") or selected or self._pane.copy_text()
+        if text:
+            self.app.copy_to_clipboard(text)
 
     def action_copy_raw_markdown(self) -> None:
         """Use the app's raw Markdown copy action."""

@@ -12,14 +12,16 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
+import pytest
 from langchain_core.messages import AIMessageChunk
 from rich.console import Console
 from textual.app import App, ComposeResult
-from textual.widgets import RichLog
+from textual.widgets import RichLog, Static
 
 from src.agents.providers.faux import FauxChatModel
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
 from src.agents.slo_agent.history.transcript import TranscriptEntryDAO
+from src.tui.components.chat_transcript.component import ChatTranscriptComponent
 from src.tui.widgets.sub_agent_fleet_panel import SubAgentFleetPanel
 from src.tui.workflows.session_progress_screen import SessionProgressScreen
 from src.tui.workflows.transcript_renderer import WorkflowTranscriptRenderer
@@ -274,6 +276,8 @@ async def test_failed_turn_shows_its_reason(tmp_path: Path) -> None:
             predicate=lambda: "the provider dropped the stream" in painted(screen=screen),
         )
         assert "Partial answer so far." in painted(screen=screen)
+        await world.wait(description="turn over", predicate=lambda: _can_ask(screen=screen))
+        assert painted(screen=screen).count("the provider dropped the stream") == 1
         assert "Sidebar answer failed." not in world.notices()
         await world.wait(
             description="ready to ask",
@@ -337,7 +341,8 @@ async def test_both_sessions_stream_without_blocking_input(tmp_path: Path) -> No
     primary = scripted(
         scripts=[thinking_then_text(thought="primary thought", text="Primary answer.")], pause=primary_pause
     )
-    sidebar = scripted(scripts=[thinking_then_text(thought=THOUGHT, text=ANSWER)], pause=sidebar_pause)
+    long_thought: str = "\n\n".join([*(f"point {index}" for index in range(80)), THOUGHT])
+    sidebar = scripted(scripts=[thinking_then_text(thought=long_thought, text=ANSWER)], pause=sidebar_pause)
     async with sidebar_world(tmp_path=tmp_path, models=[primary, sidebar]) as world:
         try:
             await world.submit(line="keep streaming please")
@@ -359,10 +364,17 @@ async def test_both_sessions_stream_without_blocking_input(tmp_path: Path) -> No
             assert world.progress_screen() is screen
             pane = screen.query_one("#sidebar-transcript-pane")
             scroller = pane.query_one("#transcript-scroll")
-            scroller.scroll_to(y=0, animate=False)
-            await world.pilot.pause()
-            assert scroller.scroll_y == 0
+            await world.wait(
+                description="taller than the pane and following the end",
+                predicate=lambda: scroller.scroll_y > 0,
+            )
+            scroller.focus()
+            await world.pilot.press("home")
+            await world.wait(description="scrolled to the top", predicate=lambda: scroller.scroll_y == 0)
             assert world.session.is_running
+            assert ANSWER not in painted(screen=screen)
+            await world.pilot.press("end")
+            await world.wait(description="back at the end", predicate=lambda: scroller.scroll_y > 0)
         finally:
             primary_pause.set()
             sidebar_pause.set()
@@ -373,7 +385,9 @@ async def test_both_sessions_stream_without_blocking_input(tmp_path: Path) -> No
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
-async def test_streaming_does_not_redraw_earlier_turns(tmp_path: Path) -> None:
+async def test_streaming_does_not_redraw_earlier_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A8: one more chunk in a 50-turn transcript renders no earlier block again."""
     entries: list[TranscriptEntryDAO] = []
     for index in range(50):
@@ -388,9 +402,26 @@ async def test_streaming_does_not_redraw_earlier_turns(tmp_path: Path) -> None:
         await pane.present_event(event=AgentStreamEventDAO(kind="text_delta", block_id="a", delta="first "))
         await pilot.pause()
         before = list(pane.query("AssistantStreamBlock, UserMessageBlock"))
+        updated: list[Static] = []
+        update = Static.update
+
+        def record_update(widget: Static, *args: object, **kwargs: object) -> None:
+            """Record which widget was painted, then paint it."""
+            updated.append(widget)
+            update(widget, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(Static, "update", record_update)
         await pane.present_event(event=AgentStreamEventDAO(kind="text_delta", block_id="a", delta="second"))
-        await pilot.pause()
-        await pilot.pause()
+        await wait_for_condition(
+            pilot=pilot, predicate=lambda: bool(updated), description="the live block painted"
+        )
+        await wait_for_condition(
+            pilot=pilot,
+            predicate=lambda: "first second" in pane.transcript_text(),
+            description="chunk shown",
+        )
+        painted_blocks = {block for widget in updated for block in before if block in widget.ancestors}
+        assert painted_blocks == {before[-1]}, "only the live answer is painted"
         after = list(pane.query("AssistantStreamBlock, UserMessageBlock"))
         assert len(after) == len(before)
         assert all(old is new for old, new in zip(before, after)), "earlier blocks are never rebuilt"
@@ -411,3 +442,83 @@ async def test_an_older_status_never_replaces_a_newer_one(tmp_path: Path) -> Non
         )
         screen.apply_snapshot(snapshot=older)
         assert screen._snapshot is newest
+
+
+async def test_a_turn_that_ends_while_history_loads_is_shown_once(tmp_path: Path) -> None:
+    """A turn begun after the view opened arrives live, so stored history never repeats it."""
+    model = scripted(
+        scripts=[[AIMessageChunk(content=[{"type": "text", "text": text}])] for text in ("First.", "Second.")]
+    )
+    async with sidebar_world(tmp_path=tmp_path, models=[model]) as world:
+        screen = await open_sidebar(world=world)
+        await world.wait(description="first answer stored", predicate=lambda: _can_ask(screen=screen))
+        view = world.app.sidebar_view_for(key=screen.key)
+        assert view is not None and view.history_reader is not None
+        editor = screen.query_one("#sidebar-editor")
+        editor.load_text("More?")  # type: ignore[attr-defined]
+        editor.focus()
+        await world.pilot.press("enter")
+        await world.wait(
+            description="second turn stored",
+            predicate=lambda: world.completed_runs(session_id=screen.key.session_id) == 2,
+        )
+        entries = await view.history_reader()
+        assert [entry.answer for entry in entries if entry.kind == "assistant"] == ["First."]
+
+
+async def test_a_paint_failure_never_reaches_the_model_stream() -> None:
+    """A transcript that is already closing refuses paints; the caller's stream goes on."""
+    pane = make_pane(entries=[])
+    app = _PaneApp(pane=pane)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await wait_for_condition(pilot=pilot, predicate=lambda: pane.is_open, description="pane opened")
+        await pane.begin_turn(text="question")
+        await pane.query_one(ChatTranscriptComponent).close()
+        await pane.present_event(event=AgentStreamEventDAO(kind="text_delta", block_id="a", delta="late"))
+        await pane.end_turn(outcome=_completed(), failure_already_shown=False)
+        assert not pane.query_one("#sidebar-activity").display
+
+
+async def test_a_broken_stored_entry_does_not_hold_live_events_forever() -> None:
+    """Live events still show when the stored transcript cannot be painted."""
+    pane = make_pane(entries=[object()])  # type: ignore[list-item]
+    app = _PaneApp(pane=pane)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pane.begin_turn(text="live question")
+        await wait_for_condition(
+            pilot=pilot, predicate=lambda: "live question" in pane.transcript_text(), description="live shown"
+        )
+
+
+async def test_unreadable_history_says_it_is_unavailable() -> None:
+    """A failed read of the stored log is told to the reader, not shown as an empty transcript."""
+    from src.tui.sidebar.transcript_pane import SidebarTranscriptPane
+
+    async def read() -> list[TranscriptEntryDAO]:
+        """Fail as a corrupt or forbidden log does."""
+        raise OSError("log cannot be read")
+
+    pane = SidebarTranscriptPane(history_reader=read)
+    app = _PaneApp(pane=pane)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await wait_for_condition(pilot=pilot, predicate=lambda: pane.is_open, description="pane opened")
+        await pilot.pause()
+        text: str = "\n".join(strip.text for strip in app.screen._compositor.render_strips())
+        assert "history unavailable" in text
+
+
+async def test_copy_and_expand_keys_act_on_the_sidebar(tmp_path: Path) -> None:
+    """With the local editor focused, copy takes the sidebar's transcript and ctrl+o folds its blocks."""
+    model = scripted(scripts=[thinking_then_text(thought=THOUGHT, text=ANSWER)])
+    async with sidebar_world(tmp_path=tmp_path, models=[model]) as world:
+        screen = await open_sidebar(world=world)
+        await world.wait(description="answer painted", predicate=lambda: ANSWER in painted(screen=screen))
+        await world.wait(description="ready to ask", predicate=lambda: _can_ask(screen=screen))
+        await world.pilot.press("ctrl+shift+c")
+        await world.wait(
+            description="sidebar transcript copied", predicate=lambda: ANSWER in world.app.clipboard
+        )
+        await world.pilot.press("ctrl+o", "ctrl+o")
+        await world.wait(
+            description="thinking folded", predicate=lambda: THOUGHT not in painted(screen=screen)
+        )

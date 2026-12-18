@@ -84,9 +84,25 @@ class SidebarWorkflowObservation:
         owning: list[bool] = await asyncio.gather(
             *(asyncio.to_thread(self._has_workflows, sidebar_session_id=item) for item in unchecked)
         )
-        for session_id, has_workflows in zip(unchecked, owning):
-            if has_workflows and not self._closed and session_id not in self._services:
-                self._services[session_id] = self._service_factory(sidebar_session_id=session_id)
+        await asyncio.gather(
+            *(
+                self._observe_stored(sidebar_session_id=session_id)
+                for session_id, has_workflows in zip(unchecked, owning)
+                if has_workflows
+            )
+        )
+
+    async def _observe_stored(self, *, sidebar_session_id: str) -> None:
+        """Observe one stored sidebar, correcting its handles once, as the main session does at mount.
+
+        No message will ever arrive for an ended sidebar, so a workflow that died meanwhile would
+        otherwise stay listed as running.
+        """
+        if self._closed or sidebar_session_id in self._services:
+            return
+        service: "DetachedWorkflowAppService" = self._service_factory(sidebar_session_id=sidebar_session_id)
+        self._services[sidebar_session_id] = service
+        await service.reconcile_snapshot()
 
     def _has_workflows(self, *, sidebar_session_id: str) -> bool:
         """Return whether the sidebar's ``workflows`` folder exists; an unreadable folder counts as absent."""
@@ -137,7 +153,10 @@ class SidebarWorkflowObservation:
         return None if owner is None else self._services.get(owner)
 
     async def reconcile(self, *, sidebar_session_id: str) -> None:
-        """Bring one sidebar's workflow state up to date after a lifecycle message, then re-read its rows.
+        """Bring one sidebar's workflow state up to date after a lifecycle message.
+
+        Only the handle states are corrected here, because a report's turn waits for this call. The
+        caller asks for a list refresh, which re-reads the rows.
 
         Args:
             sidebar_session_id (str): Sidebar whose workflow changed state.
@@ -147,11 +166,8 @@ class SidebarWorkflowObservation:
             return
         try:
             await service.advance_from_reconciliation()
-            snapshot = await service.load_session_snapshot()
         except Exception:  # noqa: BLE001 - an unreadable handle keeps the rows as they were
             log_warning(msg="sidebar_workflow_reconcile_failed")
-            return
-        self._remember_rows(sidebar_session_id=sidebar_session_id, rows=snapshot.rows)
 
     async def live_workflow_count(self, *, sidebar_session_id: str) -> int:
         """Count the sidebar's workflows whose process is still live, after a fresh reconcile.

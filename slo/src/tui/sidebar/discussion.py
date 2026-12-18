@@ -855,14 +855,13 @@ class SidebarDiscussion:
             await self._guarded(step=self._stop_delivery(sidebar=sidebar), name="stop_delivery")
             await self._guarded(step=self._close_queue(sidebar=sidebar), name="close_queue")
             await self._guarded(step=self._close_session(sidebar=sidebar), name="close_session")
-            await self._guarded(
-                step=self._announce_running_workflows(sidebar=sidebar), name="workflow_notice"
-            )
             await self._guarded(step=self._store_terminal_status(sidebar=sidebar), name="store_status")
         finally:
             if self._live is sidebar:
                 self._live = None
             self._announce_status()
+        # Counting reads and may wait for handle files, so it never holds up the end itself.
+        await self._guarded(step=self._announce_running_workflows(sidebar=sidebar), name="workflow_notice")
 
     @staticmethod
     async def _guarded(*, step: Coroutine[Any, Any, None], name: str) -> None:

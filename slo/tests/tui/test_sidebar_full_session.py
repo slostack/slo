@@ -263,7 +263,7 @@ async def test_failed_turn_keeps_the_users_text(tmp_path: Path) -> None:
         await world.wait(description="first answer", predicate=lambda: "First." in painted(screen=screen))
         await world.wait(
             description="ready",
-            predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_can_ask,
+            predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_phase == "ready",
         )
         provider.state["failing"] = True
         await ask(world=world, screen=screen, text="PASTED-LOG-TEXT please explain")
@@ -274,7 +274,7 @@ async def test_failed_turn_keeps_the_users_text(tmp_path: Path) -> None:
         provider.state["failing"] = False
         await world.wait(
             description="ready again",
-            predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_can_ask,
+            predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_phase == "ready",
         )
         await ask(world=world, screen=screen, text="and now?")
         await world.wait(
@@ -311,7 +311,7 @@ async def test_opening_is_replayed_once_and_compacted(tmp_path: Path) -> None:
         for turn, text in ((2, "second question"), (3, "third question")):
             await world.wait(
                 description="ready",
-                predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_can_ask,
+                predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_phase == "ready",
             )
             await ask(world=world, screen=screen, text=text)
             await world.wait(
@@ -328,7 +328,7 @@ async def test_opening_is_replayed_once_and_compacted(tmp_path: Path) -> None:
         assert result.status == "compacted", result.detail
         await world.wait(
             description="ready after compaction",
-            predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_can_ask,
+            predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_phase == "ready",
         )
         await ask(world=world, screen=screen, text="fourth question")
         await world.wait(

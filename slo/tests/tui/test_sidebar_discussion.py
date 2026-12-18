@@ -516,12 +516,17 @@ async def test_sidebar_stays_responsive_during_independent_streams(tmp_path: Pat
             editor.load_text("Is anyone there?")  # type: ignore[attr-defined]
             editor.focus()
             await world.pilot.press("enter")
-            await world.wait(
-                description="busy notice", predicate=lambda: SIDEBAR_NOTICES["busy"] in world.notices()
-            )
-            assert editor.text == "Is anyone there?"  # type: ignore[attr-defined]
+            await world.wait(description="message accepted", predicate=lambda: editor.text == "")  # type: ignore[attr-defined]
+            assert SIDEBAR_NOTICES["busy"] not in world.notices()
 
             await world.pilot.press("escape")
+            await world.wait(
+                description="turn stopped, text returned",
+                predicate=lambda: editor.text == "Is anyone there?" and screen.sidebar_phase == "ready",  # type: ignore[attr-defined]
+            )
+            assert world.progress_screen() is screen, "Escape during a turn stops the turn, not the sidebar"
+
+            await world.pilot.click("#end-sidebar")
             await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
             assert isinstance(world.app.focused, PromptInputComponent)
             assert world.session.is_running, "ending a sidebar never aborts the primary"

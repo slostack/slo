@@ -120,7 +120,7 @@ async def wait_can_ask(*, world: SidebarWorld, screen: SessionProgressScreen) ->
     """Wait until the painted snapshot says the sidebar accepts a question again."""
     await world.wait(
         description="sidebar accepts a question",
-        predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_can_ask,
+        predicate=lambda: screen._snapshot is not None and screen._snapshot.sidebar_phase == "ready",
     )
 
 

@@ -1,0 +1,342 @@
+"""Spec 120.a.4 acceptance: steer or stop one running sidebar turn.
+
+Journeys drive the real ``SloTUI`` with Pilot, the real shared progress modal, a real
+``SloAgentSession`` with its real ``bash`` tool, real JSONL history and the real SQLite queue
+under ``tmp_path``. Only the model provider is doubled. State is observed, never slept for.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+
+import pytest
+from textual.widgets import Button
+
+from tests.tui.test_sidebar_discussion import PRIMARY_ID, SidebarWorld, sidebar_world
+from tests.tui.test_sidebar_full_session import (
+    SwitchableModel,
+    _is_gone,
+    ask,
+    call,
+    completed,
+    event_kinds,
+    model,
+    open_sidebar,
+    say,
+    sidebar_id_of,
+)
+from tests.tui.test_sidebar_live_transcript import painted
+from tests.tui.test_sidebar_send_to_parent import queue_rows
+from src.tui.workflows.session_progress_screen import SessionProgressScreen
+
+
+def _held_command(*, started: Path, release: Path) -> str:
+    """Return a real shell command that runs until the test creates ``release``."""
+    return f"touch {started}; while [ ! -f {release} ]; do sleep 0.1; done"
+
+
+def _phase_is(*, screen: SessionProgressScreen, phase: str) -> bool:
+    """Return whether the modal currently acts on ``phase``."""
+    return screen.sidebar_phase == phase
+
+
+def _history_mentions(*, world: SidebarWorld, text: str) -> list[str]:
+    """Return the kinds of the sidebar's user and steering records that carry ``text``."""
+    return [
+        str(event["kind"])
+        for event in world.sidebar_events(sidebar_id=sidebar_id_of(world=world))
+        if event["kind"] in {"user_message", "steering_message"} and text in json.dumps(event)
+    ]
+
+
+async def _end_and_wait(*, world: SidebarWorld) -> None:
+    """Press Escape on an idle sidebar and wait for the modal to go."""
+    await world.pilot.press("escape")
+    await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
+
+
+# ---------------------------------------------------------------------------
+# A1
+# ---------------------------------------------------------------------------
+
+
+async def test_enter_steers_the_running_turn(tmp_path: Path) -> None:
+    """A1: Enter during a tool call reaches the next model request of the same turn."""
+    started, release = tmp_path / "started", tmp_path / "release"
+    command: str = _held_command(started=started, release=release)
+    provider = model(responses=[call(name="bash", args={"command": command}), say(text="Listing now.")])
+    async with sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
+        try:
+            screen = await open_sidebar(world=world)
+            await world.wait(description="command running", predicate=started.exists)
+            await ask(world=world, screen=screen, text="skip that, just list the files")
+            await world.wait(
+                description="message waiting shown", predicate=lambda: "1 message waiting" in painted(screen=screen)
+            )
+            assert screen.query_one("#sidebar-editor").text == ""  # type: ignore[attr-defined]
+        finally:
+            release.write_text("go", encoding="utf-8")
+        await world.wait(description="answer painted", predicate=lambda: "Listing now." in painted(screen=screen))
+        assert len(provider.provider_calls) == 2
+        assert any("skip that, just list the files" in text for text in provider.provider_calls[1])
+        assert "steering_message" in event_kinds(world=world)
+        assert "message waiting" not in painted(screen=screen)
+        assert completed(world=world) == 1
+        await _end_and_wait(world=world)
+
+
+# ---------------------------------------------------------------------------
+# A2
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("key", ["escape", "ctrl+c"])
+async def test_escape_stops_one_turn(tmp_path: Path, key: str) -> None:
+    """A2: the stop key during `bash` aborts the turn, kills its processes, keeps the sidebar open."""
+    shell_pid, child_pid = tmp_path / "shell.pid", tmp_path / "child.pid"
+    command: str = f"echo $$ > {shell_pid}; sleep 300 & echo $! > {child_pid}; wait"
+    provider = model(responses=[call(name="bash", args={"command": command}), say(text="Second answer.")])
+    pids: list[int] = []
+    async with sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
+        try:
+            screen = await open_sidebar(world=world)
+            await world.wait(
+                description="command running",
+                predicate=lambda: child_pid.exists()
+                and bool(child_pid.read_text().strip())
+                and bool(shell_pid.read_text().strip()),
+            )
+            pids = [int(shell_pid.read_text().strip()), int(child_pid.read_text().strip())]
+            await world.pilot.press(key)
+            await world.wait(description="run aborted", predicate=lambda: "run_aborted" in event_kinds(world=world))
+            await world.wait(description="processes gone", predicate=lambda: all(_is_gone(pid=pid) for pid in pids))
+            await world.wait(description="ready again", predicate=lambda: _phase_is(screen=screen, phase="ready"))
+            assert world.progress_screen() is screen
+            assert painted(screen=screen).count("(aborted)") == 1
+            await ask(world=world, screen=screen, text="next question")
+            await world.wait(description="next answer", predicate=lambda: "Second answer." in painted(screen=screen))
+            assert painted(screen=screen).count("(aborted)") == 1
+            await _end_and_wait(world=world)
+        finally:
+            for pid in pids:
+                if not _is_gone(pid=pid):
+                    os.kill(pid, 9)
+
+
+async def test_stop_before_the_first_event_ends_ready_with_the_queue_resumed(tmp_path: Path) -> None:
+    """A stop while the model has sent nothing still ends `ready`, and the next question runs."""
+    gate: asyncio.Event = asyncio.Event()
+    provider = SwitchableModel(responses=[say(text="One."), say(text="Two.")], first_call_release=gate)
+    async with sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
+        try:
+            screen = await open_sidebar(world=world)
+            await world.wait(description="model reached", predicate=lambda: len(provider.provider_calls) == 1)
+            await world.pilot.press("escape")
+            await world.wait(description="ready again", predicate=lambda: _phase_is(screen=screen, phase="ready"))
+            assert world.progress_screen() is screen
+        finally:
+            gate.set()
+        await ask(world=world, screen=screen, text="again")
+        await world.wait(description="next turn finished", predicate=lambda: completed(world=world) >= 1)
+        await world.wait(description="ready again", predicate=lambda: _phase_is(screen=screen, phase="ready"))
+        await _end_and_wait(world=world)
+
+
+async def test_stop_then_end_sidebar_ends_without_hanging(tmp_path: Path) -> None:
+    """Escape followed at once by End sidebar: the end wins and nothing is left running."""
+    shell_pid, child_pid = tmp_path / "shell.pid", tmp_path / "child.pid"
+    command: str = f"echo $$ > {shell_pid}; sleep 300 & echo $! > {child_pid}; wait"
+    provider = model(responses=[call(name="bash", args={"command": command}), say(text="unused")])
+    pids: list[int] = []
+    async with sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
+        try:
+            screen = await open_sidebar(world=world)
+            await world.wait(
+                description="command running",
+                predicate=lambda: child_pid.exists()
+                and bool(child_pid.read_text().strip())
+                and bool(shell_pid.read_text().strip()),
+            )
+            pids = [int(shell_pid.read_text().strip()), int(child_pid.read_text().strip())]
+            await world.pilot.press("escape")
+            await world.wait(description="stopping", predicate=lambda: _phase_is(screen=screen, phase="stopping"))
+            await world.pilot.click("#end-sidebar")
+            await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
+            sidebar_id: str = sidebar_id_of(world=world)
+            await world.wait(
+                description="sidebar completed",
+                predicate=lambda: world.sidebar_record(sidebar_id=sidebar_id)["sidebar"]["status"] == "completed",  # type: ignore[index]
+            )
+            await world.wait(description="processes gone", predicate=lambda: all(_is_gone(pid=pid) for pid in pids))
+        finally:
+            for pid in pids:
+                if not _is_gone(pid=pid):
+                    os.kill(pid, 9)
+
+
+# ---------------------------------------------------------------------------
+# A3
+# ---------------------------------------------------------------------------
+
+
+async def test_double_escape_does_not_end(tmp_path: Path) -> None:
+    """A3: a second Escape while the turn is stopping does not end the sidebar."""
+    started, release = tmp_path / "started", tmp_path / "release"
+    command: str = _held_command(started=started, release=release)
+    provider = model(responses=[call(name="bash", args={"command": command}), say(text="unused")])
+    async with sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
+        try:
+            screen = await open_sidebar(world=world)
+            await world.wait(description="command running", predicate=started.exists)
+            await world.pilot.press("escape", "escape")
+            await world.wait(description="ready again", predicate=lambda: _phase_is(screen=screen, phase="ready"))
+            assert world.progress_screen() is screen
+            await _end_and_wait(world=world)
+        finally:
+            release.write_text("go", encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# A4
+# ---------------------------------------------------------------------------
+
+
+async def test_stop_returns_untaken_text(tmp_path: Path) -> None:
+    """A4: a waiting message goes back to the editor above the draft, and is never sent."""
+    started, release = tmp_path / "started", tmp_path / "release"
+    command: str = _held_command(started=started, release=release)
+    provider = model(responses=[call(name="bash", args={"command": command}), say(text="unused")])
+    async with sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
+        try:
+            screen = await open_sidebar(world=world)
+            await world.wait(description="command running", predicate=started.exists)
+            await ask(world=world, screen=screen, text="steer me")
+            await world.wait(
+                description="message waiting shown", predicate=lambda: "1 message waiting" in painted(screen=screen)
+            )
+            editor = screen.query_one("#sidebar-editor")
+            editor.load_text("my draft")  # type: ignore[attr-defined]
+            await world.pilot.press("escape")
+            await world.wait(description="ready again", predicate=lambda: _phase_is(screen=screen, phase="ready"))
+            assert editor.text == "steer me\n\nmy draft"  # type: ignore[attr-defined]
+            assert _history_mentions(world=world, text="steer me") == []
+            assert "message waiting" not in painted(screen=screen)
+            assert len(provider.provider_calls) == 1
+            await _end_and_wait(world=world)
+        finally:
+            release.write_text("go", encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# A5
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("parent_streaming", [True, False], ids=["parent-streaming", "parent-idle"])
+async def test_interrupt_never_reaches_the_parent(tmp_path: Path, parent_streaming: bool) -> None:
+    """A5: Ctrl+C in an idle sidebar shows a hint; the parent keeps streaming and Slo does not quit."""
+    parent_release: asyncio.Event = asyncio.Event()
+    parent_model = SwitchableModel(responses=[say(text="parent done")], first_call_release=parent_release)
+    sidebar_model = model(responses=[say(text="Hello.")])
+    models = [parent_model, sidebar_model] if parent_streaming else [sidebar_model]
+    async with sidebar_world(tmp_path=tmp_path, models=models) as world:
+        try:
+            if parent_streaming:
+                await world.submit(line="parent question")
+                await world.wait(description="parent held", predicate=lambda: len(parent_model.provider_calls) == 1)
+            screen = await open_sidebar(world=world)
+            await world.wait(description="answer painted", predicate=lambda: "Hello." in painted(screen=screen))
+            await world.wait(description="ready", predicate=lambda: _phase_is(screen=screen, phase="ready"))
+            await world.pilot.press("ctrl+c")
+            await world.wait(
+                description="idle hint", predicate=lambda: "Press Esc to end the sidebar." in world.notices()
+            )
+            assert world.app.is_running
+            assert world.progress_screen() is screen
+            assert not parent_release.is_set()
+            assert "(aborting" not in "\n".join(text for text in world.notices())
+        finally:
+            parent_release.set()
+        if parent_streaming:
+            await world.wait(
+                description="parent turn done", predicate=lambda: world.completed_runs(session_id=PRIMARY_ID) == 1
+            )
+            assert "run_aborted" not in [
+                str(event["kind"]) for event in world.sidebar_events(sidebar_id=PRIMARY_ID)
+            ]
+        await _end_and_wait(world=world)
+
+
+# ---------------------------------------------------------------------------
+# A6
+# ---------------------------------------------------------------------------
+
+
+async def test_escape_ends_an_idle_sidebar(tmp_path: Path) -> None:
+    """A6: Escape on an idle sidebar ends it and the parent prompt has focus."""
+    from src.tui.components.prompt_input.component import PromptInputComponent
+
+    provider = model(responses=[say(text="Hello.")])
+    async with sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
+        screen = await open_sidebar(world=world)
+        await world.wait(description="answer painted", predicate=lambda: "Hello." in painted(screen=screen))
+        await world.wait(description="ready", predicate=lambda: _phase_is(screen=screen, phase="ready"))
+        await _end_and_wait(world=world)
+        assert isinstance(world.app.focused, PromptInputComponent)
+
+
+async def test_footer_hint_follows_the_phase(tmp_path: Path) -> None:
+    """The key hint says what Enter and Escape do now, at every width."""
+    started, release = tmp_path / "started", tmp_path / "release"
+    command: str = _held_command(started=started, release=release)
+    provider = model(responses=[call(name="bash", args={"command": command}), say(text="Done.")])
+    async with sidebar_world(tmp_path=tmp_path, models=[provider], size=(60, 24)) as world:
+        try:
+            screen = await open_sidebar(world=world)
+            await world.wait(description="command running", predicate=started.exists)
+            await world.wait(
+                description="running hint", predicate=lambda: "Enter steer · Esc stop turn" in painted(screen=screen)
+            )
+        finally:
+            release.write_text("go", encoding="utf-8")
+        await world.wait(description="ready", predicate=lambda: _phase_is(screen=screen, phase="ready"))
+        await world.wait(
+            description="idle hint", predicate=lambda: "Enter ask · Esc end sidebar" in painted(screen=screen)
+        )
+        assert screen.query_one("#end-sidebar", Button).display
+        await _end_and_wait(world=world)
+
+
+# ---------------------------------------------------------------------------
+# A7
+# ---------------------------------------------------------------------------
+
+
+async def test_message_at_turn_end_runs_once(tmp_path: Path) -> None:
+    """A7: a message arriving as the turn ends runs once; one arriving while idle starts one turn."""
+    gate: asyncio.Event = asyncio.Event()
+    provider = SwitchableModel(
+        responses=[say(text="First answer."), say(text="Second answer."), say(text="Third answer.")],
+        first_call_release=gate,
+    )
+    async with sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
+        try:
+            screen = await open_sidebar(world=world)
+            await world.wait(description="model reached", predicate=lambda: len(provider.provider_calls) == 1)
+            await ask(world=world, screen=screen, text="late message")
+        finally:
+            gate.set()
+        await world.wait(description="second answer", predicate=lambda: "Second answer." in painted(screen=screen))
+        await world.wait(description="ready", predicate=lambda: _phase_is(screen=screen, phase="ready"))
+        assert len(provider.provider_calls) == 2
+        assert len(_history_mentions(world=world, text="late message")) == 1
+        assert [row for row in queue_rows(world=world)] == []
+        await ask(world=world, screen=screen, text="idle message")
+        await world.wait(description="third answer", predicate=lambda: "Third answer." in painted(screen=screen))
+        await world.wait(description="ready", predicate=lambda: _phase_is(screen=screen, phase="ready"))
+        assert len(provider.provider_calls) == 3
+        assert _history_mentions(world=world, text="idle message") == ["user_message"]
+        await _end_and_wait(world=world)

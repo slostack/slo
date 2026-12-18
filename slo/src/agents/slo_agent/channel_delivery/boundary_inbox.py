@@ -95,6 +95,14 @@ class ChannelBoundaryInbox:
         """
         self._reserved_ids.discard(message_id)
 
+    def in_flight_ids(self) -> frozenset[UUID]:
+        """Return the rows taken at a boundary whose context write is not confirmed yet.
+
+        Returns:
+            frozenset[UUID]: Ids the agent already holds; they are no longer queued.
+        """
+        return frozenset(self._in_flight_ids)
+
     def has_forced(self) -> bool:
         """Return whether the snapshot holds an unreserved forced prompt row.
 

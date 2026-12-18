@@ -129,6 +129,14 @@ class SidebarTranscriptPane(Vertical):
             step=lambda: self._end_turn(outcome=outcome, failure_already_shown=failure_already_shown)
         )
 
+    def show_waiting_messages(self, *, count: int) -> None:
+        """Tell the activity line how many typed messages the agent has not taken yet.
+
+        Args:
+            count (int): Messages still waiting.
+        """
+        self._activity.show_waiting_messages(count=count)
+
     async def toggle_details(self) -> None:
         """Expand or collapse every block of the transcript."""
         if self._open and self.is_attached:

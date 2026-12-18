@@ -316,7 +316,7 @@ def _tail(text: str) -> AIMessageChunk:
 
 def _can_ask(*, screen: SessionProgressScreen) -> bool:
     """Return whether the last snapshot lets the operator ask again."""
-    return screen._snapshot is not None and screen._snapshot.sidebar_can_ask
+    return screen._snapshot is not None and screen._snapshot.sidebar_phase == "ready"
 
 
 async def test_early_events_are_held_not_dropped(tmp_path: Path) -> None:

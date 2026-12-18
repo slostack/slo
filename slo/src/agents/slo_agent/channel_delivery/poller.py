@@ -377,13 +377,13 @@ class ChannelPoller:
         return [row for row in rows if row.message_type == "prompt" and row.id not in taken_ids]
 
     def _taken_row_ids(self) -> set[UUID]:
-        """Return the still-unaccepted rows this poller already took: the run's and the commands'.
+        """Return the still-unaccepted rows already taken: the run's, the commands' and the boundary's.
 
         Returns:
             set[UUID]: Ids no queue read, cancellation or admission may treat as queued.
         """
         running_ids: set[UUID] = {self._running_row.id} if self._running_row is not None else set()
-        return running_ids | self._command_row_ids_in_flight
+        return running_ids | self._command_row_ids_in_flight | set(self._boundary_inbox.in_flight_ids())
 
     async def cancel_queued(self, *, message_id: UUID) -> bool:
         """Cancel a queued prompt as its recipient agent's operator.

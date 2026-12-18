@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixes
+
+- Ending a sidebar, or quitting Slo, while one of its commands runs now waits until
+  that command is gone. A second hard cancel could interrupt the cleanup started by
+  the first, so the sidebar reported its end while the command was still running.
+
 ## [0.40.2] — 2026-12-18
 
 Changes since v0.40.1. This release turns the sidebar into a full Slo session, shows

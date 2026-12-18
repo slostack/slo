@@ -376,12 +376,13 @@ async def test_message_at_turn_end_runs_once(tmp_path: Path) -> None:
         seen: list[str] = []
 
         def second_answer_shown() -> bool:
-            """Record the phase on each look; the queued message must keep the sidebar busy."""
-            seen.append(str(screen.sidebar_phase))
+            """Record the phase while the message is queued; a finished second turn may read ready."""
+            if len(provider.provider_calls) < 2:
+                seen.append(str(screen.sidebar_phase))
             return "Second answer." in painted(screen=screen)
 
         await world.wait(description="second answer", predicate=second_answer_shown)
-        assert "ready" not in seen[:-1], f"the sidebar looked idle while a message was queued: {seen}"
+        assert "ready" not in seen, f"the sidebar looked idle while a message was queued: {seen}"
         await world.wait(description="ready", predicate=lambda: _phase_is(screen=screen, phase="ready"))
         assert len(provider.provider_calls) == 2
         assert len(_history_mentions(world=world, text="late message")) == 1
@@ -437,9 +438,11 @@ async def test_a_message_typed_while_stopping_runs_once_as_the_next_turn(tmp_pat
             phases: list[str] = []
 
             def next_turn_called() -> bool:
-                """Record the phase on each look; a queued message must keep the sidebar busy."""
+                """Record the phase until the next turn's call; a finished next turn may read ready."""
+                if len(provider.provider_calls) == 2:
+                    return True
                 phases.append(str(screen.sidebar_phase))
-                return len(provider.provider_calls) == 2
+                return False
 
             await world.wait(description="next turn called", predicate=next_turn_called)
             assert "ready" not in phases, phases

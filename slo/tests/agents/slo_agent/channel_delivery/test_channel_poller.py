@@ -1894,3 +1894,73 @@ async def _send_forced(
             force=True,
         )
     )
+
+
+class CleaningUpTurnRunner:
+    """TurnRunner stub whose cancelled run still has cleanup to finish, like a tool killing its command."""
+
+    def __init__(self) -> None:
+        """Start with no run and the cleanup held."""
+        self.started: asyncio.Event = asyncio.Event()
+        self.cleanup_started: asyncio.Event = asyncio.Event()
+        self.cleanup_release: asyncio.Event = asyncio.Event()
+        self.cleanup_finished: bool = False
+
+    async def run(
+        self, *, message: ChannelMessageDAO, on_started: Callable[[], Awaitable[None]]
+    ) -> TurnOutcomeDAO:
+        """Block until cancelled, then clean up until released."""
+        await on_started()
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cleanup_started.set()
+            await self.cleanup_release.wait()
+            self.cleanup_finished = True
+        return TurnOutcomeDAO(status="aborted")
+
+
+class TestRepeatedHardCancel:
+    async def test_a_second_hard_cancel_never_interrupts_the_cleanup_of_the_first(
+        self, tmp_path: Path
+    ) -> None:
+        """Two escalations of one run cancel it once, so its cleanup always finishes."""
+        gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
+        session_id: UUID = uuid4()
+        channel, operator, agent = await _register_tui_participants(gateway=gateway, session_id=session_id)
+        runner: CleaningUpTurnRunner = CleaningUpTurnRunner()
+        poller: ChannelPoller = _build_poller(
+            gateway=gateway,
+            session=_build_session(tmp_path=tmp_path, session_id=str(session_id), responses=[]),
+            runner=runner,
+        )
+        try:
+            await poller.start()
+            await gateway.send(
+                new=NewMessageDAO(
+                    sender_id=operator.id,
+                    recipient_id=agent.id,
+                    message_contents="long command",
+                    channel_id=channel.id,
+                )
+            )
+            async with asyncio.timeout(10.0):
+                await runner.started.wait()
+                run: Optional[asyncio.Task[TurnOutcomeDAO]] = poller.current_run_task
+                assert run is not None
+                poller.cancel_current_after(grace_seconds=0.0)
+                await runner.cleanup_started.wait()
+
+                second_fired: asyncio.Event = asyncio.Event()
+                poller.cancel_current_after(grace_seconds=0.0)
+                asyncio.get_running_loop().call_later(0.0, second_fired.set)
+                await second_fired.wait()
+                runner.cleanup_release.set()
+                await asyncio.wait({run})
+            assert runner.cleanup_finished
+            assert not run.cancelled() and run.result().status == "aborted"
+        finally:
+            runner.cleanup_release.set()
+            await poller.stop(reason="test_done")
+            await gateway.close()

@@ -482,7 +482,8 @@ class ChannelPoller:
         """Hard-cancel the run in flight after a grace period unless it ended by itself.
 
         WHAT: Captures the exact run task now and cancels it when the grace expires and it is
-            still running, so a later run is never cancelled by a stale escalation.
+            still running, so a later run is never cancelled by a stale escalation. Several
+            escalations of one run cancel it once.
         WHO: ``ChannelCommandRunner`` after ``/abort`` asked the run to stop cooperatively.
         WHEN: Any time; with no run in flight nothing is scheduled.
 
@@ -494,7 +495,8 @@ class ChannelPoller:
             return
 
         def cancel_if_still_running() -> None:
-            if not run_task.done():
+            # A second cancel would interrupt the cleanup the first one started, such as killing a command.
+            if not run_task.done() and run_task.cancelling() == 0:
                 run_task.cancel()
 
         asyncio.get_running_loop().call_later(grace_seconds, cancel_if_still_running)

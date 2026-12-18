@@ -213,6 +213,7 @@ class TestRecordSidebarOpening:
         with pytest.raises(RuntimeError):
             await session.record_sidebar_opening(opening=opening)
 
+        assert session.history_store is not None
         events = await session.history_store.load_events(session_id=session.session_id)
         recorded = [event for event in events if event.kind == "sidebar_opening"]
         assert len(recorded) == 1

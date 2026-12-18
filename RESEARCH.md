@@ -1165,3 +1165,10 @@ started it (branch `114h-settings-navigation`); the review fixed ownership and f
 - The agent is built on a worker thread while the loop keeps running. It is adopted only if model, reasoning, snapshot, credential and bridge adapter still equal the values it was built from, and never after the session's resources closed.
 - Ending a sidebar pauses its poller before aborting, then aborts again just before stopping delivery: `stop` waits for the running turn, so a turn started in between would otherwise have no hard cancel.
 - Opening the sidebar's queue never starts the main session's `TuiChannelAdapter`. Without its own poller the main session would accept prompts that nothing runs.
+
+## Steering and stopping a sidebar turn (120.a.4)
+
+- Sidebar prompts are queue rows with `force=True`: they join the running turn at the next boundary, or start a turn when idle.
+- An app-level priority binding wins over a modal's own, so `SloTUI.action_interrupt` must route Ctrl+C to a live sidebar first. Otherwise it aborts the parent's turn, or quits Slo.
+- Stopping one turn pauses the poller (`aborted`) and must resume it. `_abort_run` pauses with `sidebar_closed` and is only for ending.
+- `ChannelPoller` treats a row its boundary inbox has taken as no longer queued, so it can be neither cancelled nor returned to the editor. If the run dies before confirming it, the row is accepted when history has it and requeued otherwise.

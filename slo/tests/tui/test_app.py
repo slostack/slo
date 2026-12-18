@@ -5,6 +5,7 @@ from __future__ import annotations
 from src.tui.components.chat_transcript.component import ChatTranscriptComponent
 from src.tui.components.chat_transcript.commands import TranscriptNoticeDAO
 import asyncio
+import os
 from pathlib import Path
 from typing import AsyncIterator, Awaitable, Callable, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -24,12 +25,14 @@ from src.agents.slo_agent.herdr.dao import HerdrReporterCloseOutcomeDAO
 from src.agents.slo_agent.agent import SloAgent
 from src.agents.slo_agent.compaction.compacter import Compacter
 from src.agents.slo_agent.sessions.ownership import SessionOwnershipLeaseStore
+from src.agents.slo_agent.history.tree_store import TreeBasedFilesystemSessionHistoryStore
 from src.agents.slo_agent.history.transcript import TranscriptEntryDAO
 from src.agents.slo_agent.sessions.dao import ManualCompactionResultDAO, SessionConfigDAO
 from src.agents.slo_agent.sessions.service import SloAgentSession
 from src.agents.slo_agent.sessions.usage import SessionUsageSnapshotDAO
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
 from src.agents.providers.faux import FauxChatModel
+from src.agents.tools.bash import bash_tool
 from src.auth.credential_dao import AuthType, CredentialDAO, ProviderName
 from src.tui.app import SloTUI
 from src.tui.components.prompt_input.component import PromptInputComponent
@@ -1217,6 +1220,86 @@ class TestSloTUISessionLease:
 
                 assert not poller.busy
                 assert ("(aborted)", "assistant-aborted") in _require_adapter_lines(app=app)
+
+    @pytest.mark.asyncio
+    async def test_interrupt_stops_the_running_command(self, tmp_path: Path) -> None:
+        """Ctrl+C during a model ``bash`` call ends the turn and kills the command."""
+        shell_pid_file: Path = tmp_path / "shell.pid"
+        child_pid_file: Path = tmp_path / "child.pid"
+        command: str = f"echo $$ > {shell_pid_file}; sleep 300 & echo $! > {child_pid_file}; wait"
+        agent: SloAgent = SloAgent(
+            llm=FauxChatModel(
+                responses=[
+                    FauxChatModel.assistant_message(
+                        tool_calls=[FauxChatModel.tool_call_dict(name="bash", args={"command": command})],
+                    ),
+                    FauxChatModel.assistant_message(content="next prompt ran"),
+                ]
+            ),
+            tools=[bash_tool],
+        )
+        history_store: TreeBasedFilesystemSessionHistoryStore = TreeBasedFilesystemSessionHistoryStore(
+            root=tmp_path / "history"
+        )
+        session: SloAgentSession = SloAgentSession(
+            agent=agent,
+            workdir=Path(".").resolve(),
+            session_id=str(uuid4()),
+            history_store=history_store,
+            enable_history=True,
+        )
+        app: SloTUI = SloTUI(session=session)
+
+        async def _recorded_event_kinds() -> list[str]:
+            events = await history_store.load_events(session_id=session.session_id)
+            return [event.kind for event in events]
+
+        def _is_gone(*, pid: int) -> bool:
+            try:
+                stat_text: str = Path(f"/proc/{pid}/stat").read_text()
+            except FileNotFoundError:
+                return True
+            return stat_text.rsplit(")", 1)[1].split()[0] in {"Z", "X"}
+
+        def _recorded_pids() -> list[int]:
+            return [
+                int(pid_file.read_text().strip())
+                for pid_file in (shell_pid_file, child_pid_file)
+                if pid_file.exists() and pid_file.read_text().strip()
+            ]
+
+        pids: list[int] = []
+        try:
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                assert app._input is not None
+
+                app._input.load_text("run it")
+                await pilot.press("enter")
+                deadline: float = asyncio.get_event_loop().time() + 10.0
+                while len(_recorded_pids()) < 2:
+                    if asyncio.get_event_loop().time() > deadline:
+                        raise AssertionError("the command never recorded its PIDs")
+                    await pilot.pause()
+                pids = _recorded_pids()
+
+                await pilot.press("ctrl+c")
+                await _await_idle(app=app, pilot=pilot)
+
+                assert all(_is_gone(pid=pid) for pid in pids)
+                assert "run_aborted" in await _recorded_event_kinds()
+
+                app._input.load_text("/queue resume")
+                await pilot.press("enter")
+                await _await_idle(app=app, pilot=pilot)
+                app._input.load_text("again")
+                await pilot.press("enter")
+                await _await_idle(app=app, pilot=pilot)
+                assert ("next prompt ran", "assistant-final") in _require_adapter_lines(app=app)
+        finally:
+            for pid in pids:
+                if not _is_gone(pid=pid):
+                    os.kill(pid, 9)
 
     @pytest.mark.asyncio
     async def test_hard_cancel_only_cancels_the_task_it_was_armed_for(self) -> None:

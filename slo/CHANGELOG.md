@@ -1,8 +1,11 @@
 # Changelog
 
-## Unreleased
+## [0.40.1] — 2026-12-18
 
-### Fixed
+Changes since v0.40.0. This patch release stops background shell commands,
+workflows and sub-agents from reading the terminal you type into (spec 119).
+
+### Fixes
 
 - Shell commands run by agents no longer inherit the user's terminal stdin
   (spec 119.a.1). The bash tool spawns commands with `stdin=/dev/null`, so a

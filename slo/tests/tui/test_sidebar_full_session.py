@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Optional
 from unittest.mock import patch
 
+import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk
 from pydantic import Field
 
@@ -25,11 +26,16 @@ from src.agents.providers.faux import FauxChatModel
 from src.agents.slo_agent.agent import SloAgent
 from src.agents.slo_agent.sessions.dao import SessionConfigDAO
 from src.agents.slo_agent.sessions.service import SloAgentSession
+from src.channels.dao import ChannelMessageDAO, NewMessageDAO
 from src.channels.gateway import ChannelGateway
 from src.channels.repository import ChannelRepository
+from src.agents.slo_agent.history.dao import SessionHistoryEventDAO, SessionHistoryEventPayloadDAO
+from src.tui.sidebar.dao import SidebarAnswerDAO
+from src.tui.sidebar.discussion import SidebarDiscussion
 from src.tui.sidebar.errors import SIDEBAR_NOTICES
 from src.tui.workflows.session_progress_screen import SessionProgressScreen
 from tests.conftest import GatedFauxChatModel
+from tests.tui.test_code_command import transcript_lines
 from tests.tui.test_sidebar_discussion import PRIMARY_ID, SUBJECT, SidebarWorld, sidebar_world
 from tests.tui.test_sidebar_live_transcript import painted
 from tests.tui.test_sidebar_send_to_parent import queue_rows
@@ -323,8 +329,9 @@ async def test_opening_is_replayed_once_and_compacted(tmp_path: Path) -> None:
             assert len([text for text in request if text.startswith(marker)]) == 1
         live = world.app._sidebar._live  # type: ignore[union-attr]
         assert live is not None and live.session is not None
-        await world.wait(description="turn fully over", predicate=lambda: not live.session.is_running)
-        result = await live.session.compact_context()
+        session: SloAgentSession = live.session
+        await world.wait(description="turn fully over", predicate=lambda: not session.is_running)
+        result = await session.compact_context()
         assert result.status == "compacted", result.detail
         await world.wait(
             description="ready after compaction",
@@ -338,7 +345,6 @@ async def test_opening_is_replayed_once_and_compacted(tmp_path: Path) -> None:
         )
         last: list[str] = provider.provider_calls[-1]
         assert not any(text.startswith(marker) for text in last)
-        print("LAST>>>", [t[:80] for t in last], result, "<<<")
         assert any("SUMMARY-TEXT" in text for text in last)
         await world.pilot.press("escape")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
@@ -583,3 +589,181 @@ async def test_unexecuted_tool_calls_offer_no_send(tmp_path: Path) -> None:
         assert screen._snapshot is not None and screen._snapshot.sidebar_send_action == "none"
         await world.pilot.press("escape")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
+
+
+# ---------------------------------------------------------------------------
+# Ending at awkward moments
+# ---------------------------------------------------------------------------
+
+
+def _stored_status(*, tmp_path: Path, sidebar_id: str) -> str:
+    """Read one sidebar's stored status."""
+    record = json.loads((tmp_path / "history" / sidebar_id / "session.json").read_text(encoding="utf-8"))
+    return str(record["sidebar"]["status"])
+
+
+@pytest.mark.parametrize("ending", ["new", "quit"])
+async def test_leaving_while_a_sidebar_tool_runs_does_not_hang(tmp_path: Path, ending: str) -> None:
+    """``/new`` and quit join a sidebar whose `bash` is still running: no process, a stored status."""
+    shell_pid: Path = tmp_path / "shell.pid"
+    provider = model(
+        responses=[
+            call(name="bash", args={"command": f"echo $$ > {shell_pid}; sleep 300"}),
+            say(text="unused"),
+        ]
+    )
+    pid: Optional[int] = None
+    try:
+        async with asyncio.timeout(40.0):
+            async with sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
+                await open_sidebar(world=world)
+                await world.wait(
+                    description="command running",
+                    predicate=lambda: shell_pid.exists() and bool(shell_pid.read_text().strip()),
+                )
+                pid = int(shell_pid.read_text().strip())
+                sidebar_id: str = sidebar_id_of(world=world)
+                if ending == "new":
+                    await world.app._start_new_session(requested_name=None)
+                    await world.wait(
+                        description="owner rebound to the new session",
+                        predicate=lambda: world.app._workflow_observation_session_id
+                        not in {None, PRIMARY_ID},
+                    )
+                    assert _stored_status(tmp_path=tmp_path, sidebar_id=sidebar_id) == "completed"
+                    assert _is_gone(pid=pid)
+        assert _stored_status(tmp_path=tmp_path, sidebar_id=sidebar_id) == "completed"
+        assert _is_gone(pid=pid)
+        assert len(provider.provider_calls) == 1
+    finally:
+        if pid is not None and not _is_gone(pid=pid):
+            os.kill(pid, 9)
+
+
+class HeldSendGateway(ChannelGateway):
+    """Real gateway with a slow send: the row lands after the sidebar was ended, the caller hears later still."""
+
+    def __init__(self, *, repository: ChannelRepository) -> None:
+        """Start holding."""
+        super().__init__(repository=repository)
+        self.send_entered: asyncio.Event = asyncio.Event()
+        self.send_release: asyncio.Event = asyncio.Event()
+        self.send_returns: asyncio.Event = asyncio.Event()
+
+    async def send(self, *, new: NewMessageDAO) -> ChannelMessageDAO:
+        """Hold, store the row as usual, then keep the caller waiting until it is cancelled."""
+        self.send_entered.set()
+        await self.send_release.wait()
+        stored: ChannelMessageDAO = await super().send(new=new)
+        await self.send_returns.wait()
+        return stored
+
+
+async def test_a_prompt_stored_after_the_end_never_runs(tmp_path: Path) -> None:
+    """Ending while the first prompt is being queued asks no model and still finishes."""
+    gateway: HeldSendGateway = HeldSendGateway(repository=ChannelRepository(db_path=tmp_path / "channels.db"))
+    model_release: asyncio.Event = asyncio.Event()
+    provider = SwitchableModel(responses=[say(text="never asked")], first_call_release=model_release)
+    async with sidebar_world(tmp_path=tmp_path, models=[provider], channel_gateway=gateway) as world:
+        try:
+            await open_sidebar(world=world)
+            await world.wait(description="prompt being queued", predicate=gateway.send_entered.is_set)
+            sidebar_id: str = sidebar_id_of(world=world)
+            live = world.app._sidebar._live  # type: ignore[union-attr]
+            assert live is not None and live.session is not None
+            poller = live.session.channel_poller
+            assert poller is not None
+            await world.pilot.press("escape")
+            await world.wait(description="delivery paused", predicate=lambda: poller.paused is not None)
+            gateway.send_release.set()
+            await world.wait(
+                description="sidebar completed",
+                predicate=lambda: _stored_status(tmp_path=tmp_path, sidebar_id=sidebar_id) == "completed",
+            )
+            assert provider.provider_calls == []
+        finally:
+            gateway.send_release.set()
+            gateway.send_returns.set()
+            model_release.set()
+
+
+# ---------------------------------------------------------------------------
+# The main session's queue and screen
+# ---------------------------------------------------------------------------
+
+
+class RepairableGateway(ChannelGateway):
+    """Real gateway that cannot open until the test repairs it."""
+
+    def __init__(self, *, repository: ChannelRepository) -> None:
+        """Start broken."""
+        super().__init__(repository=repository)
+        self.broken: bool = True
+
+    async def open(self) -> None:
+        """Fail while broken; open the real database afterwards."""
+        if self.broken:
+            raise OSError("the queue is unavailable")
+        await super().open()
+
+
+async def test_opening_the_sidebar_queue_leaves_the_main_session_as_it_was(tmp_path: Path) -> None:
+    """A main session without a queue gets neither a channel with no poller nor another notice."""
+    gateway: RepairableGateway = RepairableGateway(
+        repository=ChannelRepository(db_path=tmp_path / "channels.db")
+    )
+    provider = model(responses=[say(text="Sidebar works.")])
+    async with sidebar_world(tmp_path=tmp_path, models=[provider], channel_gateway=gateway) as world:
+        assert world.app._channel_adapter is None and world.session.channel_poller is None
+        before: list[tuple[str, str]] = transcript_lines(app=world.app)
+        await open_sidebar(world=world)
+        await world.wait(
+            description="queue notice",
+            predicate=lambda: SIDEBAR_NOTICES["queue_unavailable"] in world.notices(),
+        )
+        assert transcript_lines(app=world.app) == before
+        await world.pilot.press("escape")
+        await world.wait(
+            description="first sidebar over",
+            predicate=lambda: world.app._sidebar is not None and world.app._sidebar._live is None,
+        )
+        gateway.broken = False
+        screen = await open_sidebar(world=world)
+        await world.wait(
+            description="answer painted", predicate=lambda: "Sidebar works." in painted(screen=screen)
+        )
+        assert world.app._channel_adapter is None
+        await world.pilot.press("escape")
+        await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
+
+
+# ---------------------------------------------------------------------------
+# Send to parent: which answer is the latest
+# ---------------------------------------------------------------------------
+
+
+def _stored(*, kind: str, turn_id: str, content: Optional[str] = None) -> SessionHistoryEventDAO:
+    """Return one stored event of a sidebar turn."""
+    return SessionHistoryEventDAO(
+        session_id="s", turn_id=turn_id, kind=kind, payload=SessionHistoryEventPayloadDAO(content=content)  # type: ignore[arg-type]
+    )
+
+
+def test_latest_answer_is_the_last_turns_even_without_its_question() -> None:
+    """A retry after compaction stores no second question, and a long turn's question may be out of the window."""
+    failed: list[SessionHistoryEventDAO] = [
+        _stored(kind="run_started", turn_id="t1"),
+        _stored(kind="user_message", turn_id="t1", content="question"),
+        _stored(kind="run_failed", turn_id="t1"),
+    ]
+    retried: list[SessionHistoryEventDAO] = [
+        _stored(kind="run_started", turn_id="t2"),
+        _stored(kind="assistant_message", turn_id="t2", content="the answer"),
+        _stored(kind="run_completed", turn_id="t2"),
+    ]
+    expected: SidebarAnswerDAO = SidebarAnswerDAO(turn_id="t2", text="the answer")
+
+    assert SidebarDiscussion._answer_of_latest_turn(events=failed + retried) == expected
+    assert SidebarDiscussion._answer_of_latest_turn(events=retried[1:]) == expected
+    assert SidebarDiscussion._answer_of_latest_turn(events=retried + failed) is None
+    assert SidebarDiscussion._answer_of_latest_turn(events=retried + failed[:1]) is None

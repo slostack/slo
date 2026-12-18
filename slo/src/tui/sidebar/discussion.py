@@ -808,12 +808,7 @@ class SidebarDiscussion:
 
     async def _settle_work(self, *, sidebar: _LiveSidebar) -> None:
         """Abort the run and arm its hard cancel, then give the start task a grace period."""
-        session: Optional[SloAgentSession] = sidebar.session
-        if session is not None:
-            session.abort()
-            poller = session.channel_poller
-            if poller is not None:
-                poller.cancel_current_after(grace_seconds=SIDEBAR_ABORT_GRACE_SECONDS)
+        self._abort_run(sidebar=sidebar)
         work: Optional[asyncio.Task[None]] = sidebar.work
         if work is None or work.done():
             return
@@ -822,11 +817,24 @@ class SidebarDiscussion:
             work.cancel()
         await asyncio.gather(work, return_exceptions=True)
 
+    @staticmethod
+    def _abort_run(*, sidebar: _LiveSidebar) -> None:
+        """Start no further queued prompt, abort the running one and arm its hard cancel."""
+        session: Optional[SloAgentSession] = sidebar.session
+        if session is None:
+            return
+        poller = session.channel_poller
+        if poller is not None:
+            poller.pause(reason="sidebar_closed")
+            poller.cancel_current_after(grace_seconds=SIDEBAR_ABORT_GRACE_SECONDS)
+        session.abort()
+
     async def _stop_delivery(self, *, sidebar: _LiveSidebar) -> None:
-        """Stop the sidebar's poller; its running turn was already aborted and has a hard cancel armed."""
+        """Stop the sidebar's poller; a run that slipped in during the settling is aborted too."""
         session: Optional[SloAgentSession] = sidebar.session
         if session is None or session.channel_poller is None:
             return
+        self._abort_run(sidebar=sidebar)
         await session.stop_channel_delivery(reason="sidebar_closed")
 
     async def _close_queue(self, *, sidebar: _LiveSidebar) -> None:
@@ -1053,26 +1061,30 @@ class SidebarDiscussion:
 
     @staticmethod
     def _answer_of_latest_turn(*, events: list[SessionHistoryEventDAO]) -> Optional[SidebarAnswerDAO]:
-        """Return the last tool-less assistant text of the latest asked turn, if that turn completed."""
-        turns: dict[str, list[SessionHistoryEventDAO]] = {}
-        for event in events:
-            if event.turn_id is not None:
-                turns.setdefault(event.turn_id, []).append(event)
-        asked: list[str] = [
-            turn_id
-            for turn_id, turn_events in turns.items()
-            if any(event.kind == "user_message" for event in turn_events)
-        ]
-        if not asked or not any(event.kind == "run_completed" for event in turns[asked[-1]]):
+        """Return the last tool-less assistant text of the latest turn, if that turn completed.
+
+        The latest turn is the one that last started or ended. Its question is not required: a
+        retry after compaction stores none, and a long turn's may lie before the read window.
+        """
+        latest: Optional[SessionHistoryEventDAO] = next(
+            (
+                event
+                for event in reversed(events)
+                if event.kind == "run_started" or event.kind in TURN_TERMINAL_EVENT_KINDS
+            ),
+            None,
+        )
+        if latest is None or latest.kind != "run_completed" or latest.turn_id is None:
             return None
         text: Optional[str] = next(
             (
                 event.payload.content
-                for event in reversed(turns[asked[-1]])
-                if event.kind == "assistant_message"
+                for event in reversed(events)
+                if event.turn_id == latest.turn_id
+                and event.kind == "assistant_message"
                 and event.payload.content is not None
                 and not event.payload.tool_calls
             ),
             None,
         )
-        return None if text is None else SidebarAnswerDAO(turn_id=asked[-1], text=text)
+        return None if text is None else SidebarAnswerDAO(turn_id=latest.turn_id, text=text)

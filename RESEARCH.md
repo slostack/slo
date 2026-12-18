@@ -1162,3 +1162,6 @@ started it (branch `114h-settings-navigation`); the review fixed ownership and f
 - Plugins are shared, never reloaded: `SloAgentSession(plugin_source=parent)` adopts the parent's registry, dispatcher and trust store; `reload_plugins` on it is a no-op.
 - `_ensure_agent_ready` builds the agent on a worker thread as one shared build. A cancelled caller does not start a second build; a finished orphan is closed by `close_agent_resources`.
 - Because the sidebar now recovers like any session, a model failure mid-turn is retried by the session's own recovery before the reason is shown. Test doubles that fail must fail on every retry, and tool-bound `GatedFauxChatModel` clones must share `provider_calls` explicitly (pydantic copies lists).
+- The agent is built on a worker thread while the loop keeps running. It is adopted only if model, reasoning, snapshot, credential and bridge adapter still equal the values it was built from, and never after the session's resources closed.
+- Ending a sidebar pauses its poller before aborting, then aborts again just before stopping delivery: `stop` waits for the running turn, so a turn started in between would otherwise have no hard cancel.
+- Opening the sidebar's queue never starts the main session's `TuiChannelAdapter`. Without its own poller the main session would accept prompts that nothing runs.

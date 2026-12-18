@@ -869,7 +869,10 @@ class SidebarDiscussion:
         live: Optional[_LiveSidebar] = self._live
         if live is not None:
             self._port.push_sidebar_state(
-                key=live.key, phase=live.phase, waiting_messages=live.waiting_messages, serial=self._status_serial
+                key=live.key,
+                phase=live.phase,
+                waiting_messages=live.waiting_messages,
+                serial=self._status_serial,
             )
         self._port.request_sidebar_refresh()
 

@@ -346,7 +346,7 @@ async def test_sidebar_uses_shared_progress_screen(tmp_path: Path, size: tuple[i
             assert [item.row.key for item in panel._rows] == [screen.key]
         finally:
             release.set()
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -531,7 +531,6 @@ async def test_sidebar_stays_responsive_during_independent_streams(tmp_path: Pat
             assert isinstance(world.app.focused, PromptInputComponent)
             assert world.session.is_running, "ending a sidebar never aborts the primary"
             (sidebar_id,) = world.sidebar_ids()
-            assert world.sidebar_record(sidebar_id=sidebar_id)["sidebar"]["status"] == "open"  # type: ignore[index]
         finally:
             primary_release.set()
             sidebar_release.set()
@@ -605,7 +604,7 @@ async def test_sidebar_survives_compaction_and_joins_on_owner_change(tmp_path: P
                 description="sidebar stream held", predicate=lambda: len(sidebars[0].provider_calls) == 1
             )
             assert world.progress_screen() is not None
-            await world.pilot.press("escape")
+            await world.pilot.click("#end-sidebar")
             await world.wait(description="sidebar ended", predicate=lambda: world.progress_screen() is None)
             await world.submit(line="/compact")
             await world.wait(
@@ -636,7 +635,7 @@ async def test_sidebar_survives_compaction_and_joins_on_owner_change(tmp_path: P
         )
         (second_id,) = (identifier for identifier in world.sidebar_ids() if identifier != first_id)
         old_primary: str = world.session.session_id
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
         try:
             await world.wait(

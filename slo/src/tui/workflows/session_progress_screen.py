@@ -535,7 +535,9 @@ class SessionProgressScreen(ModalScreen[None]):
         if self._is_older_sidebar_state(snapshot=snapshot):
             return
         if snapshot.sidebar_phase is not None:
-            self._show_sidebar_state(phase=snapshot.sidebar_phase, waiting_messages=snapshot.sidebar_waiting_messages)
+            self._show_sidebar_state(
+                phase=snapshot.sidebar_phase, waiting_messages=snapshot.sidebar_waiting_messages
+            )
         self._paint_header(header=snapshot.header)
         self._task_text.update(content=snapshot.task_text)
         self._abort.disabled = snapshot.abort_target is None

@@ -98,11 +98,7 @@ class SidebarPromptQueue:
             (row for row in await poller.pending_prompts() if row.sender_id == self._operator.id),
             key=lambda row: row.message_index,
         )
-        return [
-            row.message_contents
-            for row in own_rows
-            if await poller.cancel_queued(message_id=row.id)
-        ]
+        return [row.message_contents for row in own_rows if await poller.cancel_queued(message_id=row.id)]
 
     async def close(self) -> None:
         """Close the operator participant; stored rows stay for the queue to settle."""

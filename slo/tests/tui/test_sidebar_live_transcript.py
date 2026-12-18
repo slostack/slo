@@ -111,7 +111,7 @@ async def test_thinking_appears_before_the_answer(tmp_path: Path) -> None:
         )
         text: str = painted(screen=screen)
         assert text.index(THOUGHT) < text.index(ANSWER)
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 
@@ -410,7 +410,7 @@ async def test_both_sessions_stream_without_blocking_input(tmp_path: Path) -> No
         await world.wait(
             description="sidebar answer painted", predicate=lambda: ANSWER in painted(screen=screen)
         )
-        await world.pilot.press("escape")
+        await world.pilot.click("#end-sidebar")
         await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
 
 

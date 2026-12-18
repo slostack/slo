@@ -2876,3 +2876,87 @@ class TestAgentBuiltOffTheEventLoop:
         assert len(build_threads) == 1
         assert session._agent is None
         assert len(closed) == 1
+
+    @staticmethod
+    async def _wait_entered(*, entered: "threading.Event") -> None:
+        """Wait until the worker thread reached the model factory."""
+        async with asyncio.timeout(10.0):
+            while not entered.is_set():
+                await asyncio.sleep(0.01)
+
+    @pytest.mark.asyncio
+    async def test_a_reasoning_switch_during_the_build_is_not_lost(self, tmp_path: Path) -> None:
+        """The adopted agent carries the level chosen while the first build was still running."""
+        entered, release = threading.Event(), threading.Event()
+        built_levels: list[object] = []
+
+        def _create(**kwargs: object) -> LLMBuildResult:
+            built_levels.append(kwargs["reasoning_level"])
+            entered.set()
+            release.wait(timeout=10.0)
+            return LLMBuildResult(llm=FauxChatModel(responses=[]), supports_explicit_caching=False)
+
+        session: SloAgentSession = SloAgentSession.build(
+            config=SessionConfigDAO(workdir=tmp_path, model_name="gpt-5.4", reasoning_level="low")
+        )
+        with patch("src.agents.slo_agent.graph.LLMFactory.create", side_effect=_create):
+            build: asyncio.Task[None] = asyncio.create_task(session._ensure_agent_ready())
+            try:
+                await self._wait_entered(entered=entered)
+                session.switch_reasoning_level(reasoning_level="high")
+            finally:
+                release.set()
+            await build
+        assert built_levels == ["low", "high"]
+
+    @pytest.mark.asyncio
+    async def test_an_abort_during_the_build_stops_the_turn_before_the_model(self, tmp_path: Path) -> None:
+        """Stopping while the agent is built ends the turn as aborted; the model is never asked."""
+        entered, release = threading.Event(), threading.Event()
+        provider: FauxChatModel = FauxChatModel(
+            responses=[
+                FauxChatModel.assistant_message(content="never"),
+                FauxChatModel.assistant_message(content="next"),
+            ]
+        )
+
+        def _create(**_: object) -> LLMBuildResult:
+            entered.set()
+            release.wait(timeout=10.0)
+            return LLMBuildResult(llm=provider, supports_explicit_caching=False)
+
+        session: SloAgentSession = SloAgentSession.build(
+            config=SessionConfigDAO(workdir=tmp_path, model_name="gpt-5.4", enable_history=False)
+        )
+
+        async def _kinds(*, text: str) -> list[str]:
+            return [event.kind async for event in session.invoke(text=text)]
+
+        with patch("src.agents.slo_agent.graph.LLMFactory.create", side_effect=_create):
+            turn: asyncio.Task[list[str]] = asyncio.create_task(_kinds(text="stop me"))
+            try:
+                await self._wait_entered(entered=entered)
+                session.abort()
+            finally:
+                release.set()
+            assert await turn == ["run_aborted"]
+            assert (await _kinds(text="go on"))[-1] == "run_completed"
+
+    @pytest.mark.asyncio
+    async def test_closing_during_the_build_never_adopts_the_closed_agent(self, tmp_path: Path) -> None:
+        """A caller still waiting for the build is refused once the session's resources closed."""
+        entered, release = threading.Event(), threading.Event()
+        session: SloAgentSession = SloAgentSession.build(config=SessionConfigDAO(workdir=tmp_path))
+        factory = self._gated_factory(entered=entered, release=release, build_threads=[])
+        with patch("src.agents.slo_agent.graph.LLMFactory.create", side_effect=factory):
+            build: asyncio.Task[None] = asyncio.create_task(session._ensure_agent_ready())
+            try:
+                await self._wait_entered(entered=entered)
+                closing: asyncio.Task[None] = asyncio.create_task(session.close_agent_resources())
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+            await closing
+            with pytest.raises(RuntimeError, match="closed"):
+                await build
+        assert session._agent is None

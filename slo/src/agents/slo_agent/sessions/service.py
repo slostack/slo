@@ -763,6 +763,7 @@ class SloAgentSession:
         self._plugin_trust_store: Optional["PluginTrustStore"] = None
         self._plugin_source: Optional["SloAgentSession"] = plugin_source
         self._agent_build: Optional["asyncio.Future[SloAgent]"] = None
+        self._agent_build_key: tuple[object, ...] = ()
         self._subscribers: list[AgentEventSubscriber] = []
         self._is_running: bool = False
         self._lock: asyncio.Lock = asyncio.Lock()
@@ -6619,33 +6620,66 @@ class SloAgentSession:
             None: The method refreshes credentials when needed and
                 ensures ``self._agent`` exists before returning.
         """
-        if self._agent is not None:
-            return
-        self._validate_configured_backend_eligibility()
-        await self._refresh_oauth_credential_if_needed()
-        built: SloAgent = await self._build_agent_off_loop()
-        if self._agent is None:
+        while self._agent is None:
+            self._validate_configured_backend_eligibility()
+            await self._refresh_oauth_credential_if_needed()
+            build_inputs: tuple[object, ...] = self._agent_build_inputs()
+            built: SloAgent = await self._build_agent_off_loop(build_inputs=build_inputs)
+            if self._agent_resources_closed:
+                raise RuntimeError("Session resources are closed.")
+            if self._agent is not None:
+                return
+            if build_inputs != self._agent_build_inputs():
+                continue
+            built.boundary_inbox = self._boundary_inbox
             self._agent = built
-        self._agent_catalog_snapshot = self.catalog_snapshot
-        credential = self._admitted_openrouter_credential
-        self._agent_openrouter_fingerprint = (
-            credential_fingerprint(access_token=credential.access_token) if credential is not None else None
+            self._agent_catalog_snapshot = self.catalog_snapshot
+            credential = self._admitted_openrouter_credential
+            self._agent_openrouter_fingerprint = (
+                credential_fingerprint(access_token=credential.access_token)
+                if credential is not None
+                else None
+            )
+
+    def _agent_build_inputs(self) -> tuple[object, ...]:
+        """Return the mutable state an agent is built from.
+
+        The loop keeps running during a build, so a model or reasoning switch can land meanwhile.
+        An agent is adopted only while these values still equal the ones it was built from.
+        """
+        return (
+            self._config,
+            self._active_model_name,
+            self._active_reasoning_level,
+            self.catalog_snapshot,
+            self._admitted_openrouter_credential,
+            self._prepared_bridge_adapter,
         )
 
-    async def _build_agent_off_loop(self) -> SloAgent:
+    async def _build_agent_off_loop(self, *, build_inputs: tuple[object, ...]) -> SloAgent:
         """Build the agent on a worker thread, sharing one build between callers.
 
         The build runs under the admitted credential binding (context variables are copied into
-        the thread). A caller that is cancelled while the thread runs does not cancel the build
-        and does not start a second one: the next caller joins it, and
-        ``_close_pending_agent_build`` closes the agent if the session is disposed first.
+        the thread). A caller that is cancelled while the thread runs does not cancel the build:
+        the next caller with the same inputs joins it, and ``_close_pending_agent_build`` closes
+        the agent if the session is disposed first. A left-over build that failed or was made
+        from other inputs is waited for, then replaced.
+
+        Args:
+            build_inputs (tuple[object, ...]): The caller's ``_agent_build_inputs``.
 
         Returns:
             SloAgent: The built agent.
         """
+        leftover: Optional["asyncio.Future[SloAgent]"] = self._agent_build
+        if leftover is not None and (leftover.done() or self._agent_build_key != build_inputs):
+            await asyncio.wait({leftover})
+            if self._agent_build_key != build_inputs or leftover.exception() is not None:
+                self._agent_build = None
         if self._agent_build is None:
             with CredentialResolver.bind_build_credential(credential=self._admitted_openrouter_credential):
                 self._agent_build = asyncio.ensure_future(asyncio.to_thread(self._build_agent))
+            self._agent_build_key = build_inputs
         build: "asyncio.Future[SloAgent]" = self._agent_build
         try:
             return await asyncio.shield(build)
@@ -6654,15 +6688,19 @@ class SloAgentSession:
                 self._agent_build = None
 
     async def _close_pending_agent_build(self) -> None:
-        """Wait for an unadopted build and close the agent it produced."""
+        """Wait for an unadopted build and close the agent it produced.
+
+        Cancelling this wait keeps the build owned, so a later close still finds it.
+        """
         build: Optional["asyncio.Future[SloAgent]"] = self._agent_build
-        self._agent_build = None
         if build is None:
             return
-        try:
-            orphan: SloAgent = await build
-        except Exception:  # noqa: BLE001
+        await asyncio.wait({build})
+        if self._agent_build is build:
+            self._agent_build = None
+        if build.exception() is not None:
             return
+        orphan: SloAgent = build.result()
         if orphan is not self._agent:
             await orphan.close()
 

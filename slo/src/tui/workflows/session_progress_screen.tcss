@@ -204,3 +204,20 @@ SessionProgressScreen.-progress-narrow #sidebar-editor-hint {
     color: $warning;
     display: none;
 }
+
+/* Live and stored sidebars show the session as the main conversation does. */
+
+#sidebar-transcript-pane {
+    height: 1fr;
+    min-height: 3;
+    background: $surface;
+}
+
+#sidebar-transcript-pane #chat-transcript {
+    height: 1fr;
+}
+
+#sidebar-activity {
+    height: 1;
+    color: $text-muted;
+}

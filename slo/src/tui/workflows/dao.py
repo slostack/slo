@@ -9,6 +9,7 @@ consumes the effect objects.
 from __future__ import annotations
 
 import json
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import TYPE_CHECKING, List, Literal, Optional, TypeAlias, cast, get_args
 
@@ -793,6 +794,7 @@ class SessionProgressSnapshotDAO(BaseModel):
         sidebar_send_action (Literal["none", "send", "retry"]): Send-to-parent affordance (118.a.3).
         sidebar_send_turn_id (Optional[str]): Sidebar turn the send action is bound to.
         sidebar_send_hint (Optional[str]): Fixed hint shown when the session has no live channel.
+        sidebar_serial (int): Order of the live sidebar's status changes; a view ignores an older one.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -829,6 +831,11 @@ class SessionProgressSnapshotDAO(BaseModel):
     )
     sidebar_send_hint: Optional[Literal["Send unavailable: no live channel for this session"]] = Field(
         default=None, description="Fixed hint shown when the session has no live channel."
+    )
+    sidebar_serial: int = Field(
+        default=0,
+        ge=0,
+        description="Order of the live sidebar's status changes; 0 for a stored sidebar. A view ignores an older one.",
     )
 
     @field_validator("execution_id", "dispatch_id")
@@ -869,6 +876,7 @@ class SessionProgressSnapshotDAO(BaseModel):
             or self.sidebar_send_action != "none"
             or self.sidebar_send_turn_id is not None
             or self.sidebar_send_hint is not None
+            or self.sidebar_serial != 0
         ):
             raise ValueError("sidebar facts require a sidebar key")
         if (self.sidebar_send_action != "none") != (self.sidebar_send_turn_id is not None):
@@ -886,12 +894,16 @@ class SidebarViewDAO(BaseModel):
     Attributes:
         mode (SidebarMode): ``live`` for the open discussion, ``history`` for a read-only reread.
         sidebar_subject (str): The subject painted in the header before any read completes.
+        history_reader (Optional[HistoryReader]): Reads the stored entries the transcript shows first.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
 
     mode: SidebarMode = Field(description="Live discussion or read-only history view.")
     sidebar_subject: str = Field(min_length=1, description="Subject shown in the header immediately.")
+    history_reader: Optional[Callable[[], Awaitable[list[TranscriptEntryDAO]]]] = Field(
+        default=None, description="Reads the stored transcript entries shown before any live event."
+    )
 
 
 class ProgressViewportDAO(BaseModel):

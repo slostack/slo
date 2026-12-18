@@ -11,13 +11,14 @@ Feature 94 a.3 (extracted from ``HeadlessWorkflowVisualizer``).
 
 from __future__ import annotations
 
+import json
 from typing import Callable
 
-from rich.markdown import Markdown
 from rich.text import Text
 from textual.widgets import RichLog
 
 from src.agents.slo_agent.history.transcript import TranscriptEntryDAO
+from src.tui.workflows.literal_html_markdown import LiteralHtmlMarkdown
 
 __all__ = ["WorkflowTranscriptRenderer"]
 
@@ -29,6 +30,12 @@ _WRITTEN_TOOL_OUTPUT_LIMIT: int = 800
 
 _FORMATTED_TOOL_OUTPUT_LIMIT: int = 500
 """Characters of tool output inside a single formatted Text block."""
+
+_TOOL_INPUT_LIMIT: int = 800
+"""Characters of tool input written under the tool header."""
+
+_ABORTED_NOTE: str = "aborted"
+"""Terminal note the replay projector gives an aborted turn."""
 
 _SEPARATOR: str = "─" * 24
 """Dim rule closing every written entry."""
@@ -145,7 +152,7 @@ class WorkflowTranscriptRenderer:
         """
         log.write(Text("▶ User", style="bold"), scroll_end=False)
         if entry.content:
-            log.write(Markdown(entry.content), scroll_end=False)
+            log.write(LiteralHtmlMarkdown(entry.content), scroll_end=False)
 
     @staticmethod
     def _write_assistant(*, log: RichLog, entry: TranscriptEntryDAO) -> None:
@@ -158,10 +165,17 @@ class WorkflowTranscriptRenderer:
         log.write(Text("◀ Assistant", style="bold"), scroll_end=False)
         if entry.reasoning:
             log.write(Text("~ reasoning", style="bold italic"), scroll_end=False)
-            log.write(Markdown(entry.reasoning[:_REASONING_LIMIT], style="italic"), scroll_end=False)
+            log.write(
+                LiteralHtmlMarkdown(entry.reasoning[:_REASONING_LIMIT], style="italic"), scroll_end=False
+            )
         body: str = entry.answer or entry.content or ""
         if body:
-            log.write(Markdown(body), scroll_end=False)
+            log.write(LiteralHtmlMarkdown(body), scroll_end=False)
+        if entry.terminal_note:
+            note: str = (
+                "(aborted)" if entry.terminal_note == _ABORTED_NOTE else f"(error: {entry.terminal_note})"
+            )
+            log.write(Text(note, style="bold red"), scroll_end=False)
 
     @staticmethod
     def _write_thinking(*, log: RichLog, entry: TranscriptEntryDAO) -> None:
@@ -173,17 +187,20 @@ class WorkflowTranscriptRenderer:
         """
         log.write(Text("~ Thinking", style="bold italic"), scroll_end=False)
         if entry.content:
-            log.write(Markdown(entry.content[:_REASONING_LIMIT], style="italic"), scroll_end=False)
+            log.write(LiteralHtmlMarkdown(entry.content[:_REASONING_LIMIT], style="italic"), scroll_end=False)
 
     @staticmethod
     def _write_tool(*, log: RichLog, entry: TranscriptEntryDAO) -> None:
-        """Write the tool header and clipped output block.
+        """Write the tool header, its input and the clipped output block.
 
         Args:
             log (RichLog): Target log.
             entry (TranscriptEntryDAO): Tool entry.
         """
         log.write(Text(f"● {entry.tool_name or 'tool'}", style=""), scroll_end=False)
+        if entry.tool_input:
+            rendered_input: str = json.dumps(entry.tool_input, ensure_ascii=False, default=str)
+            log.write(Text(rendered_input[:_TOOL_INPUT_LIMIT], style="dim"), scroll_end=False)
         if entry.output:
             log.write(Text(str(entry.output)[:_WRITTEN_TOOL_OUTPUT_LIMIT], style=""), scroll_end=False)
 

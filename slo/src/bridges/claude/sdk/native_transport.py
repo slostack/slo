@@ -120,7 +120,9 @@ class ClaudeNativeTransport(Transport):
         if options.resume:
             command.append(f"--resume={options.resume}")
         if options.effort is not None:
-            command.extend(["--effort", options.effort, "--thinking", "adaptive"])
+            command.extend(
+                ["--effort", options.effort, "--thinking", "adaptive", "--thinking-display", "summarized"]
+            )
         else:
             command.extend(["--thinking", "disabled"])
         return command

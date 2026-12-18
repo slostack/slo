@@ -710,8 +710,8 @@ _SIDEBAR_FACTS_LEVEL = "medium"
 
 
 def _log_text(*, screen: SessionProgressScreen) -> str:
-    """Return everything painted in the modal's log."""
-    return "\n".join(strip.text for strip in screen._log.lines)
+    """Return everything the modal's transcript pane shows."""
+    return "\n".join(strip.text for strip in screen._compositor.render_strips())
 
 
 def _open_row(*, world: SidebarWorld, key: object) -> None:
@@ -936,6 +936,10 @@ async def test_sidebar_history_is_scoped_read_only_and_durable(tmp_path: Path) -
         await world.wait(
             description="unavailable notice",
             predicate=lambda: screen._snapshot is not None and screen._snapshot.availability == "unavailable",
+        )
+        await world.wait(
+            description="unavailable painted",
+            predicate=lambda: "Progress unavailable" in _log_text(screen=screen),
         )
         await world.pilot.press("escape")
         await world.wait(description="closed", predicate=lambda: world.progress_screen() is None)

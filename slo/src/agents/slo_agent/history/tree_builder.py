@@ -195,6 +195,7 @@ class SessionTreeBuilder:
     _KIND_EMOJI: dict[str, str] = {
         "user_message": "👤",
         "steering_message": "⏳",
+        "sidebar_opening": "👤",
         "assistant_message": "🤖",
         "assistant_delta": "🤖",
         "tool_call": "🔧",
@@ -218,6 +219,7 @@ class SessionTreeBuilder:
     _KIND_LABEL: dict[str, str] = {
         "user_message": "UserMessage",
         "steering_message": "SteeringMessage",
+        "sidebar_opening": "SidebarOpening",
         "assistant_message": "AIMessage",
         "assistant_delta": "AIMessage",
         "tool_call": "ToolCall",

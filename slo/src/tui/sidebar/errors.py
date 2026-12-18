@@ -22,6 +22,7 @@ SidebarRefusalReason: TypeAlias = Literal[
     "busy",
     "view_unavailable",
     "invalid_local_question",
+    "queue_unavailable",
 ]
 """Why a sidebar start or local question was refused; the first six are start reasons, in check order."""
 
@@ -33,6 +34,7 @@ SIDEBAR_NOTICES: Final[dict[SidebarRefusalReason, str]] = {
     "busy": "A sidebar is already open or busy.",
     "view_unavailable": "Cannot open the sidebar view right now.",
     "invalid_local_question": "Enter a nonblank sidebar question that fits the input limit.",
+    "queue_unavailable": "Sidebar needs the message queue, which is unavailable.",
 }
 """Exact local notice for each refusal reason; nothing is written to the transcript."""
 

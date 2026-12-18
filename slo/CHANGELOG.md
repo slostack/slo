@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.40.2] — 2026-12-18
+
+Changes since v0.40.1. This release turns the sidebar into a full Slo session, shows
+Claude's thinking, and fixes turns that could not be stopped cleanly (spec 120).
+
+### The sidebar is a full Slo session
+
+- `/sidebar` opens a session with the same tools, prompt, plugins, history replay
+  and compaction as the main session. Only its conversation is separate: it starts
+  with one copy of recent parent exchanges, and nothing returns to the parent
+  unless you press **Send to parent**.
+- The sidebar shows its work live, like the main conversation: thinking, tool
+  calls with their output, the answer, the reason a turn failed, and an activity
+  line with the current step, elapsed time and amount received.
+- Enter steers a running turn. Escape stops the turn and returns unsent text to the
+  editor; it ends the sidebar only when nothing is running.
+- A sidebar owns the workflows it starts. They are listed below it in **Ongoing
+  workflow tasks** and keep running if the sidebar ends first.
+- A sidebar now needs the message queue, as the main session does. It shows a
+  notice and does not start when the queue is unavailable.
+
+### Fixes
+
+- Claude models now return their thinking text, in the main session and in sidebars.
+- A complete Claude answer made of several text blocks is no longer reported as
+  "Claude result contradicted streamed text".
+- When Claude's safety filter stops a response, the error says so.
+- An answer that contains tool calls written as text is flagged: none of them ran.
+- Stopping a turn, or a command timing out, now also ends the command's background
+  children, even after its shell has exited.
+- Ctrl+C in a sidebar no longer stops the parent's turn or quits Slo.
+- Building a session's agent no longer blocks the terminal UI.
+- Workflow progress no longer hides text that looks like HTML tags.
+
 ## [0.40.1] — 2026-12-18
 
 Changes since v0.40.0. This patch release stops background shell commands,

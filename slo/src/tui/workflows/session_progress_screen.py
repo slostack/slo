@@ -14,6 +14,8 @@ tell that the reader moved since the paint that scheduled it.
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from datetime import datetime
 from typing import TYPE_CHECKING, ClassVar, Literal, Optional
 
@@ -28,12 +30,17 @@ from textual.screen import ModalScreen
 from textual.scrollbar import ScrollDown, ScrollLeft, ScrollRight, ScrollTo, ScrollUp
 from textual.widgets import Button, RichLog, Static
 
-from src.tui.sidebar.editor import SIDEBAR_EDITOR_HINT, SidebarEditor
+from src.agents.slo_agent.channel_delivery.turn_runner import TurnOutcomeDAO
+from src.agents.slo_agent.events.stream import AgentStreamEventDAO
+from src.agents.slo_agent.history.transcript import TranscriptEntryDAO
+from src.tui.sidebar.editor import SidebarEditor, sidebar_key_hint
+from src.tui.sidebar.transcript_pane import SidebarTranscriptPane
 from src.tui.workflows.dao import (
     ChildAbortTargetDAO,
     ProgressViewportDAO,
     SessionProgressHeaderDAO,
     SessionProgressSnapshotDAO,
+    SidebarPhase,
     SidebarViewDAO,
     WorkflowSessionKeyDAO,
 )
@@ -59,8 +66,11 @@ PROGRESS_RESET_VIEW_NOTICE: str = "Progress view reset; earlier position unavail
 NAVIGATION_HINT: str = "↑↓ scroll · ←→ pan · PgUp/PgDn · End latest · Esc minimize"
 """Fixed keyboard hint painted under the log."""
 
-SIDEBAR_LIVE_HINT: str = "↑↓ scroll · ←→ pan · PgUp/PgDn · End latest · Esc end sidebar"
-"""Keyboard hint of a live sidebar: Escape ends the discussion."""
+SIDEBAR_LIVE_HINT: str = "↑↓ scroll · ←→ pan · PgUp/PgDn · End latest"
+"""Scrolling hint of a live sidebar; what Enter and Escape do is the key hint above the editor."""
+
+SIDEBAR_IDLE_INTERRUPT_HINT: str = "Press Esc to end the sidebar."
+"""Shown when Ctrl+C reaches a sidebar that has no turn to stop."""
 
 SIDEBAR_HISTORY_HINT: str = "↑↓ scroll · ←→ pan · PgUp/PgDn · End latest · Esc close history"
 """Keyboard hint of a read-only sidebar reread."""
@@ -224,8 +234,18 @@ class SessionProgressScreen(ModalScreen[None]):
 
     CSS_PATH = "session_progress_screen.tcss"
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding(key="escape", action="minimize", description="Minimize", priority=True)
+        Binding(key="escape", action="minimize", description="Minimize", priority=True),
+        # Textual ignores the app's bindings while a modal is open, so a sidebar repeats the
+        # transcript keys it needs; ``check_action`` leaves them off in workflow views.
+        Binding(key="ctrl+o", action="toggle_details", description="expand/collapse all"),
+        Binding(key="ctrl+shift+c", action="copy_visible_text", description="copy", show=False),
+        Binding(key="meta+c", action="copy_visible_text", description="copy", show=False),
+        Binding(key="ctrl+shift+m", action="copy_raw_markdown", description="copy raw markdown", show=False),
+        Binding(key="meta+shift+m", action="copy_raw_markdown", description="copy raw markdown", show=False),
     ]
+    _SIDEBAR_ACTIONS: ClassVar[frozenset[str]] = frozenset(
+        {"toggle_details", "copy_visible_text", "copy_raw_markdown"}
+    )
     # Below 80 columns the action buttons stack (see the adjacent TCSS).
     HORIZONTAL_BREAKPOINTS = [
         (0, "-progress-narrow"),
@@ -278,6 +298,20 @@ class SessionProgressScreen(ModalScreen[None]):
             self.key: WorkflowSessionKeyDAO = key
             self.text: str = text
 
+    class SidebarTurnStopRequested(Message):
+        """Ask the owner to stop the running sidebar turn and keep the sidebar open."""
+
+        def __init__(self, *, screen: SessionProgressScreen, key: WorkflowSessionKeyDAO) -> None:
+            """Capture the emitting screen and key.
+
+            Args:
+                screen (SessionProgressScreen): Emitting instance.
+                key (WorkflowSessionKeyDAO): Sidebar whose turn stops.
+            """
+            super().__init__()
+            self.screen = screen
+            self.key: WorkflowSessionKeyDAO = key
+
     class SidebarEndRequested(Message):
         """Ask the owner to end the sidebar; Escape and **End sidebar** both post it."""
 
@@ -324,6 +358,7 @@ class SessionProgressScreen(ModalScreen[None]):
         viewport: ProgressViewportDAO,
         composer: Optional["AgentComposerComponent"] = None,
         sidebar_view: Optional[SidebarViewDAO] = None,
+        activity_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """Bind observation identity, saved position and an optional agent composer.
 
@@ -334,6 +369,7 @@ class SessionProgressScreen(ModalScreen[None]):
                 orchestrator's own row (108.3 §5); child rows get none (108.4).
             sidebar_view (Optional[SidebarViewDAO]): Sidebar mode and subject; ``None`` keeps the
                 workflow controls (Minimize, Abort child…).
+            activity_clock (Callable[[], float]): Seconds clock of a sidebar's activity line.
         """
         super().__init__()
         self.key: WorkflowSessionKeyDAO = key
@@ -341,7 +377,18 @@ class SessionProgressScreen(ModalScreen[None]):
         # Used for the first paint that has content; later paints capture live.
         self._initial_viewport: Optional[ProgressViewportDAO] = viewport
         self._composer: Optional["AgentComposerComponent"] = composer
-        self._log: ProgressLog = ProgressLog()
+        self._log: Optional[ProgressLog] = ProgressLog() if sidebar_view is None else None
+        self._pane: Optional[SidebarTranscriptPane] = (
+            None
+            if sidebar_view is None
+            else SidebarTranscriptPane(
+                history_reader=sidebar_view.history_reader or self._no_history, activity_clock=activity_clock
+            )
+        )
+        self._sidebar_serial: int = 0
+        self._sidebar_phase: Optional[SidebarPhase] = (
+            "preparing" if sidebar_view is not None and sidebar_view.mode == "live" else None
+        )
         self._state: Static = Static(markup=False, id="session-state")
         self._session_id_row: Static = Static(
             content=self._heading_text(), markup=False, id="progress-heading", classes="heading"
@@ -409,12 +456,18 @@ class SessionProgressScreen(ModalScreen[None]):
             with VerticalScroll(id="task-scroll"):
                 yield self._task_text
             yield self._state
-            yield self._log
+            if self._pane is not None:
+                yield self._pane
+            elif self._log is not None:
+                yield self._log
             if self._composer is not None:
                 yield self._composer
             if self._sidebar_editor is not None:
                 yield Static(
-                    content=SIDEBAR_EDITOR_HINT, markup=False, classes="hint", id="sidebar-editor-hint"
+                    content=sidebar_key_hint(phase=self._sidebar_phase),
+                    markup=False,
+                    classes="hint",
+                    id="sidebar-editor-hint",
                 )
                 yield self._sidebar_editor
             # Docked so overflowing content clips above the controls, never them.
@@ -447,7 +500,11 @@ class SessionProgressScreen(ModalScreen[None]):
         if self._sidebar_editor is not None:
             self._sidebar_editor.focus()
             self._render_state()
-        else:
+        elif self._pane is not None:
+            self._pane.focus_transcript()
+        if self._log is None:
+            return
+        if self._sidebar_editor is None:
             self._log.focus()
         self.watch(self._log, "navigation_revision", self._hide_reset_notice, init=False)
         self.watch(self._log, "virtual_size", self._retry_pending_restore, init=False)
@@ -475,14 +532,93 @@ class SessionProgressScreen(ModalScreen[None]):
         Args:
             snapshot (SessionProgressSnapshotDAO): Bounded public progress result.
         """
+        if self._is_older_sidebar_state(snapshot=snapshot):
+            return
+        if snapshot.sidebar_phase is not None:
+            self._show_sidebar_state(
+                phase=snapshot.sidebar_phase, waiting_messages=snapshot.sidebar_waiting_messages
+            )
         self._paint_header(header=snapshot.header)
         self._task_text.update(content=snapshot.task_text)
         self._abort.disabled = snapshot.abort_target is None
         self._snapshot = snapshot
         self._paint_send(snapshot=snapshot)
-        if snapshot.availability in _READABLE_AVAILABILITY:
+        if snapshot.availability in _READABLE_AVAILABILITY and self._pane is not None:
+            self._last_readable = snapshot
+        elif snapshot.availability in _READABLE_AVAILABILITY:
             self._apply_content(snapshot=snapshot)
         self._render_state()
+
+    def _is_older_sidebar_state(self, *, snapshot: SessionProgressSnapshotDAO) -> bool:
+        """Return whether ``snapshot`` shows a live sidebar state older than one already painted.
+
+        A late read can finish after the owner told this view a newer status directly; the
+        serial lets the view keep the newer one.
+        """
+        if snapshot.sidebar_serial == 0:
+            return False
+        if snapshot.sidebar_serial < self._sidebar_serial:
+            return True
+        self._sidebar_serial = snapshot.sidebar_serial
+        return False
+
+    @property
+    def sidebar_phase(self) -> Optional[SidebarPhase]:
+        """Return the live sidebar phase the keys act on; ``None`` for any other view."""
+        return self._sidebar_phase
+
+    @property
+    def is_live_sidebar(self) -> bool:
+        """Return whether this view is the modal of a live (not reread) sidebar."""
+        return self._sidebar_editor is not None
+
+    def apply_sidebar_state(self, *, phase: SidebarPhase, waiting_messages: int, serial: int) -> None:
+        """Take the owner's newest phase at once; a state older than one already shown is ignored.
+
+        Args:
+            phase (SidebarPhase): The sidebar's phase now.
+            waiting_messages (int): Typed messages the agent has not taken yet.
+            serial (int): Order of this change among the owner's status changes.
+        """
+        if serial < self._sidebar_serial:
+            return
+        self._sidebar_serial = serial
+        self._show_sidebar_state(phase=phase, waiting_messages=waiting_messages)
+
+    def _show_sidebar_state(self, *, phase: SidebarPhase, waiting_messages: int) -> None:
+        """Remember the phase, repaint the key hint and tell the activity line what still waits."""
+        self._sidebar_phase = phase
+        if self._pane is not None:
+            self._pane.show_waiting_messages(count=waiting_messages)
+        if self.is_mounted:
+            self.query_one("#sidebar-editor-hint", Static).update(content=sidebar_key_hint(phase=phase))
+
+    def restore_draft(self, *, text: str) -> None:
+        """Put text the stopped turn never took back in the editor, above the current draft.
+
+        Args:
+            text (str): The messages to return, already joined.
+        """
+        editor: Optional[SidebarEditor] = self._sidebar_editor
+        if editor is None:
+            return
+        draft: str = editor.text
+        editor.load_text(f"{text}\n\n{draft}" if draft else text)
+        editor.move_cursor(editor.document.end)
+
+    def request_interrupt(self) -> None:
+        """Handle Ctrl+C: stop the running turn, or say that Escape ends an idle sidebar."""
+        if self._sidebar_phase == "stopping":
+            return
+        if self._sidebar_phase == "answering":
+            self.post_message(self.SidebarTurnStopRequested(screen=self, key=self.key))
+            return
+        self.notify(message=SIDEBAR_IDLE_INTERRUPT_HINT, markup=False)
+
+    @staticmethod
+    async def _no_history() -> list[TranscriptEntryDAO]:
+        """Return no stored entries for a view opened without a reader."""
+        return []
 
     def _paint_send(self, *, snapshot: SessionProgressSnapshotDAO) -> None:
         """Bind the send control to the snapshot's one turn and action; a pressed one stays spent."""
@@ -542,6 +678,13 @@ class SessionProgressScreen(ModalScreen[None]):
             self._subagent_task_row.update(content=self._task_summary_text(header=header))
 
     @property
+    def _workflow_log(self) -> ProgressLog:
+        """Return the workflow log; only workflow views paint through it."""
+        if self._log is None:
+            raise RuntimeError("A sidebar view paints through its transcript pane, not a log.")
+        return self._log
+
+    @property
     def is_live(self) -> bool:
         """Return whether the screen is mounted and still attached to the app.
 
@@ -556,6 +699,8 @@ class SessionProgressScreen(ModalScreen[None]):
         Returns:
             ProgressViewportDAO: Current offsets independent of execution.
         """
+        if self._log is None:
+            return ProgressViewportDAO()
         return ProgressViewportDAO.capture(log=self._log)
 
     def retire(self) -> None:
@@ -589,11 +734,90 @@ class SessionProgressScreen(ModalScreen[None]):
         self.dismiss()
 
     def action_minimize(self) -> None:
-        """Ask the app to minimize, or to end a live sidebar; never cancel a workflow session."""
+        """Ask the app to minimize; in a live sidebar, to stop the running turn or to end it.
+
+        A second press while the turn is stopping does nothing, so a quick double press cannot end
+        the sidebar by accident. A workflow session is never cancelled.
+        """
         if self._sidebar_view is not None and self._sidebar_view.mode == "live":
-            self.post_message(self.SidebarEndRequested(screen=self, key=self.key))
+            self._escape_in_live_sidebar()
             return
         self.post_message(self.Minimized(screen=self))
+
+    def _escape_in_live_sidebar(self) -> None:
+        """Stop the turn while one runs, ignore Escape while it stops, end the sidebar otherwise."""
+        if self._sidebar_phase == "stopping":
+            return
+        if self._sidebar_phase == "answering":
+            self.post_message(self.SidebarTurnStopRequested(screen=self, key=self.key))
+            return
+        self.post_message(self.SidebarEndRequested(screen=self, key=self.key))
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> Optional[bool]:
+        """Offer the transcript keys only to a sidebar view; workflow views leave them to the app."""
+        if action in self._SIDEBAR_ACTIONS:
+            return self._pane is not None
+        return True
+
+    def action_toggle_details(self) -> None:
+        """Expand or collapse every transcript block without waiting for the pane."""
+        if self._pane is not None:
+            self.run_worker(self._pane.toggle_details(), group="sidebar-details", exit_on_error=False)
+
+    def action_copy_visible_text(self) -> None:
+        """Copy the focused block, the editor's selection, or this sidebar's transcript.
+
+        The app's own action falls back to the parent's prompt and conversation, so only its
+        clipboard is reused here.
+        """
+        if self._pane is None:
+            return
+        block_text: Optional[Callable[[], str]] = getattr(self.focused, "get_copyable_text", None)
+        selected: str = self._sidebar_editor.selected_text if self._sidebar_editor is not None else ""
+        text: str = (block_text() if block_text is not None else "") or selected or self._pane.copy_text()
+        if text:
+            self.app.copy_to_clipboard(text)
+
+    def action_copy_raw_markdown(self) -> None:
+        """Use the app's raw Markdown copy action."""
+        self.run_worker(self.app.action_copy_raw_markdown(), group="sidebar-copy", exit_on_error=False)  # type: ignore[attr-defined]
+
+    async def begin_sidebar_turn(self, *, text: str) -> None:
+        """Show the operator's text and the activity line of a new turn.
+
+        Args:
+            text (str): The question or subject the operator sees.
+        """
+        if self._pane is not None:
+            await self._pane.begin_turn(text=text)
+
+    async def present_sidebar_event(self, *, event: AgentStreamEventDAO) -> None:
+        """Paint one live event of the running sidebar turn.
+
+        Args:
+            event (AgentStreamEventDAO): The next event of the turn.
+        """
+        if self._pane is not None:
+            await self._pane.present_event(event=event)
+
+    async def present_sidebar_note(self, *, text: str) -> None:
+        """Write one workflow note line into the sidebar's transcript.
+
+        Args:
+            text (str): The finished note line.
+        """
+        if self._pane is not None:
+            await self._pane.present_note(text=text)
+
+    async def end_sidebar_turn(self, *, outcome: TurnOutcomeDAO, failure_already_shown: bool) -> None:
+        """End the turn's activity line and show its failure reason when no event did.
+
+        Args:
+            outcome (TurnOutcomeDAO): How the turn ended.
+            failure_already_shown (bool): True when a failure event already painted the reason.
+        """
+        if self._pane is not None:
+            await self._pane.end_turn(outcome=outcome, failure_already_shown=failure_already_shown)
 
     def clear_sidebar_editor(self) -> None:
         """Empty the local editor after the owner accepted its question."""
@@ -608,8 +832,8 @@ class SessionProgressScreen(ModalScreen[None]):
 
     @on(Button.Pressed, "#end-sidebar")
     def _end_sidebar_pressed(self) -> None:
-        """Map mouse activation of **End sidebar** to the Escape semantic message."""
-        self.action_minimize()
+        """**End sidebar** always ends the sidebar, whatever turn is running."""
+        self.post_message(self.SidebarEndRequested(screen=self, key=self.key))
 
     @on(Button.Pressed, "#close-history")
     def _close_history_pressed(self) -> None:
@@ -649,9 +873,12 @@ class SessionProgressScreen(ModalScreen[None]):
             ProgressViewportDAO: Saved viewport while the log is still empty, else the
                 reader's position captured right now.
         """
-        if self._initial_viewport is not None and not self._log.lines:
+        if self._initial_viewport is not None and not self._workflow_log.lines:
             return self._initial_viewport
-        if self._pending_restore is not None and self._pending_navigation == self._log.navigation_revision:
+        if (
+            self._pending_restore is not None
+            and self._pending_navigation == self._workflow_log.navigation_revision
+        ):
             # The live offsets are only a clamp of the saved position, not the reader's.
             return self._pending_restore
         return self.capture_viewport()
@@ -676,11 +903,11 @@ class SessionProgressScreen(ModalScreen[None]):
         """
         kept: int = len(previous.entries) if previous is not None else 0
         if previous is not None and not self._extends(previous=previous, snapshot=snapshot):
-            self._log.clear()
+            self._workflow_log.clear()
             self._show_reset_notice(previous=previous, snapshot=snapshot)
             kept = 0
         for entry in snapshot.entries[kept:]:
-            WorkflowTranscriptRenderer.write_entry(log=self._log, entry=entry)
+            WorkflowTranscriptRenderer.write_entry(log=self._workflow_log, entry=entry)
         if snapshot.entries:
             self._initial_viewport = None
 
@@ -713,7 +940,7 @@ class SessionProgressScreen(ModalScreen[None]):
         """
         if not previous.entries or self._grows_last_entry(previous=previous, snapshot=snapshot):
             return
-        self._reset_notice_navigation = self._log.navigation_revision
+        self._reset_notice_navigation = self._workflow_log.navigation_revision
 
     @staticmethod
     def _grows_last_entry(
@@ -804,7 +1031,7 @@ class SessionProgressScreen(ModalScreen[None]):
         self.call_after_refresh(
             self._restore_if_current,
             revision=self._paint_revision,
-            navigation=self._log.navigation_revision,
+            navigation=self._workflow_log.navigation_revision,
             viewport=viewport,
         )
 
@@ -821,9 +1048,9 @@ class SessionProgressScreen(ModalScreen[None]):
         """
         if not self.is_live or revision != self._paint_revision:
             return
-        if navigation != self._log.navigation_revision:
+        if navigation != self._workflow_log.navigation_revision:
             return
-        if not viewport.restore(log=self._log):
+        if not viewport.restore(log=self._workflow_log):
             self._pending_restore = viewport
             self._pending_navigation = navigation
 
@@ -832,8 +1059,8 @@ class SessionProgressScreen(ModalScreen[None]):
         viewport: Optional[ProgressViewportDAO] = self._pending_restore
         if viewport is None or not self.is_live:
             return
-        if self._pending_navigation != self._log.navigation_revision:
+        if self._pending_navigation != self._workflow_log.navigation_revision:
             self._pending_restore = None
             return
-        if viewport.restore(log=self._log):
+        if viewport.restore(log=self._workflow_log):
             self._pending_restore = None

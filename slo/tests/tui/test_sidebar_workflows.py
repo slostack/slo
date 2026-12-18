@@ -107,7 +107,9 @@ class _World:
         )
         self.parent_service.bind_sidebar_source(source=self.discussion)
 
-    def _build_sidebar_service(self, *, sidebar_session_id: str) -> DetachedWorkflowAppService:
+    def _build_sidebar_service(
+        self, *, sidebar_session_id: str, session: Optional[SloAgentSession] = None
+    ) -> DetachedWorkflowAppService:
         """Build the workflow service owned by one sidebar, recording who asked for one."""
         self.built_for.append(sidebar_session_id)
         return DetachedWorkflowAppService(
@@ -250,7 +252,8 @@ async def test_abort_uses_the_owning_service(tmp_path: Path) -> None:
     await detached.seed()
     sidebar_id: str = detached.service._owner_session_id
     observation: SidebarWorkflowObservation = SidebarWorkflowObservation(
-        service_factory=lambda *, sidebar_session_id: detached.service, history_root=detached.root
+        service_factory=lambda *, sidebar_session_id, session=None: detached.service,
+        history_root=detached.root,
     )
     parent_handles: WorkflowHandleStore = WorkflowHandleStore(
         history_root=detached.root, pid_alive=lambda pid: True
@@ -295,3 +298,189 @@ async def test_abort_uses_the_owning_service(tmp_path: Path) -> None:
     assert parent_service._abort_requests == {}
     await parent_service.close()
     await discussion.close()
+
+
+# ---------------------------------------------------------------------------
+# Journeys in the real TUI (a sidebar launches a workflow and sub-agents)
+# ---------------------------------------------------------------------------
+
+import asyncio  # noqa: E402
+import json  # noqa: E402
+import sys  # noqa: E402
+from collections.abc import AsyncIterator  # noqa: E402
+from contextlib import asynccontextmanager  # noqa: E402
+from typing import Any  # noqa: E402
+from unittest.mock import patch  # noqa: E402
+
+from src.agents.slo_agent.history.filesystem_store import default_history_root  # noqa: E402
+from src.agents.slo_agent.orchestrator.notifier import WorkflowNotifier  # noqa: E402
+from src.tui.workflows.dao import WorkflowSessionSnapshotDAO  # noqa: E402
+from tests.tui.test_sidebar_discussion import SUBJECT, SidebarWorld, sidebar_world  # noqa: E402
+from tests.tui.test_sidebar_full_session import call, model, open_sidebar, say, sidebar_id_of  # noqa: E402
+from tests.tui.test_sidebar_live_transcript import painted  # noqa: E402
+from tests.tui.test_sidebar_send_to_parent import queue_rows  # noqa: E402
+
+_REAL_SPAWN = asyncio.create_subprocess_exec
+
+
+class _SpawnedProcesses:
+    """Stands in for process creation: every spawn becomes a real, idle process (keeping its
+    ``--session-id``, which is how the reaper recognises a child) that we can inspect and stop."""
+
+    def __init__(self) -> None:
+        """Start with no process."""
+        self.started: list[asyncio.subprocess.Process] = []
+
+    async def __call__(self, *argv: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        """Start an idle process in place of the requested one; the request is never executed."""
+        passed: dict[str, Any] = {
+            key: value for key, value in kwargs.items() if key in {"stdin", "stdout", "stderr", "limit"}
+        }
+        identity: list[str] = (
+            ["--session-id", argv[argv.index("--session-id") + 1]] if "--session-id" in argv else []
+        )
+        process: asyncio.subprocess.Process = await _REAL_SPAWN(
+            sys.executable, "-c", "import time; time.sleep(600)", *identity, **passed
+        )
+        self.started.append(process)
+        return process
+
+    def stop_all(self) -> None:
+        """Kill every process still running; tests call this in ``finally``."""
+        for process in self.started:
+            if process.returncode is None:
+                process.kill()
+
+
+@asynccontextmanager
+async def _fake_spawning() -> AsyncIterator[_SpawnedProcesses]:
+    """Route every process creation of the tools through ``_SpawnedProcesses`` and always stop them."""
+    spawned: _SpawnedProcesses = _SpawnedProcesses()
+    try:
+        with patch("asyncio.create_subprocess_exec", spawned):
+            yield spawned
+    finally:
+        spawned.stop_all()
+        await asyncio.gather(*(process.wait() for process in spawned.started), return_exceptions=True)
+
+
+def _workflow_handles_of(*, owner_session_id: str) -> list[dict[str, Any]]:
+    """Read the handle files an owner's launches left under the default history root."""
+    folder = default_history_root() / owner_session_id / "workflows"
+    return [json.loads(path.read_text(encoding="utf-8")) for path in sorted(folder.glob("*.json"))]
+
+
+async def _snapshot(*, world: SidebarWorld) -> WorkflowSessionSnapshotDAO:
+    """Read the parent's session list the way the refresh coordinator does."""
+    return await world.app._workflow_app_service.load_session_snapshot()  # type: ignore[union-attr]
+
+
+def _launch(*, brief: str) -> Any:
+    """Return the model turn that calls ``launch_workflow``."""
+    return call(name="launch_workflow", args={"brief": brief})
+
+
+async def _launched(*, world: SidebarWorld, screen: Any) -> dict[str, Any]:
+    """Wait for the sidebar's launch to finish and return its handle file."""
+    await world.wait(
+        description="workflow handle written",
+        predicate=lambda: bool(_workflow_handles_of(owner_session_id=sidebar_id_of(world=world))),
+    )
+    await world.wait(description="launch answered", predicate=lambda: "Launched." in painted(screen=screen))
+    return _workflow_handles_of(owner_session_id=sidebar_id_of(world=world))[0]
+
+
+async def test_sidebar_owns_and_lists_its_workflow_in_the_tui(tmp_path: Path) -> None:
+    """A1: a sidebar's launch is owned by the sidebar and its row appears directly below the sidebar row."""
+    provider = model(responses=[_launch(brief="Review the screener spec"), say(text="Launched.")])
+    async with _fake_spawning() as spawned, sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
+        screen = await open_sidebar(world=world)
+        handle: dict[str, Any] = await _launched(world=world, screen=screen)
+
+        rows = (await _snapshot(world=world)).rows
+
+        sidebar_id: str = sidebar_id_of(world=world)
+        assert handle["owner_session_id"] == sidebar_id
+        assert not (default_history_root() / world.session.session_id / "workflows").exists()
+        position: int = next(index for index, row in enumerate(rows) if row.key.session_id == sidebar_id)
+        assert rows[position + 1].key.session_id == handle["orchestrator_session_id"]
+        assert rows[position + 1].role == "orchestrator"
+        assert len(spawned.started) == 1
+        await world.pilot.press("escape")
+        await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
+
+
+async def test_report_reaches_only_the_sidebar(tmp_path: Path) -> None:
+    """A2: the workflow's notes and final report run in the sidebar; the parent's queue and history stay put."""
+    provider = model(
+        responses=[_launch(brief="Review the screener spec"), say(text="Launched."), say(text="Report read.")]
+    )
+    async with _fake_spawning(), sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
+        screen = await open_sidebar(world=world)
+        handle: dict[str, Any] = await _launched(world=world, screen=screen)
+        parent_queue_before = queue_rows(world=world)
+        notifier: WorkflowNotifier = WorkflowNotifier(
+            gateway=world.app._channel_gateway,  # type: ignore[arg-type]
+            target_session_id=sidebar_id_of(world=world),
+            orchestrator_session_id=handle["orchestrator_session_id"],
+            workflow_id=handle["workflow_id"],
+        )
+
+        await notifier.started(brief_preview="Review the screener spec")
+        await world.wait(
+            description="note shown in the sidebar",
+            predicate=lambda: f"[workflow {handle['workflow_id']}] started" in painted(screen=screen),
+        )
+        await notifier.completed(synthesis="SYNTHESIS-MARK", result_json="{}")
+        await world.wait(
+            description="report answered", predicate=lambda: "Report read." in painted(screen=screen)
+        )
+
+        assert f"Workflow {handle['workflow_id']} completed" in painted(screen=screen)
+        assert world.completed_runs(session_id=sidebar_id_of(world=world)) == 2
+        assert queue_rows(world=world) == parent_queue_before
+        parent_log: Path = tmp_path / "history" / world.session.session_id / "events.jsonl"
+        assert not parent_log.exists() or "SYNTHESIS-MARK" not in parent_log.read_text(encoding="utf-8")
+        await world.pilot.press("escape")
+        await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
+
+
+async def test_workflow_outlives_its_sidebar_in_the_tui(tmp_path: Path) -> None:
+    """A3: ending the sidebar leaves the process alive, shows the notice and keeps the row openable."""
+    provider = model(responses=[_launch(brief="Review the screener spec"), say(text="Launched.")])
+    async with _fake_spawning() as spawned, sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
+        screen = await open_sidebar(world=world)
+        handle: dict[str, Any] = await _launched(world=world, screen=screen)
+        await _snapshot(world=world)
+
+        await world.pilot.press("escape")
+        await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
+        await world.wait(
+            description="sidebar ended", predicate=lambda: world.app._sidebar._live is None  # type: ignore[union-attr]
+        )
+
+        assert spawned.started[0].returncode is None
+        assert "1 workflow is still running. Open it from Ongoing workflow tasks." in world.notices()
+        rows = (await _snapshot(world=world)).rows
+        row = next(row for row in rows if row.key.session_id == handle["orchestrator_session_id"])
+        progress = await world.app._workflow_app_service.load_session_progress(key=row.key)  # type: ignore[union-attr]
+        assert progress.membership_removed is False
+
+
+async def test_sub_agents_stop_with_the_sidebar(tmp_path: Path) -> None:
+    """A6: a sub-agent still running when the sidebar ends has exited."""
+    task: dict[str, str] = {"task_id": "t1", "task_summary": "Check the fixture file", "prompt": "check it"}
+    provider = model(responses=[call(name="spawn_sub_agents", args={"mode": "parallel", "tasks": [task]})])
+    async with _fake_spawning() as spawned, sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
+        await open_sidebar(world=world)
+        await world.wait(description="sub-agent started", predicate=lambda: len(spawned.started) == 1)
+
+        await world.pilot.press("escape")
+        await world.wait(description="modal dismissed", predicate=lambda: world.progress_screen() is None)
+        await world.wait(
+            description="sidebar ended", predicate=lambda: world.app._sidebar._live is None  # type: ignore[union-attr]
+        )
+
+        await world.wait(
+            description="sub-agent exited", predicate=lambda: spawned.started[0].returncode is not None
+        )

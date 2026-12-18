@@ -48,6 +48,7 @@ from src.tui.sidebar.errors import (
     SidebarAdmissionError,
     SidebarDeliveryError,
 )
+from src.tui.sidebar.display_sink import SidebarDisplaySink
 from src.tui.sidebar.workflow_observation import SidebarWorkflowObservation
 from src.tui.workflows.dao import (
     SessionProgressHeaderDAO,
@@ -80,6 +81,16 @@ SIDEBAR_CONTEXT_UNAVAILABLE_NOTICE: str = "Primary context unavailable; using su
 
 SIDEBAR_SEND_RETENTION: timedelta = timedelta(days=30)
 """How long the queue keeps a row, and so how long a retry may reuse its envelope."""
+
+_OPEN_WORKFLOWS_HINT: str = "Ongoing workflow tasks"
+
+
+def _running_workflows_notice(*, count: int) -> str:
+    """Return the notice shown when a sidebar ends with ``count`` workflows still running."""
+    if count == 1:
+        return f"1 workflow is still running. Open it from {_OPEN_WORKFLOWS_HINT}."
+    return f"{count} workflows are still running. Open them from {_OPEN_WORKFLOWS_HINT}."
+
 
 _SidebarPhase = Literal["preparing", "ready", "answering", "ending", "failed"]
 _ApprovalState = Literal["sending", "queued", "accepted", "cancelled", "unconfirmed", "refused"]
@@ -131,6 +142,10 @@ class SidebarViewPort(Protocol):
 
     async def present_sidebar_event(self, *, key: WorkflowSessionKeyDAO, event: AgentStreamEventDAO) -> None:
         """Paint one live event in the view of ``key``, if one is open; history already has it."""
+        ...
+
+    async def present_sidebar_note(self, *, key: WorkflowSessionKeyDAO, text: str) -> None:
+        """Write one workflow note line into the view of ``key``, if one is open."""
         ...
 
     async def end_sidebar_turn(
@@ -722,6 +737,8 @@ class SidebarDiscussion:
         except Exception:  # noqa: BLE001 - any failure to open the queue is one refusal
             raise SidebarAdmissionError(reason="queue_unavailable") from None
         self._port.attach_sidebar_capabilities(session=session, gateway=gateway)
+        if self._workflow_observation is not None:
+            self._workflow_observation.observe_live_sidebar(session=session)
         await session.prepare_startup()
         if sidebar.sealed:
             return False
@@ -740,9 +757,20 @@ class SidebarDiscussion:
         )
         if sidebar.sealed:
             return False
+        display: SidebarDisplaySink = SidebarDisplaySink(
+            key=sidebar.key,
+            port=self._port,
+            observation=self._workflow_observation,
+            operator_participant_id=sidebar.queue.operator_participant_id,
+        )
         await session.start_channel_delivery(
             gateway=gateway,
-            runner=SidebarTurnRunner(session=session, presenter=_BoundPresenter(owner=self, sidebar=sidebar)),
+            runner=SidebarTurnRunner(
+                session=session,
+                presenter=_BoundPresenter(owner=self, sidebar=sidebar),
+                observer=display.observe,
+            ),
+            display=display,
             operator_participant_id=sidebar.queue.operator_participant_id,
             durable_inbox=False,
             reply_to_operator=False,
@@ -827,6 +855,9 @@ class SidebarDiscussion:
             await self._guarded(step=self._stop_delivery(sidebar=sidebar), name="stop_delivery")
             await self._guarded(step=self._close_queue(sidebar=sidebar), name="close_queue")
             await self._guarded(step=self._close_session(sidebar=sidebar), name="close_session")
+            await self._guarded(
+                step=self._announce_running_workflows(sidebar=sidebar), name="workflow_notice"
+            )
             await self._guarded(step=self._store_terminal_status(sidebar=sidebar), name="store_status")
         finally:
             if self._live is sidebar:
@@ -890,6 +921,16 @@ class SidebarDiscussion:
         """Release the sidebar session's model, connectors and sub-agents."""
         if sidebar.session is not None:
             await sidebar.session.dispose_unmounted_session()
+
+    async def _announce_running_workflows(self, *, sidebar: _LiveSidebar) -> None:
+        """Tell the operator how many of the sidebar's workflows keep running; none is signalled."""
+        observation: Optional[SidebarWorkflowObservation] = self._workflow_observation
+        if observation is None or self._closed:
+            return
+        running: int = await observation.live_workflow_count(sidebar_session_id=sidebar.key.session_id)
+        if running == 0:
+            return
+        self._port.show_sidebar_notice(message=_running_workflows_notice(count=running))
 
     async def _store_terminal_status(self, *, sidebar: _LiveSidebar) -> None:
         """Store ``completed`` or ``failed``; a storage failure leaves the sidebar sealed with a notice."""

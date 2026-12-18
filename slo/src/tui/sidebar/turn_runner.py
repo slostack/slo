@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from typing import Protocol
+from typing import Optional, Protocol
 
 from config.logger import log_error
 from src.agents.slo_agent.channel_delivery.turn_runner import (
@@ -15,6 +15,7 @@ from src.agents.slo_agent.channel_delivery.turn_runner import (
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
 from src.agents.slo_agent.sessions.service import SloAgentSession
 from src.channels.dao import ChannelMessageDAO
+from src.tui.channel.adapter import ChannelRowObserver
 
 __all__ = ["SidebarTurnPresenter", "SidebarTurnRunner"]
 
@@ -38,13 +39,22 @@ class SidebarTurnPresenter(Protocol):
 class SidebarTurnRunner:
     """Runs queued rows through the sidebar session; implements the ``TurnRunner`` protocol."""
 
-    def __init__(self, *, session: SloAgentSession, presenter: SidebarTurnPresenter) -> None:
+    def __init__(
+        self,
+        *,
+        session: SloAgentSession,
+        presenter: SidebarTurnPresenter,
+        observer: Optional[ChannelRowObserver] = None,
+    ) -> None:
         """Bind the sidebar session and the presenter.
 
         Args:
             session (SloAgentSession): The sidebar's own session.
             presenter (SidebarTurnPresenter): Receives the turn's start, events and end.
+            observer (Optional[ChannelRowObserver]): Told about each row before it runs, so workflow
+                state is current when a report starts a turn. Defaults to None.
         """
+        self._observer: Optional[ChannelRowObserver] = observer
         self._session: SloAgentSession = session
         self._presenter: SidebarTurnPresenter = presenter
 
@@ -63,6 +73,8 @@ class SidebarTurnRunner:
         tracker: TurnOutcomeTracker = TurnOutcomeTracker()
         started: bool = False
         saw_failed_event: bool = False
+        if self._observer is not None:
+            await self._observer(message=message)
         await self._presenter.begin_turn(text=message.message_contents)
         try:
             async for event in self._session.invoke(

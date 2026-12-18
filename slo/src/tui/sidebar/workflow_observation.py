@@ -26,8 +26,16 @@ __all__ = ["SidebarWorkflowObservation", "SidebarWorkflowServiceFactory"]
 class SidebarWorkflowServiceFactory(Protocol):
     """Builds the workflow service whose owner is one sidebar session."""
 
-    def __call__(self, *, sidebar_session_id: str) -> "DetachedWorkflowAppService":
-        """Return a fresh service owned by ``sidebar_session_id``; the caller closes it."""
+    def __call__(
+        self, *, sidebar_session_id: str, session: Optional["SloAgentSession"] = None
+    ) -> "DetachedWorkflowAppService":
+        """Return a fresh service owned by ``sidebar_session_id``; the caller closes it.
+
+        Args:
+            sidebar_session_id (str): The sidebar that owns the workflows.
+            session (Optional[SloAgentSession]): The live sidebar session whose sub-agents the
+                service lists; ``None`` for a stored sidebar.
+        """
         ...
 
 
@@ -57,7 +65,9 @@ class SidebarWorkflowObservation:
         """
         if self._closed or session.session_id in self._services:
             return
-        self._services[session.session_id] = self._service_factory(sidebar_session_id=session.session_id)
+        self._services[session.session_id] = self._service_factory(
+            sidebar_session_id=session.session_id, session=session
+        )
 
     async def observe_ended_sidebars(self, *, sidebar_session_ids: tuple[str, ...]) -> None:
         """Observe the stored sidebars that own a ``workflows`` folder; each is checked once per mount.
@@ -136,12 +146,28 @@ class SidebarWorkflowObservation:
         if service is None or self._closed:
             return
         try:
-            await service.reconcile_snapshot()
+            await service.advance_from_reconciliation()
             snapshot = await service.load_session_snapshot()
         except Exception:  # noqa: BLE001 - an unreadable handle keeps the rows as they were
             log_warning(msg="sidebar_workflow_reconcile_failed")
             return
         self._remember_rows(sidebar_session_id=sidebar_session_id, rows=snapshot.rows)
+
+    async def live_workflow_count(self, *, sidebar_session_id: str) -> int:
+        """Count the sidebar's workflows whose process is still live, after a fresh reconcile.
+
+        Args:
+            sidebar_session_id (str): Sidebar that is ending.
+        """
+        service: Optional["DetachedWorkflowAppService"] = self._services.get(sidebar_session_id)
+        if service is None or self._closed:
+            return 0
+        try:
+            await service.advance_from_reconciliation()
+        except Exception:  # noqa: BLE001 - an unreadable handle is not counted
+            log_warning(msg="sidebar_workflow_count_failed")
+            return 0
+        return len(service.live_workflow_labels())
 
     async def close(self) -> None:
         """Close and join every service; later calls do nothing."""

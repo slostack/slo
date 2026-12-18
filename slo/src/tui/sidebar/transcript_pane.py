@@ -129,6 +129,14 @@ class SidebarTranscriptPane(Vertical):
             step=lambda: self._end_turn(outcome=outcome, failure_already_shown=failure_already_shown)
         )
 
+    async def present_note(self, *, text: str) -> None:
+        """Write one workflow note or notice line into the transcript.
+
+        Args:
+            text (str): The finished note line.
+        """
+        await self._submit(step=lambda: self._present_note(text=text))
+
     async def toggle_details(self) -> None:
         """Expand or collapse every block of the transcript."""
         if self._open and self.is_attached:
@@ -176,6 +184,10 @@ class SidebarTranscriptPane(Vertical):
         await self._transcript.handle(command=BeginTranscriptRunDAO())
         await self._transcript.handle(command=EchoUserDAO(text=text))
         self._activity.start_turn()
+
+    async def _present_note(self, *, text: str) -> None:
+        """Show one note line in the style the main conversation uses for notes."""
+        await self._transcript.handle(command=TranscriptNoticeDAO(content=text, classes="sub-agent-notice"))
 
     async def _present_event(self, *, event: AgentStreamEventDAO) -> None:
         """Send any notice, then the event, in the order the main conversation uses."""

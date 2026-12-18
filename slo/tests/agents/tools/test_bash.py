@@ -356,3 +356,27 @@ async def test_repeated_cancellation_still_kills_the_group(tmp_path: Path) -> No
         for pid in pids:
             if not _process_is_gone(pid=pid):
                 os.kill(pid, 9)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_kills_a_background_child_whose_shell_already_exited(tmp_path: Path) -> None:
+    """A background child that still holds the output pipe dies even after its shell has gone."""
+    quoted_shell_pid: str = shlex.quote(str(tmp_path / "shell.pid"))
+    quoted_child_pid: str = shlex.quote(str(tmp_path / "child.pid"))
+    task: asyncio.Task[str] = asyncio.create_task(
+        BashTool.invoke(command=f"echo $$ > {quoted_shell_pid}; sleep 300 & echo $! > {quoted_child_pid}")
+    )
+    shell_pid: int = await _wait_for_pid_file(pid_file=tmp_path / "shell.pid")
+    child_pid: int = await _wait_for_pid_file(pid_file=tmp_path / "child.pid")
+    try:
+        async with asyncio.timeout(10.0):
+            while Path(f"/proc/{shell_pid}").exists():
+                await asyncio.sleep(0.02)
+        assert not task.done()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await _wait_until_gone(pids=[child_pid], timeout_seconds=3.0)
+    finally:
+        if not _process_is_gone(pid=child_pid):
+            os.kill(child_pid, 9)

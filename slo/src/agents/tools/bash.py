@@ -479,9 +479,11 @@ class BashTool:
             process (asyncio.subprocess.Process): The process group leader.
         """
         try:
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            # The shell leads its own session, so its pid is the group id. Asking the kernel
+            # for it would fail once the shell exits, even while a background child lives on.
+            os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
-            # Group already exited between the timeout firing and the kill.
+            # Every member of the group has already exited.
             pass
 
         grace_seconds: float = _bash_teardown_grace_seconds()

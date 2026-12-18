@@ -134,6 +134,7 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 markers = [
     "e2e: integration tests that call real provider APIs or run the installer in Docker (off by default)",
+    "ci_excluded(reason): not run by the CI pipeline: flaky, or needs a host CI does not have; runs locally",
     "tdlib_native: opt-in real libtdjson v1.8.0 ABI checks (requires SLO_RUN_TDLIB_NATIVE_TESTS=1)",
 ]
 addopts = "-m 'not e2e'"

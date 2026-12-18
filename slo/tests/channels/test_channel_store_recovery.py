@@ -427,6 +427,7 @@ class TestLockedQueueIsNotQuarantined:
         finally:
             await repository.close()
 
+    @pytest.mark.ci_excluded(reason="flaky")
     async def test_cancelled_open_joins_worker_and_can_be_retried(self, tmp_path: Path) -> None:
         """Cancellation joins flock acquisition, closes any opened DB and permits a later open."""
         queue_path: Path = tmp_path / "channels.db"

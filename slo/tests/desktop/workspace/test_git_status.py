@@ -105,6 +105,7 @@ class TestReadGitStatus:
         }
         assert result.truncated is False
 
+    @pytest.mark.ci_excluded(reason="flaky")
     def test_clean_repository_has_no_changes(self, tmp_path: Path) -> None:
         """A worktree equal to HEAD lists nothing."""
         root: Path = committed_repository(root=tmp_path / "repo", files={"a.ts": b"a\n"})

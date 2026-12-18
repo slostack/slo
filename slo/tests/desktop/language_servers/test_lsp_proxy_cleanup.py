@@ -16,7 +16,13 @@ from tests.desktop.language_servers.process_probe import assert_all_gone
         pytest.param(
             "linux", marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux parent-death signal")
         ),
-        pytest.param("darwin", marks=pytest.mark.skipif(sys.platform != "darwin", reason="macOS stdin EOF")),
+        pytest.param(
+            "darwin",
+            marks=[
+                pytest.mark.skipif(sys.platform != "darwin", reason="macOS stdin EOF"),
+                pytest.mark.ci_excluded(reason="needs a host CI does not have"),
+            ],
+        ),
     ],
 )
 async def test_a28_proxy_sigkill_frees_lock_and_ends_leader(

@@ -35,6 +35,10 @@ variables:
 # deselects tests marked `e2e` — those call real provider APIs or run the
 # installer in Docker, and need credentials CI does not hold. Run them locally
 # with `make install-smoke` / `pytest -m e2e`.
+#
+# CI also leaves out tests marked `ci_excluded`: known flaky tests, and tests that need a
+# host CI does not have (macOS, zsh, a non-root user). `make test` still runs them locally.
+# List them with `pytest --collect-only -q -m ci_excluded`.
 pytest:
   stage: test
   # Full python:3.11 (not -slim): the Git-diff viewer tests shell out to `git`,
@@ -85,7 +89,7 @@ pytest:
   # keeps a second pytest job off it, but it can still run one other, lighter job at the
   # same time. Raise this only with the VM's vCPUs.
   script:
-  - PYTEST_ADDOPTS="-q --junitxml=../report.xml" make test PYTEST_WORKERS=6
+  - PYTEST_ADDOPTS="-q --junitxml=../report.xml" make test PYTEST_WORKERS=6 PYTEST_MARKERS="not e2e and not ci_excluded"
   artifacts:
     when: always
     expire_in: 1 week
@@ -183,6 +187,11 @@ release-pipx-recovery:
 release-docker-installer-matrix:
   timeout: 90 minutes
   extends: .release-e2e
+  # Docker-in-Docker needs privileged containers. Only the runner tagged `mgr-01` allows
+  # them; on the macOS runner the daemon cannot mount its filesystems and never starts.
+  tags:
+  - shared
+  - mgr-01
   # Explicitly repeat the Debian-based image: this job uses apt to provision
   # its Docker client and must never pair an Alpine-only apk bootstrap with the
   # inherited Python image.

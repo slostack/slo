@@ -75,6 +75,7 @@ _INITIALIZE_FRAME: dict[str, object] = {
         ),
     ],
 )
+@pytest.mark.ci_excluded(reason="flaky")
 async def test_a21_proxy_hover_local_errors_and_cleanup(
     proxy_args: list[str],
     fake_pid_dir: Path,

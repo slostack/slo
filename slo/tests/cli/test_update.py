@@ -1,9 +1,9 @@
 """Unit tests for ``src.cli.update`` — the pipx-VCS self-updater.
 
 The ``Updater`` reinstalls slo via ``pipx install --force
-"git+<url>@<ref>#subdirectory=slo"``, mirroring ``install.sh``. These tests
-patch ``subprocess.run`` / ``shutil.which`` so no real git, pipx, pyenv, or
-network is touched, and assert on the exact ref resolution, requirement spec,
+"git+<url>@<ref>#subdirectory=slo"``, mirroring ``install.sh``. ``Updater`` tests
+script a ``CommandRunner`` and shell-default tests patch ``subprocess.run``, so no
+real git, pipx or network is touched. They assert on the exact ref resolution, requirement spec,
 auth-URL injection, interpreter resolution, and uv-backend fallback.
 """
 
@@ -14,11 +14,13 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import Generator, Optional
-from unittest.mock import MagicMock, _patch, patch
+from unittest.mock import patch
 
 import pytest
 
+from src.cli.pipx_git_install import PipxGitInstaller
 from src.cli.update import ShellEnvironmentDefaults, Updater, main
+from tests.cli.command_runner_stubs import ScriptedAnswer, ScriptedCommandRunner, failed, ok
 
 INSTALL_SH: Path = Path(__file__).resolve().parents[2] / "install.sh"
 BASH: str = shutil.which("bash") or "/bin/bash"
@@ -28,6 +30,21 @@ SLO_VARS: tuple[str, ...] = ("SLO_HOME", "SLO_SKILLS_DIR", "SLO_KB_DIR", "KB_DIR
 def _completed(stdout: str = "", returncode: int = 0) -> subprocess.CompletedProcess[str]:
     """Build a ``CompletedProcess`` stand-in for a patched ``subprocess.run``."""
     return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr="")
+
+
+def _installer(*, runner: ScriptedCommandRunner) -> PipxGitInstaller:
+    """Real installer over scripted programs, reading the live environment."""
+    return PipxGitInstaller(runner=runner, environ=os.environ)
+
+
+def _runner(
+    *, tags: str = "", install: ScriptedAnswer | None = None, journal: list[str] | None = None
+) -> ScriptedCommandRunner:
+    return ScriptedCommandRunner(
+        answers={("git", "ls-remote"): [ok(stdout=tags)], ("pipx", "install"): [install or ok()]},
+        programs={},
+        journal=journal,
+    )
 
 
 class TestPipxSpec:
@@ -60,10 +77,10 @@ class TestResolveLatestReleaseTag:
     def test_picks_highest_semver(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("SLO_USERNAME", raising=False)
         monkeypatch.delenv("SLO_TOKEN", raising=False)
-        with patch("src.cli.update.subprocess.run", return_value=_completed(stdout=self._LS_REMOTE)) as run:
-            assert Updater.resolve_latest_release_tag() == "v0.10.1"
+        runner: ScriptedCommandRunner = _runner(tags=self._LS_REMOTE)
+        assert Updater.resolve_latest_release_tag(installer=_installer(runner=runner)) == "v0.10.1"
         # ls-remote invoked against the (clean) auth URL
-        assert run.call_args.kwargs["args"][:3] == ["git", "ls-remote", "--tags"]
+        assert runner.calls[0].args[:3] == ("git", "ls-remote", "--tags")
 
     def test_v0300_beats_prior_release_numbering(self) -> None:
         """Select the corrected release numerically rather than aliasing v0.3.1."""
@@ -73,109 +90,26 @@ class TestResolveLatestReleaseTag:
             "ccc\trefs/tags/v0.30.0\n"
             "ddd\trefs/tags/v0.30.0^{}\n"
         )
-        with patch("src.cli.update.subprocess.run", return_value=_completed(stdout=tags)):
-            assert Updater.resolve_latest_release_tag() == "v0.30.0"
+        assert (
+            Updater.resolve_latest_release_tag(installer=_installer(runner=_runner(tags=tags))) == "v0.30.0"
+        )
 
     def test_no_version_tags_exits(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("SLO_USERNAME", raising=False)
         monkeypatch.delenv("SLO_TOKEN", raising=False)
-        with patch(
-            "src.cli.update.subprocess.run", return_value=_completed(stdout="zzz\trefs/tags/nightly\n")
-        ):
-            with pytest.raises(SystemExit):
-                Updater.resolve_latest_release_tag()
+        runner: ScriptedCommandRunner = _runner(tags="zzz\trefs/tags/nightly\n")
+        with pytest.raises(SystemExit, match="slo update: no vX.Y.Z release tags found on"):
+            Updater.resolve_latest_release_tag(installer=_installer(runner=runner))
 
 
-class TestUvFallback:
-    """``_uv_present_but_broken`` only triggers when uv is on PATH but won't run."""
-
-    def test_absent_uv_is_not_broken(self) -> None:
-        with patch("src.cli.update.shutil.which", return_value=None):
-            assert Updater._uv_present_but_broken() is False
-
-    def test_present_runnable_uv_is_not_broken(self) -> None:
-        with (
-            patch("src.cli.update.shutil.which", return_value="/x/uv"),
-            patch("src.cli.update.subprocess.run", return_value=_completed(stdout="uv 0.5.0")),
-        ):
-            assert Updater._uv_present_but_broken() is False
-
-    def test_present_failing_uv_is_broken(self) -> None:
-        with (
-            patch("src.cli.update.shutil.which", return_value="/x/uv"),
-            patch("src.cli.update.subprocess.run", return_value=_completed(returncode=127)),
-        ):
-            assert Updater._uv_present_but_broken() is True
-
-
-class TestPythonBin:
-    """``_python_bin`` prefers the concrete pyenv interpreter over the shim."""
-
-    def test_uses_concrete_pyenv_interpreter(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("PYENV_ROOT", str(tmp_path))
-        interp = tmp_path / "versions" / "3.11.7" / "bin" / "python3.11"
-        interp.parent.mkdir(parents=True)
-        interp.write_text("#!/bin/sh\n")
-        interp.chmod(0o755)
-        assert Updater._python_bin() == str(interp)
-
-    def test_falls_back_to_path_python311(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("PYENV_ROOT", str(tmp_path))  # no versions dir -> miss
-        with patch("src.cli.update.shutil.which", return_value="/usr/bin/python3.11"):
-            assert Updater._python_bin() == "/usr/bin/python3.11"
-
-
-class TestPipxInstall:
-    """``_pipx_install`` builds the pipx command and forces pip off a broken uv."""
-
-    def test_builds_force_install_command(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("PIPX_DEFAULT_BACKEND", raising=False)
-        with (
-            patch("src.cli.update.Updater._python_bin", return_value="/py/python3.11"),
-            patch("src.cli.update.Updater._uv_present_but_broken", return_value=False),
-            patch("src.cli.update.subprocess.run") as run,
-        ):
-            Updater._pipx_install(spec="git+https://x/slo.git@main#subdirectory=slo")
-        cmd = run.call_args.args[0]
-        assert cmd == [
-            "pipx",
-            "install",
-            "--force",
-            "--python",
-            "/py/python3.11",
-            "git+https://x/slo.git@main#subdirectory=slo",
-        ]
-        assert run.call_args.kwargs["env"].get("PIPX_DEFAULT_BACKEND") is None
-
-    def test_forces_pip_backend_when_uv_broken(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("PIPX_DEFAULT_BACKEND", raising=False)
-        with (
-            patch("src.cli.update.Updater._python_bin", return_value="/py/python3.11"),
-            patch("src.cli.update.Updater._uv_present_but_broken", return_value=True),
-            patch("src.cli.update.subprocess.run") as run,
-        ):
-            Updater._pipx_install(spec="spec")
-        assert run.call_args.kwargs["env"]["PIPX_DEFAULT_BACKEND"] == "pip"
-
-    def test_respects_caller_pinned_backend(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("PIPX_DEFAULT_BACKEND", "uv")
-        with (
-            patch("src.cli.update.Updater._python_bin", return_value="/py/python3.11"),
-            patch("src.cli.update.Updater._uv_present_but_broken", return_value=True),
-            patch("src.cli.update.subprocess.run") as run,
-        ):
-            Updater._pipx_install(spec="spec")
-        assert run.call_args.kwargs["env"]["PIPX_DEFAULT_BACKEND"] == "uv"
+class TestPackageIndexChoice:
+    """``slo update`` offers the project package index to pipx."""
 
     def _pipx_environment(self) -> dict[str, str]:
-        """Run ``_pipx_install`` with subprocess stubbed and return the pipx environment."""
-        with (
-            patch("src.cli.update.Updater._python_bin", return_value="/py/python3.11"),
-            patch("src.cli.update.Updater._uv_present_but_broken", return_value=False),
-            patch("src.cli.update.subprocess.run") as run,
-        ):
-            Updater._pipx_install(spec="spec")
-        return run.call_args.kwargs["env"]
+        """Run the install step over a scripted runner and return the pipx environment."""
+        runner: ScriptedCommandRunner = _runner()
+        Updater._install_with_fallback(ref="main", installer=_installer(runner=runner))
+        return runner.commands(program="pipx", subcommand="install")[0].env
 
     def test_resolves_dependencies_with_the_project_package_index(
         self, monkeypatch: pytest.MonkeyPatch
@@ -219,33 +153,27 @@ class TestInvoke:
         ):
             yield
 
-    def _patched(self) -> tuple[_patch, _patch, _patch]:
-        return (
-            patch("src.cli.update.Updater._pipx_install"),
-            patch("src.cli.update.Updater.resolve_latest_release_tag", return_value="v9.9.9"),
-            patch("src.cli.update.Updater._pipx_spec", side_effect=lambda *, ref: f"spec@{ref}"),
-        )
+    def _invoke(self, **kwargs: object) -> tuple[str, list[str]]:
+        """Return the installed requirement and the programs run."""
+        journal: list[str] = []
+        runner: ScriptedCommandRunner = _runner(tags="a\trefs/tags/v9.9.9\n", journal=journal)
+        Updater.invoke(installer=_installer(runner=runner), **kwargs)  # type: ignore[arg-type]
+        return runner.commands(program="pipx", subcommand="install")[0].args[-1], journal
 
     def test_default_installs_latest_release(self) -> None:
-        p_install, p_resolve, p_spec = self._patched()
-        with p_install as install, p_resolve as resolve, p_spec:
-            Updater.invoke()
-        resolve.assert_called_once_with()
-        install.assert_called_once_with(spec="spec@v9.9.9")
+        requirement, journal = self._invoke()
+        assert requirement.endswith("@v9.9.9#subdirectory=slo")
+        assert journal.count("git ls-remote") == 1
 
     def test_development_installs_main(self) -> None:
-        p_install, p_resolve, p_spec = self._patched()
-        with p_install as install, p_resolve as resolve, p_spec:
-            Updater.invoke(development=True)
-        resolve.assert_not_called()
-        install.assert_called_once_with(spec="spec@main")
+        requirement, journal = self._invoke(development=True)
+        assert requirement.endswith("@main#subdirectory=slo")
+        assert "git ls-remote" not in journal
 
     def test_explicit_ref_overrides_everything(self) -> None:
-        p_install, p_resolve, p_spec = self._patched()
-        with p_install as install, p_resolve as resolve, p_spec:
-            Updater.invoke(development=True, ref="abc123")
-        resolve.assert_not_called()
-        install.assert_called_once_with(spec="spec@abc123")
+        requirement, journal = self._invoke(development=True, ref="abc123")
+        assert requirement.endswith("@abc123#subdirectory=slo")
+        assert "git ls-remote" not in journal
 
 
 class TestMain:
@@ -276,7 +204,6 @@ class TestUpdateLauncherFinalization:
         """Successful pipx install sequences pipx, launcher finalizer, then environment defaults."""
         order: list[str] = []
         with (
-            patch("src.cli.update.Updater._pipx_install", side_effect=lambda *, spec: order.append("pipx")),
             patch(
                 "src.cli.update.ShellEnvironmentDefaults.finalize_launcher",
                 side_effect=lambda: order.append("launcher"),
@@ -286,14 +213,13 @@ class TestUpdateLauncherFinalization:
                 side_effect=lambda *, environ: order.append("environment"),
             ),
         ):
-            Updater.invoke(ref="v9.9.9")
+            Updater.invoke(ref="v9.9.9", installer=_installer(runner=_runner(journal=order)))
 
-        assert order == ["pipx", "launcher", "environment"]
+        assert order == ["pipx install", "launcher", "environment"]
 
     def test_launcher_failure_stops_before_environment_defaults(self) -> None:
         """Failed hardening leaves shell defaults untouched after a code reinstall."""
         with (
-            patch("src.cli.update.Updater._pipx_install"),
             patch(
                 "src.cli.update.ShellEnvironmentDefaults.finalize_launcher",
                 side_effect=SystemExit("launcher failed"),
@@ -301,7 +227,7 @@ class TestUpdateLauncherFinalization:
             patch("src.cli.update.ShellEnvironmentDefaults.ensure") as ensure,
         ):
             with pytest.raises(SystemExit, match="launcher failed"):
-                Updater.invoke(ref="v9.9.9")
+                Updater.invoke(ref="v9.9.9", installer=_installer(runner=_runner()))
         ensure.assert_not_called()
 
 
@@ -315,9 +241,8 @@ class TestInvokeEnsuresEnvironmentDefaults:
     )
     def test_runs_after_a_successful_install(self, kwargs: dict[str, object]) -> None:
         order: list[str] = []
+        runner: ScriptedCommandRunner = _runner(tags="a\trefs/tags/v9.9.9\n", journal=order)
         with (
-            patch("src.cli.update.Updater.resolve_latest_release_tag", return_value="v9.9.9"),
-            patch("src.cli.update.Updater._pipx_install", side_effect=lambda *, spec: order.append("pipx")),
             patch(
                 "src.cli.update.ShellEnvironmentDefaults.finalize_launcher",
                 side_effect=lambda: order.append("launcher"),
@@ -327,22 +252,23 @@ class TestInvokeEnsuresEnvironmentDefaults:
                 side_effect=lambda *, environ: order.append("environment"),
             ) as ensure,
         ):
-            Updater.invoke(**kwargs)  # type: ignore[arg-type]
-        assert order == ["pipx", "launcher", "environment"]
+            Updater.invoke(installer=_installer(runner=runner), **kwargs)  # type: ignore[arg-type]
+        assert [step for step in order if step != "git ls-remote"] == [
+            "pipx install",
+            "launcher",
+            "environment",
+        ]
         assert ensure.call_args.kwargs["environ"] is os.environ
 
     def test_is_skipped_when_pipx_fails(self) -> None:
         with (
-            patch(
-                "src.cli.update.Updater._pipx_install",
-                side_effect=subprocess.CalledProcessError(returncode=1, cmd=["pipx"]),
-            ),
-            patch("src.cli.update.Updater._remote_available", return_value=True),
             patch("src.cli.update.ShellEnvironmentDefaults.finalize_launcher") as launcher,
             patch("src.cli.update.ShellEnvironmentDefaults.ensure") as ensure,
         ):
             with pytest.raises(subprocess.CalledProcessError):
-                Updater.invoke(ref="v9.9.9")
+                Updater.invoke(
+                    ref="v9.9.9", installer=_installer(runner=_runner(install=failed(returncode=1)))
+                )
         launcher.assert_not_called()
         ensure.assert_not_called()
 
@@ -650,34 +576,3 @@ class TestEnsureEndToEnd:
         snapshot: dict[str, bytes] = {p.name: p.read_bytes() for p in home.iterdir() if p.is_file()}
         ShellEnvironmentDefaults.ensure(environ=os.environ)
         assert {p.name: p.read_bytes() for p in home.iterdir() if p.is_file()} == snapshot
-
-
-class TestCheckPathAfterInstall:
-    """``_check_path_after_install`` warns when ``~/.local/bin`` is off PATH."""
-
-    def test_silent_when_local_bin_on_path(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        """No output when ~/.local/bin is already on PATH."""
-        from pathlib import Path
-
-        local_bin = str(Path.home() / ".local" / "bin")
-        monkeypatch.setenv("PATH", f"{local_bin}:/usr/bin:/bin")
-        Updater._check_path_after_install()
-        captured = capsys.readouterr()
-        assert captured.err == ""
-
-    def test_warns_when_local_bin_missing(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        """Warning text appears on stderr when ~/.local/bin is absent from PATH."""
-        monkeypatch.setenv("PATH", "/usr/bin:/bin:/usr/local/bin")
-        Updater._check_path_after_install()
-        captured = capsys.readouterr()
-        assert "~/.local/bin is not on your PATH" in captured.err
-        assert "~/.zshrc" in captured.err
-        assert "pipx ensurepath" in captured.err

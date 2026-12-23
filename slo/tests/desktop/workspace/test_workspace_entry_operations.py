@@ -163,6 +163,7 @@ def test_1_a25_case_only_rename_restores_and_reports_the_original_error(tmp_path
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Requires a case-insensitive macOS volume")
+@pytest.mark.ci_excluded(reason="needs a host CI does not have")
 async def test_1_a26_case_insensitive_collision_stops_halfway(
     *, entries: WorkspaceUnderTest, session_history_store: FilesystemSessionHistoryStore
 ) -> None:
@@ -245,7 +246,10 @@ async def test_1_a40_failures_after_a_commit_point_are_never_refusals(
         "swapped",
         pytest.param(
             "denied",
-            marks=pytest.mark.skipif(os.geteuid() == 0, reason="Root bypasses directory permissions"),
+            marks=[
+                pytest.mark.skipif(os.geteuid() == 0, reason="Root bypasses directory permissions"),
+                pytest.mark.ci_excluded(reason="needs a host CI does not have"),
+            ],
         ),
         pytest.param(
             "exdev",

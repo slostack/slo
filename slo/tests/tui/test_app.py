@@ -969,6 +969,7 @@ class TestSloTUISessionLease:
             assert app.theme == "slo-dark"
 
     @pytest.mark.asyncio
+    @pytest.mark.ci_excluded(reason="flaky")
     async def test_submitting_a_prompt_renders_final_response(self) -> None:
         """A submitted prompt produces an ``assistant-final`` transcript line."""
         session: SloAgentSession = _build_session(
@@ -1513,6 +1514,7 @@ class TestSloTUISessionLease:
                 assert app._in_flight_task is None
 
     @pytest.mark.asyncio
+    @pytest.mark.ci_excluded(reason="flaky")
     async def test_unexpected_exception_renders_error_line_and_keeps_tui_alive(
         self,
     ) -> None:

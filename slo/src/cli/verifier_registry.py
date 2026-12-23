@@ -19,7 +19,7 @@ __all__ = [
     "VerifierRegistryEntry",
 ]
 
-PYTHON_VERIFIER_REPO_URL: Final[str] = "https://gitlab.com/slo-stack/slo-verifier.git"  # to confirm
+PYTHON_VERIFIER_REPO_URL: Final[str] = "https://gitlab.com/slostack/slo-verifier.git"
 
 
 class VerifierDistributionError(Exception):

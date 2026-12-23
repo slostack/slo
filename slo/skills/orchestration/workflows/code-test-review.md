@@ -254,7 +254,7 @@ The block needs bash 3.2 or later; do not rewrite it with `mapfile`.
   the merge:
 
   ```bash
-  pipx install "git+https://gitlab.com/slo-stack/slo-verifier.git@vX.Y.Z#subdirectory=python"
+  pipx install "git+https://gitlab.com/slostack/slo-verifier.git@vX.Y.Z#subdirectory=python"
   slo-python-verifier verify src tests
   ```
 

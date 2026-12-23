@@ -20,7 +20,7 @@ from tests.cli.command_runner_stubs import (
 )
 
 NAME: str = "slo-python-verifier"
-REPO: str = "https://gitlab.com/slo-stack/slo-verifier.git"
+REPO: str = "https://gitlab.com/slostack/slo-verifier.git"
 TAGS_V020: str = TAGS_V010 + "def\trefs/tags/v0.2.0\n"
 PIPX: dict[str, str] = {"pipx": "/stub/pipx"}
 Command = Callable[..., int]

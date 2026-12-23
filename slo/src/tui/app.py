@@ -69,6 +69,7 @@ from src.tui.components.queued_messages.component import QueuedMessagesComponent
 from src.tui.components.queued_messages.commands import ClearQueuedDAO, ShowQueuedDAO
 from src.tui.components.workflow_progress.component import WorkflowProgressComponent
 from src.tui.components.workflow_progress.events import ConfirmAbortDAO
+from src.tui.components.workflow_progress.list_projection import WorkflowListProjector
 from src.tui.components.prompt_input.component import PromptInputComponent
 from src.tui.components.prompt_input.commands import (
     ClearSubmissionDAO,
@@ -300,6 +301,7 @@ class SloTUI(App):
         editor_launcher: Optional[EditorLauncher] = None,
         channel_gateway: Optional[ChannelGateway] = None,
         connector_service_factory: Optional[ConnectorServiceFactory] = None,
+        workflow_list_projector: Optional[WorkflowListProjector] = None,
     ) -> None:
         """Compose the TUI around a pre-built session.
 
@@ -331,8 +333,12 @@ class SloTUI(App):
                 cases.
             connector_service_factory (Optional[ConnectorServiceFactory]): Factory
                 for an owned connector-service instance created only when /connect opens.
+            workflow_list_projector (Optional[WorkflowListProjector], optional): Display rules of
+                the workflow list; the component builds one on the real clock when None.
+                Defaults to None.
         """
         super().__init__()
+        self._workflow_list_projector: Optional[WorkflowListProjector] = workflow_list_projector
         self._session_factory = session_factory
         self._visualizer_launcher = visualizer_launcher
         self._workflow_resume_launcher = workflow_resume_launcher
@@ -458,7 +464,9 @@ class SloTUI(App):
             yield self._queued_messages
             # Workflow progress: below PromptInputComponent, hidden while it has no rows.
             # The orchestrator transcript always stays in the foreground.
-            self._workflow_progress = WorkflowProgressComponent(host=self)
+            self._workflow_progress = WorkflowProgressComponent(
+                host=self, projector=self._workflow_list_projector
+            )
             yield self._workflow_progress
             self._usage_status_bar = UsageStatusBar()
             yield self._usage_status_bar
@@ -3436,6 +3444,18 @@ class SloTUI(App):
             return
         self._workflow_progress_coordinator.select(key=message.key)
 
+    def on_sub_agent_fleet_panel_visualizer_requested(
+        self, message: SubAgentFleetPanel.VisualizerRequested
+    ) -> None:
+        """Open the visualizer for the summary line the user activated (Enter or click).
+
+        Args:
+            message (SubAgentFleetPanel.VisualizerRequested): Activated workflow's orchestrator.
+        """
+        self._schedule_visualizer_launch(
+            parent_session_id=message.parent_session_id, requested_by_operator=True
+        )
+
     async def on_session_progress_screen_minimized(self, message: SessionProgressScreen.Minimized) -> None:
         """Close progress observation on Escape/Minimize without touching execution.
 
@@ -3896,11 +3916,16 @@ class SloTUI(App):
         self._workflow_app_service.begin_child_abort(target=target)
         self._request_workflow_refresh()
 
-    def _schedule_visualizer_launch(self, *, parent_session_id: str) -> None:
+    def _schedule_visualizer_launch(
+        self, *, parent_session_id: str, requested_by_operator: bool = False
+    ) -> None:
         """Capture the selected owner and register one pending request per parent.
 
         Args:
             parent_session_id: Requested workflow parent, not a later session lookup.
+            requested_by_operator (bool, optional): ``True`` for an explicit operator
+                request, which bypasses only the auto-visualize setting; every other
+                guard holds. Defaults to False.
         """
         from src.tui.visualizer_launcher import VisualizerLauncher
 
@@ -3908,12 +3933,16 @@ class SloTUI(App):
             return
         if self._delivery_quiescing and self._session_is_history_backed():
             return
-        if not VisualizerLauncher._auto_visualize_enabled():
+        if not requested_by_operator and not VisualizerLauncher._auto_visualize_enabled():
             return
         if parent_session_id in self._visualizer_launch_tasks:
             return
+        # An automatic launch keeps its original call; only an operator request adds the flag.
+        operator_options: dict[str, bool] = {"requested_by_operator": True} if requested_by_operator else {}
         task = asyncio.create_task(
-            coro=self._run_visualizer_launch(parent_session_id=parent_session_id, session=self._session)
+            coro=self._run_visualizer_launch(
+                parent_session_id=parent_session_id, session=self._session, **operator_options
+            )
         )
         self._visualizer_launch_tasks[parent_session_id] = task
         task.add_done_callback(partial(self._on_visualizer_launch_done, parent_session_id=parent_session_id))
@@ -3951,12 +3980,17 @@ class SloTUI(App):
         if self._visualizer_launch_tasks.get(parent_session_id) is task:
             del self._visualizer_launch_tasks[parent_session_id]
 
-    async def _run_visualizer_launch(self, *, parent_session_id: str, session: SloAgentSession) -> None:
+    async def _run_visualizer_launch(
+        self, *, parent_session_id: str, session: SloAgentSession, requested_by_operator: bool = False
+    ) -> None:
         """Delegate a still-current captured request to the existing async gateway.
 
         Args:
             parent_session_id: Requested workflow parent.
             session: Owner captured at synchronous registration.
+            requested_by_operator (bool, optional): ``True`` for an explicit operator
+                request; it bypasses the auto-visualize setting and leaves the
+                automatic once-per-run guard untouched. Defaults to False.
         """
         from src.tui.visualizer_launcher import VisualizerLauncher
 
@@ -3967,13 +4001,14 @@ class SloTUI(App):
             or self._session is not session
         ):
             return
+        operator_options: dict[str, bool] = {"requested_by_operator": True} if requested_by_operator else {}
         try:
             if self._visualizer_launcher is not None:
                 launched = self._visualizer_launcher(parent_session_id=parent_session_id)
                 outcome = VisualizerLaunchOutcomeDAO(status="opened" if launched else "failed")
             else:
                 outcome = await VisualizerLauncher.launch_async(
-                    parent_session_id=parent_session_id, session=session
+                    parent_session_id=parent_session_id, session=session, **operator_options
                 )
         except Exception:
             outcome = VisualizerLaunchOutcomeDAO(status="failed")
@@ -3991,7 +4026,7 @@ class SloTUI(App):
         except Exception:
             pass  # Optional notice failure must not escape into the workflow.
         finally:
-            if outcome.status == "failed":
+            if outcome.status == "failed" and not requested_by_operator:
                 self._visualizer_launched_for_run = False
 
     def _maybe_launch_visualizer(self) -> None:

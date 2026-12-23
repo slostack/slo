@@ -122,6 +122,15 @@ WorkflowProgressComponent SubAgentFleetRow .fleet-row-label {
     text-overflow: ellipsis;
 }
 
+/* Summary line (spec 123): the orchestrator id is a UUID, so its cell is capped to
+ * leave the counts label about 50 cells on an 80-column terminal. */
+WorkflowProgressComponent SubAgentFleetRow.-summary .fleet-row-session {
+    max-width: 12;
+    padding-right: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
 Screen.-workflow-short-height WorkflowProgressComponent SubAgentFleetPanel > FleetSessionList {
     max-height: 1;
 }

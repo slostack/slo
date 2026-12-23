@@ -1,0 +1,308 @@
+"""Workflow list limits through the real ``SloTUI`` (spec 123).
+
+Each journey drives the production path: the session's attached batch supplier,
+the real ``DetachedWorkflowAppService``, the single ``WorkflowProgressCoordinator``,
+``WorkflowProgressComponent`` and its ``WorkflowListProjector``. Only the clock
+that ages completed workflows and the visualizer process boundary are injected.
+Every file lives below ``tmp_path``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+import pytest
+from textual.pilot import Pilot
+
+from src.agents.slo_agent.history.dao import SidebarSessionDAO
+from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
+from src.agents.slo_agent.orchestrator.dao import AttachedDispatchSnapshotDAO, SubAgentStatusDAO
+from src.tui.components.workflow_progress.component import WorkflowProgressComponent
+from src.tui.components.workflow_progress.list_projection import (
+    FINISHED_WORKFLOW_GRACE_SECONDS,
+    WorkflowListProjector,
+)
+from src.tui.widgets.sub_agent_fleet_panel import SubAgentFleetPanel
+from src.tui.widgets.sub_agent_fleet_row import SubAgentFleetRow
+from src.tui.workflows.dao import SubAgentCountsDAO, WorkflowSessionKeyDAO, WorkflowSessionRowDAO
+from src.tui.workflows.session_progress_screen import SessionProgressScreen
+from tests.integration.test_workflow_visibility_slice import workflow_credentials  # noqa: F401
+from tests.tui.authentication._painted_output import wait_for_condition
+from tests.tui.test_workflow_list_projection import _ManualClock
+from tests.tui.test_workflow_session_list import _ListApp, _painted_text, _refresh, _settle
+
+_FIRST_DISPATCH: str = "0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d"
+_SECOND_DISPATCH: str = "5d6e7f80-9a1b-4c2d-8e3f-405162738495"
+
+
+@dataclass
+class _LimitsUI:
+    """One mounted app with its batch supplier, clock and requested visualizers."""
+
+    app: _ListApp
+    pilot: Pilot[None]
+    clock: _ManualClock
+    visualized: list[str] = field(default_factory=list)
+    sidebar_id: str = ""
+
+    @property
+    def owner(self) -> str:
+        """Return the attached orchestrator session id."""
+        return self.app._session.session_id
+
+    @property
+    def panel(self) -> SubAgentFleetPanel:
+        """Return the single session panel."""
+        return self.app.query_one(SubAgentFleetPanel)
+
+    def painted_rows(self) -> tuple[SubAgentFleetRow, ...]:
+        """Return the mounted row widgets in display order."""
+        return tuple(self.panel.query(SubAgentFleetRow))
+
+    def rows(self) -> tuple[WorkflowSessionRowDAO, ...]:
+        """Return the painted rows' data in display order."""
+        return tuple(widget.row for widget in self.painted_rows())
+
+    def session_ids(self) -> list[str]:
+        """Return the painted rows' session ids in display order."""
+        return [row.key.session_id for row in self.rows()]
+
+    def row_widget(self, *, session_id: str) -> SubAgentFleetRow:
+        """Return the mounted row for one session id.
+
+        Args:
+            session_id (str): Row session id.
+        """
+        return next(widget for widget in self.painted_rows() if widget.row.key.session_id == session_id)
+
+    def publish(self, *, statuses: Mapping[str, str], dispatch_id: str = _FIRST_DISPATCH) -> None:
+        """Replace the attached batch with one child per session id and status.
+
+        Args:
+            statuses (Mapping[str, str]): Child session id to lifecycle status, in order.
+            dispatch_id (str, optional): Batch identity. Defaults to the first dispatch.
+        """
+        sequence: int = 1 if dispatch_id == _FIRST_DISPATCH else 2
+        self.app.supplier.snapshot = AttachedDispatchSnapshotDAO(
+            dispatch_id=dispatch_id,
+            dispatch_sequence=sequence,
+            entries=tuple(
+                SubAgentStatusDAO(
+                    task_id=f"task-{session_id}",
+                    session_id=session_id,
+                    status=status,  # type: ignore[arg-type]
+                    prompt_preview=f"Task summary v1: work of {session_id}",
+                )
+                for session_id, status in statuses.items()
+            ),
+        )
+
+    async def refresh(self) -> None:
+        """Run one coordinator refresh, the same one the five-second timer requests."""
+        await _refresh(app=self.app, pilot=self.pilot)
+
+    def progress_screens(self) -> list[SessionProgressScreen]:
+        """Return every progress view on the screen stack."""
+        return [screen for screen in self.app.screen_stack if isinstance(screen, SessionProgressScreen)]
+
+
+@asynccontextmanager
+async def _limits_ui(
+    *, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_sidebar: bool = False
+) -> AsyncIterator[_LimitsUI]:
+    """Mount the real app with a test clock in the list projector.
+
+    Args:
+        tmp_path (Path): Test-owned directory.
+        monkeypatch (pytest.MonkeyPatch): Disables auto-visualize.
+        with_sidebar (bool, optional): Store one finished sidebar of the primary session in
+            real history below ``tmp_path`` before mounting. Defaults to False.
+
+    Yields:
+        _LimitsUI: Mounted app whose first snapshot is empty.
+    """
+    clock: _ManualClock = _ManualClock()
+    visualized: list[str] = []
+
+    def launch_visualizer(*, parent_session_id: str) -> bool:
+        """Record the request at the process boundary instead of opening a window."""
+        visualized.append(parent_session_id)
+        return True
+
+    monkeypatch.setenv("SLO_AUTO_VISUALIZE", "0")
+    history_root: Optional[Path] = tmp_path / "history" if with_sidebar else None
+    app: _ListApp = _ListApp(
+        workdir=tmp_path,
+        history_root=history_root,
+        visualizer_launcher=launch_visualizer,
+        workflow_list_projector=WorkflowListProjector(clock=clock),
+    )
+    sidebar_id: str = (
+        await _store_sidebar(
+            history_root=history_root, parent_session_id=app._session.session_id, workdir=tmp_path
+        )
+        if history_root is not None
+        else ""
+    )
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _settle(app=app, pilot=pilot)
+        yield _LimitsUI(app=app, pilot=pilot, clock=clock, visualized=visualized, sidebar_id=sidebar_id)
+
+
+async def test_finished_rows_leave_the_list(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """B1, B2: a completed sub-agent leaves at once; a completed workflow leaves after 30 seconds."""
+    async with _limits_ui(tmp_path=tmp_path, monkeypatch=monkeypatch) as ui:
+        ui.publish(statuses={"child-a": "running", "child-b": "running"})
+        await ui.refresh()
+        assert ui.session_ids() == [ui.owner, "child-a", "child-b"]
+
+        ui.publish(statuses={"child-a": "completed", "child-b": "running"})
+        await ui.refresh()
+        assert ui.session_ids() == [ui.owner, "child-b"]
+
+        ui.publish(statuses={"child-a": "completed", "child-b": "completed"})
+        await ui.refresh()
+        assert [(row.key.session_id, row.status) for row in ui.rows()] == [(ui.owner, "completed")]
+
+        ui.clock.advance(seconds=FINISHED_WORKFLOW_GRACE_SECONDS - 0.5)
+        await ui.refresh()
+        assert ui.session_ids() == [ui.owner]
+
+        ui.clock.advance(seconds=0.5)
+        await ui.refresh()
+        assert ui.session_ids() == []
+        assert ui.app.query_one(WorkflowProgressComponent).display is False
+        assert ui.app.focused is ui.app._input
+
+
+@pytest.mark.parametrize("activation", ["enter", "click"])
+async def test_sixth_sub_agent_switches_to_one_summary_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, activation: str
+) -> None:
+    """B4-B7: five unfinished sub-agents stay listed, the sixth collapses the workflow to one line."""
+    async with _limits_ui(tmp_path=tmp_path, monkeypatch=monkeypatch) as ui:
+        five: dict[str, str] = {f"child-{index}": "running" for index in range(5)}
+        ui.publish(statuses={**five, "child-done": "completed"})
+        await ui.refresh()
+        assert ui.session_ids() == [ui.owner, *five]
+
+        ui.publish(statuses={**five, "child-5": "pending", "child-done": "completed", "child-bad": "failed"})
+        await ui.refresh()
+        [summary] = ui.rows()
+        assert summary.key.session_id == ui.owner
+        assert summary.sub_agent_counts == SubAgentCountsDAO(running=5, queued=1, done=1, failed=1)
+        expected_label: str = "5 sub-agents running · 1 queued · 1 done · 1 failed · Enter: open visualizer"
+        assert expected_label in _painted_text(app=ui.app, widget=ui.row_widget(session_id=ui.owner))
+        assert ui.visualized == []
+
+        ui.publish(statuses={"child-0": "running", "child-1": "running", "child-done": "completed"})
+        await ui.refresh()
+        [summary] = ui.rows()
+        assert summary.sub_agent_counts == SubAgentCountsDAO(running=2, done=1)
+
+        if activation == "click":
+            await ui.pilot.click(ui.row_widget(session_id=ui.owner))
+        else:
+            ui.panel.focus_sessions()
+            await ui.pilot.press("enter")
+        await wait_for_condition(
+            pilot=ui.pilot,
+            predicate=lambda: ui.visualized == [ui.owner],
+            description="the visualizer is requested for the summary line's orchestrator",
+        )
+        await _settle(app=ui.app, pilot=ui.pilot)
+        assert ui.progress_screens() == []
+
+
+async def test_next_workflow_starts_in_the_list_view(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """B6: the summary view ends once no workflow is live; the next batch is listed row by row."""
+    async with _limits_ui(tmp_path=tmp_path, monkeypatch=monkeypatch) as ui:
+        ui.publish(statuses={f"child-{index}": "running" for index in range(6)})
+        await ui.refresh()
+        assert ui.session_ids() == [ui.owner]
+
+        ui.publish(statuses={f"child-{index}": "completed" for index in range(6)})
+        await ui.refresh()
+        ui.clock.advance(seconds=FINISHED_WORKFLOW_GRACE_SECONDS)
+        await ui.refresh()
+        assert ui.session_ids() == []
+
+        ui.publish(statuses={"next-a": "running", "next-b": "pending"}, dispatch_id=_SECOND_DISPATCH)
+        await ui.refresh()
+        assert ui.session_ids() == [ui.owner, "next-a", "next-b"]
+        assert all(row.sub_agent_counts is None for row in ui.rows())
+
+
+async def test_open_progress_view_survives_its_sub_agent_finishing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B10: hiding a completed row never closes the progress view that shows it."""
+    async with _limits_ui(tmp_path=tmp_path, monkeypatch=monkeypatch) as ui:
+        ui.publish(statuses={"child-a": "running", "child-b": "running"})
+        await ui.refresh()
+        await ui.pilot.click(ui.row_widget(session_id="child-a"))
+        await _settle(app=ui.app, pilot=ui.pilot)
+        [view] = ui.progress_screens()
+        key: WorkflowSessionKeyDAO = view.key
+
+        ui.publish(statuses={"child-a": "completed", "child-b": "running"})
+        await ui.refresh()
+
+        assert ui.session_ids() == [ui.owner, "child-b"]
+        assert ui.progress_screens() == [view]
+        assert ui.app.screen is view and view.key == key
+
+
+async def _store_sidebar(*, history_root: Path, parent_session_id: str, workdir: Path) -> str:
+    """Write one finished sidebar of the primary session into the real history store.
+
+    Args:
+        history_root (Path): History root below ``tmp_path``.
+        parent_session_id (str): Primary session that owns the sidebar.
+        workdir (Path): Session working directory.
+
+    Returns:
+        str: The sidebar session id.
+    """
+    store: FilesystemSessionHistoryStore = FilesystemSessionHistoryStore(root=history_root)
+    sidebar_id: str = "sidebar-question"
+    await store.ensure_session(
+        session_id=sidebar_id,
+        workdir=workdir,
+        model_name="claude-sonnet-4-6",
+        parent_session_id=parent_session_id,
+        session_role="headless",
+        sidebar=SidebarSessionDAO(
+            sidebar_subject="Where do the columns come from?", reasoning_level="medium"
+        ),
+    )
+    await store.finalize_sidebar_session(
+        session_id=sidebar_id, parent_session_id=parent_session_id, status="completed"
+    )
+    return sidebar_id
+
+
+async def test_sidebar_row_stays_in_both_views(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """B8: a sidebar row keeps its place in the list and summary views and still opens."""
+    async with _limits_ui(tmp_path=tmp_path, monkeypatch=monkeypatch, with_sidebar=True) as ui:
+        sidebar_id: str = ui.sidebar_id
+        ui.publish(statuses={"child-a": "running", "child-b": "running"})
+        await ui.refresh()
+        assert ui.session_ids() == [ui.owner, "child-a", "child-b", sidebar_id]
+
+        ui.publish(statuses={f"child-{index}": "running" for index in range(6)})
+        await ui.refresh()
+        assert ui.session_ids() == [ui.owner, sidebar_id]
+        assert ui.rows()[1].role == "sidebar" and ui.rows()[1].sub_agent_counts is None
+
+        await ui.pilot.click(ui.row_widget(session_id=sidebar_id))
+        await wait_for_condition(
+            pilot=ui.pilot,
+            predicate=lambda: [screen.key.session_id for screen in ui.progress_screens()] == [sidebar_id],
+            description="the sidebar row opens its progress view",
+        )
+        assert ui.visualized == []

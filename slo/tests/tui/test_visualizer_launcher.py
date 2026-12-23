@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 from typing import Optional
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -340,3 +340,52 @@ async def test_real_platform_launch_error_outcome(monkeypatch: pytest.MonkeyPatc
         outcome = await VisualizerLauncher._launch_platform_joined(parent_session_id="captured-parent")
     assert outcome.status == "failed"
     assert submitted.call_count == (failure == "spawn")
+
+
+class TestOperatorRequestedLaunch:
+    """An explicit operator request bypasses only the auto-visualize setting."""
+
+    def test_operator_request_spawns_with_auto_visualize_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """SLO_AUTO_VISUALIZE=0 still spawns when the operator asked for the viewer."""
+        monkeypatch.setenv("SLO_AUTO_VISUALIZE", "0")
+        spawned: list[list[str]] = []
+
+        result = VisualizerLauncher.launch(
+            parent_session_id="sess-asked",
+            spawn=lambda argv: spawned.append(argv),
+            platform="darwin",
+            requested_by_operator=True,
+        )
+
+        assert result is True
+        assert "sess-asked" in spawned[0][2]
+
+    def test_operator_request_keeps_the_empty_session_guard(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Bypassing the setting does not bypass the empty parent guard."""
+        monkeypatch.setenv("SLO_AUTO_VISUALIZE", "0")
+        spawned: list[list[str]] = []
+
+        result = VisualizerLauncher.launch(
+            parent_session_id="",
+            spawn=lambda argv: spawned.append(argv),
+            platform="darwin",
+            requested_by_operator=True,
+        )
+
+        assert result is False
+        assert spawned == []
+
+    async def test_async_operator_request_reaches_the_platform_spawn(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The public async route opens the platform window with auto-visualize off."""
+        monkeypatch.setenv("SLO_AUTO_VISUALIZE", "0")
+        monkeypatch.setattr(VisualizerLauncher, "_build_argv", lambda **_: ["test-terminal"])
+
+        outcome = await VisualizerLauncher.launch_async(
+            parent_session_id="sess-asked",
+            session=Mock(workflow_visualizer_destination="platform"),
+            requested_by_operator=True,
+        )
+
+        assert outcome.status == "opened"

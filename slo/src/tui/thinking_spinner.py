@@ -103,10 +103,11 @@ class ThinkingSpinner(Horizontal):
         """Advance only the braille glyph; override text remains untouched.
 
         Invoked by the fast Textual interval timer (and directly by tests
-        that drive the rotation manually).
+        that drive the rotation manually). Every frame is one braille cell, so
+        the glyph's size never changes and the tick skips the screen layout.
         """
         self._current_braille = next(self._braille_cycle)
-        self._glyph.update(self._current_braille)
+        self._glyph.update(content=self._current_braille, layout=False)
 
     def _render_status_text(self) -> str:
         """Return override text when present, otherwise the current verb copy.

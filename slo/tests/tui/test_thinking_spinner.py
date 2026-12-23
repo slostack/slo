@@ -12,12 +12,18 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
+from textual.app import App, ComposeResult
+from textual.screen import Screen
+
 from src.tui.thinking_spinner import (
     _BRAILLE_FRAMES,
     _BRAILLE_INTERVAL_SECONDS,
     _VERBS,
     ThinkingSpinner,
 )
+from src.tui.theme import SLO_DEFAULT_THEME
+from tests.tui.test_sub_agent_fleet_panel import _LayoutRecordingScreen
 
 
 class TestThinkingSpinnerConstruction:
@@ -159,3 +165,45 @@ class TestThinkingSpinnerTimers:
             interval=0.5,
             callback=spinner._rotate_verb,
         )
+
+
+class _SpinnerHost(App[None]):
+    """Mount one spinner on a layout-recording screen."""
+
+    def __init__(self) -> None:
+        """Register the Slo theme that defines the spinner's colour variables."""
+        super().__init__()
+        self.register_theme(SLO_DEFAULT_THEME)
+        self.theme = SLO_DEFAULT_THEME.name
+
+    def get_default_screen(self) -> Screen[None]:
+        """Use the recording screen as the default screen."""
+        return _LayoutRecordingScreen()
+
+    def compose(self) -> ComposeResult:
+        """Yield the spinner under test."""
+        yield ThinkingSpinner()
+
+
+class TestThinkingSpinnerRenderingCost:
+    """The fast glyph tick repaints one cell without laying out the screen."""
+
+    @pytest.mark.asyncio
+    async def test_glyph_rotation_requests_no_layout(self) -> None:
+        """A braille tick repaints the glyph but never asks the screen for a layout."""
+        host: _SpinnerHost = _SpinnerHost()
+
+        async with host.run_test(size=(80, 10)) as pilot:
+            await pilot.pause()
+            spinner: ThinkingSpinner = host.query_one(ThinkingSpinner)
+            spinner._braille_timer.pause()
+            await pilot.pause()
+            screen: _LayoutRecordingScreen = host.screen
+            screen.layout_widgets.clear()
+            previous_frame: str = str(spinner._glyph.content)
+
+            spinner._rotate_braille()
+            await pilot.pause()
+
+            assert str(spinner._glyph.content) != previous_frame
+            assert spinner._glyph not in screen.layout_widgets

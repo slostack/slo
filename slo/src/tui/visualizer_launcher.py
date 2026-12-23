@@ -30,6 +30,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from functools import partial
 from typing import TYPE_CHECKING, Callable, Optional
 
 from config import cfg as cfg_module
@@ -93,12 +94,14 @@ class VisualizerLauncher:
         parent_session_id: str,
         spawn: Optional[SpawnCallable] = None,
         platform: Optional[str] = None,
+        requested_by_operator: bool = False,
     ) -> bool:
         """Open ``slo visualize`` for ``parent_session_id`` in a new window.
 
-        No-ops (returning ``False``) when auto-visualise is disabled, the
-        platform is unsupported, or no terminal emulator can be resolved. Never
-        raises — any spawn failure is logged and reported as ``False``.
+        No-ops (returning ``False``) when auto-visualise is disabled for an
+        automatic launch, the platform is unsupported, or no terminal emulator
+        can be resolved. Never raises — any spawn failure is logged and
+        reported as ``False``.
 
         Args:
             parent_session_id (str): The orchestrator session id whose
@@ -107,12 +110,15 @@ class VisualizerLauncher:
                 defaults to a detached ``subprocess.Popen``. Injected in tests.
             platform (Optional[str]): Override for ``sys.platform``; injected in
                 tests. Defaults to the running platform.
+            requested_by_operator (bool, optional): ``True`` when the operator explicitly
+                asked for the viewer, which bypasses only the auto-visualise setting.
+                Defaults to False.
 
         Returns:
             bool: ``True`` when a terminal window was spawned, ``False`` when the
                 launch was skipped or failed.
         """
-        if not cls._auto_visualize_enabled():
+        if not requested_by_operator and not cls._auto_visualize_enabled():
             return False
         if not parent_session_id:
             return False
@@ -127,13 +133,15 @@ class VisualizerLauncher:
 
     @classmethod
     async def launch_async(
-        cls, *, parent_session_id: str, session: SloAgentSession
+        cls, *, parent_session_id: str, session: SloAgentSession, requested_by_operator: bool = False
     ) -> VisualizerLaunchOutcomeDAO:
         """Select one destination for the caller's captured session and parent.
 
         Args:
             parent_session_id (str): Requested workflow parent, not a child identity.
             session (SloAgentSession): Owner retained by the app launch worker.
+            requested_by_operator (bool, optional): ``True`` for an explicit operator
+                request, which bypasses only the auto-visualise setting. Defaults to False.
 
         Returns:
             VisualizerLaunchOutcomeDAO: Submission evidence without a liveness claim.
@@ -142,17 +150,23 @@ class VisualizerLauncher:
             asyncio.CancelledError: Platform work is joined before propagation;
                 shared Herdr work remains owned by the session adapter.
         """
-        if not cls._auto_visualize_enabled():
+        if not requested_by_operator and not cls._auto_visualize_enabled():
             return VisualizerLaunchOutcomeDAO(status="skipped")
         destination = session.workflow_visualizer_destination
         if destination == "platform":
-            return await cls._launch_platform_joined(parent_session_id=parent_session_id)
+            # An automatic launch keeps its original call; only an operator request adds the flag.
+            operator_options: dict[str, bool] = (
+                {"requested_by_operator": True} if requested_by_operator else {}
+            )
+            return await cls._launch_platform_joined(parent_session_id=parent_session_id, **operator_options)
         if destination == "herdr":
             return await session.open_workflow_visualizer(parent_session_id=parent_session_id)
         return VisualizerLaunchOutcomeDAO(status="failed")
 
     @classmethod
-    async def _launch_platform_joined(cls, *, parent_session_id: str) -> VisualizerLaunchOutcomeDAO:
+    async def _launch_platform_joined(
+        cls, *, parent_session_id: str, requested_by_operator: bool = False
+    ) -> VisualizerLaunchOutcomeDAO:
         """Retain committed platform work until terminal, even during cancellation.
 
         The async destination selector delegates here. Its app worker retains this
@@ -160,6 +174,8 @@ class VisualizerLauncher:
 
         Args:
             parent_session_id (str): Captured workflow parent identity.
+            requested_by_operator (bool, optional): ``True`` for an explicit operator
+                request, which bypasses only the auto-visualise setting. Defaults to False.
 
         Returns:
             VisualizerLaunchOutcomeDAO: Spawn result, not viewer readiness.
@@ -167,7 +183,10 @@ class VisualizerLauncher:
         Raises:
             asyncio.CancelledError: After the retained platform thread finishes.
         """
-        task = asyncio.create_task(coro=asyncio.to_thread(cls.launch, parent_session_id=parent_session_id))
+        launch: Callable[..., bool] = (
+            partial(cls.launch, requested_by_operator=True) if requested_by_operator else cls.launch
+        )
+        task = asyncio.create_task(coro=asyncio.to_thread(launch, parent_session_id=parent_session_id))
         cancelled = await HerdrTaskJoin.wait(task=task)
         try:
             opened = task.result()

@@ -14,9 +14,11 @@ No test touches files outside ``tmp_path``, providers, processes or terminals.
 from __future__ import annotations
 
 from src.tui.components.workflow_progress.events import SessionsUpdatedDAO
+from src.tui.components.workflow_progress.list_projection import WorkflowListProjector
 
 from src.tui.components.chat_transcript.component import ChatTranscriptComponent
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Optional
 from unittest.mock import patch
@@ -125,8 +127,25 @@ class _ListApp(SloTUI):
 
     CSS_PATH = str(Path(__file__).resolve().parents[2] / "src/tui/app.tcss")
 
-    def __init__(self, *, workdir: Path) -> None:
-        """Bind the controlled registry without replacing session methods."""
+    def __init__(
+        self,
+        *,
+        workdir: Path,
+        history_root: Optional[Path] = None,
+        visualizer_launcher: Optional[Callable[..., bool]] = None,
+        workflow_list_projector: Optional[WorkflowListProjector] = None,
+    ) -> None:
+        """Bind the controlled registry without replacing session methods.
+
+        Args:
+            workdir (Path): Test-owned working directory.
+            history_root (Optional[Path], optional): Real history root below ``tmp_path``
+                so stored sidebars are listed; no history when None. Defaults to None.
+            visualizer_launcher (Optional[Callable[..., bool]], optional): Visualizer
+                process boundary; the production launcher when None. Defaults to None.
+            workflow_list_projector (Optional[WorkflowListProjector], optional): Display
+                rules of the list; the production one when None. Defaults to None.
+        """
         self.supplier = _AttachedSupplier()
         supplier = self.supplier
 
@@ -138,16 +157,31 @@ class _ListApp(SloTUI):
                 return supplier()
 
         self.factory = Factory()
+        from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
         from src.agents.slo_agent.sessions.dao import SessionConfigDAO
 
+        enable_history: bool = history_root is not None
         session = SloAgentSession(
             agent=SloAgent(llm=FauxChatModel(responses=[AIMessage(content="ok")]), tools=[]),
             workdir=workdir,
             session_id=str(uuid4()),
-            enable_history=False,
-            config=SessionConfigDAO(workdir=workdir, model_name="claude-sonnet-4-6", enable_history=False),
+            enable_history=enable_history,
+            history_store=(
+                FilesystemSessionHistoryStore(root=history_root) if history_root is not None else None
+            ),
+            config=SessionConfigDAO(
+                workdir=workdir,
+                model_name="claude-sonnet-4-6",
+                enable_history=enable_history,
+                history_root=history_root,
+            ),
         )
-        super().__init__(session=session, workflow_service_factory=self.factory)
+        super().__init__(
+            session=session,
+            workflow_service_factory=self.factory,
+            visualizer_launcher=visualizer_launcher,
+            workflow_list_projector=workflow_list_projector,
+        )
 
 
 def _supplier(*, app: SloTUI) -> _AttachedSupplier:
@@ -254,7 +288,8 @@ class TestSessionListLayout:
         async with app.run_test(size=(width, height)) as pilot:
             app.theme = theme.name
             await pilot.pause()
-            panel: SubAgentFleetPanel = await _populated_app(app=app, pilot=pilot, children=20)
+            # Five running children plus one aborted: the most rows before the summary view (spec 123 B4).
+            panel: SubAgentFleetPanel = await _populated_app(app=app, pilot=pilot, children=6)
             await pilot.pause()
 
             assert len(app.query(SubAgentFleetPanel)) == 1
@@ -1105,7 +1140,8 @@ async def _finished_app(*, app: SloTUI, pilot: Pilot[None]) -> SubAgentFleetPane
     await _settle(app=app, pilot=pilot)
     _publish_finished(supplier=_supplier(app=app))
     await _refresh(app=app, pilot=pilot)
-    assert set(_rows(app=app)) == {app._session.session_id, "child-completed", "child-failed"}
+    # A completed sub-agent leaves the list; the failed one stays until dismissed (spec 123 B1, B3).
+    assert set(_rows(app=app)) == {app._session.session_id, "child-failed"}
     return app.query_one(SubAgentFleetPanel)
 
 
@@ -1200,7 +1236,7 @@ class TestClearFinishedGroups:
             _publish_finished(supplier=_supplier(app=app), dispatch_id=str(uuid4()), sequence=2)
             await _refresh(app=app, pilot=pilot)
 
-            assert set(_rows(app=app)) == {app._session.session_id, "child-completed", "child-failed"}
+            assert set(_rows(app=app)) == {app._session.session_id, "child-failed"}
 
     @pytest.mark.asyncio
     async def test_chain_step_in_hidden_dispatch_stays_hidden_until_show(self, tmp_path: Path) -> None:
@@ -1228,7 +1264,8 @@ class TestClearFinishedGroups:
             assert _rows(app=app) == {}
             await _submit_prompt(app=app, pilot=pilot, text="/workflows tui show")
             await _settle(app=app, pilot=pilot)
-            assert set(_rows(app=app)) == {app._session.session_id, "step-1", "step-2"}
+            # The completed step-1 is not listed (spec 123 B1).
+            assert set(_rows(app=app)) == {app._session.session_id, "step-2"}
             assert app.query_one(SubAgentFleetPanel).display is True
             assert app.query_one(SubAgentFleetPanel).region.height > 0
 

@@ -145,10 +145,12 @@ class RunningVisibility:
 
     async def show(self) -> None:
         await self.command("/workflows tui show")
+        # The four cached rows plus the completed orchestrator: observed again after an
+        # empty list, its completion is new and stays 30 seconds (spec 123 B2, B9).
         await wait_for_condition(
             pilot=self.pilot,
-            predicate=lambda: len(self.rows) == 6,
-            description="six cached fleet rows are restored",
+            predicate=lambda: len(self.rows) == 5,
+            description="five cached fleet rows are restored",
         )
 
 
@@ -200,10 +202,11 @@ async def running_visibility(
         app.theme = theme
         panel = app.query_one(SubAgentFleetPanel)
         editor = app.query_one(PromptInputComponent)
+        # The completed workflow is history in the first snapshot (spec 123 B9).
         await wait_for_condition(
             pilot=pilot,
-            predicate=lambda: len(panel.query(SubAgentFleetRow)) == 6,
-            description="six running fleet rows are mounted",
+            predicate=lambda: len(panel.query(SubAgentFleetRow)) == 4,
+            description="four running fleet rows are mounted",
         )
         yield RunningVisibility(app, pilot, factory, root)
 
@@ -264,8 +267,9 @@ async def test_show_restores_cached_identity_and_text_when_file_disappears(tmp_p
         await ui.command("/clear")
         (ui.root / "detached-parent/fleet.json").unlink()
         await ui.show()
-        assert [row.key for row in ui.rows] == [row.key for row in original]
-        assert [row.task_text for row in ui.rows] == [row.task_text for row in original]
+        restored = [row for row in ui.rows if row.key in {row.key for row in original}]
+        assert [row.key for row in restored] == [row.key for row in original]
+        assert [row.task_text for row in restored] == [row.task_text for row in original]
 
 
 async def test_show_restores_layout_and_keeps_editor_focus(tmp_path: Path) -> None:

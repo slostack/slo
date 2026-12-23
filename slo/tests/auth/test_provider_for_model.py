@@ -59,6 +59,37 @@ class TestProviderForModel:
     @pytest.mark.parametrize(
         "model_name",
         [
+            "k3.2-flash",
+            "kimi-k3.1-pro",
+            "kimi-k3.1-pro-highspeed",
+        ],
+    )
+    def test_spec122_kimi_models_map_to_kimi_for_coding(self, model_name: str) -> None:
+        """Spec-122 Kimi models resolve to ``KIMI_FOR_CODING`` by exact catalog membership.
+
+        ``k3.2-flash`` matches no ``KIMI_FOR_CODING_PREFIXES`` prefix; only a
+        canonical seed entry may resolve it.
+        """
+        assert provider_for_model(model_name=model_name) is ProviderName.KIMI_FOR_CODING
+
+    @pytest.mark.parametrize(
+        "model_name",
+        [
+            "k3.2-flash-x",
+            "k3.9",
+        ],
+    )
+    def test_uncataloged_k3_neighbours_are_not_kimi_prefix_false_positives(self, model_name: str) -> None:
+        """Uncataloged ``k3*`` neighbours must not be claimed by a Kimi prefix fallback.
+
+        Pins today's unknown-model behaviour: ``ValueError`` naming the prefix tables.
+        """
+        with pytest.raises(ValueError, match="Unsupported model_name"):
+            provider_for_model(model_name=model_name)
+
+    @pytest.mark.parametrize(
+        "model_name",
+        [
             "openrouter:anthropic/claude-sonnet-5.5",
             "openrouter:openai/gpt-5.2",
         ],

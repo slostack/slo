@@ -96,7 +96,7 @@ def test_pool_rejects_bridge_before_constructing_any_member(
     "route",
     [
         "claude-bridge:",
-        "claude-bridge:claude-opus-5-6",
+        "claude-bridge:claude-haiku-5-6",
         "claude-bridge:opus",
         "claude-bridge:claude-haiku-4-7",
     ],
@@ -238,20 +238,33 @@ def test_explicit_disable_hides_and_rejects_bridge_routes(
 FABLE_NATIVE_IDS_BY_ROUTE: dict[str, str] = {
     "claude-bridge:claude-fable": "claude-fable-5-1",
     "claude-bridge:claude-fable-5-1": "claude-fable-5-1",
+    "claude-bridge:claude-fable-5-2": "claude-fable-5-2",
     "claude-bridge:claude-fable-5": "claude-fable-5",
 }
 """Literal oracle for the explicit Fable routes: the family route targets Fable 5.1."""
 
-INVENTED_FABLE_ROUTES: tuple[str, ...] = tuple(
-    f"claude-bridge:claude-fable-{version}" for version in ("4-8", "4-9", "5-0", "5-2", "5-3", "5-4", "5-5")
-)
-"""Fable versions the former generated grid offered; the pinned CLI does not define them."""
+EXPLICIT_NON_FABLE_NATIVE_IDS_BY_ROUTE: dict[str, str] = {
+    "claude-bridge:claude-opus-5-6": "claude-opus-5-6",
+    "claude-bridge:claude-sonnet-5-6": "claude-sonnet-5-6",
+    "claude-bridge:claude-mythos-5-1": "claude-mythos-5-1",
+    "claude-bridge:claude-mythos-5-2": "claude-mythos-5-2",
+    "claude-bridge:claude-opus-5": "claude-opus-5",
+    "claude-bridge:claude-sonnet-5": "claude-sonnet-5",
+}
+"""Literal oracle for the new explicit non-Fable routes: each maps to the identical native id."""
 
-PINNED_CLI_FABLE_NATIVE_IDS: frozenset[str] = frozenset({"claude-fable-5-1", "claude-fable-5"})
-"""Fable ids in the bundled CLI registry (FABLE_ID, PREV_FABLE_ID) for claude-agent-sdk 0.2.176.
+INVENTED_FABLE_ROUTES: tuple[str, ...] = tuple(
+    f"claude-bridge:claude-fable-{version}" for version in ("4-8", "4-9", "5-0", "5-3", "5-4", "5-5")
+)
+"""Fable versions the former generated grid offered that remain unsupported; Fable 5.2 is now admitted."""
+
+KNOWN_FABLE_NATIVE_IDS: frozenset[str] = frozenset({"claude-fable-5-1", "claude-fable-5", "claude-fable-5-2"})
+"""Fable ids admitted as real. The bundled CLI registry (FABLE_ID, PREV_FABLE_ID) for
+claude-agent-sdk 0.2.176 defines claude-fable-5-1 and claude-fable-5 only; claude-fable-5-2
+is admitted on operator-supplied vendor evidence, not the pinned CLI registry.
 
 Revisit this set whenever the claude-agent-sdk pin in pyproject.toml moves: the bundled
-CLI decides which Fable ids exist.
+CLI decides which other Fable ids exist, and any other unknown Fable id still fails here.
 """
 
 REASONING_LEVELS: tuple[ReasoningLevel, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -418,19 +431,56 @@ def test_invented_fable_route_is_rejected_by_every_admission_point_before_native
 
 
 def test_fable_routes_offered_are_exactly_the_explicit_fable_routes() -> None:
-    """The picker lists the three explicit Fable routes and no generated Fable version."""
+    """The picker lists the explicit Fable routes and no generated Fable version."""
     fable_routes: list[str] = [route for route in ClaudeBridgeRoute.model_names() if "claude-fable" in route]
     assert sorted(fable_routes) == sorted(FABLE_NATIVE_IDS_BY_ROUTE)
 
 
-def test_every_fable_native_id_in_the_route_table_is_known_to_the_pinned_cli() -> None:
-    """Drift guard: a Fable id the pinned CLI does not define fails here, not at the API."""
+def test_every_fable_native_id_in_the_route_table_is_a_known_fable_id() -> None:
+    """Drift guard: a Fable id outside the known set fails here, not at the API.
+
+    The known set is the pinned CLI registry plus claude-fable-5-2, which is admitted on
+    operator-supplied vendor evidence; any other unknown Fable id still fails this guard.
+    """
     fable_routes: list[str] = [route for route in ClaudeBridgeRoute.model_names() if "claude-fable" in route]
     assert fable_routes
     fable_native_ids: set[str] = {
         ClaudeBridgeRoute.native_model_id(model_name=route) for route in fable_routes
     }
-    assert fable_native_ids <= PINNED_CLI_FABLE_NATIVE_IDS
+    assert fable_native_ids <= KNOWN_FABLE_NATIVE_IDS
+
+
+@pytest.mark.parametrize(
+    ("route", "native_model_id"), list(EXPLICIT_NON_FABLE_NATIVE_IDS_BY_ROUTE.items())
+)
+def test_explicit_non_fable_route_is_admitted_by_every_admission_point_with_generic_reasoning(
+    monkeypatch: pytest.MonkeyPatch, route: str, native_model_id: str
+) -> None:
+    """Each new explicit route passes every admission point as its identical native id.
+
+    Mirror of the invented-Fable rejection test, inverted: selection, catalog projection
+    and picker listing all admit the route with the generic (not provider-required)
+    reasoning profile.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Enables the bridge via SLO_CLAUDE_BRIDGE_ENABLED.
+        route (str): Qualified bridge route under test.
+        native_model_id (str): Exact native model id the route must map to.
+    """
+    monkeypatch.setenv(name="SLO_CLAUDE_BRIDGE_ENABLED", value="1")
+    assert ClaudeBridgeRoute.is_bridge_route(model_name=route)
+    assert route in ClaudeBridgeRoute.model_names()
+    assert ClaudeBridgeRoute.native_model_id(model_name=route) == native_model_id
+    entry = ClaudeBridgeRoute.entry(model_name=route)
+    assert entry.api_model_name == native_model_id
+    assert entry.reasoning_profile.provider_reasoning_required is False
+    ClaudeBridgeRoute.validate(model_name=route)
+    assert provider_for_model(model_name=route) is ProviderName.ANTHROPIC
+    assert resolve_model_name_with_fallback(model_name=route) == (route, None)
+    picker_names: set[str] = {
+        row.model_name for row in model_suggestion_entries(active_model_name="gpt-5.4")
+    }
+    assert route in picker_names
 
 
 @pytest.mark.parametrize("route", list(FABLE_NATIVE_IDS_BY_ROUTE))
@@ -484,3 +534,82 @@ def test_session_options_require_a_native_model_id_that_is_not_a_route(tmp_path:
         instructions="host",
     )
     assert (accepted.model_id, accepted.native_model_id) == (route, "claude-fable-5-1")
+
+
+UNCHANGED_NON_FABLE_NATIVE_IDS_BY_ROUTE: dict[str, str] = {
+    "claude-bridge:claude-opus-5-0": "claude-opus-5-0",
+    "claude-bridge:claude-sonnet-5-0": "claude-sonnet-5-0",
+}
+"""Grid routes whose identity mapping the new explicit routes must not change."""
+
+
+@pytest.mark.parametrize(
+    ("route", "native_model_id"),
+    list(UNCHANGED_NON_FABLE_NATIVE_IDS_BY_ROUTE.items())
+    + [("claude-bridge:claude-fable", "claude-fable-5-1")],
+)
+def test_existing_routes_keep_their_native_ids(
+    monkeypatch: pytest.MonkeyPatch, route: str, native_model_id: str
+) -> None:
+    """The new explicit routes do not move existing grid or Fable family mappings.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Enables the bridge via SLO_CLAUDE_BRIDGE_ENABLED.
+        route (str): Pre-existing qualified bridge route.
+        native_model_id (str): Native id the route mapped to before the new routes.
+    """
+    monkeypatch.setenv(name="SLO_CLAUDE_BRIDGE_ENABLED", value="1")
+    ClaudeBridgeRoute.validate(model_name=route)
+    assert ClaudeBridgeRoute.native_model_id(model_name=route) == native_model_id
+    assert ClaudeBridgeRoute.entry(model_name=route).api_model_name == native_model_id
+
+
+def test_unsupported_route_message_lists_every_explicit_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The rejection message names each explicit Fable and non-Fable route as an alternative.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Enables the bridge via SLO_CLAUDE_BRIDGE_ENABLED.
+    """
+    monkeypatch.setenv(name="SLO_CLAUDE_BRIDGE_ENABLED", value="1")
+    with pytest.raises(ValueError, match="Unsupported Claude bridge model") as rejection:
+        ClaudeBridgeRoute.validate(model_name="claude-bridge:claude-haiku-5-6")
+    message: str = str(rejection.value)
+    for route in [*FABLE_NATIVE_IDS_BY_ROUTE, *EXPLICIT_NON_FABLE_NATIVE_IDS_BY_ROUTE]:
+        assert route in message, route
+
+
+STILL_UNSUPPORTED_ROUTES: tuple[str, ...] = (
+    "claude-bridge:claude-haiku-5-6",
+)
+"""Routes left unsupported by the new table: no haiku 5.6.
+
+claude-mythos-5-2 is admitted on vendor evidence:
+https://platform.claude.com/docs/en/models/mythos-5-2/overview
+"""
+
+
+@pytest.mark.parametrize("route", STILL_UNSUPPORTED_ROUTES)
+def test_still_unsupported_route_is_rejected_by_every_admission_point(
+    monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """Routes the new table does not add keep failing before any native work.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): Enables the bridge via SLO_CLAUDE_BRIDGE_ENABLED.
+        route (str): Qualified route that must remain unsupported.
+    """
+    monkeypatch.setenv(name="SLO_CLAUDE_BRIDGE_ENABLED", value="1")
+    assert ClaudeBridgeRoute.is_bridge_route(model_name=route)
+    assert route not in ClaudeBridgeRoute.model_names()
+    with pytest.raises(ValueError, match="Unsupported Claude bridge model"):
+        ClaudeBridgeRoute.validate(model_name=route)
+    with pytest.raises(ValueError, match="Unsupported Claude bridge model"):
+        ClaudeBridgeRoute.native_model_id(model_name=route)
+    with pytest.raises(ValueError, match="Unsupported Claude bridge model"):
+        provider_for_model(model_name=route)
+    with pytest.raises(ValueError, match="Unsupported Claude bridge model"):
+        resolve_model_name_with_fallback(model_name=route)
+    picker_names: set[str] = {
+        row.model_name for row in model_suggestion_entries(active_model_name="gpt-5.4")
+    }
+    assert route not in picker_names

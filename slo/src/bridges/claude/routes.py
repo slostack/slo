@@ -65,10 +65,33 @@ class ClaudeBridgeRoute:
         {
             PREFIX + "claude-fable": "claude-fable-5-1",
             PREFIX + "claude-fable-5-1": "claude-fable-5-1",
+            PREFIX + "claude-fable-5-2": "claude-fable-5-2",
             PREFIX + "claude-fable-5": "claude-fable-5",
         }
     )
-    """Explicit Fable routes. The family route follows the CLI's ``fable`` alias to Fable 5.1."""
+    """Explicit Fable routes. The family route follows the CLI's ``fable`` alias to Fable 5.1.
+
+    Fable 5.2 is admitted on operator-supplied vendor evidence; the pinned CLI registry
+    (claude-agent-sdk) names only claude-fable-5-1 and claude-fable-5.
+    """
+
+    EXPLICIT_NATIVE_MODEL_IDS: ClassVar[Mapping[str, str]] = MappingProxyType(
+        {
+            PREFIX + "claude-opus-5-6": "claude-opus-5-6",
+            PREFIX + "claude-sonnet-5-6": "claude-sonnet-5-6",
+            PREFIX + "claude-mythos-5-1": "claude-mythos-5-1",
+            PREFIX + "claude-mythos-5-2": "claude-mythos-5-2",
+            PREFIX + "claude-opus-5": "claude-opus-5",
+            PREFIX + "claude-sonnet-5": "claude-sonnet-5",
+        }
+    )
+    """Explicit non-Fable routes admitted on operator-supplied vendor evidence.
+
+    Each maps a qualified route to the identical native id. These models sit outside the
+    generated grid: no "5-6" grid version is added (it would invent claude-haiku-5-6).
+    claude-mythos-5-2 is admitted on vendor evidence:
+    https://platform.claude.com/docs/en/models/mythos-5-2/overview
+    """
 
     NATIVE_MODEL_IDS: ClassVar[Mapping[str, str]] = MappingProxyType(
         {
@@ -76,6 +99,7 @@ class ClaudeBridgeRoute:
             PREFIX + "claude-sonnet-4-6": "claude-sonnet-4-6",
             PREFIX + "claude-haiku-4-5": "claude-haiku-4-5",
             **FABLE_NATIVE_MODEL_IDS,
+            **EXPLICIT_NATIVE_MODEL_IDS,
         }
     )
     """Single route table: every admitted qualified route mapped to its native model id."""
@@ -90,12 +114,23 @@ class ClaudeBridgeRoute:
             "claude-haiku-5-5": 1_000_000,
             "claude-fable-5": 1_000_000,
             "claude-fable-5-1": 1_000_000,
+            "claude-fable-5-2": 1_000_000,
+            "claude-opus-5-6": 1_000_000,
+            "claude-sonnet-5-6": 1_000_000,
+            "claude-mythos-5-1": 1_000_000,
+            "claude-mythos-5-2": 1_000_000,
+            "claude-opus-5": 1_000_000,
+            "claude-sonnet-5": 1_000_000,
         }
     )
     """Documented defaults for admitted native ids; no version/family extrapolation.
 
     Source: https://platform.claude.com/docs/en/build-with-claude/context-windows
-    A generated id such as claude-opus-5-0 is not the documented claude-opus-5.
+    The claude-opus-5-6, claude-sonnet-5-6, claude-fable-5-2, claude-mythos-5-1,
+    claude-mythos-5-2, claude-opus-5 and claude-sonnet-5 entries come from
+    operator-supplied vendor evidence rather than the published documentation
+    (claude-mythos-5-2: https://platform.claude.com/docs/en/models/mythos-5-2/overview).
+    A generated id such as claude-opus-5-0 is not the separately listed claude-opus-5.
     Aliases resolve through NATIVE_MODEL_IDS before this lookup.
     """
 
@@ -131,8 +166,9 @@ class ClaudeBridgeRoute:
         Returns:
             Qualified identifiers from the route table: the generated grid for haiku,
             sonnet and opus (4.8, 4.9 and 5.0 through 5.5), the retained catalog
-            identifiers, then the explicit Fable routes. Inclusion does not establish
-            provider existence or account availability.
+            identifiers, then the explicit Fable routes and the explicit non-Fable
+            routes admitted on operator-supplied vendor evidence. Inclusion does not
+            establish provider existence or account availability.
         """
         return tuple(cls.NATIVE_MODEL_IDS)
 
@@ -180,11 +216,12 @@ class ClaudeBridgeRoute:
         if not cls.is_enabled():
             raise ValueError("Claude bridge is disabled; unset SLO_CLAUDE_BRIDGE_ENABLED or set it to 1.")
         if model_name not in cls.NATIVE_MODEL_IDS:
+            explicit_routes: str = ", ".join([*cls.FABLE_NATIVE_MODEL_IDS, *cls.EXPLICIT_NATIVE_MODEL_IDS])
             raise ValueError(
                 "Unsupported Claude bridge model; use claude-bridge:claude-<family>-<version> "
                 "with haiku, sonnet or opus and 4-8 through 5-5, the retained "
                 "claude-bridge:claude-sonnet-4-6 and claude-bridge:claude-haiku-4-5 routes, "
-                f"or one of the Fable routes: {', '.join(cls.FABLE_NATIVE_MODEL_IDS)}."
+                f"or one of the explicit routes: {explicit_routes}."
             )
 
     @classmethod

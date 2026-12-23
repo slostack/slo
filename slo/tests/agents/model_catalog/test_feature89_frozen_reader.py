@@ -12,6 +12,11 @@ from src.agents.model_catalog.store import ModelCatalogStore
 from src.auth.credential_dao import ProviderName
 from tests.compat.released_runner import REPOSITORY_ROOT, run_released_slo
 
+PERMITTED_CONTEXT_WINDOW_CHANGES: dict[str, tuple[int, int]] = {
+    "kimi-k3": (262_144, 1_048_576),
+    "claude-fable": (200_000, 1_000_000),
+}
+
 
 def test_pre_feature_reader_accepts_actual_writer_bytes(tmp_path: Path) -> None:
     """Extract the fixed baseline, never current files, and parse every provider slice."""
@@ -88,11 +93,14 @@ print(json.dumps(SeedModelCatalog.load().model_dump(mode='json')))
         # it is always None on pre-Terra records, so the dump difference is
         # named and removed before any comparison.
         assert new_entry["reasoning_profile"].pop("chatgpt_codex_off_effort") is None
-        # 117.a.1 §5.3: kimi-k3's runtime_profile.context_window is the single
-        # permitted difference against the released seed (262,144 → 1,048,576).
-        if name == "kimi-k3":
-            assert new_entry["runtime_profile"]["context_window"] == 1_048_576
-            assert old_entry["runtime_profile"]["context_window"] == 262_144
+        # Named context-window corrections are the only permitted runtime
+        # differences against the released seed: 117.a.1 §5.3 kimi-k3
+        # (262,144 → 1,048,576) and spec 122 edit 4 claude-fable
+        # (200,000 → 1,000,000).
+        if name in PERMITTED_CONTEXT_WINDOW_CHANGES:
+            released_window, current_window = PERMITTED_CONTEXT_WINDOW_CHANGES[name]
+            assert new_entry["runtime_profile"]["context_window"] == current_window
+            assert old_entry["runtime_profile"]["context_window"] == released_window
             new_runtime = {
                 key: value for key, value in new_entry["runtime_profile"].items() if key != "context_window"
             }

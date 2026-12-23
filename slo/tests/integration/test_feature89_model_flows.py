@@ -20,6 +20,7 @@ from src.integrations.openrouter.exceptions import OpenRouterAPIError
 from src.agents.base import LLMFactory, LLMBuildResult
 from src.agents.model_catalog.dao import ReasoningLevel
 from src.agents.providers.model_pool import ModelPoolDAO, ModelPoolEntryDAO
+from src.agents.providers.openai_responses_sequencing import SequencedChatOpenAI
 from src.agents.slo_agent.sessions.dao import SessionConfigDAO
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
 from src.agents.slo_agent.sessions.service import SloAgentSession
@@ -31,9 +32,88 @@ from src.cli.headless import HeadlessRunner
 from src.cli.typer_dispatch import TyperDispatch
 from src.cli.session_config import InteractiveSessionConfig
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
+from src.agents.slo_agent.preferences.service import UserPreferencesStore
 from tests.agents.providers.feature89_responses import answer_frames, tool_frames
 from tests.conftest import isolated_catalog
 from tests.agents.model_catalog.test_feature89_jev_lifecycle import ROUTE, jev_transport
+from src.tui.model_catalog import model_suggestion_entries
+
+# Spec 122 admitted direct models. Every expected value below is written
+# literally from the operator contract, never read back from the seed.
+_ANTHROPIC_ADMITTED: tuple[tuple[str, str], ...] = (
+    ("claude-opus-5-6", "Claude Opus 5.6"),
+    ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
+    ("claude-fable-5-2", "Claude Fable 5.2"),
+    ("claude-fable-5-1", "Claude Fable 5.1"),
+    ("claude-mythos-5-1", "Claude Mythos 5.1"),
+    ("claude-mythos-5-2", "Claude Mythos 5.2"),
+    ("claude-opus-5", "Claude Opus 5"),
+    ("claude-sonnet-5", "Claude Sonnet 5"),
+)
+# (canonical, label, window, ChatGPT OAuth lane permitted)
+_OPENAI_ADMITTED: tuple[tuple[str, str, int, bool], ...] = (
+    ("gpt-6.3-astra", "GPT-6.3 Astra", 922_000, True),
+    ("gpt-5.6-cyber", "GPT-5.6 Cyber", 272_000, False),
+)
+# (canonical, label, wire model, max output tokens)
+_KIMI_ADMITTED: tuple[tuple[str, str, str, int], ...] = (
+    ("k3.2-flash", "Kimi K3.2 Flash", "k3.2-flash", 32_768),
+    ("kimi-k3.1-pro", "Kimi K3.1 Pro", "k3.1-pro", 131_072),
+    ("kimi-k3.1-pro-highspeed", "Kimi K3.1 Pro Highspeed", "k3.1-pro-highspeed", 131_072),
+)
+# (requested /reasoning level or None to keep the session's startup "high",
+#  expected provider effort; None means reasoning is not sent)
+_ANTHROPIC_SHAPES: tuple[tuple[Optional[ReasoningLevel], Optional[str]], ...] = (
+    (None, "high"),
+    ("off", None),
+    ("low", "low"),
+)
+_OPENAI_SHAPES: tuple[tuple[Optional[ReasoningLevel], Optional[str]], ...] = (
+    (None, "high"),
+    ("off", "low"),
+    ("max", "max"),
+)
+_KIMI_SHAPES: tuple[tuple[Optional[ReasoningLevel], Optional[str]], ...] = (
+    (None, "high"),
+    ("low", "low"),
+    ("xhigh", "max"),
+)
+_ADMITTED_SEND_CASES: list[object] = [
+    *(
+        pytest.param(name, label, 1_000_000, lane, name, 128_000, level, effort, id=f"{name}-{lane}-{level}")
+        for name, label in _ANTHROPIC_ADMITTED
+        for lane in ("anthropic-api-key", "anthropic-oauth")
+        for level, effort in _ANTHROPIC_SHAPES
+    ),
+    *(
+        pytest.param(name, label, window, lane, name, 128_000, level, effort, id=f"{name}-{lane}-{level}")
+        for name, label, window, oauth_permitted in _OPENAI_ADMITTED
+        for lane in (("openai-platform", "openai-chatgpt") if oauth_permitted else ("openai-platform",))
+        for level, effort in _OPENAI_SHAPES
+    ),
+    *(
+        pytest.param(name, label, 1_048_576, "kimi", wire, max_output, level, effort, id=f"{name}-kimi-{level}")
+        for name, label, wire, max_output in _KIMI_ADMITTED
+        for level, effort in _KIMI_SHAPES
+    ),
+]
+
+
+def _kimi_answer_frames(*, wire_model: str) -> bytes:
+    """Encode a complete Kimi chat-completions text stream for the real OpenAI SDK."""
+    base: dict[str, object] = {
+        "id": "chat_122",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": wire_model,
+    }
+    chunks: list[dict[str, object]] = [
+        {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "complete-122"}}]},
+        {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {**base, "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}},
+    ]
+    return ("".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n").encode()
+
 
 _REQUIRED_REASONING_MODELS: frozenset[str] = frozenset({"gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"})
 
@@ -1299,3 +1379,191 @@ async def test_direct_gpt6_pool_falls_back_on_rate_limit(
             public += artifact.read_text(encoding="utf-8")
     for sentinel in (token, "rt-test", "fixture-account-89", "fixture-openai-89"):
         assert sentinel not in public
+
+
+@pytest.mark.parametrize(
+    "model_name,display_name,window,lane,wire_model,max_tokens,level,effort", _ADMITTED_SEND_CASES
+)
+async def test_admitted_direct_model_selects_and_sends_verified_request(
+    isolated_catalog: CredentialStore,
+    tmp_path: Path,
+    model_name: str,
+    display_name: str,
+    window: int,
+    lane: str,
+    wire_model: str,
+    max_tokens: int,
+    level: Optional[ReasoningLevel],
+    effort: Optional[str],
+) -> None:
+    """Select an admitted model via ``/model`` and pin its real SDK request on one lane."""
+    from src.tui.slash_router import SlashRouter
+    from tests.agents.providers.test_openai_codex import _build_jwt, _oauth_cred
+    from tests.agents.providers.test_tool_call_wire_shapes import anthropic_frames
+
+    root = tmp_path.resolve()
+    assert isolated_catalog.path.resolve().is_relative_to(root)
+    chatgpt_token = _build_jwt(claims={"https://api.openai.com/auth": {"chatgpt_account_id": "fixture-122"}})
+    credentials: dict[str, CredentialDAO] = {
+        "anthropic-api-key": CredentialDAO(
+            provider=ProviderName.ANTHROPIC, auth_type=AuthType.API_KEY, access_token="fixture-122"
+        ),
+        "anthropic-oauth": CredentialDAO(
+            provider=ProviderName.ANTHROPIC, auth_type=AuthType.OAUTH, access_token="fixture-122"
+        ),
+        "openai-platform": CredentialDAO(
+            provider=ProviderName.OPENAI, auth_type=AuthType.API_KEY, access_token="fixture-122"
+        ),
+        "openai-chatgpt": _oauth_cred(access_token=chatgpt_token),
+        "kimi": CredentialDAO(
+            provider=ProviderName.KIMI_FOR_CODING, auth_type=AuthType.API_KEY, access_token="fixture-122"
+        ),
+    }
+    isolated_catalog.persist(cred=credentials[lane])
+    provider_family = lane.split("-")[0]
+    answer = {"anthropic": "complete-107", "openai": "complete-89", "kimi": "complete-122"}[provider_family]
+    frames = {
+        "anthropic": lambda: anthropic_frames(tool_name="", shape="single", answer=True),
+        "openai": lambda: answer_frames(model_name=wire_model),
+        "kimi": lambda: _kimi_answer_frames(wire_model=wire_model),
+    }[provider_family]()
+    requests: list[httpx.Request] = []
+
+    async def respond(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        """Record the vendor request at the SDK transport edge and serve one scripted stream."""
+        del transport
+        requests.append(request)
+        return httpx.Response(status_code=200, headers={"content-type": "text/event-stream"}, content=frames)
+
+    with patch.object(target=httpx.AsyncHTTPTransport, attribute="handle_async_request", new=respond):
+        session = await SloAgentSession.prepare(
+            config=SessionConfigDAO(
+                workdir=root,
+                model_name="gpt-5.4",
+                reasoning_level="high",
+                history_root=root / "history",
+                session_id="admitted122",
+            )
+        )
+        result = await SlashRouter.dispatch(line=f"/model {model_name}", session=session)
+        assert result.rendered == f"active model switched to {model_name}. Preference saved."
+        assert UserPreferencesStore.load().default_model_name == model_name
+        if level is not None:
+            assert session.switch_reasoning_level(reasoning_level=level) == level
+        events = [event async for event in session.invoke(text="hello")]
+
+    # Selection: exact first-class membership, picker label and pinned window.
+    snapshot = session.catalog_snapshot
+    assert snapshot is not None
+    entry = snapshot.entries[model_name]
+    assert (entry.display_name, entry.support_tier, entry.visible_in_picker, entry.aliases) == (
+        display_name,
+        "first_class",
+        True,
+        (),
+    )
+    assert f"{model_name}-unlisted" not in snapshot.entries
+    labels = [
+        row.display_name for row in model_suggestion_entries(active_model_name=model_name, snapshot=snapshot)
+    ]
+    assert display_name in labels
+    capacity = await session.context_window_snapshot()
+    assert (capacity.model_name, capacity.context_window_tokens) == (model_name, window)
+    assert session.active_model_name == model_name
+
+    # Request: one POST with the lane's URL, exclusive auth and wire body.
+    assert len(requests) == 1
+    request = requests[0]
+    body = json.loads(request.content)
+    assert request.method == "POST"
+    assert body["model"] == wire_model and body["stream"] is True
+    if provider_family == "anthropic":
+        assert (request.url.scheme, request.url.host, request.url.path) == (
+            "https",
+            "api.anthropic.com",
+            "/v1/messages",
+        )
+        assert body["max_tokens"] == max_tokens
+        assert body.get("thinking") == (None if effort is None else {"type": "adaptive"})
+        assert body.get("output_config") == (None if effort is None else {"effort": effort})
+        assert all("input_schema" in tool for tool in body["tools"])
+        if lane == "anthropic-oauth":
+            assert request.headers["authorization"] == "Bearer fixture-122"
+            assert "x-api-key" not in request.headers
+            beta = set(request.headers.get_list(key="anthropic-beta", split_commas=True))
+            assert {"claude-code-20250219", "oauth-2025-04-20"} <= {flag.strip() for flag in beta}
+        else:
+            assert request.headers["x-api-key"] == "fixture-122"
+            assert "authorization" not in request.headers
+    if provider_family == "openai":
+        chatgpt = lane == "openai-chatgpt"
+        assert str(request.url) == (
+            "https://chatgpt.com/backend-api/codex/responses"
+            if chatgpt
+            else "https://api.openai.com/v1/responses"
+        )
+        assert request.headers["authorization"] == f"Bearer {chatgpt_token if chatgpt else 'fixture-122'}"
+        assert body["reasoning"] == {"effort": effort, "summary": "auto"}
+        assert body.get("max_output_tokens") == (None if chatgpt else max_tokens)
+        assert not {"temperature", "top_p", "max_tokens", "max_completion_tokens", "messages"}.intersection(
+            body
+        )
+        assert all(tool["type"] == "function" and "function" not in tool for tool in body["tools"])
+    if provider_family == "kimi":
+        assert str(request.url) == "https://api.kimi.com/coding/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer fixture-122"
+        assert request.headers["user-agent"] == "KimiCLI/1.5"
+        assert body["reasoning_effort"] == effort
+        assert body["max_completion_tokens"] == max_tokens
+        assert body["temperature"] == 1.0
+        assert not {"reasoning", "thinking"}.intersection(body)
+        assert all(tool["type"] == "function" and "function" in tool for tool in body["tools"])
+
+    # Completion: the turn is persisted under the canonical, not the wire, name.
+    assert [event.content for event in events if event.kind == "run_completed"] == [answer]
+    persisted = [
+        json.loads(line) for line in (root / "history/admitted122/events.jsonl").read_text().splitlines()
+    ]
+    assert [event["payload"]["model_name"] for event in persisted if event["kind"] == "run_started"] == [
+        model_name
+    ]
+    assert [event["payload"]["content"] for event in persisted if event["kind"] == "run_completed"] == [
+        answer
+    ]
+
+
+async def test_closing_one_chatgpt_model_client_leaves_later_models_usable(
+    isolated_catalog: CredentialStore,
+) -> None:
+    """Closing one ChatGPT-lane model's SDK client must not close the next model's.
+
+    Without an injected client, ``ChatOpenAI`` borrows a process-wide cached
+    httpx client keyed by base URL. An owner that closes its own model's SDK
+    client would then close it for every later ChatGPT-lane model in the
+    process ("Cannot send a request, as the client has been closed").
+    """
+    from tests.agents.providers.test_openai_codex import _build_jwt, _oauth_cred
+
+    token = _build_jwt(claims={"https://api.openai.com/auth": {"chatgpt_account_id": "fixture-122"}})
+    isolated_catalog.persist(cred=_oauth_cred(access_token=token))
+    requests: list[httpx.Request] = []
+
+    async def respond(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        """Record the vendor request at the SDK transport edge and serve one scripted stream."""
+        del transport
+        requests.append(request)
+        return httpx.Response(
+            status_code=200,
+            headers={"content-type": "text/event-stream"},
+            content=answer_frames(model_name="gpt-6.3-astra"),
+        )
+
+    with patch.object(target=httpx.AsyncHTTPTransport, attribute="handle_async_request", new=respond):
+        released = LLMFactory.create(model_name="gpt-6.3-astra", session_id="released122").llm
+        assert isinstance(released, SequencedChatOpenAI)
+        await released.root_async_client.close()
+        later = LLMFactory.create(model_name="gpt-6.3-astra", session_id="later122").llm
+        reply = await later.ainvoke("hello")
+
+    assert [str(request.url) for request in requests] == ["https://chatgpt.com/backend-api/codex/responses"]
+    assert reply.text() == "complete-89"

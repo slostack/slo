@@ -28,6 +28,7 @@ from src.agents.providers.anthropic_claude_code import (
 )
 from src.agents.providers.openrouter import OpenRouterChatOpenAI
 from src.auth.credential_dao import AuthType, CredentialDAO, ProviderName
+from src.auth.credential_store import CredentialStore
 from src.agents.providers.openai_responses_sequencing import SequencedChatOpenAI
 from src.agents.slo_agent.agent import SloAgent
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
@@ -287,6 +288,223 @@ def anthropic_frames(*, tool_name: str, shape: str, answer: bool = False) -> byt
         ]
     )
     return "".join(f"event: {frame['type']}\ndata: {json.dumps(frame)}\n\n" for frame in frames).encode()
+
+
+@pytest.mark.parametrize(
+    argnames="auth_type", argvalues=[AuthType.API_KEY, AuthType.OAUTH], ids=["api-key", "oauth"]
+)
+async def test_direct_fable_keeps_messages_id_and_auth(
+    *, isolated_catalog: CredentialStore, auth_type: AuthType
+) -> None:
+    """Pin the Messages model ID and exclusive auth of both factory-built direct lanes.
+
+    Args:
+        isolated_catalog: Temporary credential store with unconfigured HTTP blocked.
+        auth_type: Credential lane for this SDK stream.
+    """
+    access_token: str = f"offline-fable-{auth_type.value}"
+    isolated_catalog.persist(
+        cred=CredentialDAO(provider=ProviderName.ANTHROPIC, auth_type=auth_type, access_token=access_token)
+    )
+    requests: list[httpx.Request] = []
+
+    async def respond(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        """Record the Messages request and serve one scripted answer without opening a socket.
+
+        Assertions run after the stream: the SDK wraps transport exceptions in
+        ``APIConnectionError``, which would hide which wire check failed.
+
+        Args:
+            transport: Unused SDK transport.
+            request: Serialized SDK request for the direct lane.
+
+        Returns:
+            httpx.Response: The existing scripted text-answer SSE.
+        """
+        del transport
+        requests.append(request)
+        return httpx.Response(
+            status_code=200,
+            headers={"content-type": "text/event-stream"},
+            content=anthropic_frames(tool_name="", shape="single", answer=True),
+        )
+
+    with patch.object(target=httpx.AsyncHTTPTransport, attribute="handle_async_request", new=respond):
+        model: BaseChatModel = LLMFactory.create(model_name="claude-fable", max_retries=0).llm
+        answer: list[str] = [chunk.text() async for chunk in model.astream(input="Say hello.")]
+
+    assert "".join(answer) == "complete-107"
+    assert len(requests) == 1, "Expected exactly one Messages request"
+    request: httpx.Request = requests[0]
+    assert request.method == "POST"
+    assert request.url.scheme == "https" and request.url.host == "api.anthropic.com"
+    assert request.url.port in (None, 443) and request.url.path == "/v1/messages"
+    payload: dict[str, object] = json.loads(request.content)
+    assert payload["model"] == "claude-fable-5"
+    assert payload["stream"] is True
+    if auth_type == AuthType.API_KEY:
+        assert request.headers.get_list(key="x-api-key") == [access_token]
+        assert "authorization" not in request.headers
+        return
+    assert request.headers.get_list(key="authorization") == [f"Bearer {access_token}"]
+    assert "x-api-key" not in request.headers
+    beta_flags: set[str] = {
+        flag.strip() for flag in request.headers.get_list(key="anthropic-beta", split_commas=True)
+    }
+    assert {"claude-code-20250219", "oauth-2025-04-20"} <= beta_flags
+
+
+NEW_ANTHROPIC_MESSAGE_MODEL_IDS: list[str] = [
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-fable-5-2",
+    "claude-fable-5-1",
+    "claude-mythos-5-1",
+    "claude-mythos-5-2",
+    "claude-opus-5",
+    "claude-sonnet-5",
+]
+"""Spec 122 admitted direct Anthropic IDs; canonical name equals the wire ``model``."""
+
+
+@pytest.mark.parametrize(argnames="model_name", argvalues=NEW_ANTHROPIC_MESSAGE_MODEL_IDS)
+@pytest.mark.parametrize(
+    argnames="auth_type", argvalues=[AuthType.API_KEY, AuthType.OAUTH], ids=["api-key", "oauth"]
+)
+async def test_admitted_anthropic_direct_model_sends_canonical_messages_request(
+    *, isolated_catalog: CredentialStore, model_name: str, auth_type: AuthType
+) -> None:
+    """Each admitted ID POSTs Messages with its canonical model on both direct lanes.
+
+    Args:
+        isolated_catalog: Temporary credential store with unconfigured HTTP blocked.
+        model_name: Admitted canonical catalog name; ``api_model_name`` is None.
+        auth_type: API-key or Claude Code OAuth credential lane.
+    """
+    access_token: str = f"offline-122-{auth_type.value}"
+    isolated_catalog.persist(
+        cred=CredentialDAO(provider=ProviderName.ANTHROPIC, auth_type=auth_type, access_token=access_token)
+    )
+    requests: list[httpx.Request] = []
+
+    async def respond(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        """Record the Messages request and serve one scripted answer without opening a socket.
+
+        Assertions run after the stream: the SDK wraps transport exceptions in
+        ``APIConnectionError``, which would hide which wire check failed.
+
+        Args:
+            transport: Unused SDK transport.
+            request: Serialized SDK request for the direct lane.
+
+        Returns:
+            httpx.Response: The existing scripted text-answer SSE.
+        """
+        del transport
+        requests.append(request)
+        return httpx.Response(
+            status_code=200,
+            headers={"content-type": "text/event-stream"},
+            content=anthropic_frames(tool_name="", shape="single", answer=True),
+        )
+
+    with patch.object(target=httpx.AsyncHTTPTransport, attribute="handle_async_request", new=respond):
+        model: BaseChatModel = LLMFactory.create(model_name=model_name, max_retries=0).llm
+        answer: list[str] = [chunk.text() async for chunk in model.astream(input="Say hello.")]
+
+    assert "".join(answer) == "complete-107"
+    assert len(requests) == 1, "Expected exactly one Messages request"
+    request: httpx.Request = requests[0]
+    assert request.method == "POST"
+    assert request.url.scheme == "https" and request.url.host == "api.anthropic.com"
+    assert request.url.port in (None, 443) and request.url.path == "/v1/messages"
+    payload: dict[str, object] = json.loads(request.content)
+    assert payload["model"] == model_name
+    assert payload["max_tokens"] == 128_000
+    assert payload["stream"] is True
+    if auth_type == AuthType.API_KEY:
+        assert request.headers.get_list(key="x-api-key") == [access_token]
+        assert "authorization" not in request.headers
+        return
+    assert request.headers.get_list(key="authorization") == [f"Bearer {access_token}"]
+    assert "x-api-key" not in request.headers
+    beta_flags: set[str] = {
+        flag.strip() for flag in request.headers.get_list(key="anthropic-beta", split_commas=True)
+    }
+    assert {"claude-code-20250219", "oauth-2025-04-20"} <= beta_flags
+
+
+@pytest.mark.parametrize(
+    argnames="model_name,expected_wire_model",
+    argvalues=[
+        ("kimi-k3.1-pro", "k3.1-pro"),
+        ("kimi-k3.1-pro-highspeed", "k3.1-pro-highspeed"),
+        ("k3.2-flash", "k3.2-flash"),
+        ("kimi-k3", "kimi-k3"),
+        ("kimi-for-coding", "kimi-for-coding"),
+        ("kimi-for-coding-highspeed", "kimi-for-coding-highspeed"),
+        ("kimi-k2", "kimi-k2"),
+        ("moonshot-k2", "moonshot-k2"),
+        ("moonshot-for-coding", "moonshot-for-coding"),
+    ],
+    ids=[
+        "k3.1-pro-maps-wire-id",
+        "k3.1-pro-highspeed-maps-wire-id",
+        "k3.2-flash-identity",
+        "regression-kimi-k3",
+        "regression-kimi-for-coding",
+        "regression-kimi-for-coding-highspeed",
+        "regression-alias-kimi-k2-sends-literal",
+        "regression-alias-moonshot-k2-sends-literal",
+        "regression-alias-moonshot-for-coding-sends-literal",
+    ],
+)
+async def test_kimi_builder_sends_admitted_wire_model_id(
+    *, monkeypatch: pytest.MonkeyPatch, model_name: str, expected_wire_model: str
+) -> None:
+    """The Kimi builder sends ``api_model_name`` when set, else the name as passed.
+
+    Compatibility aliases keep their literal name on the wire, as at HEAD 7ac74ec1.
+
+    Args:
+        monkeypatch: Restores the synthetic Kimi coding credential environment.
+        model_name: Catalog name or alias passed to ``LLMFactory.create``.
+        expected_wire_model: Contract wire ``model`` value for this catalog name.
+    """
+    requests: list[httpx.Request] = []
+
+    async def respond(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        """Record the coding request and serve one scripted answer without a socket.
+
+        Args:
+            transport: Unused SDK transport.
+            request: Serialized SDK request for the Kimi coding lane.
+
+        Returns:
+            httpx.Response: The existing scripted text-answer SSE.
+        """
+        del transport
+        requests.append(request)
+        return httpx.Response(
+            status_code=200,
+            headers={"content-type": "text/event-stream"},
+            content=chat_completion_frames(shape="single", answer=True),
+        )
+
+    monkeypatch.setenv(name="SLO_KIMI_FOR_CODING_API_KEY", value="offline-122")
+    _reload_cfg()
+    with patch.object(target=httpx.AsyncHTTPTransport, attribute="handle_async_request", new=respond):
+        model: BaseChatModel = LLMFactory.create(model_name=model_name, max_retries=0).llm
+        answer: list[str] = [chunk.text() async for chunk in model.astream(input="Say hello.")]
+
+    assert "".join(answer) == "complete-107"
+    assert len(requests) == 1, "Expected exactly one coding request"
+    request: httpx.Request = requests[0]
+    assert request.method == "POST"
+    assert str(request.url) == "https://api.kimi.com/coding/v1/chat/completions"
+    assert request.headers.get_list(key="user-agent") == ["KimiCLI/1.5"]
+    payload: dict[str, object] = json.loads(request.content)
+    assert payload["model"] == expected_wire_model
 
 
 class TestAnthropicToolCallWireJourney:

@@ -1041,7 +1041,10 @@ class LLMFactory:
         kimi_kwargs: dict[str, Any] = {
             "base_url": KIMI_FOR_CODING_API_URL,
             "api_key": cred.access_token,
-            "model": model_name,
+            "model": cls._kimi_wire_model_name(
+                model_name=model_name,
+                snapshot=resolved.get("snapshot"),
+            ),
             "temperature": resolved["temperature"],
             "max_tokens": resolved["max_tokens"],
             "streaming": resolved["streaming"],
@@ -1054,6 +1057,35 @@ class LLMFactory:
             resolved_reasoning=resolved_reasoning,
         )
         return ChatOpenAI(**kimi_kwargs)  # type: ignore[call-arg]
+
+    @staticmethod
+    def _kimi_wire_model_name(
+        *,
+        model_name: str,
+        snapshot: Optional[ModelCatalogSnapshotDAO],
+    ) -> str:
+        """Return the wire ``model`` for a Kimi request.
+
+        The catalog entry's ``api_model_name`` wins only when it is set.
+        Otherwise the name is sent exactly as passed, so compatibility aliases
+        (``kimi-k2``, ``moonshot-k2``, ``moonshot-for-coding``) keep their
+        literal wire name and uncataloged prefix-dispatched names pass through.
+
+        Args:
+            model_name (str): Kimi model name or alias passed to the factory.
+            snapshot (Optional[ModelCatalogSnapshotDAO]): Prepared catalog view, if any.
+
+        Returns:
+            str: The provider wire model identifier.
+        """
+        try:
+            entry: ModelCatalogEntryDAO = ModelCatalogService.entry_for_model(
+                model_name=model_name,
+                snapshot=snapshot,
+            )
+        except ValueError:
+            return model_name
+        return entry.api_model_name or model_name
 
     @staticmethod
     def _resolve_kimi_reasoning_config(

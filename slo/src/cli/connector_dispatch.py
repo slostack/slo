@@ -6,10 +6,10 @@ import asyncio
 import getpass
 import sys
 from collections.abc import Awaitable, Callable
-from typing import Literal, Optional
+from typing import TYPE_CHECKING, Literal, Optional
 
 import typer
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from src.auth.oauth_flow import AuthorizationPresentationDAO
 from src.connectors.dao import (
@@ -74,6 +74,16 @@ _EXIT_CODES_BY_ERROR: dict[type[BaseException], int] = {
 }
 
 
+if TYPE_CHECKING:
+    from src.connectors.mcp.adapter import McpAuthMode
+
+_AUTH_METHOD_BY_MCP_MODE: dict[str, ConnectorAuthMethod] = {
+    "none": ConnectorAuthMethod.NONE,
+    "api_token": ConnectorAuthMethod.API_TOKEN,
+    "oauth_mcp": ConnectorAuthMethod.OAUTH_MCP,
+}
+
+
 class McpConnectOptionsDAO(BaseModel):
     """Raw generic MCP connect flags, validated only when converted into persisted binding config."""
 
@@ -120,6 +130,16 @@ class McpConnectOptionsDAO(BaseModel):
         from src.connectors.mcp.adapter import McpBindingConfigDAO
         from src.connectors.mcp.client import McpServerConfigDAO
 
+        if self._transport_mode() == "mcp_http":
+            return McpBindingConfigDAO.for_http_server(
+                connector_id=connector_id,
+                display_name=connector_id,
+                url=str(self.http_url),
+                auth_mode=self.mcp_auth_mode(),
+                read_only_upstream_tools=self.read_only_upstream_tools,
+                canonical_name_map=self._canonical_name_map(),
+                accepted_scope_sets_by_action=self._accepted_scope_sets_by_action(),
+            ).model_dump(mode="json")
         server_config: McpServerConfigDAO = McpServerConfigDAO(
             transport_mode=self._transport_mode(),
             command=self.stdio_command,
@@ -140,10 +160,21 @@ class McpConnectOptionsDAO(BaseModel):
         ).model_dump(mode="json")
 
     def connector_auth_method(self) -> ConnectorAuthMethod:
-        """Map the MCP auth mode to the connection auth method stored by the foundation."""
-        return (
-            ConnectorAuthMethod.OAUTH_MCP if self.auth_mode == "oauth_mcp" else ConnectorAuthMethod.API_TOKEN
-        )
+        """Map the MCP auth mode to the connection auth method: none, api_token or oauth_mcp."""
+        return _AUTH_METHOD_BY_MCP_MODE[self.mcp_auth_mode()]
+
+    def mcp_auth_mode(self) -> McpAuthMode:
+        """Validate the raw ``--mcp-auth`` string against the MCP auth modes.
+
+        Returns:
+            McpAuthMode: The validated mode.
+
+        Raises:
+            ValidationError: The string is not a known mode.
+        """
+        from src.connectors.mcp.adapter import McpAuthMode as _McpAuthMode
+
+        return TypeAdapter(_McpAuthMode).validate_python(self.auth_mode)
 
     def _transport_mode(self) -> Literal["mcp_stdio", "mcp_http"]:
         """Require exactly one transport flag."""
@@ -280,7 +311,7 @@ class ConnectorDispatch:
                 )
             )
         except (ValidationError, ValueError, ConnectorError) as error:
-            return cls._report_error(error=error)
+            return cls.report_error(error=error)
 
         async def operation(service: ConnectorService) -> int:
             """Check built-in eligibility, connect and print its safe status."""
@@ -296,9 +327,10 @@ class ConnectorDispatch:
             )
             status: ConnectionStatusDAO = await service.connect(request=request, callbacks=auth_callbacks)
             cls._print_statuses(statuses=[status])
+            cls.report_warnings(warnings=status.warnings)
             return EXIT_OK
 
-        return cls._with_connector_service(operation=operation, service_factory=service_factory)
+        return cls.with_connector_service(operation=operation, service_factory=service_factory)
 
     @classmethod
     def _build_mcp_connect_request(
@@ -351,7 +383,7 @@ class ConnectorDispatch:
             cls._print_statuses(statuses=statuses)
             return EXIT_OK
 
-        return cls._with_connector_service(operation=operation, service_factory=service_factory)
+        return cls.with_connector_service(operation=operation, service_factory=service_factory)
 
     @classmethod
     def refresh(cls, *, connector_id: str, service_factory: Optional[ConnectorServiceFactory] = None) -> int:
@@ -371,7 +403,7 @@ class ConnectorDispatch:
             cls._print_statuses(statuses=[status])
             return EXIT_OK
 
-        return cls._with_connector_service(operation=operation, service_factory=service_factory)
+        return cls.with_connector_service(operation=operation, service_factory=service_factory)
 
     @classmethod
     def disconnect(
@@ -392,7 +424,7 @@ class ConnectorDispatch:
             outcome = await service.disconnect(connector_id=connector_id)
             return cls._report_disconnect(outcome=outcome)
 
-        return cls._with_connector_service(operation=operation, service_factory=service_factory)
+        return cls.with_connector_service(operation=operation, service_factory=service_factory)
 
     @classmethod
     def revoke(
@@ -422,7 +454,7 @@ class ConnectorDispatch:
             )
             return cls._report_disconnect(outcome=outcome)
 
-        return cls._with_connector_service(operation=operation, service_factory=service_factory)
+        return cls.with_connector_service(operation=operation, service_factory=service_factory)
 
     @classmethod
     def policy_set(
@@ -463,7 +495,7 @@ class ConnectorDispatch:
             )
             return EXIT_OK
 
-        return cls._with_connector_service(operation=operation, service_factory=service_factory)
+        return cls.with_connector_service(operation=operation, service_factory=service_factory)
 
     @classmethod
     def policy_list(
@@ -498,10 +530,10 @@ class ConnectorDispatch:
                 )
             return EXIT_OK
 
-        return cls._with_connector_service(operation=operation, service_factory=service_factory)
+        return cls.with_connector_service(operation=operation, service_factory=service_factory)
 
     @classmethod
-    def _with_connector_service(
+    def with_connector_service(
         cls,
         *,
         operation: ConnectorOperation,
@@ -539,7 +571,7 @@ class ConnectorDispatch:
                 if primary_error is None:
                     primary_error = close_error
             if primary_error is not None:
-                return cls._report_error(error=primary_error)
+                return cls.report_error(error=primary_error)
             return exit_code
 
         try:
@@ -556,7 +588,7 @@ class ConnectorDispatch:
             return None
 
     @classmethod
-    def _report_error(cls, *, error: BaseException) -> int:
+    def report_error(cls, *, error: BaseException) -> int:
         """Write only a safe error code or exception type to stderr."""
         if isinstance(error, ValidationError):
             cls._render_validation_error(error=error)
@@ -569,6 +601,16 @@ class ConnectorDispatch:
         else:
             typer.echo(message=f"connector error: {type(error).__name__}", err=True)
         return cls._exit_code_for_error(error=error)
+
+    @staticmethod
+    def report_warnings(*, warnings: tuple[str, ...]) -> None:
+        """Print each safe, already-redacted operator warning on stderr as ``connector warning: <text>``.
+
+        Args:
+            warnings (tuple[str, ...]): Warnings of a successful operation, such as skipped MCP tools.
+        """
+        for warning in warnings:
+            typer.echo(message=f"connector warning: {warning}", err=True)
 
     @classmethod
     def _exit_code_for_error(cls, *, error: BaseException) -> int:

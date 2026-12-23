@@ -12,7 +12,6 @@ from src.connectors.dao import (
     AuthorizationSnapshotDAO,
     AuthorizationSnapshotFactsDAO,
     ConnectorActionClass,
-    ConnectorAuthMethod,
     ConnectorStatus,
     canonical_json_bytes,
 )
@@ -109,7 +108,7 @@ class ConnectorPermissionEvaluator:
         """Reject unavailable or out-of-scope facts before applying local policy."""
         if not facts.binding.enabled or facts.connection.status is not ConnectorStatus.CONNECTED:
             return PermissionDecisionDAO(outcome="blocked_unavailable", resolved_policy=None)
-        if facts.connection.auth_method is not ConnectorAuthMethod.API_TOKEN and accepted_scope_sets:
+        if not facts.connection.auth_method.is_scope_exempt and accepted_scope_sets:
             granted_scopes: set[str] = set(facts.connection.granted_scopes)
             if not any(set(scope_set).issubset(granted_scopes) for scope_set in accepted_scope_sets):
                 missing_scopes: tuple[str, ...] = ConnectorPermissionEvaluator._missing_scopes(

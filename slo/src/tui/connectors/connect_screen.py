@@ -64,7 +64,13 @@ class ConnectorListRowDAO(BaseModel):
     @classmethod
     def from_status(cls, *, status: ConnectionStatusDAO) -> "ConnectorListRowDAO":
         """Project a service status into the row the list renders."""
-        state: ConnectorRowState = "unavailable" if status.blocked_reason is not None else status.status
+        state: ConnectorRowState
+        if status.blocked_reason is not None:
+            state = "unavailable"
+        elif status.status == "needs_login":
+            state = "reauth_required"  # same operator action: sign in; shares its label and key hints
+        else:
+            state = status.status
         return cls(
             connector_id=status.connector_id,
             display_name=status.display_name or status.connector_id,

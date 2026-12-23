@@ -23,7 +23,7 @@ from src.connectors.dao import (
 from src.connectors.errors import ConnectorConfigError
 from src.connectors.permissions.confirmation import ConfirmationGateHolder
 from src.connectors.repository import ConnectorMetadataRepository
-from src.connectors.service import ConnectorActionRequestDAO, ConnectorService
+from src.connectors.service import ConnectorActionRequestDAO, ConnectorService, ToolInputSchemaPolicy
 
 _CANONICAL_ACTION_PREFIXES_BY_CONNECTOR: dict[str, tuple[str, ...]] = {
     "gmail": ("gmail_",),
@@ -142,6 +142,9 @@ class ConnectorToolFactory:
             )
             if not eligibility_report.eligible:
                 continue
+            schema_policy: ToolInputSchemaPolicy = service.tool_input_schema_policy(
+                binding=active_binding.binding
+            )
             for action_spec in active_binding.binding.cached_actions:
                 tool_name: str = ConnectorToolFactory._tool_name(
                     connector_id=active_binding.binding.connector_id,
@@ -152,6 +155,7 @@ class ConnectorToolFactory:
                 arguments_schema: type[BaseModel] = ConnectorToolFactory._build_arguments_schema(
                     connector_id=active_binding.binding.connector_id,
                     action_spec=action_spec,
+                    schema_policy=schema_policy,
                 )
                 bridge: ConnectorToolBridge = ConnectorToolBridge(
                     service=service,
@@ -200,15 +204,23 @@ class ConnectorToolFactory:
         )
 
     @staticmethod
-    def _build_arguments_schema(*, connector_id: str, action_spec: ConnectorActionSpecDAO) -> type[BaseModel]:
-        """Retain and enforce the exact supported JSON Schema on a strict Pydantic boundary.
+    def _build_arguments_schema(
+        *,
+        connector_id: str,
+        action_spec: ConnectorActionSpecDAO,
+        schema_policy: ToolInputSchemaPolicy,
+    ) -> type[BaseModel]:
+        """Retain and enforce the exact accepted JSON Schema on a strict Pydantic boundary.
 
+        ``schema_policy`` (owned by the binding's adapter) decides which schemas are accepted.
         ``jsonschema`` performs the complete bounded schema validation, including exclusive ``oneOf``.
         The generated Pydantic fields supply LangChain's typed argument carrier; a pre-validator checks
         the original JSON object before any default or coercion can change its meaning.
         """
         schema: dict[str, object] = deepcopy(action_spec.input_json_schema)
-        ConnectorToolFactory.ensure_supported_schema(schema=schema)
+        schema_policy.ensure_accepted(
+            tool_name=action_spec.upstream_tool_name or action_spec.action_id, schema=schema
+        )
         properties: object = schema.get("properties", {})
         required: object = schema.get("required", [])
         if not isinstance(properties, dict) or not isinstance(required, list):
@@ -259,7 +271,8 @@ class ConnectorToolFactory:
     def ensure_supported_schema(*, schema: dict[str, object]) -> None:
         """Reject JSON Schema features outside the explicitly supported connector subset.
 
-        MCP discovery and built-in tool binding share this exact fail-closed schema policy.
+        Built-in connectors use this exact fail-closed schema policy through
+        ``StrictToolInputSchemaPolicy``; MCP servers own a separate policy.
         """
         if schema.get("type") != "object" or not isinstance(schema.get("properties", {}), dict):
             raise ConnectorConfigError("unsupported_input_schema")
@@ -474,3 +487,19 @@ class ConnectorToolFactory:
             isinstance(metadata, Mapping)
             and metadata.get("connector_action_class") == ConnectorActionClass.READ.value
         )
+
+
+class StrictToolInputSchemaPolicy:
+    """The built-in connectors' fail-closed schema subset behind the shared policy interface."""
+
+    def ensure_accepted(self, *, tool_name: str, schema: dict[str, object]) -> None:
+        """Apply ``ConnectorToolFactory.ensure_supported_schema`` unchanged; ``tool_name`` is not used.
+
+        Args:
+            tool_name (str): Action name; part of the shared interface only.
+            schema (dict[str, object]): Action input JSON Schema.
+
+        Raises:
+            ConnectorConfigError: ``unsupported_input_schema`` for any feature outside the subset.
+        """
+        ConnectorToolFactory.ensure_supported_schema(schema=schema)

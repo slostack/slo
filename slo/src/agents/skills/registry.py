@@ -205,15 +205,37 @@ class SkillRegistry:
                 group_skills = [skill for skill in kind_skills if skill.group == group]
                 sections.append(f"### {cls._group_title_for(group=group)}")
                 for skill in group_skills:
-                    description = " ".join(skill.description.split())
-                    when_to_use = " ".join(skill.when_to_use.split())
-                    sections.append(
-                        f"- **{skill.name}** — {description} When to use: {when_to_use} "
-                        f"Path: `{skill.location}`"
-                    )
+                    sections.append(cls._index_line_for(skill=skill))
                 sections.append("")
 
         return "\n".join(sections).rstrip() + "\n"
+
+    @classmethod
+    def _index_line_for(cls, *, skill: Skill) -> str:
+        """Render one skill as a single index bullet line."""
+        description: str = " ".join(skill.description.split())
+        when_to_use: str = " ".join(skill.when_to_use.split())
+        return (
+            f"- **{skill.name}** — {description} When to use: {when_to_use}"
+            f"{cls._enforcement_suffix_for(skill=skill)} Path: `{skill.location}`"
+        )
+
+    @classmethod
+    def _enforcement_suffix_for(cls, *, skill: Skill) -> str:
+        """Return ' Enforced by: verifier ...; tools ....' or '' when the skill has no codes."""
+        groups: list[str] = [
+            f"{label} {cls._code_list(codes=codes)}"
+            for label, codes in (("verifier", skill.verifier_codes()), ("tools", skill.tool_codes()))
+            if codes
+        ]
+        if not groups:
+            return ""
+        return f" Enforced by: {'; '.join(groups)}."
+
+    @classmethod
+    def _code_list(cls, *, codes: tuple[str, ...]) -> str:
+        """Join codes as inline code spans: `KW001`, `pyright-strict`."""
+        return ", ".join(f"`{code}`" for code in codes)
 
     @classmethod
     def _parse_skill_file(

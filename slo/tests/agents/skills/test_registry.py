@@ -307,3 +307,51 @@ class TestSkillRegistry:
 
         def test_empty_list_returns_just_newline(self) -> None:
             assert SkillRegistry.format_for_prompt(skills=[]) == "\n"
+
+        def test_appends_verifier_then_tool_codes_in_first_seen_order(self) -> None:
+            skill = Skill(
+                name="x",
+                description="d",
+                when_to_use="w",
+                group="coding",
+                kind="skill",
+                location="skills/coding/x/SKILL.md",
+                rules=(
+                    SkillRule(id="a", text="t", enforced_by=("KW001", "pyright-strict")),
+                    SkillRule(id="b", text="t", enforced_by=("ruff:ANN001", "KW001")),
+                    SkillRule(id="c", text="t", enforced_by=("SVC001",)),
+                ),
+            )
+            out = SkillRegistry.format_for_prompt(skills=[skill])
+            assert (
+                "- **x** — d When to use: w Enforced by: verifier `KW001`, `SVC001`; "
+                "tools `pyright-strict`, `ruff:ANN001`. Path: `skills/coding/x/SKILL.md`"
+            ) in out.splitlines()
+
+        def test_omits_empty_group(self) -> None:
+            skill = Skill(
+                name="x",
+                description="d",
+                when_to_use="w",
+                group="coding",
+                kind="skill",
+                location="skills/coding/x/SKILL.md",
+                rules=(SkillRule(id="a", text="t", enforced_by=("RTR001",)),),
+            )
+            out = SkillRegistry.format_for_prompt(skills=[skill])
+            assert "Enforced by: verifier `RTR001`. Path:" in out
+            assert "tools" not in out
+
+        def test_judgment_only_rules_render_like_no_rules(self) -> None:
+            skill = Skill(
+                name="x",
+                description="d",
+                when_to_use="w",
+                group="coding",
+                kind="skill",
+                location="skills/coding/x/SKILL.md",
+            )
+            judged = skill.model_copy(update={"rules": (SkillRule(id="a", text="t", enforced_by=()),)})
+            assert SkillRegistry.format_for_prompt(skills=[judged]) == SkillRegistry.format_for_prompt(
+                skills=[skill]
+            )

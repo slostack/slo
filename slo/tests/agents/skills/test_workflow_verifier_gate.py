@@ -312,6 +312,19 @@ def test_gate_run_blocks_on_the_main_branch(feature_repo: Path) -> None:
     assert not (feature_repo.parent / "stub_args.txt").exists()
 
 
+def test_gate_run_blocks_when_git_cannot_list_files(feature_repo: Path) -> None:
+    """WHEN git finds the merge-base but cannot list files (corrupt index)
+    THEN the gate prints blocked (changed files unknown) AND never skipped AND never calls the verifier
+    """
+    _install_stub(bin_dir=feature_repo.parent / "bin")
+    (feature_repo / "src/edited.py").write_text("x = 2\n", encoding="utf-8")
+    (feature_repo / ".git/index").write_text("garbage", encoding="utf-8")
+    output: str = _run_gate(repo=feature_repo, bin_dir=feature_repo.parent / "bin", stub_exit=0)
+    assert UNKNOWN_PREFIX + "git listing failed: " in output
+    assert SKIPPED_LINE not in output
+    assert not (feature_repo.parent / "stub_args.txt").exists()
+
+
 def test_gate_block_runs_on_bash_3_2() -> None:
     """WHEN the gate runs under macOS /bin/bash (3.2) THEN it uses no bash-4-only syntax."""
     block: str = _gate_block()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from typing import Callable
 
@@ -195,3 +196,25 @@ def test_missing_git_exits_1_naming_git(capsys: pytest.CaptureFixture[str]) -> N
         f"slo install: could not install {NAME}: could not start 'git': No such file or directory\n"
     )
     assert runner.journal == ["git ls-remote"]
+
+
+@pytest.mark.parametrize(
+    ("runner", "reason"),
+    [
+        (
+            scripted(tags=subprocess.TimeoutExpired(cmd=["git", "ls-remote", REPO], timeout=30)),
+            "'git ls-remote' timed out after 30 s",
+        ),
+        (scripted(listing=[ok(stdout="not json")]), "pipx list --json returned unreadable output"),
+        (scripted(listing=[listed(version=None)]), "pipx does not list it after a successful install"),
+    ],
+    ids=["timeout", "unreadable-list", "not-listed"],
+)
+def test_failed_install_step_exits_1_with_its_reason(
+    runner: ScriptedCommandRunner, reason: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert TyperDispatch.install_verifier(name=NAME, installer=installer_with(runner=runner)) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"slo install: could not install {NAME}: {reason}\n"

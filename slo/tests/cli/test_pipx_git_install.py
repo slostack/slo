@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 from typing import Mapping
 
 import pytest
 
 from src.cli.pipx_git_install import (
+    CompletedCommand,
     NoReleaseTagError,
     PipxGitInstaller,
     PipxGitSource,
     PrerequisiteMissingError,
+    SubprocessCommandRunner,
 )
 from tests.cli.command_runner_stubs import (
     ScriptedAnswer,
@@ -41,6 +44,44 @@ def installed_with(*, installer: PipxGitInstaller) -> dict[str, str]:
     installer.install(source=SOURCE, ref="v0.1.0")
     runner: ScriptedCommandRunner = installer.runner  # type: ignore[assignment]
     return runner.commands(program="pipx", subcommand="install")[0].env
+
+
+class TestSubprocessCommandRunner:
+    """The production runner, over real processes: the seam every other test replaces."""
+
+    def _run(
+        self, *, code: str, capture_output: bool = True, timeout_seconds: float | None = None
+    ) -> CompletedCommand:
+        return SubprocessCommandRunner().run(
+            args=[sys.executable, "-c", code],
+            env={"RUNNER_MARK": "from-env"},
+            capture_output=capture_output,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def test_passes_only_the_given_environment_and_returns_a_failing_exit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("RUNNER_LEAK", "leaked")
+        code: str = (
+            "import os, sys; print(os.environ['RUNNER_MARK'], 'RUNNER_LEAK' in os.environ); sys.exit(3)"
+        )
+        assert self._run(code=code) == CompletedCommand(returncode=3, stdout="from-env False\n")
+
+    def test_streams_to_the_terminal_when_not_capturing(self, capfd: pytest.CaptureFixture[str]) -> None:
+        completed: CompletedCommand = self._run(code="print('progress')", capture_output=False)
+        assert completed == CompletedCommand(returncode=0, stdout="")
+        assert capfd.readouterr().out == "progress\n"
+
+    def test_raises_when_the_deadline_passes(self) -> None:
+        with pytest.raises(subprocess.TimeoutExpired):
+            self._run(code="import time; time.sleep(30)", timeout_seconds=0.2)
+
+    def test_raises_when_the_program_is_missing(self, tmp_path: Path) -> None:
+        with pytest.raises(FileNotFoundError):
+            SubprocessCommandRunner().run(
+                args=[str(tmp_path / "absent")], env={}, capture_output=True, timeout_seconds=None
+            )
 
 
 class TestPipxGitSource:

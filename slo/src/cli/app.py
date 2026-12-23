@@ -96,6 +96,13 @@ app.add_typer(desktop_app, name="desktop-helper", hidden=True)
 app.command(name="lsp-proxy", hidden=True)(lsp_proxy)
 app.command(name="lsp-install", hidden=True)(lsp_install)
 app.add_typer(session_host_app, name="session-host", hidden=True)
+verifier_app: typer.Typer = typer.Typer(
+    name="verifier",
+    help="Update installed slo language verifiers (install one with `slo install <name>`).",
+    add_completion=False,
+    no_args_is_help=True,
+)
+app.add_typer(verifier_app, name="verifier")
 
 
 @app.callback(invoke_without_command=True)
@@ -334,6 +341,24 @@ def _update(
 ) -> None:
     """Reinstall slo via pipx: latest release by default, ``main`` with ``--development``, or an explicit ``--ref``."""
     TyperDispatch.update(development=development, ref=ref)
+
+
+@app.command(name="install")
+def _install(
+    name: str = typer.Argument(..., help="Verifier to install, e.g. slo-python-verifier."),
+) -> None:
+    """Install a language verifier with pipx at its latest release."""
+    raise typer.Exit(code=TyperDispatch.install_verifier(name=name))
+
+
+@verifier_app.command(name="update")
+def _verifier_update(
+    name: Optional[str] = typer.Argument(
+        None, help="Verifier to update; omit to update every installed verifier."
+    ),
+) -> None:
+    """Reinstall installed verifiers at their latest release; skip ones that are not installed."""
+    raise typer.Exit(code=TyperDispatch.update_verifiers(name=name))
 
 
 def main() -> int:

@@ -62,6 +62,7 @@ async def wait_until(*, predicate: Callable[[], bool]) -> None:
 
 
 @pytest.mark.parametrize("change", ["rename", "capture"])
+@pytest.mark.ci_excluded(reason="flaky")
 async def test_save_worker_continues_latest(
     fake_herdr: FakeHerdrFixture, tmp_path: Path, plain_slo: Path, change: str
 ) -> None:

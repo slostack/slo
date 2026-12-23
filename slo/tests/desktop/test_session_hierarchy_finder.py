@@ -341,6 +341,7 @@ class TestListingSurvivesDamagedLineageData:
     @pytest.mark.skipif(
         os.geteuid() == 0, reason="root reads a chmod 000 directory, so it cannot be made unreadable"
     )
+    @pytest.mark.ci_excluded(reason="needs a host CI does not have")
     async def test_unreadable_children_directory_does_not_fail_the_listing(
         self,
         session_history_store: FilesystemSessionHistoryStore,

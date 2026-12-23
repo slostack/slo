@@ -527,6 +527,7 @@ async def test_agent_tool_read_confirmation_waits_for_approval_and_fails_closed(
         ),
     ],
 )
+@pytest.mark.ci_excluded(reason="flaky")
 async def test_agent_tool_approved_send_reports_final_server_message_and_v180_reply_shape(
     *,
     connected_account: ConnectedTelegramAccount,

@@ -62,16 +62,18 @@ def test_v0361_release_notes_follow_the_v0351_tag() -> None:
     assert "since v0.35.0" in v0351_notes
 
 
-def test_every_job_runs_on_shared_runners_and_only_macos_adds_a_capability() -> None:
-    """Every job, including those GitLab's include supplies, runs on `shared`; only the macOS smoke adds `macos`."""
+def test_every_job_runs_on_shared_runners_and_only_two_add_a_capability() -> None:
+    """Every job, GitLab's included ones too, runs on `shared`; two jobs also name a capability they need."""
+    capability_tags: dict[str, list[str]] = {
+        "macos-installer-smoke": ["shared", "macos"],
+        # Docker-in-Docker needs the runner that allows privileged containers.
+        "release-docker-installer-matrix": ["shared", "mgr-01"],
+    }
     pipeline = yaml.safe_load((APP_ROOT.parent / ".gitlab-ci.yml").read_text())
     assert pipeline["default"]["tags"] == ["shared"]
     assert pipeline["include"] == [{"template": "Security/Secret-Detection.gitlab-ci.yml"}]
     for name, job in pipeline.items():
         if not isinstance(job, dict) or name in {"default", "variables"}:
             continue
-        if name == "macos-installer-smoke":
-            assert job["tags"] == ["shared", "macos"]
-        else:
-            assert "tags" not in job, name
+        assert job.get("tags") == capability_tags.get(name), name
         assert job.get("inherit", {}).get("default", True) is not False, name

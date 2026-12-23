@@ -17,6 +17,7 @@ _API_HASH: str = "0123456789abcdef0123456789abcdef"
 
 pytestmark = [
     pytest.mark.tdlib_native,
+    pytest.mark.ci_excluded(reason="needs a host CI does not have"),
     pytest.mark.skipif(
         os.environ.get("SLO_RUN_TDLIB_NATIVE_TESTS") != "1",
         reason="opt-in: set SLO_RUN_TDLIB_NATIVE_TESTS=1 on a host with pinned libtdjson v1.8.0",

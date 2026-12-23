@@ -16,6 +16,8 @@ tui:  ## Open the Textual TUI
 # contract through environment variables, so the default gate remains usable
 # without creating a gitignored environment file.
 PYTEST_WORKERS ?= auto
+# CI narrows this to leave out tests marked `ci_excluded`.
+PYTEST_MARKERS ?= not e2e
 
 test-serial: PYTEST_WORKERS = 0
 test-serial: test  ## Run the full non-E2E test suite without workers
@@ -27,7 +29,7 @@ test:  ## Run the full non-E2E test suite in parallel (PYTEST_WORKERS=0 for seri
 		export SLO_ENV=test SLO_ROOT_DIR="$(PWD)" SLO_APP_DIR="$(PWD)" SLO_APP_NAME=slo SLO_LOG_FORMAT=text SLO_DEFAULT_MODEL_NAME=gpt-5.4 SLO_AUTO_VISUALIZE=0 SLO_HERDR_DISABLED=1 SLO_ANTHROPIC_API_KEY=ci-placeholder-tests-are-fully-mocked COLUMNS=120 LINES=40; \
 	fi; \
 	export SLO_HERDR_DISABLED=1; \
-	PYTHONPATH="$(PWD)" poetry run pytest -n $(PYTEST_WORKERS) -m "not e2e"
+	PYTHONPATH="$(PWD)" poetry run pytest -n $(PYTEST_WORKERS) -m "$(PYTEST_MARKERS)"
 
 test-env:  ## Print whether make test will load tests.env or its clean-checkout fallback
 	@if [ -r ./environments/tests.env ]; then echo "tests.env"; else echo "fallback"; fi

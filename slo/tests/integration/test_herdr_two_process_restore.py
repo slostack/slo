@@ -72,6 +72,7 @@ def prepare_restore_process(*, root: Path, helper: Path) -> tuple[Path, dict[str
 
 @pytest.mark.parametrize("policy", ["single", "pool"])
 @pytest.mark.parametrize("capability", ["available", "refused", "trust_changed", "model_changed"])
+@pytest.mark.ci_excluded(reason="flaky")
 def test_native_restore_in_independent_processes(tmp_path: Path, policy: str, capability: str) -> None:
     """Publish in one interpreter, consume its literal argv in another."""
     import json

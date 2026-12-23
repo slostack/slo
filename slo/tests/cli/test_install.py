@@ -1395,6 +1395,7 @@ class TestFreshShellStartup:
         assert result.stdout.splitlines() == [f"{fake_bin.home}/.slo", str(location / "skills")]
 
     @pytest.mark.skipif(ZSH is None, reason="zsh not installed on the test host")
+    @pytest.mark.ci_excluded(reason="needs a host CI does not have")
     def test_zsh_login_and_interactive_non_login_shell_export_defaults(self, fake_bin: FakeBin) -> None:
         """Both zsh modes read `.zshenv` and export both defaults."""
         assert ZSH is not None

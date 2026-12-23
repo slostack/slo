@@ -258,6 +258,7 @@ class TestFleetReaperIdentityWithoutProc:
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="native KERN_PROCARGS2 exists only on macOS")
+@pytest.mark.ci_excluded(reason="needs a host CI does not have")
 def test_native_darwin_sysctl_reads_a_real_child(owned_sleeper: OwnedSleeperFactory) -> None:
     """On macOS the real libc sysctl keeps an embedded option inside its prompt argument."""
     session_id: str = str(uuid4())

@@ -20,7 +20,7 @@ def test_parallel_dependency_and_ci_are_declared() -> None:
     pipeline = yaml.safe_load((PROJECT.parent / ".gitlab-ci.yml").read_text(encoding="utf-8"))
     assert (
         'PYTEST_ADDOPTS="-q --junitxml=../report.xml" make test PYTEST_WORKERS=6'
-        in pipeline["pytest"]["script"]
+        ' PYTEST_MARKERS="not e2e and not ci_excluded"' in pipeline["pytest"]["script"]
     )
 
 
@@ -32,6 +32,11 @@ def test_parallel_dependency_and_ci_are_declared() -> None:
         (["test", "PYTEST_WORKERS=0"], {}, 'pytest -n 0 -m "not e2e"'),
         (["test"], {"PYTEST_WORKERS": "3"}, 'pytest -n 3 -m "not e2e"'),
         (["test", "PYTEST_WORKERS=0"], {"PYTEST_WORKERS": "3"}, 'pytest -n 0 -m "not e2e"'),
+        (
+            ["test", "PYTEST_MARKERS=not e2e and not ci_excluded"],
+            {},
+            'pytest -n auto -m "not e2e and not ci_excluded"',
+        ),
         (["smoke"], {}, 'pytest -m "not e2e" tests/test_smoke.py -v'),
     ],
 )
@@ -52,7 +57,16 @@ def test_make_selects_worker_mode(
     environment: dict[str, str] = {
         name: value
         for name, value in os.environ.items()
-        if name not in {"MAKEFLAGS", "MAKEOVERRIDES", "MFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "PYTEST_WORKERS"}
+        if name
+        not in {
+            "MAKEFLAGS",
+            "MAKEOVERRIDES",
+            "MFLAGS",
+            "GNUMAKEFLAGS",
+            "MAKELEVEL",
+            "PYTEST_WORKERS",
+            "PYTEST_MARKERS",
+        }
     }
     environment.update(worker_environment)
     completed = subprocess.run(

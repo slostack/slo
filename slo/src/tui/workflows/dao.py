@@ -39,6 +39,7 @@ __all__ = [
     "SidebarPhase",
     "SidebarViewDAO",
     "SessionProgressSnapshotDAO",
+    "SubAgentCountsDAO",
     "WorkflowLifecycleTarget",
     "WorkflowListGroupKeyDAO",
     "WorkflowListGroupDAO",
@@ -426,6 +427,36 @@ class WorkflowSessionKeyDAO(BaseModel):
         return self.source == "sidebar"
 
 
+class SubAgentCountsDAO(BaseModel):
+    """Sub-agent totals painted on one workflow's summary line (spec 123).
+
+    Display only; never persisted and never membership or abort authority.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    running: int = Field(default=0, ge=0, description="Sub-agents with status running.")
+    queued: int = Field(default=0, ge=0, description="Sub-agents with status pending.")
+    done: int = Field(default=0, ge=0, description="Sub-agents with status completed.")
+    failed: int = Field(default=0, ge=0, description="Sub-agents with status failed or aborted.")
+
+    def as_text(self) -> str:
+        """Return the complete summary-line label, omitting zero counts.
+
+        Returns:
+            str: For example ``6 sub-agents running · 2 queued · Enter: open visualizer``.
+        """
+        running_noun: str = "sub-agent" if self.running == 1 else "sub-agents"
+        labels_with_counts: tuple[tuple[int, str], ...] = (
+            (self.running, f"{running_noun} running"),
+            (self.queued, "queued"),
+            (self.done, "done"),
+            (self.failed, "failed"),
+        )
+        parts: list[str] = [f"{count} {label}" for count, label in labels_with_counts if count]
+        return " · ".join([*parts, "Enter: open visualizer"])
+
+
 class WorkflowSessionRowDAO(BaseModel):
     """Frozen presentation record for one session-list row (feature 94 a.2).
 
@@ -447,6 +478,8 @@ class WorkflowSessionRowDAO(BaseModel):
             fresh rows default to ``available`` and only stale or unavailable
             projections pass it explicitly.
         sidebar (Optional[SidebarSessionDAO]): Stored sidebar facts, only for ``sidebar`` rows.
+        sub_agent_counts (Optional[SubAgentCountsDAO]): Display-only summary totals, set
+            only by ``WorkflowListProjector`` on orchestrator rows in the summary view.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -467,6 +500,9 @@ class WorkflowSessionRowDAO(BaseModel):
     retained_batch: bool = Field(default=False, description="Display-only obsolete attached batch.")
     sidebar: Optional[SidebarSessionDAO] = Field(
         default=None, description="Stored sidebar facts; present only on sidebar rows."
+    )
+    sub_agent_counts: Optional[SubAgentCountsDAO] = Field(
+        default=None, description="Display-only totals; present only on summary-view orchestrator rows."
     )
 
     @field_validator("execution_id", "dispatch_id")

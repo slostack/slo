@@ -115,6 +115,18 @@ class SubAgentFleetPanel(Vertical):
             super().__init__()
             self.key: WorkflowSessionKeyDAO = key
 
+    class VisualizerRequested(Message):
+        """Request the visualizer for one workflow shown as a summary line."""
+
+        def __init__(self, *, parent_session_id: str) -> None:
+            """Capture the workflow's orchestrator on native activation.
+
+            Args:
+                parent_session_id (str): Orchestrator session to visualize.
+            """
+            super().__init__()
+            self.parent_session_id: str = parent_session_id
+
     def __init__(self) -> None:
         """Create presentation state when SloTUI composes its single panel."""
         super().__init__()

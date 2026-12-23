@@ -144,6 +144,26 @@ class ConnectorRegistry:
         """Return whether an existing connector must remain resolvable but unavailable for new connects."""
         return connector_id in _HIDDEN_LEGACY_DESCRIPTORS
 
+    def is_reserved_identifier(self, *, identifier: str) -> bool:
+        """Return whether an identifier names a built-in or hidden legacy connector or one of their provider keys.
+
+        An MCP server's provider key equals its connector id, so a reserved provider key (for example
+        ``google``) would collide with a built-in connection and is reserved too.
+
+        Args:
+            identifier (str): Candidate connector id.
+
+        Returns:
+            bool: True when the identifier must not name a custom connector.
+        """
+        all_descriptors: tuple[ConnectorDescriptorDAO, ...] = (
+            *_BUILTIN_DESCRIPTORS.values(),
+            *_HIDDEN_LEGACY_DESCRIPTORS.values(),
+        )
+        return any(
+            identifier in (descriptor.connector_id, descriptor.provider_key) for descriptor in all_descriptors
+        )
+
     def get_builtin_descriptor(self, *, connector_id: str) -> ConnectorDescriptorDAO:
         """Return one pure built-in descriptor or reject an unknown identifier."""
         descriptor: Optional[ConnectorDescriptorDAO] = _BUILTIN_DESCRIPTORS.get(
@@ -195,10 +215,39 @@ class ConnectorRegistry:
             adapter: ConnectorAdapter = factory()
             self._ensure_connector_adapter(adapter=adapter, connector_id=connector_id)
             return adapter
+        return self.resolve_custom_adapter(connector_id=connector_id, adapter_ref=adapter_ref, config=config)
+
+    def resolve_custom_adapter(
+        self,
+        *,
+        connector_id: str,
+        adapter_ref: Optional[str],
+        config: Optional[Mapping[str, object]] = None,
+    ) -> ConnectorAdapter:
+        """Build the inert adapter a reference names, never a built-in that shares the connector id.
+
+        Used by ``resolve`` for non-built-in ids, and directly when a caller must judge a request by the
+        adapter it asked for (for example the supported auth methods of a new pending binding, checked
+        before the reserved-id rule). No network I/O.
+
+        Args:
+            connector_id (str): Connector identifier the adapter descriptor must declare.
+            adapter_ref (Optional[str]): Trusted module:class import path.
+            config (Optional[Mapping[str, object]]): Secret-free binding config; only the generic MCP
+                adapter reads it. Defaults to ``None``.
+
+        Returns:
+            ConnectorAdapter: The configured inert adapter.
+
+        Raises:
+            ConnectorConfigError: The reference, import, constructor or adapter descriptor is invalid.
+            ConnectorSecurityError: The generic MCP config embeds credential-bearing settings.
+            UnknownConnectorError: ``adapter_ref`` is ``None``.
+        """
         if adapter_ref is None:
             raise UnknownConnectorError("unknown_connector")
         adapter_class: type[object] = self._import_adapter_class(adapter_ref=adapter_ref)
-        adapter = self._build_inert_adapter(adapter_class=adapter_class)
+        adapter: ConnectorAdapter = self._build_inert_adapter(adapter_class=adapter_class)
         if adapter_ref == GENERIC_MCP_ADAPTER_REF:
             self._configure_generic_mcp_adapter(adapter=adapter, config=config)
         self._ensure_connector_adapter(adapter=adapter, connector_id=connector_id)

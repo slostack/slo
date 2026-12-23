@@ -340,7 +340,7 @@ def test_cli_preserves_primary_error_when_service_close_fails(
         """Build the service whose cleanup boundary is under test."""
         return FailedOperationService()
 
-    exit_code: int = ConnectorDispatch._with_connector_service(
+    exit_code: int = ConnectorDispatch.with_connector_service(
         operation=fail_operation,
         service_factory=build_failed_operation_service,
         close_service=fail_close,
@@ -349,3 +349,71 @@ def test_cli_preserves_primary_error_when_service_close_fails(
     captured_output = capsys.readouterr()
     assert "primary_auth_failure" in captured_output.err
     assert "synthetic close failure" not in captured_output.err
+
+
+@pytest.mark.asyncio
+async def test_connect_http_stores_config_equal_to_for_http_server_when_auth_is_none(
+    tmp_path: Path,
+) -> None:
+    """Store the exact for_http_server config (ephemeral OAuth port) for an open HTTP MCP server."""
+    import json
+
+    from src.connectors.mcp.adapter import McpBindingConfigDAO
+    from tests.connectors._mcp_conformance_server import McpConformanceServer
+
+    connectors_dir: Path = tmp_path / "connectors"
+    connectors_dir.mkdir()
+    environment: dict[str, str] = {
+        **os.environ,
+        "PYTHONPATH": str(_REPO_ROOT),
+        "SLO_CONNECTORS_DIR": str(connectors_dir),
+    }
+    async with McpConformanceServer() as conformance_server:
+        exit_code, output = await _run_cli_process(
+            environment=environment,
+            arguments=("connect", "my_open", "--mcp-http", conformance_server.url, "--mcp-auth", "none"),
+        )
+        assert exit_code == 0, output
+        with sqlite3.connect(connectors_dir / "connectors.db") as database_connection:
+            (config_json,) = database_connection.execute(
+                "SELECT config_json FROM connector_bindings WHERE connector_id = ?", ("my_open",)
+            ).fetchone()
+        expected_config: dict[str, object] = McpBindingConfigDAO.for_http_server(
+            connector_id="my_open",
+            display_name="my_open",
+            url=conformance_server.url,
+            auth_mode="none",
+        ).model_dump(mode="json")
+    stored_config: dict[str, object] = json.loads(config_json)
+    assert stored_config == expected_config
+    assert stored_config["server"]["oauth_redirect_port"] == 0  # type: ignore[index]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "transport_arguments",
+    [("--mcp-http", "https://mcp.example/mcp"), ("--mcp-stdio", "true")],
+    ids=["http", "stdio"],
+)
+async def test_connect_exits_2_without_traceback_or_database_when_mcp_auth_mode_is_unknown(
+    tmp_path: Path, transport_arguments: tuple[str, str]
+) -> None:
+    """An unknown ``--mcp-auth`` is a validation error: exit 2, a safe input-error line, nothing created."""
+    connectors_dir: Path = tmp_path / "connectors"
+    connectors_dir.mkdir()
+    environment: dict[str, str] = {
+        **os.environ,
+        "PYTHONPATH": str(_REPO_ROOT),
+        "SLO_CONNECTORS_DIR": str(connectors_dir),
+    }
+
+    exit_code, output = await _run_cli_process(
+        environment=environment,
+        arguments=("connect", "my_server", *transport_arguments, "--mcp-auth", "bogus-mode"),
+    )
+
+    assert exit_code == 2, output
+    assert "Traceback" not in output
+    assert "connector input error:" in output and "literal_error" in output
+    assert "bogus-mode" not in output
+    assert not (connectors_dir / "connectors.db").exists()

@@ -51,10 +51,10 @@ from src.connectors.errors import (
 )
 from src.connectors.mcp.client import McpConnectorClient, McpServerConfigDAO
 from src.connectors.mcp.oauth_storage import SqliteMcpTokenStorage
+from src.connectors.mcp.tool_schema_policy import McpSkippedToolDAO, McpToolSchemaPolicy
 from src.connectors.protocol import AuthCallbacksProtocol
 from src.connectors.redactor import SecretRedactor
 
-MCP_ADAPTER_REF: str = "src.connectors.mcp.adapter:GenericMcpConnectorAdapter"
 McpAuthMode = Literal["none", "api_token", "oauth_mcp"]
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
@@ -95,6 +95,73 @@ class McpBindingConfigDAO(BaseModel):
         except ValueError:
             raise ConnectorConfigError("invalid_mcp_connector_id") from None
         return self
+
+    @classmethod
+    def for_http_server(
+        cls,
+        *,
+        connector_id: str,
+        display_name: str,
+        url: str,
+        auth_mode: McpAuthMode,
+        read_only_upstream_tools: tuple[str, ...] = (),
+        canonical_name_map: Optional[dict[str, str]] = None,
+        accepted_scope_sets_by_action: Optional[dict[str, tuple[tuple[str, ...], ...]]] = None,
+    ) -> "McpBindingConfigDAO":
+        """Build the config of a *new* HTTP server: the single owner of the HTTP config recipe.
+
+        The OAuth callback port is ephemeral (``oauth_redirect_port=0``) so parallel logins never collide.
+        Never use this for a server that is already saved; those start from their stored config and switch
+        auth mode with ``with_auth_mode``.
+
+        Args:
+            connector_id (str): Canonical connector id.
+            display_name (str): Operator-facing name.
+            url (str): MCP resource URL; HTTPS, or loopback HTTP.
+            auth_mode (McpAuthMode): Authentication mode for the new server.
+            read_only_upstream_tools (tuple[str, ...]): Upstream tools declared read-only.
+            canonical_name_map (Optional[dict[str, str]]): Upstream-to-canonical action names.
+            accepted_scope_sets_by_action (Optional[dict[str, tuple[tuple[str, ...], ...]]]): Scope sets
+                by canonical action id.
+
+        Returns:
+            McpBindingConfigDAO: A fully validated config.
+
+        Raises:
+            ConnectorSecurityError: ``secret_in_mcp_server_config`` (unsafe URL).
+            ConnectorConfigError: ``invalid_mcp_connector_id``.
+            pydantic.ValidationError: Malformed fields.
+        """
+        return cls(
+            connector_id=connector_id,
+            display_name=display_name,
+            server=McpServerConfigDAO(transport_mode="mcp_http", url=url, oauth_redirect_port=0),
+            auth_mode=auth_mode,
+            read_only_upstream_tools=read_only_upstream_tools,
+            canonical_name_map=canonical_name_map or {},
+            accepted_scope_sets_by_action=accepted_scope_sets_by_action or {},
+        )
+
+    def with_auth_mode(self, *, auth_mode: McpAuthMode) -> "McpBindingConfigDAO":
+        """Return this config with only ``auth_mode`` replaced.
+
+        Built through the validating constructor (``model_validate`` of this config's JSON dump with
+        ``auth_mode`` overridden), never ``model_copy``, so every validator runs again. Keeps the connector
+        id, display name, server (URL, OAuth callback port, timeouts), read-only tools, name map and
+        scope sets.
+
+        Args:
+            auth_mode (McpAuthMode): The new authentication mode.
+
+        Returns:
+            McpBindingConfigDAO: A new validated config.
+
+        Raises:
+            pydantic.ValidationError: The stored config is no longer valid.
+            ConnectorConfigError: ``invalid_mcp_connector_id`` (not a ValueError, so pydantic does not wrap it).
+            ConnectorSecurityError: ``secret_in_mcp_server_config`` (same reason).
+        """
+        return McpBindingConfigDAO.model_validate({**self.model_dump(mode="json"), "auth_mode": auth_mode})
 
     @property
     def requested_oauth_scope(self) -> Optional[str]:
@@ -196,6 +263,16 @@ class McpRefreshRequestDAO(BaseModel):
     )
 
 
+class McpDiscoveryDAO(BaseModel):
+    """What one provisional discovery found: the accepted actions and the skipped tools."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    action_specs: tuple[ConnectorActionSpecDAO, ...] = Field(description="Accepted, sanitized action specs.")
+    skipped_tools: tuple[McpSkippedToolDAO, ...] = Field(
+        description="Tools left out because their input schema is unusable."
+    )
+
+
 class GenericMcpConnectorAdapter:
     """Compose MCP authentication, discovery and action dispatch for one persisted server binding.
 
@@ -226,9 +303,17 @@ class GenericMcpConnectorAdapter:
             connector_id=binding_config.connector_id,
             display_name=binding_config.display_name,
             provider_key=binding_config.connector_id,
-            supported_auth_methods=(ConnectorAuthMethod.API_TOKEN, ConnectorAuthMethod.OAUTH_MCP),
+            supported_auth_methods=(
+                ConnectorAuthMethod.API_TOKEN,
+                ConnectorAuthMethod.OAUTH_MCP,
+                ConnectorAuthMethod.NONE,
+            ),
             default_transport_mode=ConnectorTransportMode(binding_config.server.transport_mode),
         )
+
+    def tool_input_schema_policy(self) -> McpToolSchemaPolicy:
+        """Return the MCP input-schema policy that applies to every tool this adapter discovers."""
+        return McpToolSchemaPolicy()
 
     def actions(self) -> tuple[ConnectorActionSpecDAO, ...]:
         """Return declarations discovered by this instance's ``authenticate()``, else none.
@@ -290,15 +375,18 @@ class GenericMcpConnectorAdapter:
         Raises:
             ConnectorAuthError: Authorization is denied or the callback does not match its attempt.
             ConnectorConfigError: MCP discovery or OAuth response data violates its contract.
-            ConnectorSecurityError: Unauthenticated MCP is requested (pending its credential model),
-                or a token is unusable.
+            ConnectorSecurityError: Unauthenticated stdio MCP is requested, or a token is unusable.
             ConnectorTransportError: The configured MCP server or auth endpoint fails.
             asyncio.CancelledError: Authentication cancellation propagates without persistence.
         """
         binding_config: McpBindingConfigDAO = self._config_from_auth_request(request=request)
-        self._ensure_admittable_auth_mode(auth_mode=binding_config.auth_mode)
+        self._ensure_admittable_auth_mode(binding_config=binding_config)
         secret_redactor: SecretRedactor = SecretRedactor()
         with secret_redactor.activate(), self._redacted_mcp_sdk_logs(secret_redactor=secret_redactor):
+            if binding_config.auth_mode == "none":
+                return await self._authenticate_without_credential(
+                    binding_config=binding_config, secret_redactor=secret_redactor
+                )
             if binding_config.auth_mode == "api_token":
                 return await self._authenticate_with_api_token(
                     binding_config=binding_config, callbacks=callbacks, secret_redactor=secret_redactor
@@ -496,26 +584,65 @@ class GenericMcpConnectorAdapter:
         callbacks: AuthCallbacksProtocol,
         secret_redactor: SecretRedactor,
     ) -> AuthResultDAO:
-        """Prompt once for an API token, prove it by discovery, and return it uncommitted."""
+        """Prompt once for an API token, prove it by discovery, and return it uncommitted.
+
+        Raises:
+            ConnectorSecurityError: ``mcp_api_token_invalid`` (token under 6 characters, before any request).
+            ConnectorAuthError: ``mcp_api_token_rejected`` (the server answered 401 or a plain 403; raised
+                ``from None`` so no cause can carry the token). Scope, transport and discovery errors pass
+                through unchanged.
+        """
         access_token: str = await callbacks.prompt_secret(
             prompt_label="MCP API token", field_name="api_token"
         )
         secret_redactor.register_secret(value=access_token)
         if len(access_token) < 6:
             raise ConnectorSecurityError("mcp_api_token_invalid")
-        action_specs: tuple[ConnectorActionSpecDAO, ...] = await self._discover_provisionally(
-            binding_config=binding_config,
-            access_token=access_token,
-            oauth_provider=None,
-            secret_redactor=secret_redactor,
-        )
+        try:
+            discovery: McpDiscoveryDAO = await self._discover_provisionally(
+                binding_config=binding_config,
+                access_token=access_token,
+                oauth_provider=None,
+                secret_redactor=secret_redactor,
+            )
+        except ConnectorReauthRequiredError as error:
+            if error.error_code != "mcp_http_401":
+                raise
+            raise ConnectorAuthError("mcp_api_token_rejected") from None
+        except ConnectorTransportError as error:
+            if error.error_code != "mcp_http_forbidden":
+                raise
+            raise ConnectorAuthError("mcp_api_token_rejected") from None
         return self._build_auth_result(
             binding_config=binding_config,
             auth_method=ConnectorAuthMethod.API_TOKEN,
             credential=ProviderCredentialDAO(access_token=access_token),
             granted_scopes=(),
             expires_at=None,
-            action_specs=action_specs,
+            discovery=discovery,
+        )
+
+    async def _authenticate_without_credential(
+        self, *, binding_config: McpBindingConfigDAO, secret_redactor: SecretRedactor
+    ) -> AuthResultDAO:
+        """List tools with no Authorization header and return an empty credential uncommitted.
+
+        A server that answers ``401`` raises ``ConnectorReauthRequiredError("mcp_http_401")`` from discovery;
+        nothing is written either way.
+        """
+        discovery: McpDiscoveryDAO = await self._discover_provisionally(
+            binding_config=binding_config,
+            access_token=None,
+            oauth_provider=None,
+            secret_redactor=secret_redactor,
+        )
+        return self._build_auth_result(
+            binding_config=binding_config,
+            auth_method=ConnectorAuthMethod.NONE,
+            credential=ProviderCredentialDAO.empty(credential_version=1),
+            granted_scopes=(),
+            expires_at=None,
+            discovery=discovery,
         )
 
     async def _authenticate_with_oauth(
@@ -534,7 +661,7 @@ class GenericMcpConnectorAdapter:
         )
         try:
             oauth_provider: OAuthClientProvider = await authorization.start()
-            action_specs: tuple[ConnectorActionSpecDAO, ...] = await self._discover_provisionally(
+            discovery: McpDiscoveryDAO = await self._discover_provisionally(
                 binding_config=binding_config,
                 access_token=None,
                 oauth_provider=oauth_provider,
@@ -549,7 +676,7 @@ class GenericMcpConnectorAdapter:
             credential=oauth_grant.credential,
             granted_scopes=oauth_grant.granted_scopes,
             expires_at=oauth_grant.expires_at,
-            action_specs=action_specs,
+            discovery=discovery,
         )
 
     async def _discover_provisionally(
@@ -559,7 +686,7 @@ class GenericMcpConnectorAdapter:
         access_token: Optional[str],
         oauth_provider: Optional[OAuthClientProvider],
         secret_redactor: SecretRedactor,
-    ) -> tuple[ConnectorActionSpecDAO, ...]:
+    ) -> McpDiscoveryDAO:
         """Discover through one provisional transport and require it to close cleanly."""
         mcp_client: McpConnectorClient = McpConnectorClient(
             config=binding_config.server, secret_redactor=secret_redactor
@@ -581,7 +708,7 @@ class GenericMcpConnectorAdapter:
             raise ConnectorTransportError("mcp_authentication_failed") from None
         if not await self._close_client(client=mcp_client):
             raise ConnectorTransportError("mcp_transport_cleanup_failed")
-        return action_specs
+        return McpDiscoveryDAO(action_specs=action_specs, skipped_tools=mcp_client.skipped_tools)
 
     def _build_auth_result(
         self,
@@ -591,10 +718,13 @@ class GenericMcpConnectorAdapter:
         credential: ProviderCredentialDAO,
         granted_scopes: tuple[str, ...],
         expires_at: Optional[datetime],
-        action_specs: tuple[ConnectorActionSpecDAO, ...],
+        discovery: McpDiscoveryDAO,
     ) -> AuthResultDAO:
-        """Retain the authenticated declarations for ``actions()`` and build the uncommitted result."""
-        self._authenticated_actions = action_specs
+        """Retain the authenticated declarations for ``actions()`` and build the uncommitted result.
+
+        Skipped tools become the result's operator warnings.
+        """
+        self._authenticated_actions = discovery.action_specs
         return AuthResultDAO(
             account_label=binding_config.display_name,
             account_subject=None,
@@ -604,13 +734,14 @@ class GenericMcpConnectorAdapter:
             expires_at=expires_at,
             credential=credential,
             config=binding_config.model_dump(mode="json"),
-            discovered_actions=action_specs,
+            discovered_actions=discovery.action_specs,
+            warnings=tuple(skipped_tool.warning_text() for skipped_tool in discovery.skipped_tools),
         )
 
     @staticmethod
-    def _ensure_admittable_auth_mode(*, auth_mode: McpAuthMode) -> None:
-        """Reject unauthenticated MCP before any I/O until the foundation can represent it."""
-        if auth_mode == "none":
+    def _ensure_admittable_auth_mode(*, binding_config: McpBindingConfigDAO) -> None:
+        """Reject unauthenticated stdio MCP before any I/O; unauthenticated HTTP is admitted."""
+        if binding_config.auth_mode == "none" and binding_config.server.transport_mode == "mcp_stdio":
             raise ConnectorSecurityError("mcp_unauthenticated_model_contract_pending")
 
     @staticmethod

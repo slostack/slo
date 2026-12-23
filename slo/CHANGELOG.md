@@ -1,5 +1,67 @@
 # Changelog
 
+## [0.42.0] — 2026-12-23
+
+Changes since v0.41.0. This release adds the `slo mcp` commands for adding and
+managing MCP servers, and makes third-party MCP tools work with far more servers
+(spec 121).
+
+### MCP servers
+
+- `slo mcp add --transport http <name> <url>` checks that the server answers
+  before it saves anything, and never starts a browser sign-in.
+  - A server that needs no sign-in is connected at once.
+  - A server that uses OAuth is saved with the status `needs_login`. Run
+    `slo mcp login <name>` to finish.
+  - A static token can be given with `--header "Authorization: Bearer <token>"`
+    or, safely, with `--token-prompt` (a hidden prompt). `--header` is visible in
+    `ps` and shell history, so prefer the prompt.
+  - The token is checked before anything is stored. A token the server rejects
+    fails with `mcp_api_token_rejected` (exit code 3) and saves nothing.
+- `slo mcp list` shows every saved MCP server in a table: name, transport, URL,
+  auth, status, tools and credentials.
+- `slo mcp get <name>` shows one server, its status, and where its credentials
+  are looked up (store, database path and connection id). It never shows the token.
+- `slo mcp login <name>` signs in with the existing OAuth flow (PKCE and dynamic
+  client registration), or replaces the token of a token server.
+- `slo mcp logout <name>` deletes this machine's stored tokens and keeps the
+  server saved.
+- `slo mcp help [command]` shows help for the group or one command.
+- `slo connect --mcp-http` now builds its configuration the same way as
+  `slo mcp add`, so both give the same result.
+
+### Upgrading
+
+- The connectors database moves to schema v2. It adds the `none` auth method, the
+  `needs_login` status, and an empty credential row for servers that have none yet.
+- An existing v1 `connectors.db` is upgraded automatically, once, the first time
+  it is opened. Before that, Slo writes a private copy
+  (`connectors.db.pre-v2-<UTC timestamp>`, mode 0600) next to it. Slo never
+  overwrites or deletes that copy. If the copy cannot be made, the upgrade stops
+  with `schema_backup_failed` and the database is left unchanged.
+- Nobody has to sign in again after the upgrade.
+- The copy holds secrets in plain text, like the database itself. Delete it when
+  you no longer need it.
+
+### Fixes
+
+- Tools from third-party MCP servers are no longer rejected for ordinary JSON
+  Schema. Slo now accepts any valid Draft 2020-12 object schema whose `$ref`s are
+  local and whose nesting is at most 8 levels deep. `additionalProperties: true`,
+  `format`, `allOf`, `default` and similar keywords now work. Arguments are still
+  checked against the full schema before every call.
+- One unusable tool no longer fails the whole server. Slo skips it and prints a
+  warning on stderr:
+  `connector warning: skipped MCP tool "<name>": unsupported_input_schema (<reason>)`.
+- FastMCP servers whose tools take `dict[str, Any]` or `datetime` arguments now
+  connect and work.
+- Built-in connectors keep their strict schema rules.
+
+### Notes
+
+- Slo now depends on `referencing` (>=0.37.0, <0.38.0).
+- `MCP_ADAPTER_REF` is removed; MCP servers use the generic MCP adapter.
+
 ## [0.41.0] — 2026-12-23
 
 Changes since v0.40.2. This release adds the latest Claude, OpenAI and Kimi models,

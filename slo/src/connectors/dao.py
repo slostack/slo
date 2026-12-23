@@ -187,6 +187,18 @@ class ConnectorAuthMethod(str, Enum):
     API_TOKEN = "api_token"
     TDLIB_PHONE = "tdlib_phone"
     EXPERIMENTAL_QR = "experimental_qr"
+    NONE = "none"
+
+    @property
+    def is_scope_exempt(self) -> bool:
+        """Report whether this method has no OAuth scopes to check.
+
+        True for ``API_TOKEN`` and ``NONE``. This is the single owner of that rule.
+
+        Returns:
+            bool: True when scope-set checks must be skipped.
+        """
+        return self in (ConnectorAuthMethod.API_TOKEN, ConnectorAuthMethod.NONE)
 
 
 class ConnectorStatus(str, Enum):
@@ -194,6 +206,7 @@ class ConnectorStatus(str, Enum):
 
     CONNECTED = "connected"
     REAUTH_REQUIRED = "reauth_required"
+    NEEDS_LOGIN = "needs_login"
 
 
 class ConnectorTransportMode(str, Enum):
@@ -392,9 +405,7 @@ class ProviderCredentialDAO(BaseModel):
 
     @model_validator(mode="after")
     def _validate_secret_bounds(self) -> "ProviderCredentialDAO":
-        """Require at least one usable secret and enforce redaction length and size bounds."""
-        if not any((self.access_token, self.refresh_token, self.session_key, self.extra_secrets)):
-            raise ValueError("At least one credential field must be populated")
+        """Enforce redaction length and size bounds; an empty credential is valid."""
         for field_name in ("access_token", "refresh_token", "session_key"):
             secret_value: Optional[str] = getattr(self, field_name)
             if secret_value is not None and len(secret_value) < 6:
@@ -406,6 +417,30 @@ class ProviderCredentialDAO(BaseModel):
         ):
             raise ValueError("extra_secrets keys must be non-empty and values must be at least 6 chars")
         return self
+
+    @classmethod
+    def empty(cls, *, credential_version: int) -> "ProviderCredentialDAO":
+        """Build a credential holding no secret.
+
+        Args:
+            credential_version (int): Generation matched by the connection row.
+
+        Returns:
+            ProviderCredentialDAO: Every secret field unset and ``extra_secrets == {}``.
+        """
+        return cls(credential_version=credential_version)
+
+    @property
+    def is_empty(self) -> bool:
+        """Report whether access token, refresh token, session key and extra secrets hold nothing.
+
+        ``token_type`` is not a secret and is ignored. This is the single owner of the
+        empty-credential rule.
+
+        Returns:
+            bool: True when no secret is stored.
+        """
+        return not any((self.access_token, self.refresh_token, self.session_key, self.extra_secrets))
 
 
 class ProviderConnectionDAO(BaseModel):
@@ -459,6 +494,23 @@ class ProviderConnectionDAO(BaseModel):
     def _check_timestamps(cls, value: datetime) -> datetime:
         """Normalize persisted connection timestamps to UTC."""
         return _require_aware_utc(value=value)
+
+    def ensure_credential_present_when_connected(self, *, credential: ProviderCredentialDAO) -> None:
+        """Reject a connected connection that needs a secret but holds an empty credential.
+
+        Args:
+            credential (ProviderCredentialDAO): Credential committed together with this connection.
+
+        Raises:
+            ConnectorConfigError: ``connected_connection_needs_credential`` when the status is
+                connected, the auth method is not ``none`` and the credential is empty.
+        """
+        if (
+            self.status is ConnectorStatus.CONNECTED
+            and self.auth_method is not ConnectorAuthMethod.NONE
+            and credential.is_empty
+        ):
+            raise ConnectorConfigError("connected_connection_needs_credential")
 
 
 class ConnectorBindingDAO(BaseModel):
@@ -673,6 +725,10 @@ class AuthResultDAO(BaseModel):
     discovered_actions: Optional[tuple[ConnectorActionSpecDAO, ...]] = Field(
         default=None, description="Optional discovered action declarations."
     )
+    warnings: tuple[str, ...] = Field(
+        default=(),
+        description="Safe, redacted operator warnings from authentication, such as skipped MCP tools.",
+    )
 
     @field_validator("expires_at")
     @classmethod
@@ -793,6 +849,22 @@ class ActionAuditEntryDAO(BaseModel):
         return _require_aware_utc(value=value)
 
 
+def _ensure_binding_matches_connection(
+    *, binding: ConnectorBindingDAO, connection: ProviderConnectionDAO
+) -> None:
+    """Raise ValueError unless the binding references the paired connection.
+
+    Args:
+        binding (ConnectorBindingDAO): Binding whose ``connection_id`` is checked.
+        connection (ProviderConnectionDAO): Connection the binding must reference.
+
+    Raises:
+        ValueError: ``binding.connection_id`` differs from ``connection.connection_id``.
+    """
+    if binding.connection_id != connection.connection_id:
+        raise ValueError("binding.connection_id must match connection.connection_id")
+
+
 class ActiveBindingSnapshotDAO(BaseModel):
     """One active binding paired with its provider connection."""
 
@@ -803,8 +875,24 @@ class ActiveBindingSnapshotDAO(BaseModel):
     @model_validator(mode="after")
     def _check_pair(self) -> "ActiveBindingSnapshotDAO":
         """Require the binding and connection identifiers to agree."""
-        if self.binding.connection_id != self.connection.connection_id:
-            raise ValueError("binding.connection_id must match connection.connection_id")
+        _ensure_binding_matches_connection(binding=self.binding, connection=self.connection)
+        return self
+
+
+class BindingInspectionDAO(BaseModel):
+    """Read-only binding + connection pair, any status, without credential values."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    binding: ConnectorBindingDAO = Field(description="Persisted connector binding, including config.")
+    connection: ProviderConnectionDAO = Field(description="Provider connection referenced by the binding.")
+    credential_empty: bool = Field(
+        description="ProviderCredentialDAO.is_empty of the paired credential row; the value itself is never exposed."
+    )
+
+    @model_validator(mode="after")
+    def _check_pair(self) -> "BindingInspectionDAO":
+        """Require the binding and connection identifiers to agree."""
+        _ensure_binding_matches_connection(binding=self.binding, connection=self.connection)
         return self
 
 
@@ -1062,7 +1150,7 @@ class ConnectionStatusDAO(BaseModel):
         default=None, description="Human-readable connector name, when the descriptor is known."
     )
     account_label: Optional[str] = Field(default=None, description="Redacted provider account label.")
-    status: Literal["connected", "reauth_required", "not_connected"] = Field(
+    status: Literal["connected", "needs_login", "reauth_required", "not_connected"] = Field(
         description="Safe connection state."
     )
     auth_method: Optional[ConnectorAuthMethod] = Field(
@@ -1080,12 +1168,27 @@ class ConnectionStatusDAO(BaseModel):
     blocked_reason: Optional[str] = Field(
         default=None, description="Safe eligibility or decision-block reason."
     )
+    warnings: tuple[str, ...] = Field(
+        default=(),
+        description="Safe, redacted operator warnings from the connect that produced this status.",
+    )
 
     @field_validator("expires_at")
     @classmethod
     def _check_expires_at(cls, value: Optional[datetime]) -> Optional[datetime]:
         """Normalize present connection expiry to UTC."""
         return _require_aware_utc(value=value) if value is not None else None
+
+    def with_warnings(self, *, warnings: tuple[str, ...]) -> "ConnectionStatusDAO":
+        """Return this status carrying the operator warnings of the connect that produced it.
+
+        Args:
+            warnings (tuple[str, ...]): Safe, redacted warnings.
+
+        Returns:
+            ConnectionStatusDAO: A copy with ``warnings`` set.
+        """
+        return self.model_copy(update={"warnings": warnings})
 
 
 class EligibilityReportDAO(BaseModel):

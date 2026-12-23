@@ -40,6 +40,7 @@ from src.channels.dao import ChannelDAO, ChannelMessageDAO, NewMessageDAO, Parti
 from src.channels.gateway import ChannelGateway
 from src.channels.repository import ChannelRepository
 from src.tui.sidebar.turn_runner import SidebarTurnRunner
+from src.tui.workflows.dao import SidebarPhase
 from src.tui.workflows.session_progress_screen import SessionProgressScreen
 
 
@@ -417,7 +418,9 @@ async def _send_report(*, world: SidebarWorld, text: str, message_type: str = "p
     )
 
 
-async def test_a_message_typed_while_stopping_runs_once_as_the_next_turn(tmp_path: Path) -> None:
+async def test_a_message_typed_while_stopping_runs_once_as_the_next_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Enter while a turn stops never joins the dying turn, returns to the editor or looks idle."""
     gate: asyncio.Event = asyncio.Event()
     provider = SwitchableModel(responses=[say(text="One."), say(text="Two.")], first_call_release=gate)
@@ -425,6 +428,18 @@ async def test_a_message_typed_while_stopping_runs_once_as_the_next_turn(tmp_pat
         try:
             screen = await open_sidebar(world=world)
             await world.wait(description="model reached", predicate=lambda: len(provider.provider_calls) == 1)
+            # The sidebar hands the view every phase change at once; keeping each one until the
+            # next turn reaches the model observes the whole stop, with no gap a poll could miss.
+            pushed: list[str] = []
+            show_state = screen.apply_sidebar_state
+
+            def record_state(*, phase: SidebarPhase, waiting_messages: int, serial: int) -> None:
+                """Keep every phase pushed before the next turn's model call, then show it as usual."""
+                if len(provider.provider_calls) < 2:
+                    pushed.append(str(phase))
+                show_state(phase=phase, waiting_messages=waiting_messages, serial=serial)
+
+            monkeypatch.setattr(screen, "apply_sidebar_state", record_state)
             screen.post_message(SessionProgressScreen.SidebarTurnStopRequested(screen=screen, key=screen.key))
             screen.post_message(
                 SessionProgressScreen.SidebarPromptSubmitted(
@@ -432,17 +447,11 @@ async def test_a_message_typed_while_stopping_runs_once_as_the_next_turn(tmp_pat
                 )
             )
             await world.wait(
-                description="stopping", predicate=lambda: _phase_is(screen=screen, phase="stopping")
+                description="next turn called", predicate=lambda: len(provider.provider_calls) == 2
             )
-            phases: list[str] = []
-
-            def next_turn_called() -> bool:
-                """Record the phase on each look; a queued message must keep the sidebar busy."""
-                phases.append(str(screen.sidebar_phase))
-                return len(provider.provider_calls) == 2
-
-            await world.wait(description="next turn called", predicate=next_turn_called)
-            assert "ready" not in phases, phases
+            assert "stopping" in pushed, pushed
+            assert "ready" not in pushed, f"the sidebar looked idle while a message was queued: {pushed}"
+            assert pushed[-1] == "answering", pushed
         finally:
             gate.set()
         await world.wait(description="ready", predicate=lambda: _phase_is(screen=screen, phase="ready"))

@@ -17,9 +17,9 @@ from pathlib import Path
 from typing import Literal, Optional
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-__all__ = ["Skill", "SkillRegistry"]
+__all__ = ["Skill", "SkillRegistry", "SkillRule", "SkillRuleMetadataError"]
 
 
 SkillKind = Literal["skill", "workflow"]
@@ -62,6 +62,47 @@ _KIND_TITLES: dict[SkillKind, str] = {
     "workflow": "Workflows",
     "skill": "Individual Skills",
 }
+_VERIFIER_CODE_RE: re.Pattern[str] = re.compile(r"^[A-Z]{2,4}[0-9]{3}$")
+_TOOL_CODE_RE: re.Pattern[str] = re.compile(
+    r"^(ruff:[A-Z]+[0-9]*|pyright-strict|pydoclint|import-linter:(layers|forbidden))$"
+)
+
+
+class SkillRuleMetadataError(ValueError):
+    """A ``rules:`` entry in a SKILL.md frontmatter is malformed; the message names file and entry."""
+
+
+class SkillRule(BaseModel):
+    """One named skill rule and the check codes that prove it."""
+
+    id: str = Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$", description="Kebab-case rule id, unique per skill.")
+    text: str = Field(min_length=1, description="One-sentence rule, worded as in the skill.")
+    enforced_by: tuple[str, ...] = Field(
+        description="Verifier or tool codes that prove the rule; empty means reviewer judgment."
+    )
+
+    model_config = ConfigDict(title="SkillRule", extra="forbid", frozen=True)
+
+    @field_validator("enforced_by")
+    @classmethod
+    def _codes_are_known_and_unique(cls, codes: tuple[str, ...]) -> tuple[str, ...]:
+        """Reject a code outside the grammar and a code listed twice."""
+        unknown: list[str] = [code for code in codes if not cls.is_enforcement_code(code=code)]
+        if unknown:
+            raise ValueError(f"unknown enforcement code(s): {', '.join(unknown)}")
+        if len(set(codes)) != len(codes):
+            raise ValueError("an enforcement code is listed twice")
+        return codes
+
+    @staticmethod
+    def is_enforcement_code(*, code: str) -> bool:
+        """Return True for a verifier code or a delegated tool code."""
+        return SkillRule.is_verifier_code(code=code) or bool(_TOOL_CODE_RE.match(code))
+
+    @staticmethod
+    def is_verifier_code(*, code: str) -> bool:
+        """Return True for a slo verifier check code such as ``KW001``."""
+        return bool(_VERIFIER_CODE_RE.match(code))
 
 
 class Skill(BaseModel):
@@ -73,8 +114,23 @@ class Skill(BaseModel):
     group: str = Field(description="Logical group shown in the generated index.")
     kind: SkillKind = Field(description="Whether this entry is a workflow or an individual skill.")
     location: str = Field(description="Repo-relative path to SKILL.md")
+    rules: tuple[SkillRule, ...] = Field(
+        default=(), description="Named rules with their enforcement codes; empty when the skill declares none."
+    )
 
     model_config = ConfigDict(title="Skill", extra="ignore", from_attributes=True)
+
+    def verifier_codes(self) -> tuple[str, ...]:
+        """Unique verifier codes across all rules, in first-seen order."""
+        return tuple(code for code in self._enforcement_codes() if SkillRule.is_verifier_code(code=code))
+
+    def tool_codes(self) -> tuple[str, ...]:
+        """Unique delegated tool codes across all rules, in first-seen order."""
+        return tuple(code for code in self._enforcement_codes() if not SkillRule.is_verifier_code(code=code))
+
+    def _enforcement_codes(self) -> tuple[str, ...]:
+        """Every code across rules, de-duplicated, keeping the first position."""
+        return tuple(dict.fromkeys(code for rule in self.rules for code in rule.enforced_by))
 
 
 class SkillRegistry:
@@ -93,7 +149,11 @@ class SkillRegistry:
         Returns:
             A sorted list of valid ``Skill`` entries. Files with invalid or
             missing frontmatter are skipped silently — the regenerator script
-            logs the skip count separately if needed.
+            logs the skip count separately if needed; a malformed ``rules``
+            entry raises instead.
+
+        Raises:
+            SkillRuleMetadataError: A ``rules`` entry is malformed.
         """
         results: list[Skill] = []
         if not skills_dir.is_dir():
@@ -209,6 +269,7 @@ class SkillRegistry:
             group=group,
             kind=kind,
             location=location,
+            rules=cls._rules_field(data=data, path=path),
         )
 
     @classmethod
@@ -228,6 +289,43 @@ class SkillRegistry:
         if not isinstance(value, str):
             value = str(value)
         return " ".join(value.split())
+
+    @classmethod
+    def _rules_field(cls, *, data: dict[object, object], path: Path) -> tuple[SkillRule, ...]:
+        """Return the validated ``rules`` list, or ``()`` when the key is absent.
+
+        Raises:
+            SkillRuleMetadataError: The value is not a list, an entry is invalid, or ids repeat.
+        """
+        raw_rules: object = data.get("rules", [])
+        if not isinstance(raw_rules, list):
+            raise SkillRuleMetadataError(f"{path}: 'rules' must be a list")
+        rules: tuple[SkillRule, ...] = tuple(
+            cls._rule_from(entry=entry, index=index, path=path) for index, entry in enumerate(raw_rules)
+        )
+        cls._require_unique_ids(rules=rules, path=path)
+        return rules
+
+    @classmethod
+    def _rule_from(cls, *, entry: object, index: int, path: Path) -> SkillRule:
+        """Validate one entry; turn pydantic's error into one line naming file, index and field."""
+        try:
+            return SkillRule.model_validate(entry)
+        except ValidationError as error:
+            detail: str = "; ".join(
+                f"{'.'.join(str(part) for part in item['loc']) or '<entry>'}: {item['msg']}"
+                for item in error.errors()
+            )
+            raise SkillRuleMetadataError(f"{path}: rules[{index}] {detail}") from error
+
+    @classmethod
+    def _require_unique_ids(cls, *, rules: tuple[SkillRule, ...], path: Path) -> None:
+        """Raise when two rules in one skill share an id."""
+        seen: set[str] = set()
+        for rule in rules:
+            if rule.id in seen:
+                raise SkillRuleMetadataError(f"{path}: duplicate rule id '{rule.id}'")
+            seen.add(rule.id)
 
     @classmethod
     def _groups_for(cls, *, skills: list[Skill]) -> list[str]:

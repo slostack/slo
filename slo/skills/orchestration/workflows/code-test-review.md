@@ -94,7 +94,7 @@ Load these on demand as each step calls for them — also load the scoped langua
 
 | Step | Skill |
 |---|---|
-| 1 — Code + Test Loop | `skills/coding/code-test-loop/SKILL.md`, `skills/coding/test-verification-policy/SKILL.md` (how to test) |
+| 1 — Code + Test Loop | `skills/coding/code-test-loop/SKILL.md`, `skills/coding/test-verification-policy/SKILL.md` (how to test), [Python verifier gate](#python-verifier-gate) when `.py` files change |
 | 2 — Code Review | `skills/design-and-analysis/review-feature-code/SKILL.md` |
 | 3 — Completion Check | `skills/design-and-analysis/is-the-feature-completed/SKILL.md` |
 | Always-on conventions | `skills/engineering/engineering-ownership/SKILL.md`, `skills/engineering/engineering-testing/SKILL.md`, plus selected language roots |
@@ -139,7 +139,8 @@ failures and unresolved decisions. Map requirements to evidence; additions must 
 their source or a concrete defect. Baseline exclusions and scope deferrals require
 explicit approval. Do not silently relax mandatory coding conventions or safety rules.
 Use the routing record for authoritative language/component guidance instead of
-copying language-specific rules into this workflow.
+copying language-specific rules into this workflow. The one exception is the
+deterministic verifier gates below, such as the [Python verifier gate](#python-verifier-gate).
 
 ## Python verifier gate
 
@@ -340,6 +341,9 @@ a compact current handoff; detailed receipts remain referenced, not recopied.
 **READY condition:** all nondeferred acceptance items have appropriate passing
 evidence, required gates pass with no regressions, mandatory conventions hold and
 no unresolved blockers remain. Explicitly list approved exceptions/deferrals.
+When `.py` files changed, the evidence includes `slo-python-verifier: 0 finding(s)`
+from the [Python verifier gate](#python-verifier-gate). Before Step 2 the
+orchestrator re-runs that gate itself and does not trust this line.
 
 Report the phase result and verify its required artifacts before advancing.
 
@@ -351,6 +355,11 @@ Conduct final independent review against the original specification, acceptance
 contract, implementation and current evidence. Trace real end-to-end wiring, inspect
 assertion quality, applicable conventions, critical risks and baseline dispositions.
 Early feedback does not substitute for this review.
+
+Start with the [Python verifier gate](#python-verifier-gate) when `.py` files
+changed: run it with `--format json`; every finding is a Blocker. When it is
+clean, skip only the checklist items the gate's Review rule allows and judge each new `# slo: ignore[...]`
+reason instead.
 
 **Output:** verdict, requirement/evidence map, verification limitations and findings
 with stable IDs, source/rule or concrete defect, path/evidence and closure condition.
@@ -422,7 +431,10 @@ The following rules remain in effect throughout this workflow:
 Acceptance contract + routing + baseline
 Step 1: Runnable slice → early integration feedback → acceptance-ready hardening + gates
         (journey tests per sub-spec; end-to-end only as the final feature check)
+        Python: verifier → type checker → tests per edit; "slo-python-verifier: 0 finding(s)"
+Gate:   orchestrator re-runs slo-python-verifier on changed files before Step 2
 Step 2: Independent final review → bounded repairs through Step 1 when needed
+        (verifier findings with --format json are Blockers)
 Step 3: Completion check against the original specification and current evidence
 ```
 

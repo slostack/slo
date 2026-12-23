@@ -121,6 +121,15 @@ def test_gate_section_documents_ci_and_pre_commit() -> None:
         assert phrase in gate, phrase
 
 
+def test_steps_link_the_gate() -> None:
+    """WHEN Step 1 or Step 2 is read alone THEN it still leads to the gate."""
+    text: str = CANONICAL.read_text(encoding="utf-8")
+    step_one: str = _flat(_section(text=text, heading="## Step 1 — Code + Test Loop"))
+    step_two: str = _flat(_section(text=text, heading="## Step 2 — Code Review"))
+    assert "#python-verifier-gate" in step_one and PASSED_LINE in step_one
+    assert "#python-verifier-gate" in step_two and "Blocker" in step_two
+
+
 def test_no_verifier_agent_tool() -> None:
     """WHEN agents need the verifier THEN they use bash; slo ships no verifier tool."""
     tool_files: list[Path] = sorted((ROOT / "src/agents/tools").rglob("*.py"))

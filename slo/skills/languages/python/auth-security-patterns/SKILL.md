@@ -53,6 +53,7 @@ limit). bcrypt still provides all its cost-factor hardness.
 
 ### Required pattern
 
+<!-- runnable-example: auth-password-hashing -->
 ```python
 import base64
 import hashlib
@@ -146,20 +147,61 @@ the session row from the database on every request.
 
 ### Token payloads
 
-```python
-# ❌ Bad — user identity in token
-payload = {
-    "user_id": user.id,
-    "email": user.email,
-    "exp": ...,
-}
+Pass the claims as a dict literal **inside** the `jwt.encode(...)` call. SEC002 reads
+the keys from the source; it cannot see what a variable holds, so a payload in a
+variable is a finding. Allowed claims: `aud`, `exp`, `iat`, `iss`, `nbf`,
+`session_id`, `token_type`.
 
-# ✅ Good — opaque session reference only
-access_payload: dict = {
-    "session_id": str(session.id),
-    "token_type": "access",
-    "exp": int((datetime.utcnow() + timedelta(minutes=15)).timestamp()),
-}
+<!-- runnable-example: auth-jwt-payload-bad -->
+```python
+import jwt
+
+
+def encode_access_token(*, user: User, expires_at: int, secret: str) -> str:
+    # ❌ Bad — user identity in the token
+    return jwt.encode(
+        {"user_id": str(user.id), "email": user.email, "exp": expires_at},
+        secret,
+        algorithm="HS256",
+    )
+
+
+def encode_refresh_token(*, payload: dict, secret: str) -> str:
+    # ❌ Bad — payload held in a variable; SEC002 cannot see what it contains
+    return jwt.encode(payload, secret, algorithm="HS256")
+```
+
+<!-- runnable-example: auth-jwt-payload-good -->
+```python
+from datetime import datetime, timedelta
+
+import jwt
+
+
+def encode_access_token(*, session: Session, secret: str) -> str:
+    """Sign a 15-minute access token that names only the session."""
+    return jwt.encode(
+        {
+            "session_id": str(session.id),
+            "token_type": "access",
+            "exp": int((datetime.utcnow() + timedelta(minutes=15)).timestamp()),
+        },
+        secret,
+        algorithm="HS256",
+    )
+
+
+def encode_refresh_token(*, session: Session, secret: str) -> str:
+    """Sign a 7-day refresh token for the same session."""
+    return jwt.encode(
+        {
+            "session_id": str(session.id),
+            "token_type": "refresh",
+            "exp": int((datetime.utcnow() + timedelta(days=7)).timestamp()),
+        },
+        secret,
+        algorithm="HS256",
+    )
 ```
 
 ### Request authentication dependency
@@ -201,7 +243,7 @@ await SessionService.deactivate_all_for_user(user_id=user.id, db_session=db_sess
 - [ ] SHA-256 pre-hash applied before `bcrypt.hashpw`
 - [ ] Work factor is `rounds=12` or higher
 - [ ] Verification uses `bcrypt.checkpw` — never `==`
-- [ ] JWT payload contains `session_id` only — no `user_id`, `email`, or identity fields
+- [ ] JWT payload is a dict literal inside `jwt.encode(...)` with only `session_id`, `token_type` and the standard `exp`, `iat`, `nbf`, `iss`, `aud` claims — no `user_id`, `email`, or identity fields
 - [ ] `sessions` table exists with `user_id` FK, `is_active`, `expires_at`
 - [ ] Request auth: decode JWT → load session → load user (all three steps hit DB)
 - [ ] Logout deactivates session row (not just client-side token discard)

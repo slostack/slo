@@ -27,7 +27,7 @@ BASH: str = shutil.which("bash") or "/bin/bash"
 SLO_VARS: tuple[str, ...] = ("SLO_HOME", "SLO_SKILLS_DIR", "SLO_KB_DIR", "KB_DIR")
 
 
-def _completed(stdout: str = "", returncode: int = 0) -> subprocess.CompletedProcess[str]:
+def _completed(*, stdout: str = "", returncode: int = 0) -> subprocess.CompletedProcess[str]:
     """Build a ``CompletedProcess`` stand-in for a patched ``subprocess.run``."""
     return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr="")
 
@@ -297,7 +297,7 @@ class TestInstalledLocation:
     """``installed_location`` reads pip metadata exactly like install.sh."""
 
     def test_returns_the_single_location(self) -> None:
-        with patch("subprocess.run", return_value=_completed("Name: slo\nLocation: /pkgs/site\n")):
+        with patch("subprocess.run", return_value=_completed(stdout="Name: slo\nLocation: /pkgs/site\n")):
             assert ShellEnvironmentDefaults.installed_location() == Path("/pkgs/site")
 
     @pytest.mark.parametrize(
@@ -306,7 +306,7 @@ class TestInstalledLocation:
         ids=["no-location", "ambiguous"],
     )
     def test_returns_none_when_metadata_is_unusable(self, stdout: str) -> None:
-        with patch("subprocess.run", return_value=_completed(stdout)):
+        with patch("subprocess.run", return_value=_completed(stdout=stdout)):
             assert ShellEnvironmentDefaults.installed_location() is None
 
     def test_returns_none_when_pipx_fails(self) -> None:

@@ -46,7 +46,7 @@ class _SloGroup(typer.core.TyperGroup):
     Typer passes here. The base type also admits every context accepted by the superclass.
     """
 
-    def parse_args(
+    def parse_args(  # slo: ignore[KW001] Click calls this positionally
         self,
         ctx: ClickContext,
         args: list[str],
@@ -107,6 +107,7 @@ app.add_typer(verifier_app, name="verifier")
 
 @app.callback(invoke_without_command=True)
 def _default(
+    *,
     ctx: typer.Context,
     workdir: Optional[Path] = typer.Argument(
         None,
@@ -182,6 +183,7 @@ def _default(
 
 @app.command(name="run")
 def _run(
+    *,
     prompt: str = typer.Option(
         ...,
         "--prompt",
@@ -295,6 +297,7 @@ def _run(
 
 @app.command(name="visualize")
 def _visualize(
+    *,
     session: str = typer.Option(
         ...,
         "--session",
@@ -328,6 +331,7 @@ def _visualize(
 
 @app.command(name="update")
 def _update(
+    *,
     development: bool = typer.Option(
         False,
         "--development",

@@ -1,6 +1,6 @@
 [project]
 name = "slo"
-version = "0.41.0"
+version = "0.42.0"
 description = "Python ReAct agent harness, modelled on pi.dev"
 authors = [{ name = "Siddharth Ravichandran", email = "sid@core27.co" }]
 license = "GPL-2.0-only"
@@ -33,6 +33,7 @@ dependencies = [
     "anyio (>=4.13.0,<5.0.0)",
     "mcp (>=1.30.0,<2.0.0)",
     "jsonschema (==4.26.0)",
+    "referencing (>=0.37.0,<0.38.0)",
 
     # Pydantic / settings
     "pydantic (>=2.12.5,<3.0.0)",

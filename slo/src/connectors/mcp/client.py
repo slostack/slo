@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import threading
+import unicodedata
 from collections.abc import Awaitable
 from contextlib import AsyncExitStack
 from datetime import timedelta
@@ -39,9 +41,14 @@ from src.connectors.errors import (
     ConnectorTransportError,
     ConnectorUncertainWriteError,
 )
+from src.connectors.mcp.tool_schema_policy import (
+    McpSkippedToolDAO,
+    McpToolSchemaPolicy,
+    UnsupportedToolInputSchemaError,
+)
 from src.connectors.redactor import SecretRedactor
-from src.connectors.tools.factory import ConnectorToolFactory
 
+_LOGGER: logging.Logger = logging.getLogger(__name__)
 _RequestResultT = TypeVar("_RequestResultT")
 _INSUFFICIENT_SCOPE_RE: re.Pattern[str] = re.compile(r'(?:^|[ ,])error="insufficient_scope"(?:[, ]|$)')
 _FORBIDDEN_MCP_SECRET_FLAGS: frozenset[str] = frozenset(
@@ -579,6 +586,13 @@ class McpConnectorClient:
         self._cleanup_failures: list[BaseException] = []
         self._closed: bool = False
         self._stderr_pipe: Optional[RedactedBoundedStderrPipe] = None
+        self._schema_policy: McpToolSchemaPolicy = McpToolSchemaPolicy()
+        self._skipped_tools: tuple[McpSkippedToolDAO, ...] = ()
+
+    @property
+    def skipped_tools(self) -> tuple[McpSkippedToolDAO, ...]:
+        """Return the tools the latest ``list_actions`` left out because their input schema is unusable."""
+        return self._skipped_tools
 
     @property
     def stderr_text(self) -> str:
@@ -604,6 +618,9 @@ class McpConnectorClient:
     ) -> tuple[ConnectorActionSpecDAO, ...]:
         """Discover bounded paginated tool declarations and normalize their safe action specs.
 
+        A tool whose input schema the MCP schema policy rejects is skipped, logged as a warning and
+        recorded in ``skipped_tools``; the other tools are still returned.
+
         Args:
             credential_version (int): Admitted SQLite credential generation for this transport.
             access_token (Optional[str]): Already-admitted bearer token, never refreshed here.
@@ -615,10 +632,10 @@ class McpConnectorClient:
                 Defaults to None.
 
         Returns:
-            tuple[ConnectorActionSpecDAO, ...]: Sanitized, canonical MCP tool declarations.
+            tuple[ConnectorActionSpecDAO, ...]: Sanitized, canonical declarations of the accepted tools.
 
         Raises:
-            ConnectorConfigError: The server returns invalid, oversized, cyclic or unsupported metadata.
+            ConnectorConfigError: The server returns invalid, oversized or colliding tool metadata.
             ConnectorReauthRequiredError: The resource rejects the admitted token with HTTP 401.
             ConnectorStaleAuthorizationError: A caller attempts to use an older credential generation.
             ConnectorTransportError: The MCP peer fails during discovery.
@@ -633,15 +650,22 @@ class McpConnectorClient:
                 upstream_tool_names=tuple(self._tool_name(tool=tool) for tool in tool_pages),
                 canonical_name_map=canonical_name_map,
             )
-            return tuple(
-                self._build_action_spec(
-                    tool=mcp_tool,
-                    action_id=action_ids_by_upstream_name[self._tool_name(tool=mcp_tool)],
-                    read_only_upstream_tools=read_only_upstream_tools,
-                    accepted_scope_sets_by_action=accepted_scope_sets_by_action or {},
-                )
-                for mcp_tool in tool_pages
-            )
+            action_specs: list[ConnectorActionSpecDAO] = []
+            skipped_tools: list[McpSkippedToolDAO] = []
+            for mcp_tool in tool_pages:
+                try:
+                    action_specs.append(
+                        self._build_action_spec(
+                            tool=mcp_tool,
+                            action_id=action_ids_by_upstream_name[self._tool_name(tool=mcp_tool)],
+                            read_only_upstream_tools=read_only_upstream_tools,
+                            accepted_scope_sets_by_action=accepted_scope_sets_by_action or {},
+                        )
+                    )
+                except UnsupportedToolInputSchemaError as error:
+                    skipped_tools.append(self._skip_tool(error=error))
+            self._skipped_tools = tuple(skipped_tools)
+            return tuple(action_specs)
         finally:
             await self._release_caller(generation=generation, task=current_task)
 
@@ -972,7 +996,7 @@ class McpConnectorClient:
         """Validate and sanitize one MCP declaration before publishing its cached shape."""
         upstream_tool_name: str = self._tool_name(tool=tool)
         input_schema: dict[str, object] = self._tool_input_schema(tool=tool)
-        ConnectorToolFactory.ensure_supported_schema(schema=input_schema)
+        self._schema_policy.ensure_accepted(tool_name=upstream_tool_name, schema=input_schema)
         safe_schema: dict[str, object] = cast(
             dict[str, object], self._secret_redactor.redact_payload(payload=input_schema)
         )
@@ -1080,6 +1104,22 @@ class McpConnectorClient:
         if not isinstance(input_schema, dict):
             raise ConnectorConfigError("unsupported_input_schema")
         return cast(dict[str, object], input_schema)
+
+    def _skip_tool(self, *, error: UnsupportedToolInputSchemaError) -> McpSkippedToolDAO:
+        """Record one rejected tool with a terminal-safe, redacted name and reason, and log it."""
+        skipped_tool: McpSkippedToolDAO = McpSkippedToolDAO(
+            tool_name=self._terminal_safe_text(text=error.tool_name),
+            reason=self._terminal_safe_text(text=error.reason),
+        )
+        _LOGGER.warning("connector warning: %s", skipped_tool.warning_text())
+        return skipped_tool
+
+    def _terminal_safe_text(self, *, text: str) -> str:
+        """Drop control and format characters from untrusted server text, then redact secrets."""
+        printable_text: str = "".join(
+            character for character in text if not unicodedata.category(character).startswith("C")
+        )
+        return self._secret_redactor.redact_text(text=printable_text)
 
     def _redacted_tool_description(self, *, tool: Tool) -> str:
         """Return a bounded sanitized description from untrusted server metadata."""

@@ -361,6 +361,6 @@ async def test_structural_validators_ddl_null_guards_snapshot_and_canonical_json
     schema_connection: sqlite3.Connection = sqlite3.connect(":memory:")
     try:
         migrate(connection=schema_connection)
-        assert schema_connection.execute("PRAGMA user_version").fetchone() == (1,)
+        assert schema_connection.execute("PRAGMA user_version").fetchone() == (2,)
     finally:
         schema_connection.close()

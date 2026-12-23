@@ -33,7 +33,8 @@ from src.connectors.errors import (
     ConnectorTransportError,
     ConnectorUncertainWriteError,
 )
-from src.connectors.mcp.adapter import MCP_ADAPTER_REF, McpBindingConfigDAO
+from src.connectors.mcp.adapter import McpBindingConfigDAO
+from src.connectors.registry import GENERIC_MCP_ADAPTER_REF
 from src.connectors.mcp.client import McpConnectorClient, McpServerConfigDAO
 from src.connectors.permissions.confirmation import (
     ActionConfirmationRequestDAO,
@@ -250,23 +251,25 @@ async def test_http_explicit_errors_output_mismatch_and_async_task_truthfulness(
 
 @pytest.mark.asyncio
 async def test_http_schema_and_name_failures_are_bounded_and_fail_closed() -> None:
-    """Unsupported JSON schemas and canonical action collisions cannot be published."""
+    """An unusable tool schema is skipped by name; canonical action collisions cannot be published."""
     async with McpConformanceServer(bad_schema=True) as conformance_server:
         client: McpConnectorClient = McpConnectorClient(
             config=McpServerConfigDAO(transport_mode="mcp_http", url=conformance_server.url),
             secret_redactor=SecretRedactor(),
         )
         try:
-            with pytest.raises(ConnectorConfigError) as schema_error:
-                await client.list_actions(
-                    credential_version=1,
-                    access_token="sample-admitted-token",
-                    canonical_name_map={},
-                    read_only_upstream_tools=(),
-                )
-            assert schema_error.value.error_code == "unsupported_input_schema"
+            action_specs = await client.list_actions(
+                credential_version=1,
+                access_token="sample-admitted-token",
+                canonical_name_map={},
+                read_only_upstream_tools=(),
+            )
         finally:
             await client.close()
+    assert "sample-bad-schema" not in {action_spec.upstream_tool_name for action_spec in action_specs}
+    assert "sample-read-item" in {action_spec.upstream_tool_name for action_spec in action_specs}
+    assert [skipped_tool.tool_name for skipped_tool in client.skipped_tools] == ["sample-bad-schema"]
+    assert client.skipped_tools[0].reason == "allOf: [] should be non-empty"
 
     collision_client: McpConnectorClient = McpConnectorClient(
         config=McpServerConfigDAO(transport_mode="mcp_http", url="https://example.test/mcp"),
@@ -653,7 +656,7 @@ async def test_oauth_connect_rejects_tampered_redirect_or_cancel_and_persists_no
             service.connect(
                 request=ConnectRequestDAO(
                     connector_id="my_mcp",
-                    adapter_reference=MCP_ADAPTER_REF,
+                    adapter_reference=GENERIC_MCP_ADAPTER_REF,
                     auth_method=ConnectorAuthMethod.OAUTH_MCP,
                     config=binding_config.model_dump(mode="json"),
                 ),

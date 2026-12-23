@@ -6,6 +6,7 @@ import asyncio
 import copy
 import fcntl
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -20,6 +21,8 @@ from typing import Optional, TypeVar
 from urllib.parse import quote
 from uuid import uuid4
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from config.cfg import SLO_HOME as _CFG_SLO_HOME
 from config.cfg import cfg as _cfg
 from src.connectors.dao import (
@@ -29,6 +32,7 @@ from src.connectors.dao import (
     ActiveBindingSnapshotDAO,
     ActiveConnectorSnapshotDAO,
     AuthorizationSnapshotFactsDAO,
+    BindingInspectionDAO,
     ConnectionStatusDAO,
     ConnectorActionClass,
     ConnectorActionSpecDAO,
@@ -46,9 +50,18 @@ from src.connectors.errors import (
     ConnectorStaleAuthorizationError,
     ConnectorSecurityError,
 )
-from src.connectors.schema import SCHEMA_VERSION, migrate
+from src.connectors.database_backup import ConnectorDatabaseBackup
+from src.connectors.schema import (
+    SCHEMA_VERSION,
+    complete_v1_tables,
+    has_connector_rows,
+    migrate,
+    needs_v1_to_v2_upgrade,
+    read_user_version,
+)
 
 _T = TypeVar("_T")
+_LOGGER: logging.Logger = logging.getLogger(__name__)
 _BUSY_TIMEOUT_SECONDS: float = 5.0
 _BUSY_TIMEOUT_MS: int = 5000
 _RECOVERY_LOCK_POLL_SECONDS: float = 0.01
@@ -56,6 +69,16 @@ _RECOVERY_LOCK_POLL_SECONDS: float = 0.01
 
 class _CorruptConnectorDatabaseError(sqlite3.DatabaseError):
     """Distinguish failed SQLite integrity probes from operational lock failures."""
+
+
+class BindingPairQueryDAO(BaseModel):
+    """Filters for one read-only binding + connection join (repository-private)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    require_connected: bool = Field(description="Keep only provider_connections.status = 'connected'.")
+    require_enabled: bool = Field(description="Keep only connector_bindings.enabled = 1.")
+    adapter_ref: Optional[str] = Field(default=None, description="Keep only this adapter reference.")
+    connector_id: Optional[str] = Field(default=None, description="Keep only this connector id.")
 
 
 class ConnectorMetadataRepository:
@@ -376,6 +399,26 @@ class ConnectorMetadataRepository:
             return ActiveConnectorSnapshotDAO()
         return self._read_active_snapshot_sync()
 
+    async def list_binding_inspections(
+        self, *, adapter_ref: Optional[str] = None, connector_id: Optional[str] = None
+    ) -> list[BindingInspectionDAO]:
+        """List binding + connection pairs of any status from a read-only connection, without secrets.
+
+        The database must already exist: this never creates, migrates or opens it read-write, and it reads
+        a v1 or v2 file alike.
+
+        Args:
+            adapter_ref (Optional[str]): Keep only bindings with this adapter reference.
+            connector_id (Optional[str]): Keep only this connector id.
+
+        Returns:
+            list[BindingInspectionDAO]: Pairs sorted by connector id; each carries only whether its
+                credential row is empty.
+        """
+        return await asyncio.to_thread(
+            self._list_binding_inspections_sync, adapter_ref=adapter_ref, connector_id=connector_id
+        )
+
     def find_adapter_ref_sync(self, *, connector_id: str) -> Optional[str]:
         """Read one custom adapter reference from a no-create, read-only connection."""
         if not os.path.lexists(self._db_path):
@@ -546,7 +589,10 @@ class ConnectorMetadataRepository:
                 self._check_database_integrity(connection=database_connection)
                 self._apply_private_file_modes()
                 self._configure_connection(connection=database_connection)
+                backup_path: Optional[Path] = self._back_up_before_migration(connection=database_connection)
                 migrate(connection=database_connection)
+                if backup_path is not None:
+                    _LOGGER.info("connectors.db upgraded to schema v2; pre-v2 backup at %s", backup_path)
                 return database_connection
             except ConnectorConfigError:
                 database_connection.close()
@@ -559,10 +605,28 @@ class ConnectorMetadataRepository:
                 self._create_private_file(path=self._db_path)
         raise RuntimeError("Connector database recovery did not produce an open connection")
 
+    def _back_up_before_migration(self, *, connection: sqlite3.Connection) -> Optional[Path]:
+        """Copy a v1 database that holds rows before the v1 -> v2 upgrade rewrites it.
+
+        Does nothing unless the file needs the upgrade. A half-created version-0 file first gets its
+        missing v1 tables, so the row check sees all five. No backup for an empty file.
+
+        Returns:
+            Optional[Path]: The backup file, or ``None`` when no backup was needed.
+        """
+        if not needs_v1_to_v2_upgrade(connection=connection):
+            return None
+        complete_v1_tables(connection=connection)
+        if not has_connector_rows(connection=connection):
+            return None
+        return ConnectorDatabaseBackup.create_before_v2_migration(
+            connection=connection, connectors_dir=self._connectors_dir
+        )
+
     @staticmethod
     def _ensure_supported_schema_version(*, connection: sqlite3.Connection) -> None:
         """Reject a future user_version before any database or file mutation."""
-        schema_version: int = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        schema_version: int = read_user_version(connection=connection)
         if schema_version > SCHEMA_VERSION:
             raise ConnectorConfigError("unsupported_schema_version")
 
@@ -680,32 +744,120 @@ class ConnectorMetadataRepository:
         database_connection: sqlite3.Connection = self._open_readonly_database()
         try:
             database_connection.execute("BEGIN DEFERRED")
-            binding_rows: list[sqlite3.Row] = database_connection.execute(
-                "SELECT b.* FROM connector_bindings AS b "
-                "JOIN provider_connections AS c ON c.connection_id = b.connection_id "
-                "WHERE c.status = 'connected' AND b.enabled = 1 ORDER BY b.connector_id"
-            ).fetchall()
-            active_bindings: list[ActiveBindingSnapshotDAO] = []
-            for binding_row in binding_rows:
-                connection_row: Optional[sqlite3.Row] = database_connection.execute(
-                    "SELECT * FROM provider_connections WHERE connection_id = ?",
-                    (binding_row["connection_id"],),
-                ).fetchone()
-                if connection_row is None:
-                    continue
-                active_bindings.append(
-                    ActiveBindingSnapshotDAO(
-                        binding=self._build_binding_dao(binding_row=binding_row),
-                        connection=self._build_connection_dao(connection_row=connection_row),
-                    )
+            binding_pairs: list[tuple[ConnectorBindingDAO, ProviderConnectionDAO]] = (
+                self._select_binding_pairs_sync(
+                    database_connection=database_connection,
+                    query=BindingPairQueryDAO(require_connected=True, require_enabled=True),
                 )
+            )
             database_connection.commit()
-            return ActiveConnectorSnapshotDAO(bindings=tuple(active_bindings))
+            return ActiveConnectorSnapshotDAO(
+                bindings=tuple(
+                    ActiveBindingSnapshotDAO(binding=binding, connection=connection)
+                    for binding, connection in binding_pairs
+                )
+            )
         except BaseException:
             database_connection.rollback()
             raise
         finally:
             database_connection.close()
+
+    def _list_binding_inspections_sync(
+        self, *, adapter_ref: Optional[str], connector_id: Optional[str]
+    ) -> list[BindingInspectionDAO]:
+        """Read every matching binding pair plus its credential emptiness from one read-only snapshot."""
+        database_connection: sqlite3.Connection = self._open_readonly_database()
+        try:
+            database_connection.execute("BEGIN DEFERRED")
+            binding_pairs: list[tuple[ConnectorBindingDAO, ProviderConnectionDAO]] = (
+                self._select_binding_pairs_sync(
+                    database_connection=database_connection,
+                    query=BindingPairQueryDAO(
+                        require_connected=False,
+                        require_enabled=False,
+                        adapter_ref=adapter_ref,
+                        connector_id=connector_id,
+                    ),
+                )
+            )
+            inspections: list[BindingInspectionDAO] = [
+                BindingInspectionDAO(
+                    binding=binding,
+                    connection=connection,
+                    credential_empty=self._is_credential_row_empty_sync(
+                        database_connection=database_connection, connection_id=connection.connection_id
+                    ),
+                )
+                for binding, connection in binding_pairs
+            ]
+            database_connection.commit()
+            return inspections
+        except BaseException:
+            database_connection.rollback()
+            raise
+        finally:
+            database_connection.close()
+
+    def _select_binding_pairs_sync(
+        self, *, database_connection: sqlite3.Connection, query: BindingPairQueryDAO
+    ) -> list[tuple[ConnectorBindingDAO, ProviderConnectionDAO]]:
+        """Run the one binding/connection join, sorted by connector id, and map both rows to DAOs.
+
+        Args:
+            database_connection (sqlite3.Connection): Read connection with ``sqlite3.Row`` rows.
+            query (BindingPairQueryDAO): Status, enabled, adapter and connector filters.
+
+        Returns:
+            list[tuple[ConnectorBindingDAO, ProviderConnectionDAO]]: Binding with its connection.
+        """
+        conditions: list[str] = []
+        parameters: list[object] = []
+        if query.require_connected:
+            conditions.append("c.status = 'connected'")
+        if query.require_enabled:
+            conditions.append("b.enabled = 1")
+        if query.adapter_ref is not None:
+            conditions.append("b.adapter_ref = ?")
+            parameters.append(query.adapter_ref)
+        if query.connector_id is not None:
+            conditions.append("b.connector_id = ?")
+            parameters.append(query.connector_id)
+        where_clause: str = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        binding_rows: list[sqlite3.Row] = database_connection.execute(
+            "SELECT b.* FROM connector_bindings AS b "
+            "JOIN provider_connections AS c ON c.connection_id = b.connection_id"
+            f"{where_clause} ORDER BY b.connector_id",
+            tuple(parameters),
+        ).fetchall()
+        binding_pairs: list[tuple[ConnectorBindingDAO, ProviderConnectionDAO]] = []
+        for binding_row in binding_rows:
+            connection_row: Optional[sqlite3.Row] = database_connection.execute(
+                "SELECT * FROM provider_connections WHERE connection_id = ?",
+                (binding_row["connection_id"],),
+            ).fetchone()
+            if connection_row is None:
+                continue
+            binding_pairs.append(
+                (
+                    self._build_binding_dao(binding_row=binding_row),
+                    self._build_connection_dao(connection_row=connection_row),
+                )
+            )
+        return binding_pairs
+
+    def _is_credential_row_empty_sync(
+        self, *, database_connection: sqlite3.Connection, connection_id: str
+    ) -> bool:
+        """Report whether a connection's credential row holds no secret; a missing row holds none either.
+
+        The row is read on its own (no join), so a binding is never dropped for lack of a credential, and
+        the credential is discarded here so no caller can see a secret value.
+        """
+        credential_row: Optional[sqlite3.Row] = database_connection.execute(
+            "SELECT * FROM provider_credentials WHERE connection_id = ?", (connection_id,)
+        ).fetchone()
+        return credential_row is None or self._build_credential_dao(credential_row=credential_row).is_empty
 
     def _find_by_provider_with_bindings_sync(
         self, *, connection: sqlite3.Connection, provider_key: str
@@ -1318,6 +1470,7 @@ class ConnectorMetadataRepository:
         """Require a credential row generation to match its provider connection."""
         if credential.credential_version != connection.credential_version:
             raise ConnectorConfigError("credential_version_mismatch")
+        connection.ensure_credential_present_when_connected(credential=credential)
 
     @staticmethod
     def _build_connection_dao(*, connection_row: sqlite3.Row) -> ProviderConnectionDAO:

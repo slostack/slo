@@ -155,10 +155,16 @@ class McpConformanceServer:
         bad_schema: bool = False,
         oauth: bool = False,
         first_access_token_lifetime_seconds: int = 3600,
+        required_bearer_token: Optional[str] = None,
+        extra_tools: tuple[Tool, ...] = (),
     ) -> None:
-        """Capture the selected fault/auth mode and initialize public test observations."""
+        """Capture the selected fault/auth mode and initialize public test observations.
+
+        ``extra_tools`` are published after the standard tools; calling one echoes its arguments.
+        """
         self._park_tool_name = park_tool_name
         self._bad_schema = bad_schema
+        self._extra_tools: tuple[Tool, ...] = extra_tools
         self._park_started = asyncio.Event()
         self._park_release = asyncio.Event()
         self._server: Optional[uvicorn.Server] = None
@@ -175,6 +181,11 @@ class McpConformanceServer:
         self.mutation_count = 0
         self.list_tools_count = 0
         self.observed_authorization: list[str] = []
+        self.observed_list_authorization: list[str] = []
+        self.require_auth: bool = oauth
+        self.refuse_posts_with: Optional[tuple[int, bytes]] = None
+        self.required_bearer_token: Optional[str] = required_bearer_token
+        self.rejection_status: int = 401
         self.server = Server("Slo conformance")
         self.server.list_tools()(self.list_tools)
         self.server.call_tool(validate_input=False)(self.call_tool)
@@ -287,11 +298,20 @@ class McpConformanceServer:
         """Decide an HTTP-layer refusal and record the observations it implies."""
         if payload.get("method") == "tools/list":
             self.list_tools_count += 1
+            self.observed_list_authorization.append(authorization)
+        if self.refuse_posts_with is not None:
+            return self.refuse_posts_with
+        if self.required_bearer_token is not None and authorization != f"Bearer {self.required_bearer_token}":
+            return self.rejection_status, b'Bearer error="invalid_token"'
         is_tool_call: bool = payload.get("method") == "tools/call"
         if is_tool_call:
             self.observed_authorization.append(authorization)
         bearer: str = authorization.removeprefix("Bearer ")
-        if self.authorization_server is not None and bearer not in self.authorization_server.access_tokens:
+        if (
+            self.require_auth
+            and self.authorization_server is not None
+            and bearer not in self.authorization_server.access_tokens
+        ):
             metadata_url: str = str(build_resource_metadata_url(AnyHttpUrl(self.url)))
             return 401, f'Bearer error="invalid_token", resource_metadata="{metadata_url}"'.encode()
         if bearer == EXPIRED_TOKEN:
@@ -342,7 +362,7 @@ class McpConformanceServer:
             tools.append(
                 Tool(name="sample-bad-schema", inputSchema={"type": "object", "properties": {}, "allOf": []})
             )
-        return tools
+        return [*tools, *self._extra_tools]
 
     async def call_tool(self, name: str, arguments: dict) -> CallToolResult:
         """Record effects before returning exact error, task or malformed output frames."""
@@ -353,7 +373,7 @@ class McpConformanceServer:
         if name == "sample-read-item":
             print(f"child stderr token={CONFORMANCE_SECRET}", file=sys.stderr, flush=True)
             data = {"item_id": arguments["item_id"]}
-        elif name == "sample-echo-structured":
+        elif name == "sample-echo-structured" or name in {tool.name for tool in self._extra_tools}:
             data = dict(arguments)
         elif name in _MUTATING_TOOLS:
             self.mutation_count += 1

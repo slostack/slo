@@ -101,3 +101,32 @@ def test_binding_config_has_exact_persisted_fields_and_detached_defaults() -> No
     assert binding_config.read_only_upstream_tools == ()
     assert binding_config.canonical_name_map == {}
     assert independent_binding.canonical_name_map == {}
+
+
+def test_with_auth_mode_changes_only_auth_mode_when_config_is_customised() -> None:
+    """Switching auth mode keeps the port, name map, read-only tools, scope sets and display name."""
+    customised_config: McpBindingConfigDAO = McpBindingConfigDAO(
+        connector_id="my_server",
+        display_name="My-Server",
+        server=McpServerConfigDAO(
+            transport_mode="mcp_http",
+            url="https://example.test/mcp",
+            oauth_redirect_port=8765,
+            timeout_seconds=12.5,
+        ),
+        auth_mode="oauth_mcp",
+        read_only_upstream_tools=("sample-read-item",),
+        canonical_name_map={"sampleCreateItem": "create_item"},
+        accepted_scope_sets_by_action={"create_item": (("items.write",),)},
+    )
+
+    switched_config: McpBindingConfigDAO = customised_config.with_auth_mode(auth_mode="none")
+
+    assert switched_config is not customised_config
+    assert switched_config.auth_mode == "none"
+    assert switched_config.server.oauth_redirect_port == 8765
+    assert switched_config.model_dump(mode="json") == {
+        **customised_config.model_dump(mode="json"),
+        "auth_mode": "none",
+    }
+    assert customised_config.auth_mode == "oauth_mcp"

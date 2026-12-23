@@ -29,6 +29,7 @@ from src.connectors.dao import (
     ActiveBindingSnapshotDAO,
     AdapterAuthRequestDAO,
     AuthResultDAO,
+    BindingInspectionDAO,
     ConnectRequestDAO,
     ConnectionStatusDAO,
     ConnectorActionClass,
@@ -122,6 +123,26 @@ class ActionDiscoveringAdapter(Protocol):
 
     async def close(self) -> None:
         """Release resources owned by this inert adapter instance."""
+        ...
+
+
+class ToolInputSchemaPolicy(Protocol):
+    """Decide whether one action's input JSON Schema may be offered to the model."""
+
+    def ensure_accepted(self, *, tool_name: str, schema: dict[str, object]) -> None:
+        """Raise ``ConnectorConfigError("unsupported_input_schema")`` when the schema is not accepted."""
+        ...
+
+
+@runtime_checkable
+class ToolInputSchemaPolicyOwningAdapter(Protocol):
+    """Adapter capability that owns the input-schema policy for the actions it discovers.
+
+    Adapters without it get the strict built-in connector schema policy.
+    """
+
+    def tool_input_schema_policy(self) -> ToolInputSchemaPolicy:
+        """Return the policy that applies to this adapter's action schemas."""
         ...
 
 
@@ -341,6 +362,11 @@ class ConnectorService:
             context=context,
         )
 
+    @property
+    def connectors_db_path(self) -> Path:
+        """Return the path of ``connectors.db`` for operator display, without opening or creating it."""
+        return self._repository.db_path
+
     async def connect(
         self, *, request: ConnectRequestDAO, callbacks: AuthCallbacksProtocol
     ) -> ConnectionStatusDAO:
@@ -404,8 +430,8 @@ class ConnectorService:
                 error=error,
             )
             raise
-        if descriptor.uses_local_session_dir:
-            return await self._promote_local_session_with_journal(
+        committed_status: ConnectionStatusDAO = (
+            await self._promote_local_session_with_journal(
                 request=request,
                 descriptor=descriptor,
                 adapter_reference=adapter_reference,
@@ -413,13 +439,16 @@ class ConnectorService:
                 baseline=baseline,
                 staging_session_dir=staging_session_dir,
             )
-        return await self._commit_authenticated_connection(
-            request=request,
-            descriptor=descriptor,
-            adapter_reference=adapter_reference,
-            auth_result=auth_result,
-            baseline=baseline,
+            if descriptor.uses_local_session_dir
+            else await self._commit_authenticated_connection(
+                request=request,
+                descriptor=descriptor,
+                adapter_reference=adapter_reference,
+                auth_result=auth_result,
+                baseline=baseline,
+            )
         )
+        return committed_status.with_warnings(warnings=auth_result.warnings)
 
     async def status(self, *, connector_id: Optional[str] = None) -> list[ConnectionStatusDAO]:
         """Read connector status without creating a missing database.
@@ -572,6 +601,157 @@ class ConnectorService:
                 revoke_shared_account=revoke_shared_account,
             )
 
+    async def ensure_connector_id_available(self, *, connector_id: str) -> None:
+        """Raise unless ``connector_id`` can be saved as a new server.
+
+        Read only: it takes no lock, writes nothing and never creates, opens read-write or upgrades
+        ``connectors.db``. It checks the reserved ids, then (only when the file exists) the read-only
+        binding inspection. The provider-key check is left to ``register_pending_binding`` under the
+        provider lock and to the commit CAS; for MCP the provider key equals the connector id, so the
+        inspection already covers it.
+
+        Args:
+            connector_id (str): Candidate connector id.
+
+        Raises:
+            ConnectorConfigError: ``connector_id_reserved``, ``connector_already_registered``.
+        """
+        self._ensure_connector_id_not_reserved(connector_id=connector_id)
+        if await self.inspect_bindings(connector_id=connector_id):
+            raise ConnectorConfigError("connector_already_registered")
+
+    async def register_pending_binding(self, *, request: ConnectRequestDAO) -> ConnectionStatusDAO:
+        """Save a binding whose sign-in has not happened yet: status ``needs_login``, empty credential.
+
+        No network I/O and no prompt. The id checks of ``ensure_connector_id_available`` are repeated under
+        the provider lock with the read-write lookups, then one atomic commit writes the connection, an
+        empty credential and the binding (no cached tools).
+
+        Checks run in the order of spec 121 section 9.0.3: the auth method is set and supported by the
+        requested adapter, then the id is not reserved, then (under the provider lock) not already bound.
+        The supported methods come from the adapter ``request.adapter_reference`` names, never from a
+        built-in that shares the id, so a reserved id with a valid request reports ``connector_id_reserved``.
+
+        Args:
+            request (ConnectRequestDAO): Connector id, adapter reference, expected auth method and config.
+                ``auth_method`` must be set and listed in the adapter descriptor.
+
+        Returns:
+            ConnectionStatusDAO: The stored state, with status ``needs_login``.
+
+        Raises:
+            ConnectorConfigError: ``unsupported_auth_method``, ``connector_id_reserved``,
+                ``connector_already_registered``, or an invalid adapter or config.
+            ConnectorSecurityError: The config carries a secret.
+            ConnectorStaleAuthorizationError: ``concurrent_first_connect_superseded`` (lost the commit CAS).
+            UnknownConnectorError: ``unknown_connector`` when the request names no adapter reference.
+        """
+        if request.auth_method is None:
+            raise ConnectorConfigError("unsupported_auth_method")
+        adapter_reference: Optional[str] = request.adapter_reference
+        descriptor: ConnectorDescriptorDAO = self._registry.resolve_custom_adapter(
+            connector_id=request.connector_id, adapter_ref=adapter_reference, config=request.config
+        ).descriptor()
+        self._ensure_auth_method_supported(descriptor=descriptor, auth_method=request.auth_method)
+        self._ensure_connector_id_not_reserved(connector_id=request.connector_id)
+        self.inspect_eligibility(connector_id=request.connector_id, descriptor=descriptor).ensure_eligible()
+        ensure_connector_config_free_of_secrets(config=request.config)
+        await self._open_repository()
+        async with self._lock_manager.provider_lock(provider_key=descriptor.provider_key):
+            await self._ensure_connector_id_unbound_under_provider_lock(
+                connector_id=request.connector_id, provider_key=descriptor.provider_key
+            )
+            now: datetime = self._clock()
+            connection: ProviderConnectionDAO = ProviderConnectionDAO(
+                connection_id=str(uuid4()),
+                provider_key=descriptor.provider_key,
+                account_label=descriptor.display_name,
+                account_subject=None,
+                auth_method=request.auth_method,
+                status=ConnectorStatus.NEEDS_LOGIN,
+                last_error_code=None,
+                granted_scopes=(),
+                expires_at=None,
+                security_version=1,
+                credential_version=1,
+                created_at=now,
+                updated_at=now,
+            )
+            binding: ConnectorBindingDAO = ConnectorBindingDAO(
+                connector_id=request.connector_id,
+                connection_id=connection.connection_id,
+                transport_mode=descriptor.default_transport_mode,
+                adapter_ref=adapter_reference,
+                enabled=True,
+                config=request.config,
+                cached_actions=(),
+                security_version=1,
+                created_at=now,
+                updated_at=now,
+            )
+            return await self._repository.commit_connection_atomic(
+                connection=connection,
+                credential=ProviderCredentialDAO.empty(credential_version=1),
+                binding=binding,
+                expected_connection_id=None,
+                expected_security_version=None,
+                expected_credential_version=None,
+            )
+
+    async def reset_binding_to_pending_login(self, *, connector_id: str) -> ConnectionStatusDAO:
+        """Replace stored secrets with an empty credential and set ``needs_login``; keep binding and policies.
+
+        Unlike a migration, this is a real change of who may do what, so it advances the connection
+        security and credential versions and the binding security version: warm sessions and running
+        tools see it as stale. Cached actions are cleared; the auth method is kept.
+
+        Args:
+            connector_id (str): Connector whose sign-in is forgotten.
+
+        Returns:
+            ConnectionStatusDAO: The stored state, with status ``needs_login``.
+
+        Raises:
+            ConnectorNotConnectedError: ``binding_not_connected`` (no binding, including one disconnected
+                between the caller's read and this call).
+            ConnectorBusyError: ``native_close_timeout`` (the warm adapter did not close in time).
+            ConnectorStaleAuthorizationError: The connection changed during the call (CAS).
+        """
+        original_binding: Optional[ConnectorBindingDAO] = await self._find_binding(connector_id=connector_id)
+        if original_binding is None:
+            raise ConnectorNotConnectedError("binding_not_connected")
+        original_connection, _credential = await self._repository.find_connection_and_credential_atomic(
+            connection_id=original_binding.connection_id
+        )
+        if original_connection is None:
+            raise ConnectorNotConnectedError("binding_not_connected")
+        async with self._lock_manager.provider_lock(provider_key=original_connection.provider_key):
+            async with self._lock_manager.lifecycle_lock(
+                connection_id=original_connection.connection_id, exclusive=True
+            ):
+                return await self._reset_binding_to_pending_login_locked(
+                    connector_id=connector_id, connection_id=original_connection.connection_id
+                )
+
+    async def inspect_bindings(
+        self, *, adapter_ref: Optional[str] = None, connector_id: Optional[str] = None
+    ) -> list[BindingInspectionDAO]:
+        """Return binding + connection pairs of any status, read only and without secret values.
+
+        Args:
+            adapter_ref (Optional[str]): Keep only bindings with this adapter reference.
+            connector_id (Optional[str]): Keep only this connector id.
+
+        Returns:
+            list[BindingInspectionDAO]: Pairs sorted by connector id; ``[]`` when ``connectors.db`` does
+                not exist (it is never created).
+        """
+        if not os.path.lexists(self._repository.db_path):
+            return []
+        return await self._repository.list_binding_inspections(
+            adapter_ref=adapter_ref, connector_id=connector_id
+        )
+
     async def set_policy(
         self, *, connector_id: str, action_id: str, mode: ActionPolicyMode
     ) -> ActionPolicyDAO:
@@ -639,7 +819,9 @@ class ConnectorService:
                     context=discovery_context
                 )
             sanitized_actions: tuple[ConnectorActionSpecDAO, ...] = self._sanitize_discovered_actions(
-                discovered_actions=discovered_actions, redactor=redactor
+                discovered_actions=discovered_actions,
+                redactor=redactor,
+                schema_policy=self._tool_input_schema_policy_of(adapter=adapter),
             )
             await self._publish_discovered_actions(
                 discovery_context=discovery_context, sanitized_actions=sanitized_actions
@@ -648,13 +830,55 @@ class ConnectorService:
         finally:
             await adapter.close()
 
+    def tool_input_schema_policy(self, *, binding: ConnectorBindingDAO) -> ToolInputSchemaPolicy:
+        """Return the input-schema policy owned by the binding's adapter.
+
+        Built-in connectors use the strict built-in policy without resolving an adapter; a custom
+        adapter supplies its own policy when it owns one.
+
+        Args:
+            binding (ConnectorBindingDAO): Persisted binding whose cached actions are being bound.
+
+        Returns:
+            ToolInputSchemaPolicy: The policy that applies to the binding's action schemas.
+
+        Raises:
+            ConnectorError: The binding references an unknown or invalid custom adapter.
+        """
+        try:
+            self._registry.get_builtin_descriptor(connector_id=binding.connector_id)
+        except UnknownConnectorError:
+            return self._tool_input_schema_policy_of(
+                adapter=self._resolve_adapter(
+                    connector_id=binding.connector_id,
+                    adapter_ref=binding.adapter_ref,
+                    config=binding.config,
+                )
+            )
+        return self._strict_tool_input_schema_policy()
+
+    @classmethod
+    def _tool_input_schema_policy_of(cls, *, adapter: ConnectorAdapter) -> ToolInputSchemaPolicy:
+        """Return the adapter's own schema policy, else the strict built-in policy."""
+        if isinstance(adapter, ToolInputSchemaPolicyOwningAdapter):
+            return adapter.tool_input_schema_policy()
+        return cls._strict_tool_input_schema_policy()
+
+    @staticmethod
+    def _strict_tool_input_schema_policy() -> ToolInputSchemaPolicy:
+        """Return the strict built-in connector schema policy."""
+        from src.connectors.tools.factory import StrictToolInputSchemaPolicy
+
+        return StrictToolInputSchemaPolicy()
+
     @staticmethod
     def _sanitize_discovered_actions(
-        *, discovered_actions: tuple[ConnectorActionSpecDAO, ...], redactor: SecretRedactor
+        *,
+        discovered_actions: tuple[ConnectorActionSpecDAO, ...],
+        redactor: SecretRedactor,
+        schema_policy: ToolInputSchemaPolicy,
     ) -> tuple[ConnectorActionSpecDAO, ...]:
-        """Scrub discovered metadata and enforce the single bounded tool-schema policy before caching."""
-        from src.connectors.tools.factory import ConnectorToolFactory
-
+        """Scrub discovered metadata and enforce the adapter's bounded tool-schema policy before caching."""
         sanitized_actions: tuple[ConnectorActionSpecDAO, ...] = tuple(
             ConnectorActionSpecDAO.model_validate(
                 redactor.redact_payload(payload=action_spec.model_dump(mode="python"))
@@ -662,7 +886,10 @@ class ConnectorService:
             for action_spec in discovered_actions
         )
         for action_spec in sanitized_actions:
-            ConnectorToolFactory.ensure_supported_schema(schema=dict(action_spec.input_json_schema))
+            schema_policy.ensure_accepted(
+                tool_name=action_spec.upstream_tool_name or action_spec.action_id,
+                schema=dict(action_spec.input_json_schema),
+            )
         return sanitized_actions
 
     async def _publish_discovered_actions(
@@ -1825,9 +2052,9 @@ class ConnectorService:
             return False
         if request.force_reauth or request.auth_method not in (None, existing_connection.auth_method):
             return False
-        return existing_connection.auth_method is ConnectorAuthMethod.API_TOKEN or set(
-            requested_scopes
-        ).issubset(existing_connection.granted_scopes)
+        return existing_connection.auth_method.is_scope_exempt or set(requested_scopes).issubset(
+            existing_connection.granted_scopes
+        )
 
     async def _reuse_compatible_connection(
         self,
@@ -2703,9 +2930,9 @@ class ConnectorService:
             raise ConnectorStaleAuthorizationError("concurrent_first_connect_superseded")
         if current_connection.status is not ConnectorStatus.CONNECTED:
             raise ConnectorStaleAuthorizationError("concurrent_first_connect_superseded")
-        if current_connection.auth_method is not ConnectorAuthMethod.API_TOKEN and not set(
-            requested_scopes
-        ).issubset(current_connection.granted_scopes):
+        if not current_connection.auth_method.is_scope_exempt and not set(requested_scopes).issubset(
+            current_connection.granted_scopes
+        ):
             raise ConnectorStaleAuthorizationError("concurrent_first_connect_superseded")
         persisted_adapter_reference: Optional[str] = self._select_binding_adapter_ref(
             request_adapter_reference=adapter_reference,
@@ -3023,6 +3250,70 @@ class ConnectorService:
             descriptor.experimental_env_var and os.environ.get(descriptor.experimental_env_var) == "1"
         )
 
+    def _ensure_connector_id_not_reserved(self, *, connector_id: str) -> None:
+        """Reject a built-in or hidden connector id and a built-in provider key."""
+        if self._registry.is_reserved_identifier(identifier=connector_id):
+            raise ConnectorConfigError("connector_id_reserved")
+
+    async def _ensure_connector_id_unbound_under_provider_lock(
+        self, *, connector_id: str, provider_key: str
+    ) -> None:
+        """Reject an id or provider key that already has a row, using the read-write lookups."""
+        existing_binding: Optional[ConnectorBindingDAO] = await self._repository.find_binding(
+            connector_id=connector_id
+        )
+        existing_connection, _bindings = await self._repository.find_by_provider_with_bindings(
+            provider_key=provider_key
+        )
+        if existing_binding is not None or existing_connection is not None:
+            raise ConnectorConfigError("connector_already_registered")
+
+    async def _reset_binding_to_pending_login_locked(
+        self, *, connector_id: str, connection_id: str
+    ) -> ConnectionStatusDAO:
+        """Re-read under the provider and lifecycle locks, close the warm adapter, then commit the reset."""
+        binding: Optional[ConnectorBindingDAO] = await self._repository.find_binding(
+            connector_id=connector_id
+        )
+        if binding is None or binding.connection_id != connection_id:
+            raise ConnectorNotConnectedError("binding_not_connected")
+        connection, _credential = await self._repository.find_connection_and_credential_atomic(
+            connection_id=connection_id
+        )
+        if connection is None:
+            raise ConnectorNotConnectedError("binding_not_connected")
+        warm_adapter: Optional[ConnectorAdapter] = self._warm_adapters_by_connection_id.pop(
+            connection_id, None
+        )
+        if warm_adapter is not None:
+            await self._close_adapter_before_wipe(adapter=warm_adapter)
+        now: datetime = self._clock()
+        reset_credential_version: int = connection.credential_version + 1
+        return await self._repository.commit_connection_atomic(
+            connection=connection.model_copy(
+                update={
+                    "status": ConnectorStatus.NEEDS_LOGIN,
+                    "last_error_code": None,
+                    "granted_scopes": (),
+                    "expires_at": None,
+                    "security_version": connection.security_version + 1,
+                    "credential_version": reset_credential_version,
+                    "updated_at": now,
+                }
+            ),
+            credential=ProviderCredentialDAO.empty(credential_version=reset_credential_version),
+            binding=binding.model_copy(
+                update={
+                    "cached_actions": (),
+                    "security_version": binding.security_version + 1,
+                    "updated_at": now,
+                }
+            ),
+            expected_connection_id=connection.connection_id,
+            expected_security_version=connection.security_version,
+            expected_credential_version=connection.credential_version,
+        )
+
     async def _find_binding(self, *, connector_id: str) -> Optional[ConnectorBindingDAO]:
         """Open persistence only for a lifecycle operation and find its binding."""
         await self._open_repository()
@@ -3104,7 +3395,7 @@ class ConnectorService:
             )
             warning_messages: list[str] = []
             remote_revoked: bool = False
-            if revoke_remote and credential is not None:
+            if revoke_remote and credential is not None and not credential.is_empty:
                 remote_revoked = await self._revoke_remote_best_effort(
                     adapter=adapter,
                     connection=connection,

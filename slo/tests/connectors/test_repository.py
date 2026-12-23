@@ -150,7 +150,7 @@ async def test_cross_process_corrupt_db_quarantine_and_zero_mutation_future_guar
     future_path: Path = future_dir / "connectors.db"
     future_connection: sqlite3.Connection = sqlite3.connect(future_path)
     future_connection.execute("PRAGMA journal_mode=DELETE")
-    future_connection.execute("PRAGMA user_version=2")
+    future_connection.execute("PRAGMA user_version=3")
     future_connection.execute("CREATE TABLE future_table (value TEXT)")
     future_connection.commit()
     future_connection.close()
@@ -168,7 +168,7 @@ async def test_cross_process_corrupt_db_quarantine_and_zero_mutation_future_guar
     check_connection: sqlite3.Connection = sqlite3.connect(future_path)
     try:
         assert check_connection.execute("PRAGMA journal_mode").fetchone() == ("delete",)
-        assert check_connection.execute("PRAGMA user_version").fetchone() == (2,)
+        assert check_connection.execute("PRAGMA user_version").fetchone() == (3,)
     finally:
         check_connection.close()
 

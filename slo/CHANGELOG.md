@@ -34,6 +34,11 @@ with Claude models available through `claude-bridge` (spec 122).
 
 - ChatGPT-sign-in models each get their own HTTP connection. Closing one model no
   longer breaks later requests with "client has been closed".
+- A sidebar test no longer fails at random. It sampled the sidebar's phase and
+  could read "ready" after the next turn had already finished, when "ready" is
+  correct. It now records every phase the sidebar hands the view until the typed
+  message starts its turn, so a wrong "ready" is always caught and a correct one
+  never is. The sidebar itself was already correct.
 
 ### Known limits
 

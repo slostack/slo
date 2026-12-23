@@ -167,14 +167,12 @@ def test_registry_keeps_hidden_tdlib_descriptor_and_adapter_for_legacy_rows() ->
 def test_registry_configures_generic_mcp_adapter_before_descriptor_validation() -> None:
     """Reconstruct the inert MCP adapter from persisted config and fail closed on missing or unsafe config."""
     from src.connectors.errors import ConnectorSecurityError
-    from src.connectors.mcp.adapter import MCP_ADAPTER_REF, GenericMcpConnectorAdapter
-
+    from src.connectors.mcp.adapter import GenericMcpConnectorAdapter
     from src.connectors.registry import GENERIC_MCP_ADAPTER_REF
 
-    assert GENERIC_MCP_ADAPTER_REF == MCP_ADAPTER_REF
     registry: ConnectorRegistry = ConnectorRegistry()
     adapter = registry.resolve(
-        connector_id="my_mcp", adapter_ref=MCP_ADAPTER_REF, config=_mcp_binding_config()
+        connector_id="my_mcp", adapter_ref=GENERIC_MCP_ADAPTER_REF, config=_mcp_binding_config()
     )
 
     assert isinstance(adapter, GenericMcpConnectorAdapter)
@@ -182,23 +180,23 @@ def test_registry_configures_generic_mcp_adapter_before_descriptor_validation() 
     assert adapter.descriptor().display_name == "My MCP"
     assert adapter.descriptor().default_transport_mode is ConnectorTransportMode.MCP_HTTP
     with pytest.raises(ConnectorConfigError, match="mcp_binding_config_missing"):
-        registry.resolve(connector_id="my_mcp", adapter_ref=MCP_ADAPTER_REF)
+        registry.resolve(connector_id="my_mcp", adapter_ref=GENERIC_MCP_ADAPTER_REF)
     with pytest.raises(ConnectorConfigError, match="adapter_descriptor_mismatch"):
         registry.resolve(
             connector_id="my_mcp",
-            adapter_ref=MCP_ADAPTER_REF,
+            adapter_ref=GENERIC_MCP_ADAPTER_REF,
             config=_mcp_binding_config(connector_id="other_mcp"),
         )
     with pytest.raises(ConnectorConfigError, match="mcp_binding_config_invalid"):
         registry.resolve(
             connector_id="my_mcp",
-            adapter_ref=MCP_ADAPTER_REF,
+            adapter_ref=GENERIC_MCP_ADAPTER_REF,
             config={**_mcp_binding_config(), "unexpected": "field"},
         )
     unsafe_config: dict[str, object] = _mcp_binding_config()
     unsafe_config["server"] = {"transport_mode": "mcp_http", "url": "https://example.test/mcp?token=x"}
     with pytest.raises(ConnectorSecurityError):
-        registry.resolve(connector_id="my_mcp", adapter_ref=MCP_ADAPTER_REF, config=unsafe_config)
+        registry.resolve(connector_id="my_mcp", adapter_ref=GENERIC_MCP_ADAPTER_REF, config=unsafe_config)
     custom_adapter = registry.resolve(
         connector_id="custom_test",
         adapter_ref="tests.connectors.test_registry:InertConnector",

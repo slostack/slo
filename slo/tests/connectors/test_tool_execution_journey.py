@@ -1637,10 +1637,10 @@ class McpApiTokenCallbacks:
         raise AssertionError("API-token MCP connect has no manual redirect")
 
 
-async def test_cli_generic_mcp_connect_fails_closed_without_auth_model_and_persists_nothing(
+async def test_cli_generic_mcp_connect_connects_open_server_when_http_auth_is_none(
     tmp_path: Path,
 ) -> None:
-    """Reach the generic MCP adapter from a CLI process and keep unauthenticated MCP fail-closed."""
+    """Connect an open HTTP MCP server from a CLI process, storing auth_method none and an empty credential."""
     from tests.connectors._mcp_conformance_server import McpConformanceServer
 
     connectors_dir: Path = tmp_path / "connectors"
@@ -1658,6 +1658,57 @@ async def test_cli_generic_mcp_connect_fails_closed_without_auth_model_and_persi
                 "sample-read-item",
             ],
         )
+    assert exit_code == 0, stderr
+    with sqlite3.connect(connectors_dir / "connectors.db") as database:
+        assert database.execute("SELECT COUNT(*) FROM connector_bindings").fetchone() == (1,)
+        assert database.execute("SELECT auth_method FROM provider_connections").fetchall() == [("none",)]
+        assert database.execute(
+            "SELECT access_token, refresh_token, session_key, extra_secrets_json FROM provider_credentials"
+        ).fetchall() == [(None, None, None, "{}")]
+
+
+async def test_cli_generic_mcp_connect_skips_unusable_tool_with_a_stderr_warning(tmp_path: Path) -> None:
+    """`slo connect --mcp-http` saves the usable tools and warns on stderr, never stdout, about the bad one."""
+    from tests.connectors._mcp_conformance_server import McpConformanceServer
+
+    connectors_dir: Path = tmp_path / "connectors"
+    async with McpConformanceServer(bad_schema=True) as conformance_server:
+        exit_code, stdout, stderr = await _run_cli_process(
+            connectors_dir=connectors_dir,
+            arguments=["connect", "my_mcp", "--mcp-http", conformance_server.url, "--mcp-auth", "none"],
+        )
+    assert exit_code == 0, stderr
+    assert (
+        'connector warning: skipped MCP tool "sample-bad-schema": unsupported_input_schema '
+        "(allOf: [] should be non-empty)"
+    ) in stderr.splitlines()
+    assert "sample-bad-schema" not in stdout
+    with sqlite3.connect(connectors_dir / "connectors.db") as database:
+        (cached_actions_json,) = database.execute(
+            "SELECT cached_actions_json FROM connector_bindings"
+        ).fetchone()
+    cached_tool_names: set[str] = {action["upstream_tool_name"] for action in json.loads(cached_actions_json)}
+    assert "sample-read-item" in cached_tool_names and "sample-bad-schema" not in cached_tool_names
+
+
+async def test_cli_generic_mcp_connect_still_fails_closed_when_stdio_auth_is_none(
+    tmp_path: Path,
+) -> None:
+    """Keep unauthenticated stdio MCP fail-closed and persist nothing."""
+    connectors_dir: Path = tmp_path / "connectors"
+    exit_code, _stdout, stderr = await _run_cli_process(
+        connectors_dir=connectors_dir,
+        arguments=[
+            "connect",
+            "my_mcp",
+            "--mcp-stdio",
+            "python",
+            "--mcp-auth",
+            "none",
+            "--mcp-read-action",
+            "sample-read-item",
+        ],
+    )
     assert exit_code == 2, stderr
     assert "connector error: mcp_unauthenticated_model_contract_pending" in stderr
     if (connectors_dir / "connectors.db").exists():
@@ -1671,7 +1722,8 @@ async def test_generic_mcp_connect_then_fresh_service_binds_refreshes_and_reads_
     """Connect via the CLI flag model, then bind, refresh and read MCP tools from a fresh service."""
     from src.cli.connector_dispatch import McpConnectOptionsDAO
     from src.connectors.dao import ConnectRequestDAO
-    from src.connectors.mcp.adapter import MCP_ADAPTER_REF, McpBindingConfigDAO
+    from src.connectors.mcp.adapter import McpBindingConfigDAO
+    from src.connectors.registry import GENERIC_MCP_ADAPTER_REF
     from tests.connectors._mcp_conformance_server import McpConformanceServer
 
     connectors_dir: Path = tmp_path / "connectors"
@@ -1690,7 +1742,7 @@ async def test_generic_mcp_connect_then_fresh_service_binds_refreshes_and_reads_
             await connect_service.connect(
                 request=ConnectRequestDAO(
                     connector_id="my_mcp",
-                    adapter_reference=MCP_ADAPTER_REF,
+                    adapter_reference=GENERIC_MCP_ADAPTER_REF,
                     auth_method=mcp_options.connector_auth_method(),
                     config=mcp_options.to_binding_config(connector_id="my_mcp"),
                 ),
@@ -1704,7 +1756,7 @@ async def test_generic_mcp_connect_then_fresh_service_binds_refreshes_and_reads_
                 "SELECT adapter_ref, config_json, cached_actions_json, security_version "
                 "FROM connector_bindings WHERE connector_id = 'my_mcp'"
             ).fetchone()
-        assert adapter_ref == MCP_ADAPTER_REF
+        assert adapter_ref == GENERIC_MCP_ADAPTER_REF
         binding_config: McpBindingConfigDAO = McpBindingConfigDAO.model_validate_json(config_json)
         assert binding_config.server.url == conformance_server.url
         assert binding_config.canonical_name_map == {"sampleCreateItem": "create_item"}
@@ -1757,7 +1809,8 @@ async def test_generic_mcp_reconnect_reuses_same_binding_and_rediscovers_changed
     """
     from src.cli.connector_dispatch import McpConnectOptionsDAO
     from src.connectors.dao import ConnectRequestDAO
-    from src.connectors.mcp.adapter import MCP_ADAPTER_REF, McpBindingConfigDAO
+    from src.connectors.mcp.adapter import McpBindingConfigDAO
+    from src.connectors.registry import GENERIC_MCP_ADAPTER_REF
     from tests.connectors._mcp_conformance_server import McpConformanceServer
 
     connectors_dir: Path = tmp_path / "connectors"
@@ -1775,7 +1828,7 @@ async def test_generic_mcp_reconnect_reuses_same_binding_and_rediscovers_changed
             await connect_service.connect(
                 request=ConnectRequestDAO(
                     connector_id="my_mcp",
-                    adapter_reference=MCP_ADAPTER_REF,
+                    adapter_reference=GENERIC_MCP_ADAPTER_REF,
                     auth_method=mcp_options.connector_auth_method(),
                     config=mcp_options.to_binding_config(connector_id="my_mcp"),
                 ),

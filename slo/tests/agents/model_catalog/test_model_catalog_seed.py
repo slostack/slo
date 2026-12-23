@@ -4,6 +4,13 @@ from __future__ import annotations
 
 import pytest
 
+from src.agents.model_catalog.dao import (
+    ModelCatalogEntryDAO,
+    ModelCatalogSnapshotDAO,
+    ModelReasoningProfileDAO,
+    ModelRuntimeProfileDAO,
+    ReasoningLevel,
+)
 from src.agents.model_catalog.seed import SeedModelCatalog
 from src.auth.credential_dao import ProviderName
 
@@ -430,6 +437,8 @@ class TestAstraSeedEntry:
                 "gpt-6.2-astra",
                 "gpt-6.2-sol",
                 "gpt-6.1-terra",
+                "gpt-6.3-astra",
+                "gpt-5.6-cyber",
             }:
                 continue
             assert entry.reasoning_profile.provider_reasoning_required is False, model_name
@@ -449,3 +458,349 @@ class TestAstraSeedEntry:
         template = next(t for t in snapshot.templates if "gpt-5." in t.family_patterns)
         assert "max" not in template.reasoning_profile.supported_levels
         assert template.reasoning_profile.provider_reasoning_required is False
+
+
+class TestSpec122AdmittedSeedEntries:
+    """Spec 122 admitted catalog records; expected values come from the contract."""
+
+    EXPECTED_ANTHROPIC_RUNTIME: dict[str, object] = {
+        "max_tokens": 128_000,
+        "context_window": 1_000_000,
+        "streaming": True,
+        "requests_per_minute": 60,
+        "tokens_per_minute": 200_000,
+        "automatic_retry_attempts": 2,
+        "local_retry_wait_cap_seconds": 30,
+    }
+    EXPECTED_KIMI_RUNTIME: dict[str, object] = {
+        "max_tokens": 32_768,
+        "context_window": 1_048_576,
+        "streaming": True,
+        "requests_per_minute": 20,
+        "tokens_per_minute": 200_000,
+        "automatic_retry_attempts": 3,
+        "local_retry_wait_cap_seconds": 30,
+    }
+    EXPECTED_OPENAI_REASONING: dict[str, object] = {
+        "supported_levels": ("off", "minimal", "low", "medium", "high", "xhigh", "max"),
+        "default_level": "medium",
+        "provider_effort_map": {
+            "off": "low",
+            "minimal": "low",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max",
+        },
+        "provider_budget_map": {},
+        "provider_reasoning_required": True,
+        "forbid_sampling_parameters_when_enabled": True,
+        "chatgpt_codex_off_effort": None,
+    }
+    """Mirrors the seed's ``_gpt6_reasoning_profile(provider_reasoning_required=True)`` output."""
+
+    def expected_anthropic_reasoning_dump(self, *, supports_xhigh: bool) -> dict[str, object]:
+        """Build the expected adaptive Anthropic reasoning profile from the contract.
+
+        Args:
+            supports_xhigh: Whether the entry supports Slo's xhigh tier.
+
+        Returns:
+            dict[str, object]: The exact ``model_dump`` of the admitted profile.
+        """
+        supported_levels: list[str] = ["off", "minimal", "low", "medium", "high"]
+        provider_effort_map: dict[str, str] = {
+            "minimal": "low",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+        }
+        if supports_xhigh:
+            supported_levels.append("xhigh")
+            provider_effort_map["xhigh"] = "high"
+        return {
+            "supported_levels": tuple(supported_levels),
+            "default_level": "high",
+            "provider_effort_map": provider_effort_map,
+            "provider_budget_map": {},
+            "provider_reasoning_required": False,
+            "forbid_sampling_parameters_when_enabled": False,
+            "chatgpt_codex_off_effort": None,
+        }
+
+    @pytest.mark.parametrize(
+        "model_name,display_name,supports_xhigh",
+        [
+            ("claude-opus-5-6", "Claude Opus 5.6", True),
+            ("claude-sonnet-5-6", "Claude Sonnet 5.6", False),
+            ("claude-fable-5-2", "Claude Fable 5.2", False),
+            ("claude-fable-5-1", "Claude Fable 5.1", False),
+            ("claude-mythos-5-1", "Claude Mythos 5.1", False),
+            ("claude-mythos-5-2", "Claude Mythos 5.2", False),
+            ("claude-opus-5", "Claude Opus 5", True),
+            ("claude-sonnet-5", "Claude Sonnet 5", False),
+        ],
+    )
+    def test_admitted_anthropic_entries_match_the_contract(
+        self, model_name: str, display_name: str, supports_xhigh: bool
+    ) -> None:
+        """Each admitted Anthropic record carries the exact contract identity and profiles."""
+        snapshot = SeedModelCatalog.load()
+
+        entry = snapshot.entries[model_name]
+        assert entry.provider is ProviderName.ANTHROPIC
+        assert entry.display_name == display_name
+        assert entry.support_tier == "first_class"
+        assert entry.visible_in_picker is True
+        assert entry.aliases == ()
+        assert entry.api_model_name is None
+        assert entry.availability == "available"
+        assert entry.capabilities is None
+        assert entry.supports_chatgpt_codex is True
+        assert entry.requires_responses_api is False
+        assert entry.runtime_profile.model_dump() == self.EXPECTED_ANTHROPIC_RUNTIME
+        assert entry.reasoning_profile.model_dump() == self.expected_anthropic_reasoning_dump(
+            supports_xhigh=supports_xhigh
+        )
+
+    @pytest.mark.parametrize(
+        "model_name,display_name,context_window,supports_chatgpt_codex",
+        [
+            ("gpt-6.3-astra", "GPT-6.3 Astra", 922_000, True),
+            ("gpt-5.6-cyber", "GPT-5.6 Cyber", 272_000, False),
+        ],
+    )
+    def test_admitted_openai_entries_match_the_contract(
+        self,
+        model_name: str,
+        display_name: str,
+        context_window: int,
+        supports_chatgpt_codex: bool,
+    ) -> None:
+        """Each admitted OpenAI record mirrors gpt-6.2-astra except its window and Codex flag."""
+        snapshot = SeedModelCatalog.load()
+
+        entry = snapshot.entries[model_name]
+        assert entry.provider is ProviderName.OPENAI
+        assert entry.display_name == display_name
+        assert entry.support_tier == "first_class"
+        assert entry.visible_in_picker is True
+        assert entry.aliases == ()
+        assert entry.api_model_name is None
+        assert entry.availability == "available"
+        assert entry.capabilities is None
+        assert entry.supports_chatgpt_codex is supports_chatgpt_codex
+        assert entry.requires_responses_api is True
+        assert entry.runtime_profile.model_dump() == {
+            "max_tokens": 128_000,
+            "context_window": context_window,
+            "streaming": True,
+            "requests_per_minute": 500,
+            "tokens_per_minute": 500_000,
+            "automatic_retry_attempts": 2,
+            "local_retry_wait_cap_seconds": 30,
+        }
+        assert entry.reasoning_profile.model_dump() == self.EXPECTED_OPENAI_REASONING
+
+    @pytest.mark.parametrize(
+        "model_name,display_name,api_model_name,max_tokens",
+        [
+            ("k3.2-flash", "Kimi K3.2 Flash", None, 32_768),
+            ("kimi-k3.1-pro", "Kimi K3.1 Pro", "k3.1-pro", 131_072),
+            ("kimi-k3.1-pro-highspeed", "Kimi K3.1 Pro Highspeed", "k3.1-pro-highspeed", 131_072),
+        ],
+    )
+    def test_admitted_kimi_entries_match_the_contract(
+        self, model_name: str, display_name: str, api_model_name: str | None, max_tokens: int
+    ) -> None:
+        """Each admitted Kimi record carries the K3 reasoning profile, its wire ID and max output."""
+        snapshot = SeedModelCatalog.load()
+
+        entry = snapshot.entries[model_name]
+        assert entry.provider is ProviderName.KIMI_FOR_CODING
+        assert entry.display_name == display_name
+        assert entry.support_tier == "first_class"
+        assert entry.visible_in_picker is True
+        assert entry.aliases == ()
+        assert entry.api_model_name == api_model_name
+        assert entry.availability == "available"
+        assert entry.capabilities is None
+        assert entry.supports_chatgpt_codex is True
+        assert entry.requires_responses_api is False
+        assert entry.runtime_profile.model_dump() == {**self.EXPECTED_KIMI_RUNTIME, "max_tokens": max_tokens}
+        assert entry.reasoning_profile.model_dump() == {
+            "supported_levels": ("low", "high", "xhigh"),
+            "default_level": "xhigh",
+            "provider_effort_map": {"low": "low", "high": "high", "xhigh": "max"},
+            "provider_budget_map": {},
+            "provider_reasoning_required": False,
+            "forbid_sampling_parameters_when_enabled": False,
+            "chatgpt_codex_off_effort": None,
+        }
+
+    def test_claude_fable_window_correction_keeps_everything_else(self) -> None:
+        """The claude-fable capacity correction changes only its context window."""
+        snapshot = SeedModelCatalog.load()
+
+        entry = snapshot.entries["claude-fable"]
+        assert entry.provider is ProviderName.ANTHROPIC
+        assert entry.display_name == "Claude Fable"
+        assert entry.support_tier == "first_class"
+        assert entry.visible_in_picker is True
+        assert entry.aliases == ()
+        assert entry.api_model_name == "claude-fable-5"
+        assert entry.availability == "available"
+        assert entry.capabilities is None
+        assert entry.supports_chatgpt_codex is True
+        assert entry.requires_responses_api is False
+        assert entry.runtime_profile.model_dump() == {
+            **self.EXPECTED_ANTHROPIC_RUNTIME,
+            "max_tokens": 64_000,
+        }
+        assert entry.reasoning_profile.model_dump() == self.expected_anthropic_reasoning_dump(
+            supports_xhigh=False
+        )
+
+    def test_blocked_and_duplicate_names_stay_out_of_the_catalog(self) -> None:
+        """claude-fable-5 is never admitted, and no aliases appear."""
+        snapshot = SeedModelCatalog.load()
+
+        assert "claude-fable-5" not in snapshot.entries
+        assert "claude-mythos-5-2" not in snapshot.aliases
+        assert "claude-fable-5" not in snapshot.aliases
+        assert "mythos-5-1" not in snapshot.aliases
+        assert "mythos-5-2" not in snapshot.aliases
+        assert "sonnet-5" not in snapshot.aliases
+        assert "fable-5" not in snapshot.aliases
+
+    def test_admitted_entries_keep_existing_validation_rules(self) -> None:
+        """A snapshot containing only admitted-entry shapes stays valid end to end."""
+        reasoning_k3 = ModelReasoningProfileDAO(
+            supported_levels=("low", "high", "xhigh"),
+            default_level="xhigh",
+            provider_effort_map={"low": "low", "high": "high", "xhigh": "max"},
+        )
+        entries: list[ModelCatalogEntryDAO] = []
+        for model_name, display_name, supports_xhigh in [
+            ("claude-opus-5-6", "Claude Opus 5.6", True),
+            ("claude-sonnet-5-6", "Claude Sonnet 5.6", False),
+            ("claude-fable-5-2", "Claude Fable 5.2", False),
+            ("claude-fable-5-1", "Claude Fable 5.1", False),
+            ("claude-mythos-5-1", "Claude Mythos 5.1", False),
+            ("claude-mythos-5-2", "Claude Mythos 5.2", False),
+            ("claude-opus-5", "Claude Opus 5", True),
+            ("claude-sonnet-5", "Claude Sonnet 5", False),
+        ]:
+            supported_levels: list[ReasoningLevel] = ["off", "minimal", "low", "medium", "high"]
+            provider_effort_map: dict[ReasoningLevel, str] = {
+                "minimal": "low",
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+            }
+            if supports_xhigh:
+                supported_levels.append("xhigh")
+                provider_effort_map["xhigh"] = "high"
+            entries.append(
+                ModelCatalogEntryDAO(
+                    model_name=model_name,
+                    display_name=display_name,
+                    provider=ProviderName.ANTHROPIC,
+                    support_tier="first_class",
+                    visible_in_picker=True,
+                    aliases=(),
+                    api_model_name=None,
+                    runtime_profile=ModelRuntimeProfileDAO(
+                        max_tokens=128_000,
+                        context_window=1_000_000,
+                        streaming=True,
+                        requests_per_minute=60,
+                        tokens_per_minute=200_000,
+                        automatic_retry_attempts=2,
+                        local_retry_wait_cap_seconds=30,
+                    ),
+                    reasoning_profile=ModelReasoningProfileDAO(
+                        supported_levels=tuple(supported_levels),
+                        default_level="high",
+                        provider_effort_map=provider_effort_map,
+                    ),
+                )
+            )
+        for model_name, display_name, context_window, supports_chatgpt_codex in [
+            ("gpt-6.3-astra", "GPT-6.3 Astra", 922_000, True),
+            ("gpt-5.6-cyber", "GPT-5.6 Cyber", 272_000, False),
+        ]:
+            entries.append(
+                ModelCatalogEntryDAO(
+                    model_name=model_name,
+                    display_name=display_name,
+                    provider=ProviderName.OPENAI,
+                    support_tier="first_class",
+                    visible_in_picker=True,
+                    aliases=(),
+                    api_model_name=None,
+                    supports_chatgpt_codex=supports_chatgpt_codex,
+                    requires_responses_api=True,
+                    runtime_profile=ModelRuntimeProfileDAO(
+                        max_tokens=128_000,
+                        context_window=context_window,
+                        streaming=True,
+                        requests_per_minute=500,
+                        tokens_per_minute=500_000,
+                        automatic_retry_attempts=2,
+                        local_retry_wait_cap_seconds=30,
+                    ),
+                    reasoning_profile=ModelReasoningProfileDAO(
+                        supported_levels=("off", "minimal", "low", "medium", "high", "xhigh", "max"),
+                        default_level="medium",
+                        provider_effort_map={
+                            "off": "low",
+                            "minimal": "low",
+                            "low": "low",
+                            "medium": "medium",
+                            "high": "high",
+                            "xhigh": "xhigh",
+                            "max": "max",
+                        },
+                        provider_budget_map={},
+                        provider_reasoning_required=True,
+                        forbid_sampling_parameters_when_enabled=True,
+                    ),
+                )
+            )
+        for model_name, display_name, api_model_name in [
+            ("k3.2-flash", "Kimi K3.2 Flash", None),
+            ("kimi-k3.1-pro", "Kimi K3.1 Pro", "k3.1-pro"),
+            ("kimi-k3.1-pro-highspeed", "Kimi K3.1 Pro Highspeed", "k3.1-pro-highspeed"),
+        ]:
+            entries.append(
+                ModelCatalogEntryDAO(
+                    model_name=model_name,
+                    display_name=display_name,
+                    provider=ProviderName.KIMI_FOR_CODING,
+                    support_tier="first_class",
+                    visible_in_picker=True,
+                    aliases=(),
+                    api_model_name=api_model_name,
+                    runtime_profile=ModelRuntimeProfileDAO(
+                        max_tokens=32_768,
+                        context_window=1_048_576,
+                        streaming=True,
+                        requests_per_minute=20,
+                        tokens_per_minute=200_000,
+                        automatic_retry_attempts=3,
+                        local_retry_wait_cap_seconds=30,
+                    ),
+                    reasoning_profile=reasoning_k3,
+                )
+            )
+
+        snapshot = ModelCatalogSnapshotDAO(
+            schema_version="1",
+            generated_at="2026-12-22T00:00:00+00:00",
+            entries={entry.model_name: entry for entry in entries},
+            aliases={},
+            templates=(),
+        )
+        assert set(snapshot.entries) == {entry.model_name for entry in entries}

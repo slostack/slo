@@ -26,10 +26,12 @@ and the parent spec at
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from typing import Any, Optional
 
+import openai
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
 from typing import Protocol, runtime_checkable
@@ -45,6 +47,32 @@ __all__ = [
     "extract_chatgpt_account_id",
     "openai_reasoning_payload",
 ]
+
+
+class ModelOwnedAsyncHttpxClient(openai.DefaultAsyncHttpxClient):
+    """Async HTTP client owned by exactly one ChatGPT-lane chat model.
+
+    Without an injected client, ``ChatOpenAI`` borrows a process-wide
+    ``lru_cache``-d httpx client keyed by base URL. Closing one model's SDK
+    client (``root_async_client.close()``) would then close the client every
+    later ChatGPT-lane model in the process sends through. Giving each model
+    its own client keeps release local to its owner, the same ownership the
+    OpenAI SDK applies to clients it builds itself.
+    """
+
+    def __del__(self) -> None:
+        """Release pooled connections when the owning model is collected.
+
+        Mirrors the OpenAI SDK's own client wrapper: schedule ``aclose`` on
+        the running loop, and leave socket cleanup to the interpreter when no
+        loop is running.
+        """
+        if self.is_closed:
+            return
+        try:
+            asyncio.get_running_loop().create_task(self.aclose())
+        except Exception:  # noqa: S110 - finalizers must never raise
+            pass
 
 
 @runtime_checkable
@@ -185,7 +213,7 @@ def build_chatgpt_backed_chat_openai(
             ``httpx.AsyncClient``. Wired through to the underlying
             ``openai-python`` client so tests can inject a
             ``MockTransport`` and capture the outbound request. ``None``
-            lets ``ChatOpenAI`` build its own client in production.
+            gives the model its own ``ModelOwnedAsyncHttpxClient``.
 
     Returns:
         ChatOpenAI: A ready-to-bind chat model configured for the
@@ -243,6 +271,8 @@ def chatgpt_backend_client_fields(
         max_retries (int): SDK retries after the initial request.
         http_async_client (Optional[Any]): Optional pre-built
             ``httpx.AsyncClient`` so tests can inject a ``MockTransport``.
+            ``None`` builds a fresh ``ModelOwnedAsyncHttpxClient`` so the
+            model never shares a process-wide cached client.
 
     Returns:
         dict[str, Any]: Keyword arguments for a ``ChatOpenAI`` subclass.
@@ -269,5 +299,7 @@ def chatgpt_backend_client_fields(
         "streaming": streaming,
         "max_retries": max_retries,
         "extra_body": {"prompt_cache_key": session_id},
-        "http_async_client": http_async_client,
+        "http_async_client": (
+            http_async_client if http_async_client is not None else ModelOwnedAsyncHttpxClient()
+        ),
     }

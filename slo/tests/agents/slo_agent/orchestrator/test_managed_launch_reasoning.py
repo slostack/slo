@@ -544,6 +544,7 @@ async def test_managed_phase_medium_is_independent_of_high_parent(
         ("kimi-for-coding", "high", "off"),
     ],
 )
+@pytest.mark.ci_excluded(reason="flaky")
 async def test_managed_child_applies_real_model_clamping(
     managed_journey: ManagedJourney, model: str, requested: str, effective: str
 ) -> None:

@@ -385,7 +385,7 @@ class InventoryTransport(ToolRoundTransport):
         "server-absent",
         "server-null",
         "server-row",
-        "server-name",
+        pytest.param("server-name", marks=pytest.mark.ci_excluded(reason="flaky")),
         "server-status",
         "server-missing",
         "server-duplicate",

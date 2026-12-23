@@ -100,6 +100,47 @@ class TestLatestModelDefaults:
 
         assert _get_context_window(model_name="moonshot-k2") == 262_144
 
+    @pytest.mark.parametrize(
+        "model_name,max_tokens",
+        [("k3.2-flash", 32_768), ("kimi-k3.1-pro", 131_072), ("kimi-k3.1-pro-highspeed", 131_072)],
+    )
+    def test_spec122_kimi_defaults_project_catalog_runtime_policy(
+        self, model_name: str, max_tokens: int
+    ) -> None:
+        """Spec-122 Kimi entries project the K3 runtime policy; K3.1 Pro variants emit 131,072 tokens."""
+        defaults = MODEL_DEFAULTS[model_name]
+
+        assert defaults["max_tokens"] == max_tokens
+        assert defaults["context_window"] == 1_048_576
+        assert defaults["streaming"] is True
+        assert defaults["requests_per_minute"] == 20
+        assert defaults["tokens_per_minute"] == 200_000
+        assert defaults["automatic_retry_attempts"] == 3
+        assert defaults["local_retry_wait_cap_seconds"] == 30
+        assert defaults["temperature"] == 1
+
+    @pytest.mark.parametrize(
+        "model_name,max_tokens",
+        [("k3.2-flash", 32_768), ("kimi-k3.1-pro", 131_072), ("kimi-k3.1-pro-highspeed", 131_072)],
+    )
+    def test_spec122_kimi_defaults_for_model_project_seed_runtime_policy(
+        self, model_name: str, max_tokens: int
+    ) -> None:
+        """``defaults_for_model`` reads the seed snapshot for the spec-122 Kimi names."""
+        from config.ai_model_config import defaults_for_model
+        from src.agents.model_catalog.seed import SeedModelCatalog
+
+        defaults = defaults_for_model(model_name=model_name, snapshot=SeedModelCatalog.load())
+
+        assert defaults["max_tokens"] == max_tokens
+        assert defaults["context_window"] == 1_048_576
+        assert defaults["streaming"] is True
+        assert defaults["requests_per_minute"] == 20
+        assert defaults["tokens_per_minute"] == 200_000
+        assert defaults["automatic_retry_attempts"] == 3
+        assert defaults["local_retry_wait_cap_seconds"] == 30
+        assert defaults["temperature"] == 1
+
 
 class TestClaude48ModelDefaults:
     """Runtime defaults for spec-54 first-class Claude entries."""

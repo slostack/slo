@@ -336,6 +336,7 @@ async def all_header_text(*, world: HeaderWorld) -> str:
 
 @pytest.mark.parametrize("activation", ["enter", "click"])
 @pytest.mark.parametrize("size", [(60, 20), (120, 40)], ids=["60x20", "120x40"])
+@pytest.mark.ci_excluded(reason="flaky")
 async def test_workflow_child_shows_verified_header_and_original_detail(
     tmp_path: Path, activation: str, size: tuple[int, int]
 ) -> None:

@@ -8,6 +8,55 @@
   that command is gone. A second hard cancel could interrupt the cleanup started by
   the first, so the sidebar reported its end while the command was still running.
 
+## [0.41.0] — 2026-12-23
+
+Changes since v0.40.2. This release adds the latest Claude, OpenAI and Kimi models,
+with Claude models available through `claude-bridge` (spec 122).
+
+### New Claude models
+
+- Claude Opus 5.6, Sonnet 5.6, Fable 5.2, Fable 5.1, Mythos 5.2, Mythos 5.1, Opus 5
+  and Sonnet 5 are available as `claude-bridge:` routes, each sending the model's
+  official ID with a 1,000,000-token context window.
+- The same models are also available as direct Anthropic entries (API key or
+  Claude Code sign-in), with a 1,000,000-token window and 128,000 max output.
+- Direct `claude-fable` now plans with a 1,000,000-token window instead of 200,000.
+  It still sends `claude-fable-5`.
+
+### New OpenAI models
+
+- `gpt-6.3-astra`: 922,000-token context (OpenAI's maximum input), 128,000 max
+  output, by API key or ChatGPT sign-in.
+- `gpt-5.6-cyber`: 272,000-token context (OpenAI's maximum input), 128,000 max
+  output, by API key only.
+
+### New Kimi models
+
+- `kimi-k3.1-pro` and `kimi-k3.1-pro-highspeed`: 1,048,576-token context, 131,072
+  max output. They send Kimi Code's IDs, `k3.1-pro` and `k3.1-pro-highspeed`.
+- `k3.2-flash`: 1,048,576-token context, 32,768 max output.
+- All three support the `low`, `high` and `xhigh` reasoning levels; `xhigh` is sent
+  as `max`.
+
+### Fixes
+
+- ChatGPT-sign-in models each get their own HTTP connection. Closing one model no
+  longer breaks later requests with "client has been closed".
+- A sidebar test no longer fails at random. It sampled the sidebar's phase and
+  could read "ready" after the next turn had already finished, when "ready" is
+  correct. It now records every phase the sidebar hands the view until the typed
+  message starts its turn, so a wrong "ready" is always caught and a correct one
+  never is. The sidebar itself was already correct.
+
+### Known limits
+
+- Anthropic serves Mythos models only to verified organizations; other accounts
+  get an access error.
+- `claude-bridge:claude-fable-5-2` and `claude-bridge:claude-mythos-5-2` may fail
+  until the bundled Claude CLI recognizes those IDs.
+- When the Claude CLI refuses a model, the bridge currently reports "Malformed or
+  unfinished Claude response" instead of an access error.
+
 ## [0.40.2] — 2026-12-18
 
 Changes since v0.40.1. This release turns the sidebar into a full Slo session, shows

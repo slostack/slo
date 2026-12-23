@@ -787,6 +787,140 @@ async def test_public_call_invalid_options_make_zero_requests(
     assert not requests
 
 
+async def test_platform_only_seed_factory_rejects_oauth(monkeypatch: pytest.MonkeyPatch) -> None:
+    """gpt-5.6-cyber rejects a ChatGPT OAuth credential before any token or inference HTTP."""
+    import json
+    import httpx
+    from datetime import datetime, timedelta, timezone
+    from src.agents.base import LLMFactory
+    from src.agents.model_catalog.dao import ModelBackendEligibilityError
+    from src.auth.credential_store import CredentialStore
+    from tests.auth.test_credential_resolver import _reload_cfg
+    from tests.agents.providers.test_openai_codex import _build_jwt, _oauth_cred
+
+    monkeypatch.delenv("SLO_OPENAI_API_KEY", raising=False)
+    _reload_cfg()
+    store = CredentialStore()
+    token = _build_jwt(
+        claims={"https://api.openai.com/auth": {"chatgpt_account_id": "fixture-platform-only-122"}}
+    )
+    credential = _oauth_cred(access_token=token)
+    store.persist(
+        cred=credential.model_copy(update={"expires_at": datetime.now(timezone.utc) + timedelta(hours=1)})
+    )
+    before = store.path.read_bytes()
+    requests: list[httpx.Request] = []
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        """Record any attempted token refresh or inference call as a test failure."""
+        requests.append(request)
+        raise AssertionError("unexpected transport")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler=reject)) as client:
+        with pytest.raises(ModelBackendEligibilityError, match="requires an OpenAI Platform API key"):
+            LLMFactory.create(
+                model_name="gpt-5.6-cyber",
+                reasoning_level="off",
+                streaming=False,
+                http_async_client=client,
+            )
+    assert not requests
+    assert store.path.read_bytes() == before
+    assert json.loads(store.path.read_text())["providers"]["openai"]["auth_type"] == "oauth"
+
+
+@pytest.mark.parametrize("model_name", ["gpt-6.3-astra", "gpt-5.6-cyber"])
+@pytest.mark.parametrize(
+    "level,expected_reasoning",
+    [
+        # Provider reasoning is required, so selected off still sends low.
+        ("off", {"effort": "low", "summary": "auto"}),
+        ("medium", {"effort": "medium", "summary": "auto"}),
+        ("high", {"effort": "high", "summary": "auto"}),
+    ],
+)
+async def test_admitted_platform_model_sends_verified_request(
+    monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+    level: ReasoningLevel,
+    expected_reasoning: dict[str, str],
+) -> None:
+    """The Platform API-key lane sends the admitted record's exact Responses request.
+
+    ``gpt-6.3-astra`` is a dual-lane admission; ``gpt-5.6-cyber`` is Platform-only,
+    so this permitted API-key request is the only inference lane it serves.
+    """
+    import json
+    import httpx
+    from src.agents.base import LLMFactory
+    from src.agents.providers.openai_platform import OpenAIPlatformChatOpenAI
+    from tests.auth.test_credential_resolver import _reload_cfg
+    from tests.agents.providers.feature89_responses import response_envelope
+
+    monkeypatch.setenv("SLO_OPENAI_API_KEY", "fixture-platform-122")
+    _reload_cfg()
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """Serve one complete synthetic Responses result on the sole permitted URL."""
+        assert str(request.url) == "https://api.openai.com/v1/responses"
+        assert request.method == "POST"
+        requests.append(request)
+        return httpx.Response(
+            status_code=200,
+            json=response_envelope(
+                model_name=model_name,
+                completed=True,
+                output=[
+                    {
+                        "id": "msg_122",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "complete-122", "annotations": []}],
+                    }
+                ],
+            ),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler=respond)) as client:
+        result = LLMFactory.create(
+            model_name=model_name,
+            streaming=False,
+            reasoning_level=level,
+            http_async_client=client,
+        )
+        assert isinstance(result.llm, OpenAIPlatformChatOpenAI)
+        bound = result.llm.bind(
+            temperature=0.6,
+            top_p=0.7,
+            top_logprobs=2,
+            extra_body={"temperature": 0.9, "top_p": 0.8},
+        )
+        answer = await bound.ainvoke(input="hello")
+    assert "complete-122" in str(answer.content)
+    assert len(requests) == 1
+    request = requests[0]
+    body = json.loads(request.content)
+    assert request.headers["authorization"] == "Bearer fixture-platform-122"
+    assert "chatgpt-account-id" not in request.headers
+    assert "OpenAI-Beta" not in request.headers
+    assert body["model"] == model_name
+    assert body["stream"] is False
+    assert body["max_output_tokens"] == 128000
+    assert body["reasoning"] == expected_reasoning
+    # The API-key lane adds ``include`` only when the caller supplies one.
+    assert "include" not in body
+    assert not {"temperature", "top_p", "top_logprobs", "logprobs"}.intersection(body)
+    assert not {
+        "max_tokens",
+        "max_completion_tokens",
+        "provider",
+        "reasoning_effort",
+        "thinking",
+    }.intersection(body)
+
+
 PROTECTED = (
     "model",
     "model_name",

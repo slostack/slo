@@ -128,7 +128,11 @@ async def test_a26_install_busy_silent_and_signalled(
             "linux", marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux parent-death signal")
         ),
         pytest.param(
-            "darwin", marks=pytest.mark.skipif(sys.platform != "darwin", reason="macOS closed output pipe")
+            "darwin",
+            marks=[
+                pytest.mark.skipif(sys.platform != "darwin", reason="macOS closed output pipe"),
+                pytest.mark.ci_excluded(reason="needs a host CI does not have"),
+            ],
         ),
     ],
 )

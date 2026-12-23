@@ -364,3 +364,119 @@ def test_cli_refuses_sidebar_resume_by_id_or_name(tmp_path: Path, command: list[
         f"{sidebar_id} is a sidebar discussion; open it from its parent session's [Sidebar] row."
         in result.output
     )
+
+
+# Spec 122 admitted direct models with operator-decided 1,000,000-token windows.
+# Expected values are written literally here, never read from the seed.
+_ADMITTED_MODEL_WINDOWS: tuple[tuple[str, int], ...] = (
+    ("claude-opus-5-6", 1_000_000),
+    ("claude-sonnet-5-6", 1_000_000),
+    ("claude-fable-5-2", 1_000_000),
+    ("claude-fable-5-1", 1_000_000),
+    ("claude-mythos-5-1", 1_000_000),
+    ("claude-mythos-5-2", 1_000_000),
+    ("claude-opus-5", 1_000_000),
+    ("claude-sonnet-5", 1_000_000),
+    ("gpt-6.3-astra", 922_000),
+    ("gpt-5.6-cyber", 272_000),
+    ("k3.2-flash", 1_048_576),
+    ("kimi-k3.1-pro", 1_048_576),
+    ("kimi-k3.1-pro-highspeed", 1_048_576),
+)
+
+
+@pytest.mark.parametrize(
+    argnames="persisted_model,window",
+    argvalues=_ADMITTED_MODEL_WINDOWS,
+    ids=[name for name, _window in _ADMITTED_MODEL_WINDOWS],
+)
+def test_admitted_direct_model_resumes_with_verified_window(
+    tmp_path: Path, persisted_model: str, window: int
+) -> None:
+    """A resumed admitted model keeps its catalog window and 70% compaction boundary."""
+    from src.agents.slo_agent.compaction.compaction_checker import CompactionChecker
+    from src.agents.slo_agent.history.dao import SessionHistoryEventDAO, SessionHistoryEventPayloadDAO
+    from src.agents.slo_agent.compaction.context_window import ContextWindowSnapshotService
+    from src.agents.model_catalog.seed import SeedModelCatalog
+
+    root: Path = tmp_path.resolve()
+    history: Path = root / "history"
+    assert history.resolve().is_relative_to(root)
+    store = FilesystemSessionHistoryStore(root=history)
+    asyncio.run(store.ensure_session(session_id="resumed", workdir=root, model_name=persisted_model))
+    asyncio.run(
+        store.append_event(
+            event=SessionHistoryEventDAO(
+                session_id="resumed",
+                kind="user_message",
+                payload=SessionHistoryEventPayloadDAO(content="history", token_usage=int(window * 0.70) - 1),
+            )
+        )
+    )
+    with (
+        patch(target="src.cli.session_config.FilesystemSessionHistoryStore", return_value=store),
+        patch(
+            target="src.cli.session_config.UserPreferencesStore.load",
+            return_value=UserPreferencesDAO(default_model_name="gpt-5.4"),
+        ),
+        patch(target="src.cli.session_config.parse_model_pool_config", return_value=None),
+        patch(target="src.cli.session_config.log_warning") as warning,
+    ):
+        resumed_name: str | None = asyncio.run(
+            InteractiveSessionConfig.read_resumed_model_name(session_id="resumed")
+        )
+        assert resumed_name == persisted_model
+        config: SessionConfigDAO = InteractiveSessionConfig.build(
+            workdir=root, resume_session_id="resumed", resumed_model_name=resumed_name
+        )
+    warning.assert_not_called()
+    assert config.model_name == persisted_model
+    assert config.fallback_notice is None
+    session: SloAgentSession = SloAgentSession.build(
+        config=config, catalog_snapshot=SeedModelCatalog.load(), allow_pending_preparation=True
+    )
+    assert session.active_model_name == persisted_model
+    assert session.preparation_status == "ready"
+
+    snapshot = SeedModelCatalog.load()
+    events = asyncio.run(store.load_events(session_id="resumed"))
+    capacity = ContextWindowSnapshotService.build(
+        events=events, model_name=persisted_model, snapshot=snapshot
+    )
+    assert capacity.context_window_tokens == window
+    assert not asyncio.run(
+        CompactionChecker.should_compact(events=events, model_name=persisted_model, snapshot=snapshot)
+    )
+    asyncio.run(
+        store.append_event(
+            event=SessionHistoryEventDAO(
+                session_id="resumed",
+                kind="user_message",
+                payload=SessionHistoryEventPayloadDAO(content="next", token_usage=1),
+            )
+        )
+    )
+    events = asyncio.run(store.load_events(session_id="resumed"))
+    assert asyncio.run(
+        CompactionChecker.should_compact(events=events, model_name=persisted_model, snapshot=snapshot)
+    )
+
+    # Regression: an explicit CLI model wins over the resumed admitted name.
+    with (
+        patch(target="src.cli.session_config.FilesystemSessionHistoryStore", return_value=store),
+        patch(
+            target="src.cli.session_config.UserPreferencesStore.load",
+            return_value=UserPreferencesDAO(default_model_name="gpt-5.4"),
+        ),
+        patch(target="src.cli.session_config.parse_model_pool_config", return_value=None),
+        patch(target="src.cli.session_config.log_warning") as explicit_warning,
+    ):
+        explicit_config: SessionConfigDAO = InteractiveSessionConfig.build(
+            workdir=root,
+            resume_session_id="resumed",
+            resumed_model_name=persisted_model,
+            model="gpt-5.4",
+        )
+    explicit_warning.assert_not_called()
+    assert explicit_config.model_name == "gpt-5.4"
+    assert explicit_config.fallback_notice is None

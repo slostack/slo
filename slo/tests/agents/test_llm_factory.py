@@ -315,3 +315,58 @@ class TestLLMFactoryKimiForCodingDispatch:
         """Missing ``SLO_KIMI_FOR_CODING_API_KEY`` → ``ValueError`` with actionable message."""
         with pytest.raises(ValueError, match="[Kk]imi"):
             LLMFactory.create(model_name="kimi-for-coding")
+
+
+# Spec 122 admitted direct models: pool construction keeps the admitted first.
+# Expected provider and ordering values are written literally from the contract.
+_ADMITTED_POOL_ROWS: tuple[tuple[str, ProviderName], ...] = (
+    ("claude-opus-5-6", ProviderName.ANTHROPIC),
+    ("claude-sonnet-5-6", ProviderName.ANTHROPIC),
+    ("claude-fable-5-2", ProviderName.ANTHROPIC),
+    ("claude-fable-5-1", ProviderName.ANTHROPIC),
+    ("claude-mythos-5-1", ProviderName.ANTHROPIC),
+    ("claude-mythos-5-2", ProviderName.ANTHROPIC),
+    ("claude-opus-5", ProviderName.ANTHROPIC),
+    ("claude-sonnet-5", ProviderName.ANTHROPIC),
+    ("gpt-6.3-astra", ProviderName.OPENAI),
+    ("gpt-5.6-cyber", ProviderName.OPENAI),
+    ("k3.2-flash", ProviderName.KIMI_FOR_CODING),
+    ("kimi-k3.1-pro", ProviderName.KIMI_FOR_CODING),
+    ("kimi-k3.1-pro-highspeed", ProviderName.KIMI_FOR_CODING),
+)
+
+
+def _synthetic_api_key(*, provider: ProviderName) -> CredentialDAO:
+    """Return a synthetic API-key credential for the requested provider."""
+    return CredentialDAO(
+        provider=provider,
+        auth_type=AuthType.API_KEY,
+        access_token=f"fixture-pool-{provider.value}",
+    )
+
+
+@pytest.mark.parametrize(
+    ("model_name", "provider"),
+    _ADMITTED_POOL_ROWS,
+    ids=[name for name, _provider in _ADMITTED_POOL_ROWS],
+)
+def test_admitted_direct_model_keeps_pool_priority(model_name: str, provider: ProviderName) -> None:
+    """``'<name>,gpt-5.4'`` builds real members with the admitted one first."""
+    from src.agents.model_catalog.seed import SeedModelCatalog
+    from src.agents.providers.model_pool import ModelPool
+
+    from config.model_pool_config import parse_model_pool_config
+
+    pool_dao: ModelPoolDAO | None = parse_model_pool_config(raw_value=f"{model_name},gpt-5.4")
+    assert pool_dao is not None
+    assert [(entry.model_name, entry.provider) for entry in pool_dao.entries] == [
+        (model_name, provider),
+        ("gpt-5.4", ProviderName.OPENAI),
+    ]
+
+    with patch("src.agents.base.CredentialResolver.require", side_effect=_synthetic_api_key):
+        pool: ModelPool = LLMFactory.create_pool(snapshot=SeedModelCatalog.load(), pool_dao=pool_dao)
+
+    assert pool.active_model_name == model_name
+    assert pool.active_provider == provider
+    assert list(pool._models) == [model_name, "gpt-5.4"]

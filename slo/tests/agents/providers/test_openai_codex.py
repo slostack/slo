@@ -692,6 +692,41 @@ class TestSanitizedExtrasWireFormat:
         for forbidden_key in ("temperature", "top_p", "top_logprobs", "logprobs"):
             assert forbidden_key not in body
 
+    def test_oauth_codex_admitted_astra_request_uses_responses_without_sampling_fields(self) -> None:
+        """The admitted gpt-6.3-astra sends its exact Responses request on the OAuth lane."""
+        cred: CredentialDAO = _oauth_cred(
+            access_token=_build_jwt(
+                claims={
+                    "https://api.openai.com/auth": {"chatgpt_account_id": "acct-astra-63"},
+                },
+            ),
+        )
+
+        captured = _captured_via_mock_transport(
+            cred=cred,
+            session_id="s-astra-63-oauth-codex-contract",
+            messages=[HumanMessage(content="list files")],
+            reasoning=_enabled_reasoning(requested_level="high", active_level="high", effort="high"),
+            model_kwargs={"parallel_tool_calls": True},
+            model_name="gpt-6.3-astra",
+        )
+
+        body: dict[str, Any] = captured["body"]
+        assert captured["method"] == "POST"
+        assert captured["url"] == "https://chatgpt.com/backend-api/codex/responses"
+        assert body["model"] == "gpt-6.3-astra"
+        assert body["stream"] is True
+        assert body["store"] is False
+        assert body["reasoning"] == {"effort": "high", "summary": "auto"}
+        assert body["parallel_tool_calls"] is True
+        assert "input" in body
+        assert body["tools"][0]["type"] == "function"
+        assert body["tools"][0]["name"] == "_probe_read"
+        assert "parameters" in body["tools"][0]
+        assert "function" not in body["tools"][0]
+        for forbidden_key in ("temperature", "top_p", "top_logprobs", "logprobs"):
+            assert forbidden_key not in body
+
     def test_sanitized_extras_present_and_no_forbidden_sampling_fields(self) -> None:
         """A sanitized caller mapping appears on the body; forbidden keys never do."""
         cred: CredentialDAO = _oauth_cred(

@@ -52,8 +52,11 @@ from src.cli.headless_logging import headless_logging
 from uuid import uuid4
 
 from src.cli.headless_request import resolve_session_id, validate_session_id
+from src.cli.pipx_git_install import PipxGitInstaller, PrerequisiteMissingError
 from src.cli.session_config import InteractiveSessionConfig
 from src.cli.update import Updater
+from src.cli.verifier_commands import InstallVerifierAppService, UpdateVerifiersAppService
+from src.cli.verifier_registry import VerifierDistributionError
 from src.tui.app import SloTUI
 
 __all__ = ["TyperDispatch"]
@@ -446,6 +449,51 @@ class TyperDispatch:
             ref (Optional[str]): Explicit branch / tag / commit to install.
         """
         Updater.invoke(development=development, ref=ref)
+
+    @classmethod
+    def install_verifier(cls, *, name: str, installer: Optional[PipxGitInstaller] = None) -> int:
+        """Run ``slo install NAME`` and print the result.
+
+        Args:
+            name (str): Registered verifier name.
+            installer (Optional[PipxGitInstaller]): ``None`` uses real subprocesses.
+
+        Returns:
+            int: Exit code (0 or 1).
+        """
+        service: InstallVerifierAppService = InstallVerifierAppService(
+            name=name, installer=installer or PipxGitInstaller.for_this_process()
+        )
+        try:
+            line: str = service.invoke()
+        except (VerifierDistributionError, PrerequisiteMissingError) as error:
+            typer.echo(f"slo install: {error}", err=True)
+            return 1
+        typer.echo(line)
+        return 0
+
+    @classmethod
+    def update_verifiers(cls, *, name: Optional[str], installer: Optional[PipxGitInstaller] = None) -> int:
+        """Run ``slo verifier update [NAME]`` and print one line per verifier.
+
+        Args:
+            name (Optional[str]): One verifier, or ``None`` for every installed one.
+            installer (Optional[PipxGitInstaller]): ``None`` uses real subprocesses.
+
+        Returns:
+            int: Exit code (0 or 1).
+        """
+        service: UpdateVerifiersAppService = UpdateVerifiersAppService(
+            name=name, installer=installer or PipxGitInstaller.for_this_process()
+        )
+        try:
+            lines: list[str] = service.invoke()
+        except (VerifierDistributionError, PrerequisiteMissingError) as error:
+            typer.echo(f"slo verifier update: {error}", err=True)
+            return 1
+        for line in lines:
+            typer.echo(line)
+        return 0
 
     @classmethod
     def _resolve_resume_reference(

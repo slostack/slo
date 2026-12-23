@@ -6,6 +6,10 @@ when_to_use: For Python projects only. Use when building long-running idempotent
 group: languages
 kind: skill
 source_prompt: build-dbos-workflow-orchestration-pattern.md
+rules:
+  - id: enqueue-deduplication-id
+    text: 'Every enqueue carries a deduplication id.'
+    enforced_by: []   # DBOS001 is PENDING; reviewer judgment until it ships
 ---
 
 # Building DBOS Workflow Orchestration with Recursive Watchers

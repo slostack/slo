@@ -7,6 +7,22 @@ when_to_use: For Python projects only. Use when writing or reviewing any authent
 group: languages
 kind: skill
 source_prompt: auth-security-patterns.md
+rules:
+  - id: bcrypt-work-factor
+    text: 'Work factor is `rounds=12` or higher.'
+    enforced_by: [SEC001]
+  - id: jwt-session-reference-only
+    text: 'JWT payload is a dict literal inside `jwt.encode(...)` with only `session_id`, `token_type` and the standard `exp`, `iat`, `nbf`, `iss`, `aud` claims.'
+    enforced_by: [SEC002]
+  - id: no-weak-hashes
+    text: '`hashlib` MD5/SHA-1 constructors and `hashlib.new("md5"/"sha1")` are not used for security, and `hashlib.md5` is never referenced.'
+    enforced_by: [ruff:S324, ruff:TID251]
+  - id: bcrypt-only-password-hashing
+    text: 'Passwords are hashed with bcrypt only (no PBKDF2, MD5, SHA-alone).'
+    enforced_by: []   # reviewer judgment; no-weak-hashes covers only hashlib constructors; HMAC/PBKDF2 digests and other libraries are judged here
+  - id: checkpw-never-equals
+    text: 'Verification uses `bcrypt.checkpw`, never `==`.'
+    enforced_by: []   # reviewer judgment
 ---
 
 # Auth Security Patterns
@@ -31,6 +47,8 @@ source_prompt: auth-security-patterns.md
 ## Guidance
 
 **Applicability:** Python only; framework-specific sections apply only when that stack is in the project. Load `skills/languages/python/python-conventions/SKILL.md` and `skills/engineering/engineering-testing/SKILL.md` for shared obligations and test-category selection.
+
+**Verifier:** rules in this skill's `enforced_by` metadata with a verifier code (such as `KW001`) are checked by `slo-python-verifier verify <changed .py files>`. If the command is missing, install it with `slo install slo-python-verifier`. When the workflow runs it and what a result means: [Python verifier gate](../../../orchestration/workflows/code-test-review.md#python-verifier-gate).
 
 Two mandatory security rules derived from code review. Apply both whenever
 authentication or credential storage is involved.

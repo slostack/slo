@@ -6,6 +6,49 @@ when_to_use: Review Python changes; use engineering-review for mixed-language re
 group: languages
 kind: skill
 source_prompt: code-review-rules.md
+rules:
+  - id: keyword-only-signatures
+    text: 'Every project function/method with 2 or more parameters is keyword-only, so every call into project code passes them by keyword (KW001 exemptions excepted: dunders other than `__init__`, `test_*` under `tests/`, `allow_decorator` and project `allow` entries).'
+    enforced_by: [KW001, pyright-strict]
+  - id: third-party-calls-named
+    text: 'Calls into third-party code with 2 or more arguments pass them by keyword where the callee accepts keywords.'
+    enforced_by: []   # reviewer judgment; KW001 checks project definitions only
+  - id: explicit-annotations
+    text: 'Every parameter except `self`/`cls` (including `*args` and `**kwargs`) and every return value has an explicit type annotation.'
+    enforced_by: [ruff:ANN001, ruff:ANN002, ruff:ANN003, ruff:ANN201, ruff:ANN202, ruff:ANN204, ruff:ANN205, ruff:ANN206]
+  - id: any-has-written-reason
+    text: '`Any` is never used without a comment explaining why.'
+    enforced_by: []   # reviewer judgment; no step judges noqa reasons
+  - id: explicit-none-returns
+    text: 'No implicit `None` return from a function that the caller uses.'
+    enforced_by: [pyright-strict]
+  - id: public-docstrings
+    text: 'Every public function, method, and class has a docstring.'
+    enforced_by: [ruff:D]
+  - id: google-style-docstrings
+    text: 'Docstrings follow Google style: `Args:`, `Returns:`, `Raises:` sections.'
+    enforced_by: [ruff:D, ruff:D417, pydoclint]
+  - id: declarative-method-structure
+    text: 'Methods stay flat: guard clauses, one decision type per method, orchestrators read like a table of contents.'
+    enforced_by: []   # reviewer judgment
+  - id: tracked-skips
+    text: 'Every `pytest.mark.skip`, `pytest.mark.xfail`, `pytest.skip` and `pytest.xfail` in a test is called with a literal `reason="..."` that contains a ticket-shaped id (`[A-Z]+-\d+`, for example `AGI-11500`; TST002 does not check that the ticket exists) (`.with_args(...)` forms excepted).'
+    enforced_by: [TST002]
+  - id: tracked-todos
+    text: 'No `TODO` in a test without a tracking comment explaining when it will be removed.'
+    enforced_by: []   # reviewer judgment; TST002 does not read comments
+  - id: single-invoke-entry-point
+    text: 'Every `*AppService` class in a `*_app_service.py` file defines exactly one public method in its own class body: `invoke`.'
+    enforced_by: [SVC001]
+  - id: single-invoke-for-every-app-service
+    text: 'An application service not named `*AppService`, or one that inherits public methods from a base class, also exposes only `invoke()`.'
+    enforced_by: []   # reviewer judgment; SVC001 does not see these
+  - id: invoke-is-orchestration-only
+    text: '`invoke()` is orchestration only; it calls private steps.'
+    enforced_by: []   # reviewer judgment
+  - id: enqueue-deduplication-id
+    text: 'Dedup/idempotency IDs are present on enqueue calls.'
+    enforced_by: []   # DBOS001 is PENDING; reviewer judgment until it ships
 ---
 
 # Code Review: Hard Rules and Convention Enforcement
@@ -28,6 +71,8 @@ source_prompt: code-review-rules.md
 
 **Applicability:** Python only; framework-specific sections apply only when that stack is in the project. Load `skills/languages/python/python-conventions/SKILL.md` and `skills/engineering/engineering-testing/SKILL.md` for shared obligations and test-category selection.
 
+**Verifier:** rules in this skill's `enforced_by` metadata with a verifier code (such as `KW001`) are checked by `slo-python-verifier verify <changed .py files>`. If the command is missing, install it with `slo install slo-python-verifier`. When the workflow runs it and what a result means: [Python verifier gate](../../../orchestration/workflows/code-test-review.md#python-verifier-gate).
+
 A fast-pass review checklist that the agent applies to every diff, for Python changes. These are **non-negotiable hard rules** extracted from the full convention
 library. A violation here is a blocker, not a suggestion.
 
@@ -36,9 +81,12 @@ library. A violation here is a blocker, not a suggestion.
 ## How to Use
 
 1. Read the diff.
-2. For each section below, tick every check that the diff satisfies.
-3. Any unchecked box is a finding. Report it with file + line.
-4. Organize findings into three tiers: **Blocker** (hard rule broken),
+2. Read the [Python verifier gate](../../../orchestration/workflows/code-test-review.md#python-verifier-gate)
+   result. Skip an item marked `*enforced_by: [...]*` only as that gate's Review
+   rule allows. Always review items without a mark.
+3. For each section below, tick every remaining check that the diff satisfies.
+4. Any unchecked box is a finding. Report it with file + line.
+5. Organize findings into three tiers: **Blocker** (hard rule broken),
    **Warning** (soft convention bent), **Note** (style drift worth flagging).
 
 ---
@@ -47,12 +95,20 @@ library. A violation here is a blocker, not a suggestion.
 
 ### 1.1 Named Arguments + Type Hints
 
-- [ ] Every function/method with **2 or more parameters** uses **keyword
-      arguments at every call site**.
-- [ ] Every parameter and return value has an **explicit type annotation**.
-      `Any` is never used without a comment explaining why.
+- [ ] Every project function/method with **2 or more parameters** is
+      keyword-only, so it gets **keyword arguments at every call site**
+      (KW001 exemptions excepted: dunders other than `__init__`, `test_*`
+      under `tests/`, `allow_decorator` and project `allow` entries).
+      *enforced_by: [KW001, pyright-strict]*
+- [ ] Calls into third-party code with 2 or more arguments pass them by
+      keyword where the callee accepts keywords.
+- [ ] Every parameter (except `self`/`cls`, including `*args` and `**kwargs`)
+      and return value has an **explicit type annotation**.
+      *enforced_by: [ruff:ANN001, ruff:ANN002, ruff:ANN003, ruff:ANN201, ruff:ANN202, ruff:ANN204, ruff:ANN205, ruff:ANN206]*
+- [ ] `Any` is never used without a comment explaining why.
 - [ ] No implicit `None` return from a function that the caller uses. `-> None`
       or `-> Optional[T]` must be stated.
+      *enforced_by: [pyright-strict]*
 
 ```python
 # Bad — positional args, missing return type
@@ -69,7 +125,9 @@ def process(*, user: User, order: Order, flag: bool) -> ProcessResult:
 ### 1.2 Google-Style Docstrings
 
 - [ ] Every **public** function, method, and class has a docstring.
+      *enforced_by: [ruff:D]*
 - [ ] Docstrings follow Google style: `Args:`, `Returns:`, `Raises:` sections.
+      *enforced_by: [ruff:D, ruff:D417, pydoclint]*
 - [ ] Private helpers (`_*`) do not require docstrings but must have one if
       the WHY is non-obvious.
 - [ ] No multi-paragraph wall-of-text docstrings. One short line max unless
@@ -207,8 +265,12 @@ const runId = ref<string>('')         // snake: run_id → camelCase: runId
 - [ ] Tests follow `skills/coding/test-verification-policy/SKILL.md`: journey
       tests first, real persistence, mocks only for third-party APIs,
       injected stubs instead of `patch()`.
-- [ ] No test is marked `@pytest.mark.skip`, `xfail`, or `TODO` without an
-      accompanying tracking comment explaining when it will be removed.
+- [ ] Every `pytest.mark.skip`, `pytest.mark.xfail`, `pytest.skip` and
+      `pytest.xfail` in a test is called with a literal `reason="..."` that
+      contains a ticket-shaped id (`[A-Z]+-\d+`, for example `AGI-11500`).
+      *enforced_by: [TST002]*
+- [ ] No `TODO` in a test without an accompanying tracking comment
+      explaining when it will be removed.
 
 ```python
 # Bad — test exists but asserts nothing meaningful
@@ -303,7 +365,11 @@ async def create(
 
 ### 2.2 Application Service (`invoke()` Pattern)
 
-- [ ] Application service has a **single public method: `invoke()`**.
+- [ ] Every `*AppService` class in a `*_app_service.py` file has a
+      **single public method: `invoke()`** in its own class body.
+      *enforced_by: [SVC001]*
+- [ ] An application service not named `*AppService`, or one that inherits
+      public methods from a base class, also exposes only `invoke()`.
 - [ ] `invoke()` is **orchestration only** — it calls private `_step_*`
       methods; no inline SQL, no direct external I/O.
 - [ ] Each step's behavior is testable through `invoke()` with real persistence

@@ -6,6 +6,13 @@ when_to_use: For Python projects only. Use when adding a new domain concept unde
 group: languages
 kind: skill
 source_prompt: build-domain-features.md
+rules:
+  - id: no-generic-state-setters
+    text: 'Domain services never define `update_status`, `transition_status`, `set_state` or `set_flag`.'
+    enforced_by: [DOM001]
+  - id: state-transitions-use-mark-as
+    text: 'Each state transition gets its own `mark_as_<state>()` method.'
+    enforced_by: []   # reviewer judgment
 ---
 
 # Domain Features
@@ -27,6 +34,8 @@ source_prompt: build-domain-features.md
 ## Guidance
 
 **Applicability:** Python only; framework-specific sections apply only when that stack is in the project. Load `skills/languages/python/python-conventions/SKILL.md` and `skills/engineering/engineering-testing/SKILL.md` for shared obligations and test-category selection.
+
+**Verifier:** rules in this skill's `enforced_by` metadata with a verifier code (such as `KW001`) are checked by `slo-python-verifier verify <changed .py files>`. If the command is missing, install it with `slo install slo-python-verifier`. When the workflow runs it and what a result means: [Python verifier gate](../../../orchestration/workflows/code-test-review.md#python-verifier-gate).
 
 A domain consists of 3 files and in some cases additional files. 
 

@@ -5,6 +5,13 @@ when_to_use: Use whenever writing, planning, specifying or reviewing tests in an
 group: coding
 kind: skill
 source_prompt: test-verification-policy.md
+rules:
+  - id: no-patching
+    text: '`unittest.mock.patch` (any form), `unittest.mock.MagicMock` and `unittest.mock.AsyncMock` are never imported or used in `tests/`.'
+    enforced_by: [ruff:TID251]
+  - id: injected-stubs-for-collaborators
+    text: 'Internal collaborators are stubs passed in through constructors, factories or parameters; nothing is patched.'
+    enforced_by: []   # reviewer judgment; TID251 bans the three unittest.mock names only
 ---
 
 # Test Verification Policy

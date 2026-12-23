@@ -7,6 +7,13 @@ when_to_use: For Python projects only. Use when creating or changing HTTP routes
 group: languages
 kind: skill
 source_prompt: build-routers.md
+rules:
+  - id: no-direct-response-wrappers
+    text: 'Routers never call `SuccessResponseDAO(...)` or `FailureResponseDAO(...)` directly.'
+    enforced_by: [RTR001]
+  - id: no-inline-response-dicts
+    text: 'Routers never build inline response dicts with `data`, `api_version` and `errors`.'
+    enforced_by: []   # reviewer judgment; RTR001 does not inspect dicts
 ---
 
 # Routers
@@ -28,6 +35,8 @@ source_prompt: build-routers.md
 ## Guidance
 
 **Applicability:** Python only; framework-specific sections apply only when that stack is in the project. Load `skills/languages/python/python-conventions/SKILL.md` and `skills/engineering/engineering-testing/SKILL.md` for shared obligations and test-category selection.
+
+**Verifier:** rules in this skill's `enforced_by` metadata with a verifier code (such as `KW001`) are checked by `slo-python-verifier verify <changed .py files>`. If the command is missing, install it with `slo install slo-python-verifier`. When the workflow runs it and what a result means: [Python verifier gate](../../../orchestration/workflows/code-test-review.md#python-verifier-gate).
 
 > **Companion rule:** every new FastAPI app or sub-app (uvicorn-served
 > module) MUST also ship with paired VSCode launch configurations in

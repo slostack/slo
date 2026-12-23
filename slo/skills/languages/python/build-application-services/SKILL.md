@@ -7,6 +7,16 @@ when_to_use: For Python projects only. Use when adding a new application service
 group: languages
 kind: skill
 source_prompt: build-application-services.md
+rules:
+  - id: single-invoke-entry-point
+    text: 'Every `*AppService` class in a `*_app_service.py` file defines exactly one public method in its own class body: `invoke`.'
+    enforced_by: [SVC001]
+  - id: single-invoke-for-every-app-service
+    text: 'An application service not named `*AppService`, or one that inherits public methods from a base class, also exposes only `invoke()`.'
+    enforced_by: []   # reviewer judgment; SVC001 does not see these
+  - id: invoke-is-orchestration-only
+    text: '`invoke()` only calls private declarative steps in sequence; no inline business logic.'
+    enforced_by: []   # reviewer judgment
 ---
 
 # Build Application Services
@@ -28,6 +38,8 @@ source_prompt: build-application-services.md
 ## Guidance
 
 **Applicability:** Python only; framework-specific sections apply only when that stack is in the project. Load `skills/languages/python/python-conventions/SKILL.md` and `skills/engineering/engineering-testing/SKILL.md` for shared obligations and test-category selection.
+
+**Verifier:** rules in this skill's `enforced_by` metadata with a verifier code (such as `KW001`) are checked by `slo-python-verifier verify <changed .py files>`. If the command is missing, install it with `slo install slo-python-verifier`. When the workflow runs it and what a result means: [Python verifier gate](../../../orchestration/workflows/code-test-review.md#python-verifier-gate).
 
 Application services contain the meat of the application logic. THe control flow is usually from a router -> application service -> domain service or worker -> application service -> domain service. 
 

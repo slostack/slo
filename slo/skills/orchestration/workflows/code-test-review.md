@@ -94,7 +94,7 @@ Load these on demand as each step calls for them — also load the scoped langua
 
 | Step | Skill |
 |---|---|
-| 1 — Code + Test Loop | `skills/coding/code-test-loop/SKILL.md`, `skills/coding/test-verification-policy/SKILL.md` (how to test) |
+| 1 — Code + Test Loop | `skills/coding/code-test-loop/SKILL.md`, `skills/coding/test-verification-policy/SKILL.md` (how to test), [Python verifier gate](#python-verifier-gate) when `.py` files change |
 | 2 — Code Review | `skills/design-and-analysis/review-feature-code/SKILL.md` |
 | 3 — Completion Check | `skills/design-and-analysis/is-the-feature-completed/SKILL.md` |
 | Always-on conventions | `skills/engineering/engineering-ownership/SKILL.md`, `skills/engineering/engineering-testing/SKILL.md`, plus selected language roots |
@@ -139,7 +139,127 @@ failures and unresolved decisions. Map requirements to evidence; additions must 
 their source or a concrete defect. Baseline exclusions and scope deferrals require
 explicit approval. Do not silently relax mandatory coding conventions or safety rules.
 Use the routing record for authoritative language/component guidance instead of
-copying language-specific rules into this workflow.
+copying language-specific rules into this workflow. The one exception is the
+deterministic verifier gates below, such as the [Python verifier gate](#python-verifier-gate).
+
+## Python verifier gate
+
+The Python verifier (`slo-python-verifier`) checks syntax-level Python rules,
+such as KW001 keyword-only signatures, the same way every time. In this workflow
+it is a gate, not advice. It applies when the slice changes `.py` files; other
+languages have no verifier yet.
+
+Run it through the bash tool from the project root; slo has no verifier agent
+tool. Changed files are the `.py` files that differ from where the branch left
+`<main-branch>` (from the routing record), plus new untracked ones, minus deletions:
+
+```bash
+changed=()
+reason=""
+list="$(mktemp)"
+if [ "$(git rev-parse --abbrev-ref HEAD 2>"$list.err")" = "<main-branch>" ]; then
+  reason="on <main-branch>, not a feature branch"
+elif ! base="$(git merge-base HEAD <main-branch> 2>"$list.err")"; then
+  reason="no merge-base with <main-branch>"
+elif ! { git diff -z --name-only --relative --diff-filter=d "$base" -- '*.py' &&
+         git ls-files -z --others --exclude-standard -- '*.py'; } >"$list" 2>"$list.err"; then
+  reason="git listing failed"
+else
+  while IFS= read -r -d '' path; do changed+=("$path"); done <"$list"
+fi
+if [ -n "$reason" ]; then
+  err="$(head -n 1 "$list.err" 2>/dev/null)"
+  echo "slo-python-verifier: blocked (changed files unknown: $reason: ${err:-no git message})"
+elif [ "${#changed[@]}" -eq 0 ]; then
+  echo "slo-python-verifier: skipped (no changed .py files)"
+elif ! command -v slo-python-verifier >/dev/null 2>&1; then
+  echo "slo-python-verifier: blocked (not installed; run: slo install slo-python-verifier)"
+else
+  slo-python-verifier --version
+  status=0
+  slo-python-verifier verify --format json "${changed[@]}" || status=$?
+  echo "exit=$status"
+fi
+rm -f "$list" "$list.err"
+```
+
+Each run ends in one gate outcome. Write its evidence line exactly:
+
+| Outcome | When | Evidence line |
+|---|---|---|
+| passed | exit 0 | `slo-python-verifier: 0 finding(s)` |
+| findings | exit 1 | `slo-python-verifier: <N> finding(s)` (N from the stderr summary) |
+| blocked | not installed | `slo-python-verifier: blocked (not installed; run: slo install slo-python-verifier)` |
+| blocked | exit 2 or other | `slo-python-verifier: blocked (exit <code>: <first stderr line>)` |
+| blocked | a git command failed, or on `<main-branch>` itself | `slo-python-verifier: blocked (changed files unknown: <reason>: <first git stderr line>)` |
+| blocked | orchestrator saw `skipped`, child listed `.py` changes | `slo-python-verifier: blocked (orchestrator saw no changed .py files; child reported changed .py files)` |
+| skipped | git succeeded, no changed `.py` files | `slo-python-verifier: skipped (no changed .py files)` |
+
+A missing verifier or exit 2 means Python is blocked, never passed. A failed
+git command means the changed files are unknown: blocked, never skipped.
+The block needs bash 3.2 or later; do not rewrite it with `mapfile`.
+
+- **Code+Test (Step 1).** After each edit of a `.py` file: Python verifier →
+  type checker → tests, then the next increment. The completion signal includes
+  the command (it lists every changed .py file), the `--version` line and
+  `slo-python-verifier: 0 finding(s)`. With no .py changes, it has a
+  `Changed files:` line instead. With findings or blocked, Step 1 is not READY.
+- **Orchestrator gate (before Step 2).** The orchestrator does not trust the
+  child's line. It runs the gate itself in the child's working directory (the
+  dispatch cwd or worktree the Code+Test child edited), never in its own
+  checkout. passed → dispatch Review with its own evidence line. skipped is
+  accepted only when the child's report lists no changed .py files (no .py path
+  in its verify command or `Changed files:` line); otherwise
+  record blocked (orchestrator saw no changed .py files). findings → return to
+  Step 1; this starts the next workflow turn, as the shared turn rule says.
+  blocked → stop and report the cause. A solo run repeats the gate here too.
+- **Review (Step 2).** Run the gate (it uses `--format json`) in the same
+  working directory as the orchestrator's re-run; skipped there after the
+  orchestrator recorded passed or findings is blocked. Every finding is
+  a Blocker. Skip a checklist item for a file only when every code in its
+  `enforced_by` is proven for that file. A verifier code is proven for a
+  changed file only when the gate passed, the code is enabled for the project
+  (default set or `enabled` in .slo/verify.toml), and the file is inside that
+  code's scope (its default scope, or `[python.scope]`). For any other file the
+  reviewer reviews the item. Each code's default scope is listed in the check
+  table of the verifier's README (`slo-verifier` repository, `python/README.md`).
+  A delegated tool code (`ruff:...`, `pyright-strict`, `pydoclint`,
+  `import-linter:...`) is proven only when the project's CI runs that tool with
+  that code enabled and configured (ruff codes selected, pydocstyle and pydoclint
+  set to Google style with pydoclint `skip-checking-short-docstrings = false`,
+  `TID251` `banned-api` entries for `hashlib.md5` and the `unittest.mock`
+  patching names in tests, pyright strict), and no option that switches those
+  reports off is set (such as ruff's `ignore-fully-untyped`, `mypy-init-return`
+  or `allow-star-arg-any`); a nested `tests/` ruff config that uses `extend`
+  repeats every `banned-api` entry. "CI runs ruff" alone proves nothing. A mixed item such as
+  `[KW001, pyright-strict]` is skipped for a file only when KW001 is proven for
+  that file and every listed tool code is proven; otherwise review the part the unproven code
+  would cover. Review every other item. Until `enforced_by` marks exist, skip
+  only the keyword-only-signature part of the keyword-argument item of
+  `code-review-rules` §1.1, and only for files where KW001 is proven; keyword arguments at call sites (including calls
+  into third-party code) and its type-hint items still apply. Judge the
+  reason on every new `# slo: ignore[...]` line; a vague or false reason is a Blocker.
+
+  Spend that attention on new suppressions. List them with:
+
+  ```bash
+  git -c core.quotePath=false diff --relative -U0 "$(git merge-base HEAD <main-branch>)" -- '*.py' |
+    awk '/^diff --git /{head=1} head && /^\+\+\+ /{file=substr($0, 5); sub(/^"?b\//, "", file); sub(/"?\t?$/, "", file); head=0; next} /^\+.*# slo: ignore\[/{print file ": " substr($0, 2)}'
+  ```
+
+  Each output line is `<path>: <added line>`, so the reviewer sees which file every new suppression is in. `file` is set on **every** `+++ ` header line (the first one after each `diff --git` line, so an added code line that starts with `++` cannot reset it): git still quotes a path that holds `"` or `\` (even with `core.quotePath=false`), so a pattern that matched only `+++ b/` would leave the previous file's name in place. Inside such a quoted path, `"` and `\` stay escaped (`it's \"q\".py`); the file is still the right one. (Each bash tool call is a new shell, so the base is computed again here.) New untracked files have no diff; the reviewer reads their `# slo: ignore` lines directly.
+
+- **CI / pre-commit.** CI installs the verifier without slo, at a release tag
+  (repository URL to confirm), and checks the whole project. Exit 1 or 2 blocks
+  the merge:
+
+  ```bash
+  pipx install "git+https://gitlab.com/slo-stack/slo-verifier.git@vX.Y.Z#subdirectory=python"
+  slo-python-verifier verify src tests
+  ```
+
+  Pre-commit uses a local hook with `entry: slo-python-verifier verify src tests`,
+  `language: system` and `pass_filenames: false`.
 
 ## Steps
 
@@ -221,6 +341,9 @@ a compact current handoff; detailed receipts remain referenced, not recopied.
 **READY condition:** all nondeferred acceptance items have appropriate passing
 evidence, required gates pass with no regressions, mandatory conventions hold and
 no unresolved blockers remain. Explicitly list approved exceptions/deferrals.
+When `.py` files changed, the evidence includes `slo-python-verifier: 0 finding(s)`
+from the [Python verifier gate](#python-verifier-gate). Before Step 2 the
+orchestrator re-runs that gate itself and does not trust this line.
 
 Report the phase result and verify its required artifacts before advancing.
 
@@ -232,6 +355,11 @@ Conduct final independent review against the original specification, acceptance
 contract, implementation and current evidence. Trace real end-to-end wiring, inspect
 assertion quality, applicable conventions, critical risks and baseline dispositions.
 Early feedback does not substitute for this review.
+
+Start with the [Python verifier gate](#python-verifier-gate) when `.py` files
+changed: run it with `--format json`; every finding is a Blocker. When it is
+clean, skip only the checklist items the gate's Review rule allows and judge each new `# slo: ignore[...]`
+reason instead.
 
 **Output:** verdict, requirement/evidence map, verification limitations and findings
 with stable IDs, source/rule or concrete defect, path/evidence and closure condition.
@@ -303,7 +431,10 @@ The following rules remain in effect throughout this workflow:
 Acceptance contract + routing + baseline
 Step 1: Runnable slice → early integration feedback → acceptance-ready hardening + gates
         (journey tests per sub-spec; end-to-end only as the final feature check)
+        Python: verifier → type checker → tests per edit; "slo-python-verifier: 0 finding(s)"
+Gate:   orchestrator re-runs slo-python-verifier on changed files before Step 2
 Step 2: Independent final review → bounded repairs through Step 1 when needed
+        (verifier findings with --format json are Blockers)
 Step 3: Completion check against the original specification and current evidence
 ```
 

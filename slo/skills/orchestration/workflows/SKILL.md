@@ -238,6 +238,14 @@ A normal exit, `all_completed=true` or `run_completed` means execution finished,
 not that the work passed. Check phase verdicts and required artifacts. Advance
 only on READY/COMPLETE with evidence. An author self-check is not independent review.
 
+A deterministic gate in the workflow is part of "required artifacts". The
+orchestrator runs it itself rather than trusting a child's claimed result. For
+Python this is the [Python verifier gate](code-test-review.md#python-verifier-gate):
+re-run `slo-python-verifier` on the changed files, in the child's working
+directory (its dispatch cwd or worktree), before advancing to Review;
+findings return to the implementation step, and a missing verifier or exit 2
+leaves Python blocked, never passed.
+
 Example progress report:
 
 ```text

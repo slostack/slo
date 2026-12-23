@@ -158,7 +158,7 @@ import jwt
 
 
 def encode_access_token(*, user: User, expires_at: int, secret: str) -> str:
-    # ❌ Bad — user identity in the token
+    # ❌ Bad — user identity in token
     return jwt.encode(
         {"user_id": str(user.id), "email": user.email, "exp": expires_at},
         secret,
@@ -180,6 +180,7 @@ import jwt
 
 def encode_access_token(*, session: Session, secret: str) -> str:
     """Sign a 15-minute access token that names only the session."""
+    # ✅ Good — opaque session reference only
     return jwt.encode(
         {
             "session_id": str(session.id),

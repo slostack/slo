@@ -791,3 +791,113 @@ class TestSpawnToolCanonicalMax:
 
         for level in ["off", "minimal", "low", "medium", "high", "xhigh", "max"]:
             assert f'"{level}"' in description
+
+
+# Spec 122 admitted direct models: the exact canonical name reaches child argv.
+_ADMITTED_SPAWN_MODELS: tuple[str, ...] = (
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-fable-5-2",
+    "claude-fable-5-1",
+    "claude-mythos-5-1",
+    "claude-mythos-5-2",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "gpt-6.3-astra",
+    "gpt-5.6-cyber",
+    "k3.2-flash",
+    "kimi-k3.1-pro",
+    "kimi-k3.1-pro-highspeed",
+)
+
+
+@pytest.mark.parametrize(
+    argnames="model_name",
+    argvalues=_ADMITTED_SPAWN_MODELS,
+    ids=list(_ADMITTED_SPAWN_MODELS),
+)
+async def test_admitted_direct_model_passes_exact_child_model(model_name: str) -> None:
+    """Dispatch records the admitted model and argv carries it without a Kimi clause."""
+    from src.agents.slo_agent.orchestrator.process import SubAgentProcess
+    from src.agents.slo_agent.orchestrator.dao import SubAgentTaskDAO
+
+    recorded: list[SubAgentTaskDAO] = []
+
+    async def record_dispatch(*, mode: str, tasks: list[SubAgentTaskDAO]) -> OrchestratorResultDAO:
+        """Record dispatched tasks without spawning any subprocess."""
+        recorded.extend(tasks)
+        return OrchestratorResultDAO(mode="single")
+
+    pool: MagicMock = MagicMock()
+    pool.dispatch = AsyncMock(side_effect=record_dispatch)
+    tool_obj: BaseTool = SpawnSubAgentsTool.build(pool=pool)
+    tasks_json: str = json.dumps(
+        [
+            {
+                "task_id": "admitted-122",
+                "task_summary": "Exercise child dispatch transport",
+                "prompt": "Implement the feature.",
+                "model": model_name,
+            }
+        ]
+    )
+
+    raw: str = await tool_obj.ainvoke(input={"mode": "single", "tasks_json": tasks_json})
+    parsed: dict = json.loads(raw)
+
+    assert "error" not in parsed
+    pool.dispatch.assert_awaited_once()
+    assert [task.model for task in recorded] == [model_name]
+
+    process: SubAgentProcess = SubAgentProcess(
+        task=recorded[0],
+        session_id="child-122",
+        model=recorded[0].model,
+        relay=None,  # type: ignore[arg-type]
+        registry=None,  # type: ignore[arg-type]
+        execution_id="0f9a4c1e-6a1b-4f5e-9d3c-2b7a8e6f1c40",
+        system_prompt="",
+        parent_session_id=None,
+        slo_home=None,
+    )
+    argv: list[str] = process._build_argv()
+
+    model_index: int = argv.index("--model")
+    assert argv[model_index + 1] == model_name
+    prompt_index: int = argv.index("-p")
+    rendered_prompt: str = argv[prompt_index + 1]
+    assert "Implement the feature." in rendered_prompt
+    assert "Be succinct and terse" not in rendered_prompt
+
+
+async def test_uncataloged_claude_name_still_rejected_before_dispatch() -> None:
+    """An uncataloged ``claude-`` name is rejected before any dispatch is recorded."""
+    recorded: list = []
+
+    async def record_dispatch(**kwargs) -> OrchestratorResultDAO:
+        """Record any dispatch; this regression expects none."""
+        recorded.append(kwargs)
+        return OrchestratorResultDAO(mode="single")
+
+    pool: MagicMock = MagicMock()
+    pool.dispatch = AsyncMock(side_effect=record_dispatch)
+    tool_obj: BaseTool = SpawnSubAgentsTool.build(pool=pool)
+    tasks_json: str = json.dumps(
+        [
+            {
+                "task_id": "invented-122",
+                "task_summary": "Exercise child dispatch transport",
+                "prompt": "Do it.",
+                "model": "claude-invented-9-9",
+            }
+        ]
+    )
+
+    raw: str = await tool_obj.ainvoke(input={"mode": "single", "tasks_json": tasks_json})
+    parsed: dict = json.loads(raw)
+
+    assert "error" in parsed
+    assert "claude-invented-9-9" in parsed["error"]
+    assert "Supported models" in parsed["error"]
+    pool.dispatch.assert_not_called()
+    assert recorded == []

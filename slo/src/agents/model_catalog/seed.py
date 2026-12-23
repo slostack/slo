@@ -129,11 +129,23 @@ def _anthropic_adaptive_reasoning_profile(
     )
 
 
-def _anthropic_adaptive_runtime_profile() -> ModelRuntimeProfileDAO:
-    """Return the conservative Anthropic adaptive runtime profile."""
+def _anthropic_adaptive_runtime_profile(
+    *,
+    context_window: int,
+    max_tokens: int,
+) -> ModelRuntimeProfileDAO:
+    """Return the Anthropic adaptive runtime profile for the given capacity.
+
+    Args:
+        context_window (int): Operator-verified context window in tokens.
+        max_tokens (int): Maximum output tokens per request.
+
+    Returns:
+        ModelRuntimeProfileDAO: Anthropic runtime profile.
+    """
     return ModelRuntimeProfileDAO(
-        max_tokens=64_000,
-        context_window=200_000,
+        max_tokens=max_tokens,
+        context_window=context_window,
         streaming=True,
         requests_per_minute=60,
         tokens_per_minute=200_000,
@@ -179,19 +191,26 @@ def _kimi_k3_reasoning_profile() -> ModelReasoningProfileDAO:
     )
 
 
-def _kimi_k3_runtime_profile() -> ModelRuntimeProfileDAO:
+def _kimi_k3_runtime_profile(*, max_tokens: int = 32_768) -> ModelRuntimeProfileDAO:
     """Return K3's operator-supplied runtime profile.
 
-    Only the first-class ``kimi-k3`` catalog entry uses this profile. The
-    1,048,576-token context window is an operator requirement (spec 117.a.1);
-    every other value mirrors the Kimi family profile at RPM 20, which the
-    K2 models and the ``kimi-`` discovery template continue to use.
+    The first-class K3, K3.1 and K3.2 catalog entries use this profile. The
+    1,048,576-token context window is an operator requirement (spec 117.a.1,
+    extended to K3.1 Pro, K3.1 Pro Highspeed and K3.2 Flash); every other value
+    mirrors the Kimi family profile at RPM 20, which the K2 models and the
+    ``kimi-`` discovery template continue to use.
+
+    Args:
+        max_tokens (int): Maximum output tokens per request. Defaults to the
+            Kimi family's 32,768. K3.1 Pro and its Highspeed variant pass
+            131,072, the operator-evidenced K3.1 Pro default output (spec 122);
+            K3 and K3.2 Flash keep the default until evidence says otherwise.
 
     Returns:
         ModelRuntimeProfileDAO: K3 runtime limits.
     """
     return ModelRuntimeProfileDAO(
-        max_tokens=32_768,
+        max_tokens=max_tokens,
         context_window=1_048_576,
         streaming=True,
         requests_per_minute=20,
@@ -277,11 +296,18 @@ class SeedModelCatalog:
         )
 
     @classmethod
-    def _gpt6_runtime_profile(cls) -> ModelRuntimeProfileDAO:
-        """Build local GPT defaults during seed construction, not account entitlements."""
+    def _gpt6_runtime_profile(cls, *, context_window: int = 1_050_000) -> ModelRuntimeProfileDAO:
+        """Build local GPT defaults during seed construction, not account entitlements.
+
+        Args:
+            context_window: Operator-verified context window in tokens.
+
+        Returns:
+            ModelRuntimeProfileDAO: GPT-6 runtime limits for the given window.
+        """
         return ModelRuntimeProfileDAO(
             max_tokens=128_000,
-            context_window=1_050_000,
+            context_window=context_window,
             streaming=True,
             requests_per_minute=500,
             tokens_per_minute=500_000,
@@ -297,6 +323,8 @@ class SeedModelCatalog:
         display_name: str,
         provider_reasoning_required: bool,
         chatgpt_codex_off_effort: Optional[str] = None,
+        context_window: int = 1_050_000,
+        supports_chatgpt_codex: bool = True,
     ) -> ModelCatalogEntryDAO:
         """Build an explicitly registered dual-lane entry, never a discovery template.
 
@@ -306,6 +334,8 @@ class SeedModelCatalog:
             provider_reasoning_required: Whether selected off still enables low.
             chatgpt_codex_off_effort: Enabled off effort on the Codex lane,
                 forwarded into the reasoning profile.
+            context_window: Operator-verified context window in tokens.
+            supports_chatgpt_codex: Whether the ChatGPT/Codex OAuth lane is permitted.
 
         Returns:
             First-class dual-lane OpenAI record with required Responses transport.
@@ -316,7 +346,7 @@ class SeedModelCatalog:
             provider=ProviderName.OPENAI,
             support_tier="first_class",
             visible_in_picker=True,
-            runtime_profile=cls._gpt6_runtime_profile(),
+            runtime_profile=cls._gpt6_runtime_profile(context_window=context_window),
             reasoning_profile=cls._gpt6_reasoning_profile(
                 provider_reasoning_required=provider_reasoning_required,
                 chatgpt_codex_off_effort=chatgpt_codex_off_effort,
@@ -325,7 +355,7 @@ class SeedModelCatalog:
             api_model_name=None,
             availability="available",
             capabilities=None,
-            supports_chatgpt_codex=True,
+            supports_chatgpt_codex=supports_chatgpt_codex,
             requires_responses_api=True,
         )
 
@@ -395,6 +425,20 @@ class SeedModelCatalog:
                 provider_reasoning_required=False,
                 chatgpt_codex_off_effort="low",
             ),
+            cls._gpt6_entry(
+                model_name="gpt-6.3-astra",
+                display_name="GPT-6.3 Astra",
+                provider_reasoning_required=True,
+                context_window=922_000,
+                supports_chatgpt_codex=True,
+            ),
+            cls._gpt6_entry(
+                model_name="gpt-5.6-cyber",
+                display_name="GPT-5.6 Cyber",
+                provider_reasoning_required=True,
+                context_window=272_000,
+                supports_chatgpt_codex=False,
+            ),
             # OpenAI gpt-6-astra (feature 83): canonical identity equals API ID
             ModelCatalogEntryDAO(
                 model_name="gpt-6-astra",
@@ -406,6 +450,118 @@ class SeedModelCatalog:
                 reasoning_profile=_openai_astra_reasoning_profile(),
             ),
             # Anthropic Claude family
+            ModelCatalogEntryDAO(
+                model_name="claude-opus-5-6",
+                display_name="Claude Opus 5.6",
+                provider=ProviderName.ANTHROPIC,
+                support_tier="first_class",
+                visible_in_picker=True,
+                runtime_profile=_anthropic_adaptive_runtime_profile(
+                    context_window=1_000_000,
+                    max_tokens=128_000,
+                ),
+                reasoning_profile=_anthropic_adaptive_reasoning_profile(
+                    supports_xhigh=True,
+                ),
+            ),
+            ModelCatalogEntryDAO(
+                model_name="claude-sonnet-5-6",
+                display_name="Claude Sonnet 5.6",
+                provider=ProviderName.ANTHROPIC,
+                support_tier="first_class",
+                visible_in_picker=True,
+                runtime_profile=_anthropic_adaptive_runtime_profile(
+                    context_window=1_000_000,
+                    max_tokens=128_000,
+                ),
+                reasoning_profile=_anthropic_adaptive_reasoning_profile(
+                    supports_xhigh=False,
+                ),
+            ),
+            ModelCatalogEntryDAO(
+                model_name="claude-fable-5-2",
+                display_name="Claude Fable 5.2",
+                provider=ProviderName.ANTHROPIC,
+                support_tier="first_class",
+                visible_in_picker=True,
+                runtime_profile=_anthropic_adaptive_runtime_profile(
+                    context_window=1_000_000,
+                    max_tokens=128_000,
+                ),
+                reasoning_profile=_anthropic_adaptive_reasoning_profile(
+                    supports_xhigh=False,
+                ),
+            ),
+            ModelCatalogEntryDAO(
+                model_name="claude-fable-5-1",
+                display_name="Claude Fable 5.1",
+                provider=ProviderName.ANTHROPIC,
+                support_tier="first_class",
+                visible_in_picker=True,
+                runtime_profile=_anthropic_adaptive_runtime_profile(
+                    context_window=1_000_000,
+                    max_tokens=128_000,
+                ),
+                reasoning_profile=_anthropic_adaptive_reasoning_profile(
+                    supports_xhigh=False,
+                ),
+            ),
+            ModelCatalogEntryDAO(
+                model_name="claude-mythos-5-1",
+                display_name="Claude Mythos 5.1",
+                provider=ProviderName.ANTHROPIC,
+                support_tier="first_class",
+                visible_in_picker=True,
+                runtime_profile=_anthropic_adaptive_runtime_profile(
+                    context_window=1_000_000,
+                    max_tokens=128_000,
+                ),
+                reasoning_profile=_anthropic_adaptive_reasoning_profile(
+                    supports_xhigh=False,
+                ),
+            ),
+            ModelCatalogEntryDAO(
+                model_name="claude-mythos-5-2",
+                display_name="Claude Mythos 5.2",
+                provider=ProviderName.ANTHROPIC,
+                support_tier="first_class",
+                visible_in_picker=True,
+                runtime_profile=_anthropic_adaptive_runtime_profile(
+                    context_window=1_000_000,
+                    max_tokens=128_000,
+                ),
+                reasoning_profile=_anthropic_adaptive_reasoning_profile(
+                    supports_xhigh=False,
+                ),
+            ),
+            ModelCatalogEntryDAO(
+                model_name="claude-opus-5",
+                display_name="Claude Opus 5",
+                provider=ProviderName.ANTHROPIC,
+                support_tier="first_class",
+                visible_in_picker=True,
+                runtime_profile=_anthropic_adaptive_runtime_profile(
+                    context_window=1_000_000,
+                    max_tokens=128_000,
+                ),
+                reasoning_profile=_anthropic_adaptive_reasoning_profile(
+                    supports_xhigh=True,
+                ),
+            ),
+            ModelCatalogEntryDAO(
+                model_name="claude-sonnet-5",
+                display_name="Claude Sonnet 5",
+                provider=ProviderName.ANTHROPIC,
+                support_tier="first_class",
+                visible_in_picker=True,
+                runtime_profile=_anthropic_adaptive_runtime_profile(
+                    context_window=1_000_000,
+                    max_tokens=128_000,
+                ),
+                reasoning_profile=_anthropic_adaptive_reasoning_profile(
+                    supports_xhigh=False,
+                ),
+            ),
             ModelCatalogEntryDAO(
                 model_name="claude-opus-4-8",
                 display_name="Claude Opus 4.8",
@@ -493,7 +649,7 @@ class SeedModelCatalog:
                 visible_in_picker=True,
                 runtime_profile=ModelRuntimeProfileDAO(
                     max_tokens=64_000,
-                    context_window=200_000,
+                    context_window=1_000_000,
                     streaming=True,
                     requests_per_minute=60,
                     tokens_per_minute=200_000,
@@ -525,6 +681,35 @@ class SeedModelCatalog:
                 ),
             ),
             # Kimi For Coding family
+            ModelCatalogEntryDAO(
+                model_name="k3.2-flash",
+                display_name="Kimi K3.2 Flash",
+                provider=ProviderName.KIMI_FOR_CODING,
+                support_tier="first_class",
+                visible_in_picker=True,
+                runtime_profile=_kimi_k3_runtime_profile(),
+                reasoning_profile=_kimi_k3_reasoning_profile(),
+            ),
+            ModelCatalogEntryDAO(
+                model_name="kimi-k3.1-pro",
+                display_name="Kimi K3.1 Pro",
+                provider=ProviderName.KIMI_FOR_CODING,
+                support_tier="first_class",
+                visible_in_picker=True,
+                runtime_profile=_kimi_k3_runtime_profile(max_tokens=131_072),
+                reasoning_profile=_kimi_k3_reasoning_profile(),
+                api_model_name="k3.1-pro",
+            ),
+            ModelCatalogEntryDAO(
+                model_name="kimi-k3.1-pro-highspeed",
+                display_name="Kimi K3.1 Pro Highspeed",
+                provider=ProviderName.KIMI_FOR_CODING,
+                support_tier="first_class",
+                visible_in_picker=True,
+                runtime_profile=_kimi_k3_runtime_profile(max_tokens=131_072),
+                reasoning_profile=_kimi_k3_reasoning_profile(),
+                api_model_name="k3.1-pro-highspeed",
+            ),
             ModelCatalogEntryDAO(
                 model_name="kimi-k3",
                 display_name="Kimi K3",
@@ -844,7 +1029,10 @@ class SeedModelCatalog:
                 family_patterns=("claude-",),
                 provider=ProviderName.ANTHROPIC,
                 display_name_template="{model_name}",
-                runtime_profile=_anthropic_adaptive_runtime_profile(),
+                runtime_profile=_anthropic_adaptive_runtime_profile(
+                    context_window=200_000,
+                    max_tokens=64_000,
+                ),
                 reasoning_profile=_anthropic_adaptive_reasoning_profile(
                     supports_xhigh=False,
                 ),

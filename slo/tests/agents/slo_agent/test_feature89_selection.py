@@ -595,6 +595,75 @@ async def test_oauth_public_invoke_failure_preserves_store_and_unlocks(
     assert not session.is_running and not session._lock.locked()
 
 
+async def test_platform_only_seed_rejects_oauth_without_side_effects(
+    isolated_slo_home: Path,
+) -> None:
+    """Platform-only gpt-5.6-cyber rejects ChatGPT OAuth without any state or network change.
+
+    Spec 122 edit 9: a ``/model`` switch from ``gpt-5.4`` must return Platform-key
+    guidance and leave the active route, preference bytes and credential bytes
+    untouched; a fresh lazy session configured with the Platform-only name must
+    raise ``ModelBackendEligibilityError`` on invoke before any token refresh
+    POST or inference request.
+    """
+    from datetime import timedelta
+    from src.agents.model_catalog.dao import ModelBackendEligibilityError
+    from src.tui.slash_router import SlashRouter
+    from tests.agents.providers.test_openai_codex import _build_jwt, _oauth_cred
+
+    store = CredentialStore()
+    assert store.path.resolve().is_relative_to(isolated_slo_home.resolve())
+    token = _build_jwt(
+        claims={"https://api.openai.com/auth": {"chatgpt_account_id": "fixture-platform-only-122"}}
+    )
+    credential = _oauth_cred(access_token=token)
+    store.persist(
+        cred=credential.model_copy(update={"expires_at": datetime.now(timezone.utc) + timedelta(hours=1)})
+    )
+    credentials_before = store.path.read_bytes()
+    session = _pooled_session(root=isolated_slo_home)
+    preferences_before = UserPreferencesStore._preferences_path().read_bytes()
+    requests: list[httpx.Request] = []
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        """Record any attempted token refresh or inference call as a test failure."""
+        requests.append(request)
+        raise AssertionError("unexpected transport")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler=reject)) as client:
+        result = await SlashRouter.dispatch(line="/model gpt-5.6-cyber", session=session)
+        assert "requires an OpenAI Platform API key" in (result.rendered or "")
+        assert not result.refresh_title
+        assert session.active_model_name == "gpt-5.4"
+        assert session.active_reasoning_level == "high"
+        assert session._agent is None
+        lazy = SloAgentSession.build(
+            config=SessionConfigDAO(
+                workdir=isolated_slo_home,
+                model_name="gpt-5.6-cyber",
+                enable_history=False,
+            )
+        )
+        from src.agents.base import LLMFactory
+
+        original_create = LLMFactory.create
+        with patch.object(
+            LLMFactory,
+            "create",
+            side_effect=lambda **kwargs: original_create(**{**kwargs, "http_async_client": client}),
+        ):
+            with pytest.raises(ModelBackendEligibilityError, match="requires an OpenAI Platform API key"):
+                async for _ in lazy.invoke(text="must reject before any build"):
+                    pytest.fail("local rejection must precede provider events")
+        assert lazy._agent is None
+        assert not lazy.is_running
+        assert not lazy._lock.locked()
+    assert not requests
+    assert session.active_model_name == "gpt-5.4"
+    assert UserPreferencesStore._preferences_path().read_bytes() == preferences_before
+    assert store.path.read_bytes() == credentials_before
+
+
 @pytest.mark.parametrize("failure", ["none", "preferences", "commit"])
 async def test_selection_commit_exception_boundary(isolated_slo_home: Path, failure: str) -> None:
     """Only preference IO errors become selected-but-unsaved; commit errors propagate."""

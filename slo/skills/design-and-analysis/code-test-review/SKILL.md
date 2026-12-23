@@ -41,6 +41,10 @@ Sub-skills the workflow sequences (loaded on demand per step):
   - How to test — `skills/coding/test-verification-policy/SKILL.md`: journey tests per
     sub-spec, real persistence, mocks only for third-party APIs, end-to-end only as the
     final feature check.
+  - Python verifier gate — `skills/orchestration/workflows/code-test-review.md#python-verifier-gate`:
+    `slo-python-verifier verify` on changed `.py` files after each edit, re-run by the
+    orchestrator before Step 2, findings are Blockers in Step 2; when it is missing,
+    Python is blocked and the fix is `slo install slo-python-verifier`.
 - Step 2 — `skills/design-and-analysis/review-feature-code/SKILL.md`
 - Step 3 — `skills/design-and-analysis/is-the-feature-completed/SKILL.md`
 - Always-on — honor conventions from the active `SLO_SKILL_DIR` (or

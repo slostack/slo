@@ -130,6 +130,45 @@ def test_steps_link_the_gate() -> None:
     assert "#python-verifier-gate" in step_two and "Blocker" in step_two
 
 
+@pytest.mark.parametrize(
+    argnames=("relative", "role_phrase"),
+    argvalues=(
+        (
+            "orchestration/workflows/gitlab-code-test-review.md",
+            "orchestrator re-runs `slo-python-verifier` itself",
+        ),
+        ("design-and-analysis/code-test-review/SKILL.md", "slo install slo-python-verifier"),
+        ("orchestration/workflows/SKILL.md", "blocked, never passed"),
+        ("orchestration/workflows/SKILL.md", "in the child's working directory"),
+        ("orchestration/headless-orchestration/SKILL.md", "slo install slo-python-verifier"),
+        ("orchestration/headless-orchestration/SKILL.md", "child's working directory"),
+        ("coding/code-test-loop/SKILL.md", "then the type checker, then the tests"),
+    ),
+)
+def test_implementation_workflows_link_the_gate(relative: str, role_phrase: str) -> None:
+    """WHEN any implementation workflow is loaded THEN it names the verifier and links the gate."""
+    text: str = _flat((SKILLS / relative).read_text(encoding="utf-8"))
+    for phrase in ("slo-python-verifier", GATE_ANCHOR, role_phrase):
+        assert phrase in text, (relative, phrase)
+
+
+def test_gate_links_resolve_and_procedure_has_one_owner() -> None:
+    """WHEN a link to the gate is followed THEN it reaches the one canonical procedure."""
+    markdown_link = re.compile(r"\]\(([^()\s]*code-test-review\.md)#python-verifier-gate\)")
+    code_path = re.compile(r"`(skills/[^`\s]*code-test-review\.md)#python-verifier-gate`")
+    targets: list[Path] = []
+    owners: list[Path] = []
+    for path in sorted(SKILLS.rglob("*.md")):
+        text: str = path.read_text(encoding="utf-8")
+        targets += [(path.parent / match).resolve() for match in markdown_link.findall(text)]
+        targets += [(ROOT / match).resolve() for match in code_path.findall(text)]
+        if 'changed+=("$path")' in text:
+            owners.append(path)
+    assert len(targets) >= 6
+    assert set(targets) == {CANONICAL.resolve()}
+    assert owners == [CANONICAL]
+
+
 def test_no_verifier_agent_tool() -> None:
     """WHEN agents need the verifier THEN they use bash; slo ships no verifier tool."""
     tool_files: list[Path] = sorted((ROOT / "src/agents/tools").rglob("*.py"))

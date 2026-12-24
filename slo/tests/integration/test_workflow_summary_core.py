@@ -34,6 +34,7 @@ from src.tui.app import SloTUI
 from src.tui.components.prompt_input.component import PromptInputComponent
 from src.tui.widgets.sub_agent_fleet_panel import SubAgentFleetPanel
 from src.tui.widgets.sub_agent_fleet_row import SubAgentFleetRow
+from src.tui.workflows.dao import WorkflowSessionRowDAO
 from src.tui.workflows.session_progress_screen import SessionProgressScreen
 from src.agents.slo_agent.orchestrator.workflow_registry import WorkflowHandleStore
 from tests.tui.workflows.test_session_snapshot import _handle
@@ -380,6 +381,51 @@ class SummaryUI:
             description=f"{status} child row is presented",
         )
 
+    def listed_child(self) -> Optional[WorkflowSessionRowDAO]:
+        """Return the child row of the service's full list, painted or not."""
+        service = self.app._workflow_app_service
+        if service is None:
+            return None
+        return next(
+            (
+                row
+                for row in service.current_list_snapshot().rows
+                if row.key.session_id == self.dispatch.child_id
+            ),
+            None,
+        )
+
+    async def wait_for_completed_child(self) -> WorkflowSessionRowDAO:
+        """Wait until the service lists the child as completed and the list no longer paints it.
+
+        A completed sub-agent leaves the painted list at the next refresh (spec 123 B1);
+        the service's full list keeps the row.
+        """
+
+        def is_completed_and_unpainted() -> bool:
+            listed = self.listed_child()
+            painted = [row for row in self.panel.query(SubAgentFleetRow) if row.row.role == "child"]
+            return listed is not None and listed.status == "completed" and not painted
+
+        await wait_for_condition(
+            pilot=self.pilot,
+            predicate=is_completed_and_unpainted,
+            description="completed child is listed by the service and no longer painted",
+        )
+        listed = self.listed_child()
+        assert listed is not None
+        return listed
+
+    async def wait_for_first_observation(self) -> None:
+        """Wait until the coordinator finished the first refresh after mount."""
+        await wait_for_condition(
+            pilot=self.pilot,
+            predicate=lambda: self.app._workflow_progress_coordinator is not None
+            and self.app._workflow_progress_coordinator._task is not None
+            and self.app._workflow_progress_coordinator._task.done(),
+            description="first workflow observation is complete",
+        )
+
     async def dismiss(self) -> None:
         await self.command("/workflows tui dismiss")
         await wait_for_condition(
@@ -401,10 +447,13 @@ async def summary_ui(
     theme: str = "slo-default",
     size: tuple[int, int] = (120, 40),
 ) -> AsyncIterator[SummaryUI]:
-    """Each caller gets a fresh dispatch and app, never another test's state."""
+    """Each caller gets a fresh dispatch and app, never another test's state.
+
+    The pending child is painted first. A workflow already terminal in the first
+    observation is history and never painted (spec 123 B9), so the stalled detached
+    handle is written after it, and ``completed`` completes the child after mounting.
+    """
     async with summary_dispatch(tmp_path=tmp_path, prompt=prompt, label=label, child_id=child_id) as dispatch:
-        if completed:
-            await dispatch.complete()
         session = SloAgentSession(
             workdir=tmp_path,
             session_id="summary-owner",
@@ -416,23 +465,28 @@ async def summary_ui(
             ),
             history_store=FilesystemSessionHistoryStore(root=dispatch.root),
         )
-        if detached:
-            await WorkflowHandleStore(history_root=dispatch.root).write(
-                handle=_handle(
-                    workflow_id="wf-summary",
-                    owner_session_id="summary-owner",
-                    orchestrator_session_id="summary-owner",
-                    state="stalled",
-                )
-            )
-        else:
+        if not detached:
             session.attach_sub_agent_pool(pool=dispatch.pool, spawn_tools=[dispatch.tool])
         app = SloTUI(session=session)
         async with app.run_test(size=size) as pilot:
             app.theme = theme
             ui = SummaryUI(app, pilot, dispatch)
+            if detached:
+                await ui.wait_for_first_observation()
+                await WorkflowHandleStore(history_root=dispatch.root).write(
+                    handle=_handle(
+                        workflow_id="wf-summary",
+                        owner_session_id="summary-owner",
+                        orchestrator_session_id="summary-owner",
+                        state="stalled",
+                    )
+                )
             await ui.command("/workflows tui show")
-            await ui.wait_for_row("completed" if completed else "pending")
+            await ui.wait_for_row("pending")
+            if completed:
+                await dispatch.complete()
+                await ui.command("/workflows tui show")
+                await ui.wait_for_completed_child()
             yield ui
 
 
@@ -568,9 +622,9 @@ async def test_completion_preserves_summary_and_prompt(
     ) as ui:
         await ui.dispatch.complete()
         await ui.command("/workflows tui show")
-        await ui.wait_for_row("completed")
-        assert ui.child.row.task_summary == label
-        assert ui.child.row.task_text == prompt
+        completed = await ui.wait_for_completed_child()
+        assert completed.task_summary == label
+        assert completed.task_text == prompt
 
 
 @pytest.mark.usefixtures("authenticated_summary_ui")
@@ -600,16 +654,19 @@ async def test_summary_show_restores_identity_and_content(
     child_id: str,
     detached: bool,
 ) -> None:
-    """Showing a hidden fleet restores the same identity and complete task content."""
+    """Showing a hidden fleet restores the same identity and complete task content.
+
+    The completed child is no longer painted (spec 123 B1), so the service's full list is read.
+    """
     async with summary_ui(
         tmp_path=tmp_path, prompt=prompt, label=label, child_id=child_id, detached=detached, completed=True
     ) as ui:
-        original_key = ui.child.row.key
+        original = await ui.wait_for_completed_child()
         await ui.dismiss()
         await ui.command("/workflows tui show")
-        await ui.wait_for_row("completed")
-        assert ui.child.row.key == original_key
-        assert (ui.child.row.task_summary, ui.child.row.task_text, ui.child.row.task_text_complete) == (
+        restored = await ui.wait_for_completed_child()
+        assert restored.key == original.key
+        assert (restored.task_summary, restored.task_text, restored.task_text_complete) == (
             label,
             prompt,
             True,
@@ -619,19 +676,20 @@ async def test_summary_show_restores_identity_and_content(
 @pytest.mark.usefixtures("authenticated_summary_ui")
 @execution_modes
 @summary_cases
-async def test_completed_summary_row_rendering(
+async def test_completed_summary_row_leaves_the_list(
     tmp_path: Path,
     prompt: str,
     label: str,
     child_id: str,
     detached: bool,
 ) -> None:
-    """A completed row renders its terminal status and literal summary."""
+    """A completed child leaves the painted list while the service keeps its summary (spec 123 B1)."""
     async with summary_ui(
         tmp_path=tmp_path, prompt=prompt, label=label, child_id=child_id, detached=detached, completed=True
     ) as ui:
-        assert str(ui.child.query_one(".fleet-row-status", Static).render()) == "●"
-        assert str(ui.child.query_one(".fleet-row-task", Static).render()) == label
+        completed = await ui.wait_for_completed_child()
+        assert completed.task_summary == label
+        assert [row for row in ui.panel.query(SubAgentFleetRow) if row.row.role == "child"] == []
 
 
 @pytest.mark.usefixtures("authenticated_summary_ui")
@@ -644,12 +702,22 @@ async def test_summary_keyboard_selection_opens_original_prompt(
     child_id: str,
     detached: bool,
 ) -> None:
-    """Selecting a completed child opens its detail with the original prompt."""
+    """Selecting a child keeps its detail open through completion, showing the original prompt.
+
+    A completed child is no longer listed (spec 123 B1), so it is selected while pending;
+    its open detail stays open when it completes (spec 123 B10).
+    """
     async with summary_ui(
-        tmp_path=tmp_path, prompt=prompt, label=label, child_id=child_id, detached=detached, completed=True
+        tmp_path=tmp_path, prompt=prompt, label=label, child_id=child_id, detached=detached
     ) as ui:
         ui.panel.focus_sessions()
         await ui.pilot.press("down", "enter")
+        await wait_for_condition(
+            pilot=ui.pilot,
+            predicate=lambda: isinstance(ui.app.screen, SessionProgressScreen),
+            description="pending child's detail screen is open",
+        )
+        await ui.dispatch.complete()
 
         def read_detail_task_description() -> Optional[str]:
             """Read the open detail screen's task text; None while another screen is on top."""

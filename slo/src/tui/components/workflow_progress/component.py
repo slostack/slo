@@ -25,6 +25,7 @@ from src.tui.components.workflow_progress.adapters.workflow_progress import (
 from src.tui.components.workflow_progress.commands import WorkflowProgressCommand, PresentSessionsDAO
 from src.tui.components.workflow_progress.events import ConfirmAbortDAO
 from src.tui.components.workflow_progress.host import WorkflowProgressHost
+from src.tui.components.workflow_progress.list_projection import WorkflowListProjector
 from src.tui.widgets.sub_agent_fleet_panel import SubAgentFleetPanel
 from src.tui.workflows.dao import WorkflowSessionSnapshotDAO
 from src.tui.workflows.progress_coordinator import WorkflowProgressSink
@@ -48,11 +49,27 @@ class WorkflowProgressComponent(Vertical):
     """Textual's default CSS scoping would prefix every rule with the component
     type, breaking the deliberate ``Screen``-level breakpoint selectors."""
 
-    def __init__(self, *, host: WorkflowProgressHost, panel: Optional[SubAgentFleetPanel] = None) -> None:
-        """Create the session panel without starting any progress listeners."""
+    def __init__(
+        self,
+        *,
+        host: WorkflowProgressHost,
+        panel: Optional[SubAgentFleetPanel] = None,
+        projector: Optional[WorkflowListProjector] = None,
+    ) -> None:
+        """Create the session panel without starting any progress listeners.
+
+        Args:
+            host (WorkflowProgressHost): Borrowed app capabilities for focus and notices.
+            panel (Optional[SubAgentFleetPanel], optional): Panel to compose; a new one when None.
+            projector (Optional[WorkflowListProjector], optional): Owner of the list's
+                display rules; a new one on the real clock when None.
+        """
         super().__init__()
         self._host: WorkflowProgressHost = host
         self._fleet_panel: SubAgentFleetPanel = panel if panel is not None else SubAgentFleetPanel()
+        self._list_projector: WorkflowListProjector = (
+            projector if projector is not None else WorkflowListProjector()
+        )
         self._bound_sink: Optional[WorkflowProgressUpdatesAdapter] = None
         self._retiring: bool = False
         self._retirement_task: Optional[asyncio.Task[None]] = None
@@ -214,16 +231,19 @@ class WorkflowProgressComponent(Vertical):
     async def _present_session_rows(
         self, *, sink: WorkflowProgressSink, snapshot: WorkflowSessionSnapshotDAO
     ) -> None:
-        """Display rows only for the current, open adapter.
+        """Display the visible rows only for the current, open adapter.
 
-        Recheck the binding after waiting for the panel update. If the list becomes
-        empty while it has focus on the base screen, return focus to the prompt.
+        The projector hides finished rows and summarizes busy workflows; the full
+        snapshot stays with the coordinator. Recheck the binding after waiting for
+        the panel update. If no visible row is left while the list has focus on
+        the base screen, return focus to the prompt.
         """
         if sink is not self._bound_sink or self._retiring or self._delivery_closed:
             return
         list_focused: bool = self.is_session_list_focused()
+        visible_snapshot: WorkflowSessionSnapshotDAO = self._list_projector.project(snapshot=snapshot)
         try:
-            await self._fleet_panel.apply_snapshot(snapshot=snapshot)
+            await self._fleet_panel.apply_snapshot(snapshot=visible_snapshot)
         except BaseException:
             # The panel update continues even if this caller is cancelled.
             # Match the wrapper’s visibility to the panel’s actual visibility
@@ -234,7 +254,7 @@ class WorkflowProgressComponent(Vertical):
         if sink is not self._bound_sink or self._retiring:
             return
         self.display = self._fleet_panel.display
-        if not snapshot.rows and list_focused:
+        if not visible_snapshot.rows and list_focused:
             self._host.return_prompt_focus()
 
     async def _reset_presentation(self, *, sink: WorkflowProgressSink) -> None:
@@ -256,7 +276,11 @@ class WorkflowProgressComponent(Vertical):
         self._retirement_task = None
 
     async def _clear_session_rows(self) -> None:
-        """Wait for accepted row updates, empty the list, and return focus only if the list had it."""
+        """Wait for accepted row updates, empty the list, and return focus only if the list had it.
+
+        The projector forgets its observations, so the next snapshot is the first one.
+        """
+        self._list_projector.reset()
         list_focused = self.is_session_list_focused()
         try:
             await self._fleet_panel.reset()

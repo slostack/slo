@@ -16,17 +16,25 @@ from typing import Callable, Optional
 from unittest.mock import patch
 
 import pytest
-from textual import events, on
+from textual import events, messages, on
 from textual.app import App, ComposeResult
 from textual.containers import Vertical
+from textual.dom import DOMNode
+from textual.message import Message
 from textual.pilot import Pilot
+from textual.screen import Screen
 from textual.widget import Widget
 from textual.widgets import Static, TextArea
 
 from src.tui.theme import SLO_DARK_THEME, SLO_DEFAULT_THEME
 from src.tui.widgets.sub_agent_fleet_panel import FleetSessionList, SubAgentFleetPanel
 from src.tui.widgets.sub_agent_fleet_row import SubAgentFleetRow
-from src.tui.workflows.dao import WorkflowSessionKeyDAO, WorkflowSessionRowDAO, WorkflowSessionSnapshotDAO
+from src.tui.workflows.dao import (
+    SubAgentCountsDAO,
+    WorkflowSessionKeyDAO,
+    WorkflowSessionRowDAO,
+    WorkflowSessionSnapshotDAO,
+)
 from tests.tui.authentication._painted_output import painted_widget_strips
 
 APP_TCSS: Path = Path(__file__).resolve().parents[2] / "src" / "tui" / "app.tcss"
@@ -54,6 +62,7 @@ def _row(
     task_summary: str = "",
     status: str = "running",
     orchestrator_session_id: str = ORCHESTRATOR_ID,
+    sub_agent_counts: Optional[SubAgentCountsDAO] = None,
 ) -> WorkflowSessionRowDAO:
     """Build one presentation row; the parent role follows the key.
 
@@ -62,6 +71,8 @@ def _row(
         task_text (str, optional): Task label source. Defaults to ``""``.
         status (str, optional): Display status. Defaults to ``"running"``.
         orchestrator_session_id (str, optional): Parent id. Defaults to ``ORCHESTRATOR_ID``.
+        sub_agent_counts (Optional[SubAgentCountsDAO], optional): Summary-view totals for a
+            parent row. Defaults to None.
 
     Returns:
         WorkflowSessionRowDAO: Frozen row.
@@ -77,6 +88,7 @@ def _row(
         task_text=task_text,
         task_summary=task_summary,
         task_text_complete=bool(task_text),
+        sub_agent_counts=sub_agent_counts,
     )
 
 
@@ -405,6 +417,7 @@ class _PanelHost(_ThemedHost):
         self.editor: TextArea = TextArea()
         self.panel: SubAgentFleetPanel = SubAgentFleetPanel()
         self.selected: list[WorkflowSessionKeyDAO] = []
+        self.visualizer_requests: list[str] = []
 
     def compose(self) -> ComposeResult:
         """Yield the editor first so Tab moves from it into the list.
@@ -426,6 +439,15 @@ class _PanelHost(_ThemedHost):
             event (SubAgentFleetPanel.SessionSelected): Semantic selection.
         """
         self.selected.append(event.key)
+
+    @on(SubAgentFleetPanel.VisualizerRequested)
+    def _record_visualizer_request(self, event: SubAgentFleetPanel.VisualizerRequested) -> None:
+        """Record the orchestrator whose visualizer was requested.
+
+        Args:
+            event (SubAgentFleetPanel.VisualizerRequested): Summary-line activation.
+        """
+        self.visualizer_requests.append(event.parent_session_id)
 
 
 def _list(*, host: _PanelHost) -> FleetSessionList:
@@ -1211,3 +1233,252 @@ class TestFailedApplication:
             assert _row_widgets(host=host) == []
             assert host.panel.display is False
             assert "workflow_session_list_apply_failed" in caplog.messages
+
+
+# ---------------------------------------------------------------------------
+# Rendering cost and summary lines (spec 123, B7 and B11)
+# ---------------------------------------------------------------------------
+
+
+SUMMARY_COUNTS: SubAgentCountsDAO = SubAgentCountsDAO(running=6, queued=2, done=3, failed=1)
+"""The spec's busy-path summary: six running, two queued, three done, one failed."""
+
+
+class _LayoutRecordingScreen(Screen[None]):
+    """Record every widget that asks this screen for a layout."""
+
+    def __init__(self) -> None:
+        """Start with no recorded layout requests."""
+        super().__init__()
+        self.layout_widgets: list[Widget] = []
+
+    def post_message(self, message: Message) -> bool:
+        """Record layout requests, then deliver every message unchanged.
+
+        Args:
+            message (Message): Message posted to the screen.
+
+        Returns:
+            bool: Whether the message was queued.
+        """
+        if isinstance(message, messages.Layout):
+            self.layout_widgets.append(message.widget)
+        return super().post_message(message)
+
+
+class _RenderCostHost(_PanelHost):
+    """Panel host that records style updates and layout requests inside the panel."""
+
+    def __init__(self) -> None:
+        """Start with no recorded style updates."""
+        super().__init__()
+        self.styled_nodes: list[DOMNode] = []
+
+    def get_default_screen(self) -> Screen[None]:
+        """Use the layout-recording screen as the default screen."""
+        return _LayoutRecordingScreen()
+
+    def update_styles(self, node: DOMNode, animate: bool = True) -> None:
+        """Record the restyled node, then restyle it natively.
+
+        Args:
+            node (DOMNode): Node whose classes or pseudo classes changed.
+            animate (bool, optional): Native animation flag. Defaults to True.
+        """
+        self.styled_nodes.append(node)
+        super().update_styles(node, animate=animate)
+
+    def forget_recorded_work(self) -> None:
+        """Clear what was recorded so far, before the step under test."""
+        self.styled_nodes.clear()
+        self.screen.layout_widgets.clear()
+
+    def panel_style_updates(self) -> list[DOMNode]:
+        """Return the recorded style updates of the panel and its descendants."""
+        return [node for node in self.styled_nodes if self.panel in node.ancestors_with_self]
+
+    def panel_layouts(self) -> list[Widget]:
+        """Return the recorded layout requests of the panel and its descendants."""
+        return [widget for widget in self.screen.layout_widgets if self.panel in widget.ancestors_with_self]
+
+
+def _summary_row(
+    *, orchestrator_session_id: str, counts: SubAgentCountsDAO, status: str = "running"
+) -> WorkflowSessionRowDAO:
+    """Build an orchestrator row as the projector paints it in the summary view.
+
+    Args:
+        orchestrator_session_id (str): Workflow's orchestrator session id.
+        counts (SubAgentCountsDAO): The workflow's sub-agent totals.
+        status (str, optional): Orchestrator display status. Defaults to ``"running"``.
+
+    Returns:
+        WorkflowSessionRowDAO: Frozen summary row.
+    """
+    return _row(
+        session_id=orchestrator_session_id,
+        orchestrator_session_id=orchestrator_session_id,
+        sub_agent_counts=counts,
+        status=status,
+    )
+
+
+async def _applied(*, pilot: Pilot, host: _RenderCostHost, rows: tuple[WorkflowSessionRowDAO, ...]) -> None:
+    """Apply rows and let the resulting refresh settle.
+
+    Args:
+        pilot (Pilot): Active pilot.
+        host (_RenderCostHost): Running host.
+        rows (tuple[WorkflowSessionRowDAO, ...]): Rows to apply.
+    """
+    await host.panel.apply_snapshot(snapshot=WorkflowSessionSnapshotDAO(rows=rows))
+    await pilot.pause()
+    await pilot.pause()
+
+
+class TestRenderingCost:
+    """A refresh repaints only what changed (B11)."""
+
+    @pytest.mark.asyncio
+    async def test_identical_snapshot_causes_no_style_update_and_no_layout(self) -> None:
+        """Re-applying equal rows restyles nothing and asks for no layout."""
+        host: _RenderCostHost = _RenderCostHost()
+        rows: tuple[WorkflowSessionRowDAO, ...] = (
+            _row(session_id=ORCHESTRATOR_ID),
+            _row(session_id="child-a", task_summary="Write the parser"),
+            _row(session_id="child-b", task_summary="Write the tests", status="pending"),
+            _row(session_id="child-c", task_summary="Update the docs", status="failed"),
+        )
+
+        async with host.run_test(size=(120, 30)) as pilot:
+            await _applied(pilot=pilot, host=host, rows=rows)
+            mounted: list[SubAgentFleetRow] = _row_widgets(host=host)
+            host.forget_recorded_work()
+
+            await _applied(pilot=pilot, host=host, rows=tuple(row.model_copy() for row in rows))
+
+            assert _row_widgets(host=host) == mounted
+            assert host.panel_style_updates() == []
+            assert host.panel_layouts() == []
+
+    @pytest.mark.asyncio
+    async def test_status_change_repaints_glyph_word_and_colour_without_layout(self) -> None:
+        """A running child that completes shows the completed glyph, word and colour, with no layout."""
+        host: _RenderCostHost = _RenderCostHost()
+
+        async with host.run_test(size=(120, 30)) as pilot:
+            await _applied(pilot=pilot, host=host, rows=(_row(session_id="child-a", task_summary="Audit"),))
+            host.forget_recorded_work()
+
+            await _applied(
+                pilot=pilot,
+                host=host,
+                rows=(_row(session_id="child-a", task_summary="Audit", status="completed"),),
+            )
+
+            row: SubAgentFleetRow = _row_widgets(host=host)[0]
+            assert _painted(app=host, widget=row) == "▌● completed  child-a: Audit"
+            assert _same_color(row._status_glyph.styles.color.hex, SLO_DEFAULT_THEME.success)
+            assert _same_color(row._status_word.styles.color.hex, SLO_DEFAULT_THEME.success)
+            assert host.panel_style_updates() == [row]
+            assert host.panel_layouts() == []
+
+    @pytest.mark.asyncio
+    async def test_changed_count_repaints_the_summary_label_without_layout(self) -> None:
+        """A summary line whose counts change repaints its label in place, with no layout."""
+        host: _RenderCostHost = _RenderCostHost()
+
+        async with host.run_test(size=(160, 30)) as pilot:
+            await _applied(
+                pilot=pilot,
+                host=host,
+                rows=(_summary_row(orchestrator_session_id=ORCHESTRATOR_ID, counts=SUMMARY_COUNTS),),
+            )
+            row: SubAgentFleetRow = _row_widgets(host=host)[0]
+            host.forget_recorded_work()
+
+            await _applied(
+                pilot=pilot,
+                host=host,
+                rows=(
+                    _summary_row(
+                        orchestrator_session_id=ORCHESTRATOR_ID,
+                        counts=SUMMARY_COUNTS.model_copy(update={"running": 5, "done": 4}),
+                    ),
+                ),
+            )
+
+            assert _row_widgets(host=host) == [row]
+            assert _painted(app=host, widget=row) == (
+                "▌◍ running    orch-1:  5 sub-agents running · 2 queued · 4 done · 1 failed · Enter: open visualizer"
+            )
+            assert host.panel_style_updates() == []
+            assert host.panel_layouts() == []
+
+
+class TestSummaryLine:
+    """A summary line names one workflow and opens its visualizer (B5, B7)."""
+
+    @pytest.mark.asyncio
+    async def test_enter_and_click_on_a_summary_line_request_the_visualizer(self) -> None:
+        """Enter and click on summary lines post VisualizerRequested for that orchestrator only."""
+        host: _RenderCostHost = _RenderCostHost()
+        rows: tuple[WorkflowSessionRowDAO, ...] = (
+            _summary_row(orchestrator_session_id="orch-41", counts=SUMMARY_COUNTS),
+            _summary_row(orchestrator_session_id="orch-57", counts=SubAgentCountsDAO(running=1)),
+        )
+
+        async with host.run_test(size=(120, 30)) as pilot:
+            await _applied(pilot=pilot, host=host, rows=rows)
+            host.panel.focus_sessions()
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.click(_row_widgets(host=host)[1])
+            await pilot.pause()
+
+            assert host.visualizer_requests == ["orch-41", "orch-57"]
+            assert host.selected == []
+
+    @pytest.mark.asyncio
+    async def test_ordinary_row_next_to_a_summary_line_still_selects_its_session(self) -> None:
+        """An ordinary row keeps posting SessionSelected with its exact key."""
+        host: _RenderCostHost = _RenderCostHost()
+        ordinary: WorkflowSessionRowDAO = _row(session_id="child-a", task_summary="Audit")
+        rows: tuple[WorkflowSessionRowDAO, ...] = (
+            _summary_row(orchestrator_session_id="orch-41", counts=SUMMARY_COUNTS),
+            ordinary,
+        )
+
+        async with host.run_test(size=(120, 30)) as pilot:
+            await _applied(pilot=pilot, host=host, rows=rows)
+            host.panel.focus_sessions()
+            await pilot.pause()
+            await pilot.press("down", "enter")
+            await pilot.click(_row_widgets(host=host)[1])
+            await pilot.pause()
+
+            assert host.selected == [ordinary.key, ordinary.key]
+            assert host.visualizer_requests == []
+
+    @pytest.mark.asyncio
+    async def test_summary_lines_name_their_workflow_and_counts_at_80_columns(self) -> None:
+        """At 80 columns, UUID workflows with equal counts keep status, a distinct id and the counts."""
+        summaries: list[SubAgentFleetRow] = [
+            SubAgentFleetRow(
+                row=_summary_row(
+                    orchestrator_session_id=orchestrator_session_id, counts=SUMMARY_COUNTS, status=status
+                )
+            )
+            for orchestrator_session_id, status in (
+                ("3f2a9c4e-8b1d-4c6a-9e2f-7a5b3c1d0e9f", "running"),
+                ("b71d0c58-2f4e-4a39-8c60-1e9d7f3a2b45", "stalled"),
+            )
+        ]
+
+        async with _RowHost(rows=summaries).run_test(size=(80, 10)) as pilot:
+            await pilot.pause()
+
+            painted: list[str] = [_painted(app=pilot.app, widget=summary) for summary in summaries]
+            counts: str = "6 sub-agents running · 2 queued · 3 done · 1 failed"
+            assert painted[0].startswith(f"◍ running    3f2a9c4e-8… {counts}")
+            assert painted[1].startswith(f"· stalled    b71d0c58-2… {counts}")

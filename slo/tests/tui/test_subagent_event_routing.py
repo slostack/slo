@@ -470,13 +470,13 @@ class TestSubAgentEventRouting:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("terminal_event", "status"),
-        [(_completed(), "completed"), (_failed(), "failed"), (_aborted(), "aborted")],
-        ids=["completed", "failed", "aborted"],
+        [(_failed(), "failed"), (_aborted(), "aborted")],
+        ids=["failed", "aborted"],
     )
     async def test_terminal_event_refreshes_row_status(
         self, terminal_event: AgentStreamEventDAO, status: str
     ) -> None:
-        """Completed, failed and aborted events show the snapshot's terminal status."""
+        """Failed and aborted events show the snapshot's terminal status."""
         app: SloTUI = SloTUI(session=_build_session())
 
         async with app.run_test(size=(120, 40)) as pilot:
@@ -489,6 +489,25 @@ class TestSubAgentEventRouting:
             await _settle(app=app, pilot=pilot)
 
             assert _painted_rows(app=app)["s1"] == status
+
+    @pytest.mark.asyncio
+    async def test_completed_event_removes_row(self) -> None:
+        """A completed event removes the listed sub-agent row (spec 123)."""
+        app: SloTUI = SloTUI(session=_build_session())
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _settle(app=app, pilot=pilot)
+            supplier: _AttachedSupplier = await _install_service(app=app)
+            supplier.publish()
+            await app._render_event(_spawned(task_id="task-A", session_id="s1"))
+            await _settle(app=app, pilot=pilot)
+            assert "s1" in _painted_rows(app=app)
+
+            supplier.publish(status="completed")
+            await app._render_event(_completed(task_id="task-A", session_id="s1"))
+            await _settle(app=app, pilot=pilot)
+
+            assert "s1" not in _painted_rows(app=app)
 
     @pytest.mark.asyncio
     async def test_aborted_event_writes_no_new_transcript_notice(self) -> None:
@@ -514,7 +533,7 @@ class TestSubAgentEventRouting:
 
     @pytest.mark.asyncio
     async def test_late_content_cannot_regress_terminal_row(self) -> None:
-        """A late child delta after completion leaves the completed row unchanged."""
+        """A late child delta after completion does not bring the completed row back."""
         app: SloTUI = SloTUI(session=_build_session())
 
         async with app.run_test(size=(120, 40)) as pilot:
@@ -525,7 +544,7 @@ class TestSubAgentEventRouting:
             await app._render_event(_text_delta(task_id="task-A", session_id="s1", delta="late"))
             await _settle(app=app, pilot=pilot)
 
-            assert _painted_rows(app=app)["s1"] == "completed"
+            assert "s1" not in _painted_rows(app=app)
 
     @pytest.mark.asyncio
     async def test_no_pane_switching_controls(self) -> None:

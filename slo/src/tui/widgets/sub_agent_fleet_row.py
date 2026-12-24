@@ -2,13 +2,23 @@
 
 ``SubAgentFleetRow`` is a native ``ListItem`` holding separate status glyph,
 status word, session, and task cells. The status word (``running``,
-``completed``…) is always shown so lifecycle never depends on colour alone. The stored ``WorkflowSessionRowDAO``, never the rendered text,
-supplies identity, so visual clipping cannot change the selected session. The
+``completed``…) is always shown so lifecycle never depends on colour alone. The
+stored ``WorkflowSessionRowDAO``, never the rendered text, supplies identity, so
+visual clipping cannot change the selected session. The
 row has no execution authority; it restyles the existing session/task data only.
+
+A summary line (spec 123) is an orchestrator row carrying ``sub_agent_counts``:
+its label is the counts text, and the stylesheet shortens its session cell so
+the counts stay readable beside a UUID on an 80-column line.
+
+Refreshes are cheap (spec 123, B11): the row remembers what it painted and a
+refresh touches only cells whose text changed, without a layout where the cell
+size is fixed, and restyles only when its CSS classes change.
 """
 
 from __future__ import annotations
 
+from pydantic import BaseModel, ConfigDict
 from textual.app import ComposeResult
 from textual.containers import Horizontal
 from textual.widgets import ListItem, Static
@@ -22,24 +32,94 @@ ORCHESTRATOR_LABEL: str = "Orchestrator"
 """Exact label of the parent row; its task text is never shown in the list."""
 
 
+_STATUS_GLYPHS: dict[str, str] = {"running": "◍", "completed": "●", "failed": "✕", "aborted": "✕"}
+"""Compact glyph per status; any other status paints ``·``."""
+
+_STATUS_CLASSES: dict[str, str] = {
+    "running": "-running",
+    "completed": "-completed",
+    "failed": "-failed",
+    "aborted": "-aborted",
+}
+"""CSS status class per status; any other status is ``-idle``."""
+
+
+class _RowPaintDAO(BaseModel):
+    """Everything one row paints: the text of each cell and the row's CSS classes."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    glyph: str
+    word: str
+    session: str
+    label: str
+    classes: frozenset[str]
+
+    @classmethod
+    def for_row(cls, *, row: WorkflowSessionRowDAO) -> _RowPaintDAO:
+        """Derive the painted text and classes of one snapshot row.
+
+        Args:
+            row (WorkflowSessionRowDAO): Row being painted.
+
+        Returns:
+            _RowPaintDAO: The row's cell texts and CSS classes.
+        """
+        summary_class: frozenset[str] = frozenset({"-summary"} if row.sub_agent_counts is not None else ())
+        return cls(
+            glyph=_STATUS_GLYPHS.get(row.status, "·"),
+            word=row.status,
+            session=row.key.session_id + ": ",
+            label=cls._label_for_row(row=row),
+            classes=frozenset({_STATUS_CLASSES.get(row.status, "-idle")}) | summary_class,
+        )
+
+    @staticmethod
+    def _label_for_row(*, row: WorkflowSessionRowDAO) -> str:
+        """Choose the summary counts, the parent label or the safe capped task preview.
+
+        Args:
+            row (WorkflowSessionRowDAO): Row being painted.
+
+        Returns:
+            str: The counts label for a summary line, ``Orchestrator`` for the parent,
+                else the TaskPreview label or the fixed fallback when nothing
+                displayable remains.
+        """
+        if row.sub_agent_counts is not None:
+            return row.sub_agent_counts.as_text()
+        if row.role == "orchestrator":
+            return ORCHESTRATOR_LABEL + (" [retained batch]" if row.retained_batch else "")
+        return row.task_summary or TASK_SUMMARY_FALLBACK
+
+
 class SubAgentFleetRow(ListItem):
     """Present one immutable workflow row without interpreting its authority."""
 
     def __init__(self, *, row: WorkflowSessionRowDAO) -> None:
-        """Bind a snapshot row when the panel creates a list item.
+        """Bind and paint a snapshot row when the panel creates a list item.
 
         WHO: ``SubAgentFleetPanel`` when a snapshot changes the row keys.
-        WHEN: Before the row is mounted; ``on_mount`` paints it.
+        WHEN: Before the row is mounted; the cells start with their final text.
 
         Args:
             row (WorkflowSessionRowDAO): Display-only identity and task data.
         """
-        super().__init__()
+        self._paint: _RowPaintDAO = _RowPaintDAO.for_row(row=row)
+        super().__init__(classes=" ".join(sorted(self._paint.classes)))
         self.row: WorkflowSessionRowDAO = row
-        self._status_glyph: Static = Static(markup=False, classes="fleet-row-status")
-        self._status_word: Static = Static(markup=False, classes="fleet-row-status-word")
-        self._session_id: Static = Static(markup=False, classes="fleet-row-session fleet-row-meta")
-        self._task_label: Static = Static(markup=False, classes="fleet-row-task fleet-row-label")
+        self._status_glyph: Static = Static(
+            content=self._paint.glyph, markup=False, classes="fleet-row-status"
+        )
+        self._status_word: Static = Static(
+            content=self._paint.word, markup=False, classes="fleet-row-status-word"
+        )
+        self._session_id: Static = Static(
+            content=self._paint.session, markup=False, classes="fleet-row-session fleet-row-meta"
+        )
+        self._task_label: Static = Static(
+            content=self._paint.label, markup=False, classes="fleet-row-task fleet-row-label"
+        )
         self._row_content: Horizontal = Horizontal(
             self._status_glyph,
             self._status_word,
@@ -52,59 +132,54 @@ class SubAgentFleetRow(ListItem):
         """Yield the row's status, identity and task cells in one line."""
         yield self._row_content
 
-    def on_mount(self) -> None:
-        """Paint the initial row after its label is mounted."""
-        self.apply_row(row=self.row)
-
     def apply_row(self, *, row: WorkflowSessionRowDAO) -> None:
-        """Update label data during a panel refresh without replacing the widget.
+        """Repaint only what changed during a panel refresh, keeping the widget.
 
-        WHO: ``SubAgentFleetPanel`` for a same-key snapshot, and ``on_mount``.
-        WHEN: On every snapshot whose key order is unchanged.
+        WHO: ``SubAgentFleetPanel`` for a same-key snapshot.
+        WHEN: On every snapshot whose key order is unchanged; a row that paints
+            the same as before costs no repaint, restyle or layout.
 
         Args:
             row (WorkflowSessionRowDAO): Same-key replacement snapshot row.
         """
         self.row = row
-        self._status_glyph.update(content=self._status_glyph_for_row(row=row))
-        self._status_word.update(content=row.status)
-        self._session_id.update(content=row.key.session_id + ": ")
-        self._task_label.update(content=self._task_label_for_row(row=row))
-        self._apply_status_color(row=row)
+        paint: _RowPaintDAO = _RowPaintDAO.for_row(row=row)
+        if paint == self._paint:
+            return
+        self._repaint_cells(previous=self._paint, current=paint)
+        self._restyle(previous=self._paint, current=paint)
+        self._paint = paint
 
-    @staticmethod
-    def _task_label_for_row(*, row: WorkflowSessionRowDAO) -> str:
-        """Choose the parent label or the safe capped task preview.
+    def _repaint_cells(self, *, previous: _RowPaintDAO, current: _RowPaintDAO) -> None:
+        """Update the cells whose text changed.
+
+        The glyph (2 cells), status word (11 cells) and label (``1fr``, one
+        unwrapped line) have fixed sizes, so they skip the layout; only the
+        ``auto``-width session cell can change size.
 
         Args:
-            row (WorkflowSessionRowDAO): Row being painted.
-
-        Returns:
-            str: ``Orchestrator`` for the parent, else the TaskPreview label or
-                the fixed fallback when nothing displayable remains.
+            previous (_RowPaintDAO): What the row painted until now.
+            current (_RowPaintDAO): What the row paints from now on.
         """
-        if row.role == "orchestrator":
-            return ORCHESTRATOR_LABEL + (" [retained batch]" if row.retained_batch else "")
-        return row.task_summary or TASK_SUMMARY_FALLBACK
+        cell_changes: tuple[tuple[Static, str, str, bool], ...] = (
+            (self._status_glyph, previous.glyph, current.glyph, False),
+            (self._status_word, previous.word, current.word, False),
+            (self._session_id, previous.session, current.session, True),
+            (self._task_label, previous.label, current.label, False),
+        )
+        for cell, previous_text, current_text, size_can_change in cell_changes:
+            if previous_text != current_text:
+                cell.update(content=current_text, layout=size_can_change)
 
-    @staticmethod
-    def _status_glyph_for_row(*, row: WorkflowSessionRowDAO) -> str:
-        """Return the mock's compact glyph without changing lifecycle data."""
-        if row.status == "running":
-            return "◍"
-        if row.status == "completed":
-            return "●"
-        if row.status in {"failed", "aborted"}:
-            return "✕"
-        return "·"
+    def _restyle(self, *, previous: _RowPaintDAO, current: _RowPaintDAO) -> None:
+        """Swap the row's status and summary classes in one style update, if they changed.
 
-    def _apply_status_color(self, *, row: WorkflowSessionRowDAO) -> None:
-        """Select a CSS status class; only the glyph receives its semantic color."""
-        self.remove_class("-running", "-completed", "-failed", "-aborted", "-idle")
-        status_class: str = {
-            "running": "-running",
-            "completed": "-completed",
-            "failed": "-failed",
-            "aborted": "-aborted",
-        }.get(row.status, "-idle")
-        self.add_class(status_class)
+        Args:
+            previous (_RowPaintDAO): What the row painted until now.
+            current (_RowPaintDAO): What the row paints from now on.
+        """
+        if previous.classes == current.classes:
+            return
+        self.remove_class(*(previous.classes - current.classes), update=False)
+        self.add_class(*(current.classes - previous.classes), update=False)
+        self.update_node_styles()

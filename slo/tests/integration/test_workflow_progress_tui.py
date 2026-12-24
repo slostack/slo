@@ -971,13 +971,13 @@ class TestAttachedAndDetachedListInRealApp:
             rows: list[WorkflowSessionRowDAO] = [
                 item.row for item in app.query_one(SubAgentFleetPanel).query(SubAgentFleetRow)
             ]
+            # The completed child-legacy row is not listed (spec 123 B1).
             assert [(row.key.orchestrator_session_id, row.key.session_id) for row in rows] == [
                 (world.session.session_id, world.session.session_id),
                 (world.session.session_id, _CHILD),
                 ("orch-a", "orch-a"),
-                ("orch-a", "child-legacy"),
             ]
-            assert [row.status for row in rows] == ["running", "running", "running", "completed"]
+            assert [row.status for row in rows] == ["running", "running", "running"]
             assert rows[1].task_text == "Audit the parser thoroughly"
             assert rows[2].task_text == "Refactor the [b]loader[/b]"
             assert len(app.query(SubAgentFleetPanel)) == 1
@@ -1078,10 +1078,7 @@ class TestClearFinishedGroupsInRealApp:
                 item.row.key.orchestrator_session_id
                 for item in app.query_one(SubAgentFleetPanel).query(SubAgentFleetRow)
             ] == [
-                owner,
-                owner,
-                "orch-done",
-                "orch-done",
+                # Groups already completed in the first snapshot are history (spec 123 B9).
                 "orch-live",
                 "orch-live",
             ]
@@ -1106,7 +1103,8 @@ class TestClearFinishedGroupsInRealApp:
             }
 
 
-_SIBLINGS: int = 19
+_SIBLINGS: int = 4
+"""With the target, five unfinished sub-agents: the most the list shows row by row (spec 123 B4)."""
 _LONG_TASK: str = "Verify the redesigned workflow list keeps long task text readable " * 4
 _LONG_LINE: str = "wide-tool-output-" + "x" * 300
 _MULTILINE_DRAFT: str = "First draft line\nSecond draft line\nThird draft line"
@@ -1114,7 +1112,7 @@ _THEMES: tuple[str, ...] = ("slo-default",)
 
 
 def _publish_fleet(*, world: _World, target_status: str) -> None:
-    """Report the target child plus nineteen long-task siblings as one attached batch.
+    """Report the target child plus four long-task siblings as one attached batch.
 
     Args:
         world (_World): World whose ``start_child`` already wrote the target's files.
@@ -1210,14 +1208,14 @@ def _session_state(*, screen: SessionProgressScreen) -> list[str]:
     return [field[2:] if field[:2] in {"◍ ", "● ", "✕ ", "· "} else field for field in fields]
 
 
-class TestTwentyChildFleetJourney:
-    """T12 composed release journey over a synthetic 20-child fleet in both themes and three sizes."""
+class TestFiveChildFleetJourney:
+    """T12 composed release journey over a synthetic five-child fleet in both themes and three sizes."""
 
     @pytest.mark.parametrize("theme", _THEMES)
     @pytest.mark.parametrize(
         ("width", "height"), [(60, 20), (80, 24), (120, 40)], ids=["60x20", "80x24", "120x40"]
     )
-    async def test_twenty_child_fleet_journey(
+    async def test_five_child_fleet_journey(
         self, tmp_path: Path, theme: str, width: int, height: int
     ) -> None:
         """List → keyboard select → read history across updates → minimize/reopen → cancel → abort one child.

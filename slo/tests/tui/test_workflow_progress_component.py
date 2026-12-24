@@ -23,18 +23,32 @@ from textual.pilot import Pilot
 
 from src.tui.app import SloTUI
 from src.tui.components.workflow_progress.component import WorkflowProgressComponent
+from src.tui.components.workflow_progress.list_projection import (
+    FINISHED_WORKFLOW_GRACE_SECONDS,
+    WorkflowListProjector,
+)
 from src.tui.components.workflow_progress.adapters.workflow_progress import (
     WorkflowProgressUpdatesAdapter,
 )
 from src.tui.widgets.sub_agent_fleet_panel import SubAgentFleetPanel
+from src.tui.widgets.sub_agent_fleet_row import SubAgentFleetRow
 from src.tui.workflows.abort_confirmation_screen import AbortConfirmationScreen
-from src.tui.workflows.dao import ChildAbortTargetDAO, WorkflowSessionRowDAO, WorkflowSessionSnapshotDAO
+from src.tui.workflows.dao import (
+    ChildAbortTargetDAO,
+    WorkflowSessionKeyDAO,
+    WorkflowSessionRowDAO,
+    WorkflowSessionSnapshotDAO,
+)
 from src.tui.workflows.progress_coordinator import WorkflowProgressCoordinator, WorkflowProgressSink
+from tests.tui.test_workflow_list_projection import _ManualClock
 from tests.tui.test_workflow_session_list import (
+    _DISPATCH_ID,
     _build_session,
     _coordinator,
     _populated_app,
+    _progress_screens,
     _refresh,
+    _row_widget,
     _rows,
     _settle,
     _supplier,
@@ -338,7 +352,9 @@ class TestCancellationReconciliation:
                 # A fresh snapshot for a later successor proves late old delivery
                 # cannot paint into a populated successor.
                 successor_supplier = _supplier(app=app)
-                successor_supplier.publish(children=1)
+                # A live batch: an all-aborted one is history in the successor's
+                # first snapshot and would be hidden (spec 123 B9).
+                successor_supplier.publish(children=1, aborted_first=False)
                 successor_snapshot: WorkflowSessionSnapshotDAO = await service.load_session_snapshot()
                 assert successor_snapshot.rows
 
@@ -710,3 +726,138 @@ class TestClosedWidgetRejection:
             assert wrapper._delivery_closed is True
             with pytest.raises(RuntimeError):
                 wrapper.bind_observation()
+
+
+def _base_screen_rows(*, app: SloTUI) -> dict[str, str]:
+    """Return each painted list row's status by session id, even under a progress view.
+
+    Args:
+        app (SloTUI): Mounted app.
+
+    Returns:
+        dict[str, str]: Session id to displayed status.
+    """
+    return {
+        item.row.key.session_id: item.row.status
+        for item in app.screen_stack[0].query_one(WorkflowProgressComponent).query(SubAgentFleetRow)
+    }
+
+
+def _workflow_snapshot(*, orchestrator_status: str, sub_agent_status: str) -> WorkflowSessionSnapshotDAO:
+    """Return one workflow with an orchestrator row and one sub-agent row.
+
+    Args:
+        orchestrator_status (str): Orchestrator display status.
+        sub_agent_status (str): Sub-agent display status.
+
+    Returns:
+        WorkflowSessionSnapshotDAO: Full service-shaped snapshot.
+    """
+    orchestrator_key: WorkflowSessionKeyDAO = WorkflowSessionKeyDAO(
+        orchestrator_session_id="orch", session_id="orch", attached_dispatch_id=_DISPATCH_ID
+    )
+    sub_agent_key: WorkflowSessionKeyDAO = WorkflowSessionKeyDAO(
+        orchestrator_session_id="orch", session_id="orch-sub", attached_dispatch_id=_DISPATCH_ID
+    )
+    return WorkflowSessionSnapshotDAO(
+        rows=(
+            WorkflowSessionRowDAO(
+                key=orchestrator_key,
+                role="orchestrator",
+                status=orchestrator_status,
+                task_text="Orchestrator",
+                task_text_complete=False,
+            ),
+            WorkflowSessionRowDAO(
+                key=sub_agent_key,
+                task_id="task-sub",
+                role="child",
+                status=sub_agent_status,
+                task_text="Work",
+                task_text_complete=False,
+            ),
+        )
+    )
+
+
+class TestListProjection:
+    """The component paints the projected rows, never the full snapshot (spec 123)."""
+
+    @pytest.mark.asyncio
+    async def test_finished_sub_agent_leaves_the_list_and_its_open_progress_view_stays(
+        self, tmp_path: Path
+    ) -> None:
+        """B1 and B10: the row leaves at the next refresh; the service and the open view keep it."""
+        app: SloTUI = SloTUI(session=_build_session(workdir=tmp_path))
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _populated_app(app=app, pilot=pilot, children=3)
+            await pilot.click(_row_widget(app=app, session_id="child-01"))
+            await _settle(app=app, pilot=pilot)
+            [screen] = _progress_screens(app=app)
+            supplier = _supplier(app=app)
+            supplier.snapshot = supplier.snapshot.model_copy(
+                update={
+                    "entries": tuple(
+                        (
+                            entry.model_copy(update={"status": "completed"})
+                            if entry.session_id == "child-01"
+                            else entry
+                        )
+                        for entry in supplier.snapshot.entries
+                    )
+                }
+            )
+
+            await _refresh(app=app, pilot=pilot)
+
+            assert _base_screen_rows(app=app) == {
+                app._session.session_id: "running",
+                "child-00": "aborted",
+                "child-02": "running",
+            }
+            assert _progress_screens(app=app) == [screen]
+            assert app.screen is screen
+            service = app._workflow_app_service
+            assert service is not None
+            full_snapshot: WorkflowSessionSnapshotDAO = await service.load_session_snapshot()
+            assert {row.key.session_id: row.status for row in full_snapshot.rows}["child-01"] == "completed"
+
+    @pytest.mark.asyncio
+    async def test_focus_returns_to_the_prompt_when_every_projected_row_is_hidden(
+        self, tmp_path: Path
+    ) -> None:
+        """A non-empty snapshot whose rows are all hidden empties the list and returns focus."""
+        app: SloTUI = SloTUI(session=_build_session(workdir=tmp_path))
+        clock: _ManualClock = _ManualClock()
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _settle(app=app, pilot=pilot)
+            component: WorkflowProgressComponent = WorkflowProgressComponent(
+                host=app, projector=WorkflowListProjector(clock=clock)
+            )
+            await app.mount(component)
+            sink: WorkflowProgressSink = component.bind_observation()
+            await sink.handle(
+                event=SessionsUpdatedDAO(
+                    snapshot=_workflow_snapshot(orchestrator_status="running", sub_agent_status="running")
+                )
+            )
+            component.focus_sessions()
+            await pilot.pause()
+            assert component.is_session_list_focused() is True
+            completed: WorkflowSessionSnapshotDAO = _workflow_snapshot(
+                orchestrator_status="completed", sub_agent_status="completed"
+            )
+            await sink.handle(event=SessionsUpdatedDAO(snapshot=completed))
+            await pilot.pause()
+            assert component.display is True
+            assert component.is_session_list_focused() is True
+
+            clock.now = FINISHED_WORKFLOW_GRACE_SECONDS
+            await sink.handle(event=SessionsUpdatedDAO(snapshot=completed))
+            await pilot.pause()
+
+            assert completed.rows
+            assert component.display is False
+            assert app.focused is app._input

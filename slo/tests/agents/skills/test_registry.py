@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.agents.skills.registry import Skill, SkillRegistry
+import pytest
+
+from src.agents.skills.registry import Skill, SkillRegistry, SkillRule, SkillRuleMetadataError
 
 
 def _write_skill(
@@ -18,6 +20,7 @@ def _write_skill(
     kind: str = "skill",
     body: str = "# Skill body\n\nDetails go here.\n",
     frontmatter: str | None = None,
+    rules_yaml: str = "",
 ) -> Path:
     """Write a ``SKILL.md`` fixture and return its path."""
     skill_dir = skills_dir / relative_dir
@@ -30,6 +33,7 @@ def _write_skill(
             f"when_to_use: {when_to_use}\n"
             f"group: {group}\n"
             f"kind: {kind}\n"
+            f"{rules_yaml}"
             "---\n"
         )
     skill_path = skill_dir / "SKILL.md"
@@ -151,6 +155,96 @@ class TestSkillRegistry:
             assert skills[0].group == "design-and-analysis"
             assert skills[0].kind == "workflow"
 
+        def test_reads_rules_with_enforced_by(self, tmp_path: Path) -> None:
+            _write_skill(
+                skills_dir=tmp_path,
+                relative_dir="coding/x",
+                name="x",
+                rules_yaml=(
+                    "rules:\n"
+                    "  - id: keyword-only-signatures\n"
+                    "    text: 'Two or more parameters are keyword-only.'\n"
+                    "    enforced_by: [KW001, ruff:ANN001]\n"
+                    "  - id: local-variable-hints\n"
+                    "    text: 'Local hints where they aid clarity.'\n"
+                    "    enforced_by: []\n"
+                ),
+            )
+            skills = SkillRegistry.load(skills_dir=tmp_path)
+            assert skills[0].rules[0] == SkillRule(
+                id="keyword-only-signatures",
+                text="Two or more parameters are keyword-only.",
+                enforced_by=("KW001", "ruff:ANN001"),
+            )
+            assert skills[0].rules[1].enforced_by == ()
+
+        def test_skill_without_rules_has_empty_rules(self, tmp_path: Path) -> None:
+            _write_skill(skills_dir=tmp_path, relative_dir="coding/x", name="x")
+            assert SkillRegistry.load(skills_dir=tmp_path)[0].rules == ()
+
+        def test_rejects_unknown_enforcement_code(self, tmp_path: Path) -> None:
+            skill_path = _write_skill(
+                skills_dir=tmp_path,
+                relative_dir="coding/x",
+                name="x",
+                rules_yaml="rules:\n  - {id: a, text: t, enforced_by: [RTR01]}\n",
+            )
+            with pytest.raises(
+                SkillRuleMetadataError,
+                match=r"rules\[0\] enforced_by: .*unknown enforcement code\(s\): RTR01",
+            ) as raised:
+                SkillRegistry.load(skills_dir=tmp_path)
+            assert str(skill_path) in str(raised.value)
+
+        def test_rejects_missing_enforced_by(self, tmp_path: Path) -> None:
+            _write_skill(
+                skills_dir=tmp_path,
+                relative_dir="coding/x",
+                name="x",
+                rules_yaml="rules:\n  - {id: a, text: t}\n",
+            )
+            with pytest.raises(SkillRuleMetadataError, match="enforced_by: Field required"):
+                SkillRegistry.load(skills_dir=tmp_path)
+
+        def test_rejects_misspelled_key(self, tmp_path: Path) -> None:
+            _write_skill(
+                skills_dir=tmp_path,
+                relative_dir="coding/x",
+                name="x",
+                rules_yaml="rules:\n  - {id: a, text: t, enforced_by: [], enforce_by: []}\n",
+            )
+            with pytest.raises(SkillRuleMetadataError, match="Extra inputs are not permitted"):
+                SkillRegistry.load(skills_dir=tmp_path)
+
+        def test_rejects_duplicate_rule_ids(self, tmp_path: Path) -> None:
+            _write_skill(
+                skills_dir=tmp_path,
+                relative_dir="coding/x",
+                name="x",
+                rules_yaml=("rules:\n" + "  - {id: a, text: t, enforced_by: []}\n" * 2),
+            )
+            with pytest.raises(SkillRuleMetadataError, match="duplicate rule id 'a'"):
+                SkillRegistry.load(skills_dir=tmp_path)
+
+        def test_rejects_rules_that_are_not_a_list(self, tmp_path: Path) -> None:
+            _write_skill(
+                skills_dir=tmp_path,
+                relative_dir="coding/x",
+                name="x",
+                rules_yaml="rules: {}\n",
+            )
+            with pytest.raises(SkillRuleMetadataError, match="'rules' must be a list"):
+                SkillRegistry.load(skills_dir=tmp_path)
+
+        def test_rule_errors_ignore_skills_skipped_for_missing_fields(self, tmp_path: Path) -> None:
+            _write_skill(
+                skills_dir=tmp_path,
+                relative_dir="no-when",
+                name="no-when",
+                frontmatter="---\nname: no-when\ndescription: d\nrules: {}\n---\n",
+            )
+            assert SkillRegistry.load(skills_dir=tmp_path) == []
+
     class TestFormatForPrompt:
         def test_groups_skills_by_kind_and_group(self) -> None:
             skills = [
@@ -213,3 +307,51 @@ class TestSkillRegistry:
 
         def test_empty_list_returns_just_newline(self) -> None:
             assert SkillRegistry.format_for_prompt(skills=[]) == "\n"
+
+        def test_appends_verifier_then_tool_codes_in_first_seen_order(self) -> None:
+            skill = Skill(
+                name="x",
+                description="d",
+                when_to_use="w",
+                group="coding",
+                kind="skill",
+                location="skills/coding/x/SKILL.md",
+                rules=(
+                    SkillRule(id="a", text="t", enforced_by=("KW001", "pyright-strict")),
+                    SkillRule(id="b", text="t", enforced_by=("ruff:ANN001", "KW001")),
+                    SkillRule(id="c", text="t", enforced_by=("SVC001",)),
+                ),
+            )
+            out = SkillRegistry.format_for_prompt(skills=[skill])
+            assert (
+                "- **x** — d When to use: w Enforced by: verifier `KW001`, `SVC001`; "
+                "tools `pyright-strict`, `ruff:ANN001`. Path: `skills/coding/x/SKILL.md`"
+            ) in out.splitlines()
+
+        def test_omits_empty_group(self) -> None:
+            skill = Skill(
+                name="x",
+                description="d",
+                when_to_use="w",
+                group="coding",
+                kind="skill",
+                location="skills/coding/x/SKILL.md",
+                rules=(SkillRule(id="a", text="t", enforced_by=("RTR001",)),),
+            )
+            out = SkillRegistry.format_for_prompt(skills=[skill])
+            assert "Enforced by: verifier `RTR001`. Path:" in out
+            assert "tools" not in out
+
+        def test_judgment_only_rules_render_like_no_rules(self) -> None:
+            skill = Skill(
+                name="x",
+                description="d",
+                when_to_use="w",
+                group="coding",
+                kind="skill",
+                location="skills/coding/x/SKILL.md",
+            )
+            judged = skill.model_copy(update={"rules": (SkillRule(id="a", text="t", enforced_by=()),)})
+            assert SkillRegistry.format_for_prompt(skills=[judged]) == SkillRegistry.format_for_prompt(
+                skills=[skill]
+            )

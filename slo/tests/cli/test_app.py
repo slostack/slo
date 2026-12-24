@@ -124,3 +124,27 @@ class TestAppSurface:
 
         assert result.exit_code == 0
         mock_update.assert_called_once_with(development=False, ref="v0.3.2")
+
+
+class TestVerifierCommands:
+    """``slo install`` and ``slo verifier update`` are wired into the app."""
+
+    def test_help_lists_install_and_verifier(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("COLUMNS", "120")
+        result = runner.invoke(app, ["--help"])
+
+        assert result.exit_code == 0
+        assert "Install a language verifier" in result.output
+        assert "Update installed slo language verifiers" in result.output
+
+    def test_install_unknown_name_exits_1(self) -> None:
+        result = runner.invoke(app, ["install", "nope"])
+
+        assert result.exit_code == 1
+        assert "unknown verifier 'nope'" in result.output
+
+    def test_verifier_update_unknown_name_exits_1(self) -> None:
+        result = runner.invoke(app, ["verifier", "update", "nope"])
+
+        assert result.exit_code == 1
+        assert "unknown verifier 'nope'" in result.output

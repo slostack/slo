@@ -25,14 +25,13 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import ClassVar, Mapping, Optional
 
-from config.cfg import cfg as _cfg
+from src.cli.pipx_git_install import NoReleaseTagError, PipxGitInstaller, PipxGitSource
 
 __all__ = ["ShellEnvironmentDefaults", "Updater", "main"]
 
@@ -51,18 +50,19 @@ class Updater:
     # ---- Repository identity (keep in sync with install.sh) ----------------
     REPO_URL: ClassVar[str] = "https://gitlab.com/core-27/slo.git"
     FALLBACK_REPO_URL: ClassVar[str] = "https://github.com/slostack/slo.git"
-    REMOTE_TIMEOUT_SECONDS: ClassVar[int] = 30
     REPO_SUBDIR: ClassVar[str] = "slo"  # the project lives in slo/, not the repo root
     # Mirrors honker 0.5.0's PyPI files plus a manylinux_2_28 build for glibc < 2.38
     # (Ubuntu 22.04, Debian 12); kept equal to SLO_PACKAGE_INDEX_URL in install.sh.
     PACKAGE_INDEX_URL: ClassVar[str] = "https://gitlab.com/api/v4/projects/83569454/packages/pypi/simple"
-    PYTHON_VERSION: ClassVar[str] = "3.11.7"
-
-    # Matches release tags like ``v0.3.2`` / ``1.2.10`` (3-part semver, optional v).
-    _VERSION_TAG_RE: ClassVar[re.Pattern[str]] = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 
     @classmethod
-    def invoke(cls, *, development: bool = False, ref: Optional[str] = None) -> None:
+    def invoke(
+        cls,
+        *,
+        development: bool = False,
+        ref: Optional[str] = None,
+        installer: Optional[PipxGitInstaller] = None,
+    ) -> None:
         """Reinstall slo via pipx at the resolved git ref.
 
         Args:
@@ -70,18 +70,23 @@ class Updater:
                 given.
             ref: Explicit branch / tag / commit to install. Overrides both
                 ``development`` and the default latest-release resolution.
+            installer: Runs git and pipx; ``None`` uses real subprocesses.
         """
-        target = ref or ("main" if development else cls.resolve_latest_release_tag())
-        cls._install_with_fallback(ref=target)
+        pipx: PipxGitInstaller = installer or PipxGitInstaller.for_this_process()
+        target: str = ref or ("main" if development else cls.resolve_latest_release_tag(installer=pipx))
+        cls._install_with_fallback(ref=target, installer=pipx)
         ShellEnvironmentDefaults.finalize_launcher()
         ShellEnvironmentDefaults.ensure(environ=os.environ)
 
     @classmethod
-    def resolve_latest_release_tag(cls) -> str:
+    def resolve_latest_release_tag(cls, *, installer: Optional[PipxGitInstaller] = None) -> str:
         """Return the highest ``vX.Y.Z`` tag published on the remote.
 
         Uses ``git ls-remote --tags`` against the public repository, with no
         separate release-API call.
+
+        Args:
+            installer: Runs git; ``None`` uses real subprocesses.
 
         Returns:
             The latest release tag (e.g. ``v0.3.2``).
@@ -89,44 +94,29 @@ class Updater:
         Raises:
             SystemExit: When the remote exposes no ``vX.Y.Z`` tags.
         """
-        repo_url = cls._repo_url()
+        pipx: PipxGitInstaller = installer or PipxGitInstaller.for_this_process()
+        repo_url: str = cls._repo_url()
         try:
-            completed = cls._ls_remote(repo_url=repo_url, tags=True)
+            output: str = pipx.ls_remote(repo_url=repo_url, tags=True)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            fallback = cls._fallback_repo_url()
+            fallback: str = cls._fallback_repo_url()
             if not fallback:
                 raise
             cls._announce_fallback()
             repo_url = fallback
-            completed = cls._ls_remote(repo_url=repo_url, tags=True)
-        return cls._latest_release_tag(output=completed.stdout, repo_url=repo_url)
+            output = pipx.ls_remote(repo_url=repo_url, tags=True)
+        try:
+            return pipx.highest_release_tag(output=output, repo_url=repo_url)
+        except NoReleaseTagError as error:
+            raise SystemExit(
+                f"slo update: {error}. Use --development to track main, or --ref to pin a branch/tag/commit."
+            ) from error
 
     @classmethod
-    def _latest_release_tag(cls, *, output: str, repo_url: str) -> str:
-        """Select the highest numeric release from a reachable repository's tags.
-
-        Args:
-            output: Git ls-remote tag output.
-            repo_url: Source used for the no-release diagnostic.
-
-        Returns:
-            The highest release tag.
-
-        Raises:
-            SystemExit: The reachable repository has no release tags.
-        """
-        versions: list[tuple[tuple[int, int, int], str]] = []
-        for line in output.splitlines():
-            tag = line.rsplit("refs/tags/", 1)[-1].strip()
-            if (match := cls._VERSION_TAG_RE.match(tag)) is not None:
-                versions.append(((int(match[1]), int(match[2]), int(match[3])), tag))
-        if not versions:
-            raise SystemExit(
-                f"slo update: no vX.Y.Z release tags found on {repo_url}. "
-                "Use --development to track main, or --ref to pin a branch/tag/commit."
-            )
-        versions.sort()
-        return versions[-1][1]
+    def _source(cls, *, repo_url: str) -> PipxGitSource:
+        """Return the slo source at ``repo_url``; an empty ``SLO_PACKAGE_INDEX_URL`` means PyPI alone."""
+        index_url: str = os.environ.get("SLO_PACKAGE_INDEX_URL", cls.PACKAGE_INDEX_URL)
+        return PipxGitSource(repo_url=repo_url, subdirectory=cls.REPO_SUBDIR, package_index_url=index_url)
 
     @classmethod
     def _pipx_spec(cls, *, ref: str, repo_url: Optional[str] = None) -> str:
@@ -139,10 +129,7 @@ class Updater:
         Returns:
             The pip requirement string passed to ``pipx install``.
         """
-        spec = f"git+{repo_url or cls._repo_url()}@{ref}"
-        if cls.REPO_SUBDIR:
-            spec += f"#subdirectory={cls.REPO_SUBDIR}"
-        return spec
+        return cls._source(repo_url=repo_url or cls._repo_url()).requirement(ref=ref)
 
     @classmethod
     def _repo_url(cls) -> str:
@@ -161,210 +148,47 @@ class Updater:
         return fallback if fallback != cls._repo_url() else ""
 
     @classmethod
-    def _install_with_fallback(cls, *, ref: str) -> None:
+    def _install_with_fallback(cls, *, ref: str, installer: PipxGitInstaller) -> None:
         """Retry the same ref on the mirror only if the primary is inaccessible.
 
         Args:
             ref: Resolved branch, tag or commit, unchanged across attempts.
+            installer: Runs git and pipx.
 
         Raises:
             subprocess.CalledProcessError: Installation fails, or both sources fail.
             OSError: A required local executable is unavailable.
         """
         try:
-            cls._pipx_install(spec=cls._pipx_spec(ref=ref))
+            installer.install(source=cls._source(repo_url=cls._repo_url()), ref=ref)
         except subprocess.CalledProcessError:
-            fallback = cls._fallback_repo_url()
-            if not fallback or cls._remote_available(repo_url=cls._repo_url()):
+            fallback: str = cls._fallback_repo_url()
+            if not fallback or cls._remote_available(repo_url=cls._repo_url(), installer=installer):
                 raise
             cls._announce_fallback()
-            cls._pipx_install(spec=cls._pipx_spec(ref=ref, repo_url=fallback))
+            installer.install(source=cls._source(repo_url=fallback), ref=ref)
 
     @classmethod
-    def _remote_available(cls, *, repo_url: str) -> bool:
+    def _remote_available(cls, *, repo_url: str, installer: PipxGitInstaller) -> bool:
         """Probe the primary after pipx fails, excluding ordinary build failures.
 
         Args:
             repo_url: Repository whose accessibility is checked.
+            installer: Runs git.
 
         Returns:
             Whether git can read the remote refs within the bounded wait.
         """
         try:
-            cls._ls_remote(repo_url=repo_url)
+            installer.ls_remote(repo_url=repo_url)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             return False
         return True
-
-    @classmethod
-    def _ls_remote(cls, *, repo_url: str, tags: bool = False) -> subprocess.CompletedProcess[str]:
-        """Read remote refs without prompting, with a bounded transport wait.
-
-        Args:
-            repo_url: Primary or mirror URL, never populated with a token.
-            tags: Read release tags rather than all refs.
-
-        Returns:
-            Successful git output.
-
-        Raises:
-            subprocess.CalledProcessError: The repository is inaccessible.
-            subprocess.TimeoutExpired: Git exceeds the probe deadline.
-            OSError: Git cannot be started.
-        """
-        options = ["--tags", "--refs"] if tags else []
-        return subprocess.run(
-            args=["git", "ls-remote", *options, repo_url],
-            check=True,
-            text=True,
-            capture_output=True,
-            timeout=cls.REMOTE_TIMEOUT_SECONDS,
-            env=cls._git_environment(),
-        )
-
-    @staticmethod
-    def _git_environment() -> dict[str, str]:
-        """Keep existing Git auth, but prevent interactive and stalled HTTP fetches.
-
-        The same environment reaches pipx's git subprocesses. No API token is
-        read, embedded in a URL, or persisted by the updater.
-        """
-        env = dict(os.environ)
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        env.setdefault("GIT_HTTP_LOW_SPEED_LIMIT", "1")
-        env.setdefault("GIT_HTTP_LOW_SPEED_TIME", "30")
-        return env
-
-    @classmethod
-    def _use_package_index(cls, *, env: dict[str, str]) -> None:
-        """Offer the project package index to pipx's pip or uv backend.
-
-        The index goes ahead of extra indexes the caller already configured. An
-        empty ``SLO_PACKAGE_INDEX_URL`` resolves from PyPI alone.
-
-        Args:
-            env: The pipx subprocess environment, updated in place.
-        """
-        index_url = env.get("SLO_PACKAGE_INDEX_URL", cls.PACKAGE_INDEX_URL)
-        if not index_url:
-            return
-        for name in ("PIP_EXTRA_INDEX_URL", "UV_EXTRA_INDEX_URL"):
-            env[name] = " ".join(url for url in (index_url, env.get(name, "")) if url)
 
     @staticmethod
     def _announce_fallback() -> None:
         """Report a source switch without printing potentially sensitive URLs."""
         print("slo update: primary repository inaccessible; trying the mirror.", file=sys.stderr)
-
-    @classmethod
-    def _pipx_install(cls, *, spec: str) -> None:
-        """Run ``pipx install --force`` for ``spec``, working around a broken uv shim.
-
-        pipx auto-selects a uv backend whenever any ``uv`` is on PATH but never
-        checks it runs; a stale pyenv ``uv`` shim then aborts the install. Force
-        the pip backend when uv is present but not runnable, unless the caller
-        already pinned ``PIPX_DEFAULT_BACKEND``.
-
-        After a successful install, checks that ``~/.local/bin`` is on PATH and
-        warns the user if it is not.
-
-        Args:
-            spec: The pip VCS requirement to install.
-        """
-        env = cls._git_environment()
-        if "PIPX_DEFAULT_BACKEND" not in env and cls._uv_present_but_broken():
-            env["PIPX_DEFAULT_BACKEND"] = "pip"
-        cls._use_package_index(env=env)
-        subprocess.run(
-            ["pipx", "install", "--force", "--python", cls._python_bin(), spec],
-            check=True,
-            env=env,
-        )
-        cls._check_path_after_install()
-
-    @classmethod
-    def _check_path_after_install(cls) -> None:
-        """Warn on stderr when ``~/.local/bin`` is absent from the current PATH.
-
-        Silent when ``~/.local/bin`` is already present — the common case after
-        a clean install or when the user has already configured their shell.  When
-        missing, prints a clear, actionable suggestion so the user knows exactly
-        what to do without consulting documentation.
-        """
-        local_bin = str(Path.home() / ".local" / "bin")
-        current_path = os.environ.get("PATH", "")
-        path_entries = current_path.split(os.pathsep)
-        if local_bin in path_entries:
-            return
-        print(
-            "⚠ ~/.local/bin is not on your PATH.\n"
-            "Add it to your shell config and restart your shell:\n"
-            "  echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.zshrc\n"
-            "Or run: pipx ensurepath",
-            file=sys.stderr,
-        )
-
-    @classmethod
-    def _python_bin(cls) -> str:
-        """Resolve the concrete pinned interpreter to hand pipx.
-
-        Mirrors install.sh: the bare ``python3.11`` pyenv shim only resolves when
-        the pinned version is the *active* pyenv version (usually it is not — the
-        active version is whatever virtualenv the shell is in), so prefer the real
-        binary under pyenv's versions dir, then a PATH ``python3.11``, then the
-        running interpreter.
-
-        Returns:
-            A path or name pipx can build a venv from.
-        """
-        root = _cfg("PYENV_ROOT") or cls._pyenv_root()
-        if root:
-            candidate = Path(root) / "versions" / cls._python_version() / "bin" / "python3.11"
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
-        if (found := shutil.which("python3.11")) is not None:
-            return found
-        return sys.executable
-
-    @classmethod
-    def _python_version(cls) -> str:
-        """Return the pinned Python version, honouring ``SLO_PYTHON_VERSION``.
-
-        Returns:
-            The version string (e.g. ``3.11.7``).
-        """
-        return _cfg("SLO_PYTHON_VERSION") or cls.PYTHON_VERSION
-
-    @staticmethod
-    def _pyenv_root() -> Optional[str]:
-        """Return ``pyenv root`` output, or ``None`` when pyenv is absent / fails.
-
-        Returns:
-            The pyenv root path, or ``None``.
-        """
-        if shutil.which("pyenv") is None:
-            return None
-        try:
-            completed = subprocess.run(["pyenv", "root"], check=True, text=True, capture_output=True)
-        except (OSError, subprocess.CalledProcessError):
-            return None
-        return completed.stdout.strip() or None
-
-    @staticmethod
-    def _uv_present_but_broken() -> bool:
-        """Return ``True`` when ``uv`` is on PATH but does not run.
-
-        Returns:
-            ``True`` if a ``uv`` exists on PATH but ``uv --version`` fails (e.g.
-            a stale pyenv shim), so pipx should fall back to the pip backend.
-        """
-        if shutil.which("uv") is None:
-            return False
-        try:
-            completed = subprocess.run(["uv", "--version"], check=False, text=True, capture_output=True)
-        except OSError:
-            return True
-        return completed.returncode != 0
 
 
 class ShellEnvironmentDefaults:

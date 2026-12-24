@@ -5,6 +5,13 @@ when_to_use: Use whenever writing, planning, specifying or reviewing tests in an
 group: coding
 kind: skill
 source_prompt: test-verification-policy.md
+rules:
+  - id: no-patching
+    text: '`unittest.mock.patch` (any form), `unittest.mock.MagicMock` and `unittest.mock.AsyncMock` are never imported or used in `tests/`.'
+    enforced_by: [ruff:TID251]
+  - id: injected-stubs-for-collaborators
+    text: 'Internal collaborators are stubs passed in through constructors, factories or parameters; nothing is patched.'
+    enforced_by: []   # reviewer judgment; TID251 bans the three unittest.mock names only
 ---
 
 # Test Verification Policy
@@ -143,6 +150,7 @@ PromptInput (Enter key)                       src/tui/app.py      PromptInput.Su
 - **Asserts:** the message reads back from `events.jsonl`, and is recorded before the run completes.
 - **Verified:** run against Slo `main` at `43e1b0e`; passes.
 
+<!-- runnable-example: policy-slo-tui-journey -->
 ```python
 from __future__ import annotations
 
@@ -216,6 +224,7 @@ class TestPromptInputPersistsUserMessage:
 - **Verified:** passes.
 - **Corrects** `test_session_history.py::test_initial_persist_failure_aborts_run`, which swaps the store by assigning `session._history_store`. Do not assign private attributes; use the constructor.
 
+<!-- runnable-example: policy-slo-injected-stub -->
 ```python
 import pytest
 
@@ -261,7 +270,9 @@ class TestPromptWhenHistoryWriteFails:
 - **Database:** real Postgres through the `async_db_session` fixture (savepoint rollback, `verifier/tests/conftest.py`).
 - **Third-party:** the Lattice agent client is a stub returned by an injected `lattice_client_factory`.
 - **Correction:** the source uses `AsyncMock(spec=DBOSClient)` for the internal DBOS queue. This policy uses a recording stub instead, shown below.
+- **Correction:** the source commits the built rows. This policy flushes them: the service gets the same `async_db_session`, and a commit can release the fixture's rollback boundary (`test-domain-services` §10, verifier check TST001).
 
+<!-- runnable-example: policy-sentinel-app-service -->
 ```python
 class ScriptedLatticeClient:
     """Third-party stub: returns one scripted agent invocation."""
@@ -292,7 +303,7 @@ async def test_invoke_persists_result_scores_and_enqueues_judge_when_lattice_suc
         db_session=async_db_session, prompt_text="lat-q", expected_tool_calls={"pubmed_search": [0, 2]},
     )
     run = await build_verification_run(db_session=async_db_session, environment_profile_id=env.id)
-    await async_db_session.commit()
+    await async_db_session.flush()
     invocation: LatticeAgentInvocationDAO = LatticeAgentInvocationDAO(
         response_text="answer", citation_count=3, latency_ms=10000,
         compliance_passed=True, token_usage=TokenUsageDAO(input=100, output=50),
@@ -329,12 +340,14 @@ async def test_invoke_persists_result_scores_and_enqueues_judge_when_lattice_suc
   - `get_test_app` binds the real FastAPI app's `request.state.db` to the rolled-back `async_db_session` (`verifier/tests/conftest.py`).
   - No service or database is mocked.
 - **Addition:** the source asserts only the response. The journey version also reads the row back through the domain service.
+- **Correction:** the source commits the built row. This policy flushes it: the route reads through the same `async_db_session`, and a commit can release the fixture's rollback boundary (TST001).
 
+<!-- runnable-example: policy-sentinel-controller -->
 ```python
 @pytest.mark.asyncio
 async def test_patch_verification_question_persists_only_present_fields(get_test_app, async_db_session) -> None:
     question = await build_verification_question(db_session=async_db_session, prompt_text="orig")
-    await async_db_session.commit()
+    await async_db_session.flush()
     app = get_test_app()
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -354,6 +367,7 @@ async def test_patch_verification_question_persists_only_present_fields(get_test
 - Use it to cover rules the journey tests do not reach.
 - These three scenarios show distinct outcomes, not a branch-to-test formula.
 
+<!-- runnable-example: policy-domain-service-rule -->
 ```python
 @staticmethod
 async def build_and_create(session: AsyncSession, **kwargs) -> DocumentDAO:
@@ -373,6 +387,7 @@ async def build_and_create(session: AsyncSession, **kwargs) -> DocumentDAO:
     return DocumentDAO.model_validate(document)
 ```
 
+<!-- runnable-example: policy-domain-service-scenarios -->
 ```python
 class TestBuildAndCreate:
     async def test_build_and_create_when_body_is_missing(self, async_db_session):

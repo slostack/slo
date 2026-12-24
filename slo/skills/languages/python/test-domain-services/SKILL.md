@@ -5,6 +5,13 @@ when_to_use: For Python projects only. Use when writing or revising tests under 
 group: languages
 kind: skill
 source_prompt: test-domain-services.md
+rules:
+  - id: tests-never-commit
+    text: 'Tests never write `await <expr>.commit(...)` (use `flush()` and `refresh()`).'
+    enforced_by: [TST001]
+  - id: tests-never-commit-sync
+    text: 'Tests never commit in any other form either: a synchronous `commit()`, a bare `await commit()`, or a commit wrapped in another call such as `asyncio.shield(s.commit())`.'
+    enforced_by: []   # reviewer judgment; TST001 sees await <expr>.commit(...) only
 ---
 
 # Test Domain Services
@@ -26,6 +33,8 @@ source_prompt: test-domain-services.md
 ## Guidance
 
 **Applicability:** Python only; framework-specific sections apply only when that stack is in the project. Load `skills/languages/python/python-conventions/SKILL.md` and `skills/engineering/engineering-testing/SKILL.md` for shared obligations and test-category selection.
+
+**Verifier:** rules in this skill's `enforced_by` metadata with a verifier code (such as `KW001`) are checked by `slo-python-verifier verify <changed .py files>`. If the command is missing, install it with `slo install slo-python-verifier`. When the workflow runs it and what a result means: [Python verifier gate](../../../orchestration/workflows/code-test-review.md#python-verifier-gate).
 
 **Testing policy:** `skills/coding/test-verification-policy/SKILL.md` owns how to test. This recipe covers Python fixtures and syntax only.
 

@@ -1,4 +1,4 @@
-"""Contract for the Python verifier gate in the implementation workflows (spec 121.a.3)."""
+"""Contract for the Language Evals step, its skill and its shipped shell block."""
 
 import re
 import shutil
@@ -7,17 +7,27 @@ from pathlib import Path
 
 import pytest
 
+from src.agents.skills.registry import Skill, SkillRegistry
+
 ROOT: Path = Path(__file__).resolve().parents[3]
 SKILLS: Path = ROOT / "skills"
+SKILL: Path = SKILLS / "orchestration/language-evals/SKILL.md"
 CANONICAL: Path = SKILLS / "orchestration/workflows/code-test-review.md"
-GATE_ANCHOR: str = "code-test-review.md#python-verifier-gate"
-PASSED_LINE: str = "slo-python-verifier: 0 finding(s)"
-NOT_INSTALLED_LINE: str = "slo-python-verifier: blocked (not installed; run: slo install slo-python-verifier)"
-SKIPPED_LINE: str = "slo-python-verifier: skipped (no changed .py files)"
-UNKNOWN_PREFIX: str = "slo-python-verifier: blocked (changed files unknown: "
-ORCHESTRATOR_MISMATCH_LINE: str = (
-    "slo-python-verifier: blocked (orchestrator saw no changed .py files; child reported changed .py files)"
+GITLAB: Path = SKILLS / "orchestration/workflows/gitlab-code-test-review.md"
+REVIEW_RULES: Path = SKILLS / "languages/python/code-review-rules/SKILL.md"
+VERIFIERS: tuple[str, ...] = (
+    "slo-python-verifier",
+    "slo-golang-verifier",
+    "slo-typescript-verifier",
+    "slo-javascript-verifier",
 )
+CONTINUE_LINE: str = "Language evals: continue to the next step"
+FINDINGS_LINE: str = "Language evals: findings, return to Step 1"
+BLOCKED_LINE: str = "Language evals: blocked, stop and report"
+NOTHING_LINE: str = (
+    "Language evals: nothing to evaluate (no changed files in a supported language), continue to the next step"
+)
+UNKNOWN_PREFIX: str = "Language evals: blocked (changed files unknown: "
 
 
 def _section(*, text: str, heading: str) -> str:
@@ -32,141 +42,161 @@ def _flat(text: str) -> str:
     return " ".join(text.split())
 
 
-def _gate_section() -> str:
-    """Return the canonical gate section."""
-    return _section(text=CANONICAL.read_text(encoding="utf-8"), heading="## Python verifier gate")
+def _read(path: Path) -> str:
+    """Read one committed document."""
+    return path.read_text(encoding="utf-8")
 
 
-def test_gate_section_sits_before_the_steps() -> None:
-    """WHEN the canonical workflow is read THEN the gate precedes the steps that use it."""
-    text: str = CANONICAL.read_text(encoding="utf-8")
-    assert (
-        text.index("## Acceptance contract") < text.index("## Python verifier gate") < text.index("## Steps")
-    )
+@pytest.mark.parametrize(
+    argnames=("workflow", "names"),
+    argvalues=(
+        (CANONICAL, ("Code + Test Loop", "Language Evals", "Code Review", "Completion Check")),
+        (
+            GITLAB,
+            (
+                "Code + Test Loop",
+                "Language Evals",
+                "Code Review",
+                "Completion Check",
+                "Create MR and Advance to Code-Review",
+                "Merge MR and Close Issue",
+            ),
+        ),
+    ),
+)
+def test_workflow_steps_are_ordered_and_numbered(workflow: Path, names: tuple[str, ...]) -> None:
+    """WHEN a workflow is read THEN Language Evals is Step 2 and later steps are renumbered."""
+    text: str = _read(workflow)
+    headings: list[str] = re.findall(r"^## (Step \d+ — .+)$", text, flags=re.MULTILINE)
+    assert headings == [f"Step {number} — {name}" for number, name in enumerate(names, start=1)]
+    table: str = _section(text=text, heading="## Skills used in this workflow")
+    for number, name in enumerate(names[:4], start=1):
+        assert f"| {number} — {name} |" in table
 
 
-def test_gate_section_defines_the_run() -> None:
-    """WHEN an agent reads the gate THEN it has every command, run through bash."""
-    gate: str = _flat(_gate_section())
+def test_gitlab_later_step_references_are_renumbered() -> None:
+    """WHEN the GitLab variant names a later step THEN it uses the new numbers."""
+    text: str = _read(GITLAB)
     for phrase in (
-        "bash tool",
-        "no verifier agent tool",
-        "git merge-base HEAD <main-branch>",
-        "git diff -z --name-only --relative --diff-filter=d",
-        "git ls-files -z --others --exclude-standard",
-        "command -v slo-python-verifier",
-        "slo-python-verifier --version",
-        "slo-python-verifier verify --format json",
+        "used in Steps 5 and 6",
+        "PAUSE — MANDATORY before Step 6",
+        "**Step 6 is always gated**",
+        "In-Progress → Code-Review  (step 5)",
+        "Code-Review → Closed  (step 6)",
+        "### 5a —",
+        "### 6a —",
+        "`ship-feature` (Step 9–10)",
     ):
-        assert phrase in gate, phrase
+        assert phrase in text, phrase
+    assert "4a —" not in text
 
 
-def test_gate_section_defines_every_outcome() -> None:
-    """WHEN the verifier is missing or exits 2 THEN Python is blocked, never passed."""
-    gate: str = _flat(_gate_section())
+def test_each_workflow_step_links_the_skill_without_repeating_it() -> None:
+    """WHEN Step 2 is read THEN it points to the skill and holds no shell or executable rules."""
+    for workflow in (CANONICAL, GITLAB):
+        step: str = _section(text=_read(workflow), heading="## Step 2 — Language Evals")
+        assert "](../language-evals/SKILL.md)" in step
+        assert "```" not in step
+        assert "-verifier" not in step
+
+
+def test_skill_links_resolve_and_the_block_has_one_owner() -> None:
+    """WHEN a link to the skill is followed THEN it reaches the one owner of the procedure."""
+    targets: list[Path] = []
+    owners: list[Path] = []
+    for path in sorted(SKILLS.rglob("*.md")):
+        text: str = _read(path)
+        targets += [
+            (path.parent / match).resolve()
+            for match in re.findall(r"\]\(([^()\s]*language-evals/SKILL\.md)\)", text)
+        ]
+        if 'files+=("$path")' in text or "command -v slo-" in text:
+            owners.append(path)
+        assert "python-verifier-gate" not in text, path
+        assert "Python verifier gate" not in text, path
+    assert len(targets) >= 12
+    assert set(targets) == {SKILL.resolve()}
+    assert owners == [SKILL]
+
+
+def test_skill_is_registered_and_indexed() -> None:
+    """WHEN skills are discovered THEN language-evals is an orchestration skill in the index."""
+    skill: Skill = next(s for s in SkillRegistry.load(skills_dir=SKILLS) if s.name == "language-evals")
+    assert skill.location.endswith("orchestration/language-evals/SKILL.md")
+    assert "group: orchestration\n" in _read(SKILL)
+    assert "skills/orchestration/language-evals/SKILL.md" in _read(SKILLS / "INDEX.md")
+
+
+def test_skill_states_the_rules() -> None:
+    """WHEN an orchestrator reads the skill THEN every outcome and duty is stated."""
+    text: str = _flat(_read(SKILL))
     for phrase in (
-        PASSED_LINE,
-        "slo-python-verifier: <N> finding(s)",
-        NOT_INSTALLED_LINE,
-        "slo-python-verifier: blocked (exit <code>",
-        SKIPPED_LINE,
-        "blocked, never passed",
-        UNKNOWN_PREFIX,
-        ORCHESTRATOR_MISMATCH_LINE,
-        "blocked, never skipped",
-    ):
-        assert phrase in gate, phrase
-
-
-def test_gate_section_assigns_each_role() -> None:
-    """WHEN each role reads the gate THEN its order, distrust and Blocker rules are explicit."""
-    gate: str = _flat(_gate_section())
-    for phrase in (
-        "Python verifier → type checker → tests",
-        "does not trust the child's line",
-        "runs the gate itself in the child's working directory",
-        "never in its own checkout",
-        "skipped is accepted only when the child's report lists no changed .py files",
+        *VERIFIERS,
+        "Only `slo-python-verifier` exists today",
+        "`slo-golang-verifier not present, evals skipped`",
+        "not a failure, a blocker, a retry or a question to the user",
+        "Do not install it",
+        "Never report it as passed",
+        "final summary",
+        "the working directory the Code + Test agent edited",
+        "never your own checkout",
         "starts the next workflow turn",
-        "Every finding is a Blocker",
-        "--format json",
-        "`code-review-rules` §1.1",
-        "type-hint items still apply",
-        "# slo: ignore[",
-        "keyword-only-signature part",
-        "`Changed files:` line",
-        "in the same working directory as the orchestrator's re-run",
+        "it ran in the wrong folder: blocked, not skipped",
+        'pipx install "git+https://gitlab.com/slostack/slo-verifier.git@vX.Y.Z#subdirectory=python"',
+        "read access to the private repository",
+        "slo-python-verifier verify src tests",
+        "pass_filenames: false",
+        "Exit 1 or 2 blocks the merge",
+    ):
+        assert phrase in text, phrase
+    assert "URL to confirm" not in text
+
+
+def test_no_skill_text_says_a_missing_verifier_blocks() -> None:
+    """WHEN any skill or the README is read THEN a missing verifier is never a blocker or an install task."""
+    for path in (*sorted(SKILLS.rglob("*.md")), ROOT / "README.md"):
+        for sentence in re.split(r"(?<=[.;])\s+|\n\s*\n|\n(?=[|\-#])", _read(path)):
+            flat: str = _flat(sentence).lower()
+            if "verifier" in flat and re.search(r"missing|not installed|not present", flat):
+                assert not re.search(r"\bblock(s|ed)\b", flat), (path, flat)
+        if path.suffix == ".md" and path != ROOT / "README.md":
+            assert "slo install slo-python-verifier" not in _read(path), path
+
+
+def test_coding_roles_no_longer_run_the_verifier() -> None:
+    """WHEN Step 1 or the coding loop is read THEN neither asks for a verifier run or result."""
+    step_one: str = _section(text=_read(CANONICAL), heading="## Step 1 — Code + Test Loop")
+    gitlab_one: str = _section(text=_read(GITLAB), heading="## Step 1 — Code + Test Loop")
+    loop: str = _read(SKILLS / "coding/code-test-loop/SKILL.md")
+    for text in (step_one, gitlab_one, loop):
+        assert "verifier" not in text.lower()
+
+
+def test_review_rules_live_in_code_review_rules_only() -> None:
+    """WHEN the reviewer works THEN the Python skip and suppression rules have one owner, linked from Step 3."""
+    rules: str = _flat(_read(REVIEW_RULES))
+    for phrase in (
+        "Step 2 Language Evals result",
+        "Do not run the verifier again",
+        "check every checklist item by hand",
         "every code in its `enforced_by` is proven for that file",
-        "is proven for a changed file only when the gate passed, the code is enabled for the project",
+        "is proven for a changed file only when the evals passed, the code is enabled for the project",
         "is inside that code's scope",
         "check table of the verifier's README",
         "no option that switches those reports off",
         "only when the project's CI runs that tool with that code enabled and configured",
         "`[KW001, pyright-strict]` is skipped for a file only when KW001 is proven for that file",
         "and every listed tool code is proven",
+        "a vague or false reason is a Blocker",
+        "git -c core.quotePath=false diff --relative -U0",
     ):
-        assert phrase in gate, phrase
-
-
-def test_gate_section_documents_ci_and_pre_commit() -> None:
-    """WHEN CI adopts the gate THEN it installs without slo and checks the whole project."""
-    gate: str = _flat(_gate_section())
-    for phrase in (
-        "slo-python-verifier verify src tests",
-        'pipx install "git+',
-        "#subdirectory=python",
-        "pass_filenames: false",
-        "Exit 1 or 2 blocks the merge",
-    ):
-        assert phrase in gate, phrase
-
-
-def test_steps_link_the_gate() -> None:
-    """WHEN Step 1 or Step 2 is read alone THEN it still leads to the gate."""
-    text: str = CANONICAL.read_text(encoding="utf-8")
-    step_one: str = _flat(_section(text=text, heading="## Step 1 — Code + Test Loop"))
-    step_two: str = _flat(_section(text=text, heading="## Step 2 — Code Review"))
-    assert "#python-verifier-gate" in step_one and PASSED_LINE in step_one
-    assert "#python-verifier-gate" in step_two and "Blocker" in step_two
-
-
-@pytest.mark.parametrize(
-    argnames=("relative", "role_phrase"),
-    argvalues=(
-        (
-            "orchestration/workflows/gitlab-code-test-review.md",
-            "orchestrator re-runs `slo-python-verifier` itself",
-        ),
-        ("design-and-analysis/code-test-review/SKILL.md", "slo install slo-python-verifier"),
-        ("orchestration/workflows/SKILL.md", "blocked, never passed"),
-        ("orchestration/workflows/SKILL.md", "in the child's working directory"),
-        ("orchestration/headless-orchestration/SKILL.md", "slo install slo-python-verifier"),
-        ("orchestration/headless-orchestration/SKILL.md", "child's working directory"),
-        ("coding/code-test-loop/SKILL.md", "then the type checker, then the tests"),
-    ),
-)
-def test_implementation_workflows_link_the_gate(relative: str, role_phrase: str) -> None:
-    """WHEN any implementation workflow is loaded THEN it names the verifier and links the gate."""
-    text: str = _flat((SKILLS / relative).read_text(encoding="utf-8"))
-    for phrase in ("slo-python-verifier", GATE_ANCHOR, role_phrase):
-        assert phrase in text, (relative, phrase)
-
-
-def test_gate_links_resolve_and_procedure_has_one_owner() -> None:
-    """WHEN a link to the gate is followed THEN it reaches the one canonical procedure."""
-    markdown_link = re.compile(r"\]\(([^()\s]*code-test-review\.md)#python-verifier-gate\)")
-    code_path = re.compile(r"`(skills/[^`\s]*code-test-review\.md)#python-verifier-gate`")
-    targets: list[Path] = []
-    owners: list[Path] = []
-    for path in sorted(SKILLS.rglob("*.md")):
-        text: str = path.read_text(encoding="utf-8")
-        targets += [(path.parent / match).resolve() for match in markdown_link.findall(text)]
-        targets += [(ROOT / match).resolve() for match in code_path.findall(text)]
-        if 'changed+=("$path")' in text:
-            owners.append(path)
-    assert len(targets) >= 6
-    assert set(targets) == {CANONICAL.resolve()}
-    assert owners == [CANONICAL]
+        assert phrase in rules, phrase
+    assert "Until `enforced_by` marks exist" not in rules
+    for workflow in (CANONICAL, GITLAB):
+        step: str = _section(text=_read(workflow), heading="## Step 3 — Code Review")
+        assert "languages/python/code-review-rules/SKILL.md#language-evals-and-the-review" in step
+        assert "# slo: ignore" not in _read(workflow)
+    assert "## Language Evals and the review" in _read(REVIEW_RULES)
 
 
 def test_no_verifier_agent_tool() -> None:
@@ -178,23 +208,21 @@ def test_no_verifier_agent_tool() -> None:
 
 SYSTEM_PATH: str = "/usr/local/bin:/usr/bin:/bin"
 STUB: str = """#!/bin/sh
-if [ "$1" = "--version" ]; then echo "slo-python-verifier 0.0.0-stub"; exit 0; fi
-printf '%s\\n' "$@" > "$STUB_ARGS"
-exit "$STUB_EXIT"
+name=$(basename "$0")
+if [ "$1" = "--version" ]; then echo "$name 0.0.0-stub"; exit 0; fi
+printf '%s\\n' "$@" > "$STUB_DIR/$name.args"
+echo "{\\"stub\\": \\"$name\\"}"
+echo "$name stderr summary" >&2
+exit "$(cat "$STUB_DIR/$name.exit")"
 """
 
 
-def _gate_block() -> str:
-    """Return the first bash block of the shipped gate, unbound."""
+def _block() -> str:
+    """Return the shipped bash block of the skill, unbound."""
     fence: str = "`" * 3
-    match: re.Match[str] | None = re.search(fence + r"bash\n(.*?)" + fence, _gate_section(), flags=re.DOTALL)
-    assert match is not None, "gate section has no bash block"
-    return match.group(1)
-
-
-def _gate_script(*, main_branch: str) -> str:
-    """Return the shipped gate block bound to one main-branch name."""
-    return _gate_block().replace("<main-branch>", main_branch)
+    blocks: list[str] = re.findall(fence + r"bash\n(.*?)" + fence, _read(SKILL), flags=re.DOTALL)
+    assert blocks, "skill has no bash block"
+    return blocks[0]
 
 
 def _git(*, repo: Path, args: list[str]) -> None:
@@ -202,23 +230,41 @@ def _git(*, repo: Path, args: list[str]) -> None:
     subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
 
 
-def _run_gate(*, repo: Path, bin_dir: Path, stub_exit: int, main_branch: str = "main") -> str:
-    """Run the shipped gate with only bin_dir and system directories on PATH; return stdout."""
+def _run(*, repo: Path, main_branch: str = "main") -> subprocess.CompletedProcess[str]:
+    """Run the shipped block with only the stub directory and system directories on PATH."""
     env: dict[str, str] = {
-        "PATH": f"{bin_dir}:{SYSTEM_PATH}",
+        "PATH": f"{repo.parent / 'bin'}:{SYSTEM_PATH}",
         "HOME": str(repo.parent),
         "LC_ALL": "C",
-        "STUB_ARGS": str(repo.parent / "stub_args.txt"),
-        "STUB_EXIT": str(stub_exit),
+        "STUB_DIR": str(repo.parent),
     }
-    completed = subprocess.run(
-        ["bash", "-c", _gate_script(main_branch=main_branch)],
+    return subprocess.run(
+        ["bash", "-c", _block().replace("<main-branch>", main_branch)],
         cwd=repo,
         env=env,
         capture_output=True,
         text=True,
     )
-    return completed.stdout
+
+
+def _install_stub(*, repo: Path, name: str = "slo-python-verifier", exit_code: int = 0) -> None:
+    """Put a recording stub verifier on PATH."""
+    stub: Path = repo.parent / "bin" / name
+    stub.write_text(STUB, encoding="utf-8")
+    stub.chmod(0o755)
+    (repo.parent / f"{name}.exit").write_text(str(exit_code), encoding="utf-8")
+
+
+def _received(*, repo: Path, name: str = "slo-python-verifier") -> list[str] | None:
+    """Return the stub's arguments, or None when it never ran."""
+    args: Path = repo.parent / f"{name}.args"
+    return args.read_text(encoding="utf-8").splitlines() if args.exists() else None
+
+
+def _write(*, repo: Path, names: tuple[str, ...], content: str = "x = 2\n") -> None:
+    """Edit or create files in the test repository."""
+    for name in names:
+        (repo / name).write_text(content, encoding="utf-8")
 
 
 @pytest.fixture
@@ -229,8 +275,7 @@ def feature_repo(tmp_path: Path) -> Path:
     _git(repo=repo, args=["init", "-q", "-b", "main"])
     _git(repo=repo, args=["config", "user.email", "gate@example.invalid"])
     _git(repo=repo, args=["config", "user.name", "gate"])
-    for name in ("src/kept.py", "src/edited.py", "src/removed.py", "README.md"):
-        (repo / name).write_text("x = 1\n", encoding="utf-8")
+    _write(repo=repo, names=("src/kept.py", "src/edited.py", "src/removed.py", "README.md"), content="x = 1\n")
     _git(repo=repo, args=["add", "."])
     _git(repo=repo, args=["commit", "-q", "-m", "base"])
     _git(repo=repo, args=["checkout", "-q", "-b", "feature"])
@@ -238,114 +283,144 @@ def feature_repo(tmp_path: Path) -> Path:
     return repo
 
 
-def _install_stub(*, bin_dir: Path) -> None:
-    """Put the recording stub on PATH as slo-python-verifier."""
-    stub: Path = bin_dir / "slo-python-verifier"
-    stub.write_text(STUB, encoding="utf-8")
-    stub.chmod(0o755)
+@pytest.mark.parametrize(
+    argnames=("changed", "verifier"),
+    argvalues=tuple(zip(("src/edited.py", "src/a.go", "src/a.ts", "src/a.js"), VERIFIERS, strict=True)),
+)
+def test_missing_verifier_is_skipped_not_failed(feature_repo: Path, changed: str, verifier: str) -> None:
+    """WHEN the language's verifier is absent THEN the block prints the exact skip line and succeeds."""
+    assert shutil.which(verifier, path=f"{feature_repo.parent / 'bin'}:{SYSTEM_PATH}") is None
+    _write(repo=feature_repo, names=(changed,))
+    completed = _run(repo=feature_repo)
+    assert completed.returncode == 0
+    assert completed.stdout.splitlines() == [f"{verifier} not present, evals skipped", CONTINUE_LINE]
 
 
-def test_gate_run_reports_blocked_when_verifier_missing(feature_repo: Path) -> None:
-    """WHEN a .py file changed AND the verifier is not installed
-    THEN the gate prints the blocked line with the install command
-    AND it never prints the passed line
-    """
-    assert shutil.which("slo-python-verifier", path=f"{feature_repo.parent / 'bin'}:{SYSTEM_PATH}") is None
-    (feature_repo / "src/edited.py").write_text("x = 2\n", encoding="utf-8")
-    output: str = _run_gate(repo=feature_repo, bin_dir=feature_repo.parent / "bin", stub_exit=0)
-    assert NOT_INSTALLED_LINE in output
-    assert PASSED_LINE not in output
-
-
-def test_gate_run_skips_without_python_changes(feature_repo: Path) -> None:
-    """WHEN only a non-Python file changed THEN the gate prints skipped AND never calls the verifier."""
-    _install_stub(bin_dir=feature_repo.parent / "bin")
-    (feature_repo / "README.md").write_text("changed\n", encoding="utf-8")
-    output: str = _run_gate(repo=feature_repo, bin_dir=feature_repo.parent / "bin", stub_exit=0)
-    assert SKIPPED_LINE in output
-    assert not (feature_repo.parent / "stub_args.txt").exists()
-
-
-@pytest.mark.parametrize(argnames="stub_exit", argvalues=(0, 1, 2))
-def test_gate_run_passes_only_changed_python_files(feature_repo: Path, stub_exit: int) -> None:
-    """WHEN the branch edits, deletes and adds .py files and edits a README
-    THEN the verifier gets verify --format json with only the edited and new .py paths
-    AND the run reports the verifier's exit code for the outcome mapping
-    """
-    _install_stub(bin_dir=feature_repo.parent / "bin")
-    (feature_repo / "src/edited.py").write_text("x = 2\n", encoding="utf-8")
+@pytest.mark.parametrize(
+    argnames=("exit_code", "result", "overall"),
+    argvalues=(
+        (0, "slo-python-verifier: passed (exit 0)", CONTINUE_LINE),
+        (1, "slo-python-verifier: findings (exit 1), listed above", FINDINGS_LINE),
+        (2, "slo-python-verifier: blocked (exit 2: slo-python-verifier stderr summary)", BLOCKED_LINE),
+        (139, "slo-python-verifier: blocked (exit 139: slo-python-verifier stderr summary)", BLOCKED_LINE),
+    ),
+)
+def test_present_verifier_exit_codes(feature_repo: Path, exit_code: int, result: str, overall: str) -> None:
+    """WHEN the verifier is present THEN its exit code sets the result and its output stays visible."""
+    _install_stub(repo=feature_repo, exit_code=exit_code)
+    _write(repo=feature_repo, names=("src/edited.py", "src/new_module.py", "README.md"))
     (feature_repo / "src/removed.py").unlink()
-    (feature_repo / "src/new_module.py").write_text("y = 1\n", encoding="utf-8")
-    (feature_repo / "README.md").write_text("changed\n", encoding="utf-8")
-    output: str = _run_gate(repo=feature_repo, bin_dir=feature_repo.parent / "bin", stub_exit=stub_exit)
-    recorded: list[str] = (feature_repo.parent / "stub_args.txt").read_text(encoding="utf-8").split()
-    assert recorded == ["verify", "--format", "json", "src/edited.py", "src/new_module.py"]
-    assert f"exit={stub_exit}" in output
-    assert "slo-python-verifier 0.0.0-stub" in output
+    completed = _run(repo=feature_repo)
+    assert _received(repo=feature_repo) == ["verify", "--format", "json", "src/edited.py", "src/new_module.py"]
+    lines: list[str] = completed.stdout.splitlines()
+    assert lines[-2:] == [result, overall]
+    assert "slo-python-verifier 0.0.0-stub" in lines
+    assert '{"stub": "slo-python-verifier"}' in lines
+    assert "slo-python-verifier stderr summary" in completed.stderr
 
 
-def test_gate_run_blocks_when_main_branch_is_missing(feature_repo: Path) -> None:
-    """WHEN the routing record names a main branch that does not exist
-    THEN the gate prints blocked (changed files unknown) AND never skipped AND never calls the verifier
-    """
-    _install_stub(bin_dir=feature_repo.parent / "bin")
-    (feature_repo / "src/edited.py").write_text("x = 2\n", encoding="utf-8")
-    output: str = _run_gate(
-        repo=feature_repo, bin_dir=feature_repo.parent / "bin", stub_exit=0, main_branch="no-such-branch"
-    )
-    assert UNKNOWN_PREFIX + "no merge-base with no-such-branch: " in output
-    assert SKIPPED_LINE not in output
-    assert not (feature_repo.parent / "stub_args.txt").exists()
+def test_every_extension_goes_to_its_own_verifier(feature_repo: Path) -> None:
+    """WHEN all four languages changed THEN each verifier gets exactly its own files."""
+    expected: dict[str, list[str]] = {
+        "slo-python-verifier": ["a.py"],
+        "slo-golang-verifier": ["a.go"],
+        "slo-typescript-verifier": ["a.cts", "a.mts", "a.ts", "a.tsx"],
+        "slo-javascript-verifier": ["a.cjs", "a.js", "a.jsx", "a.mjs"],
+    }
+    for name, files in expected.items():
+        _install_stub(repo=feature_repo, name=name)
+        _write(repo=feature_repo, names=tuple(files))
+    _run(repo=feature_repo)
+    for name, files in expected.items():
+        assert _received(repo=feature_repo, name=name) == ["verify", "--format", "json", *files], name
 
 
-def test_gate_run_blocks_on_the_main_branch(feature_repo: Path) -> None:
-    """WHEN the gate runs on the main branch itself after a committed .py edit
-    THEN it prints blocked (changed files unknown) AND never skipped AND never calls the verifier
-    """
-    _install_stub(bin_dir=feature_repo.parent / "bin")
+def test_one_absent_verifier_does_not_stop_the_present_one(feature_repo: Path) -> None:
+    """WHEN Go has no verifier and Python has one THEN Python still runs, with only its own files."""
+    _install_stub(repo=feature_repo)
+    _write(repo=feature_repo, names=("src/edited.py", "src/a.go"))
+    completed = _run(repo=feature_repo)
+    assert _received(repo=feature_repo) == ["verify", "--format", "json", "src/edited.py"]
+    assert "slo-golang-verifier not present, evals skipped" in completed.stdout.splitlines()
+    assert "slo-python-verifier: passed (exit 0)" in completed.stdout.splitlines()
+
+
+@pytest.mark.parametrize(argnames=("first", "overall"), argvalues=((1, FINDINGS_LINE), (2, BLOCKED_LINE)))
+def test_later_languages_run_after_findings_or_blocked(feature_repo: Path, first: int, overall: str) -> None:
+    """WHEN an earlier language fails THEN later ones still run AND the worst outcome wins."""
+    _install_stub(repo=feature_repo, exit_code=first)
+    _install_stub(repo=feature_repo, name="slo-golang-verifier", exit_code=1)
+    _install_stub(repo=feature_repo, name="slo-typescript-verifier", exit_code=0)
+    _write(repo=feature_repo, names=("src/edited.py", "src/a.go", "src/a.ts"))
+    completed = _run(repo=feature_repo)
+    assert _received(repo=feature_repo, name="slo-typescript-verifier") is not None
+    assert completed.stdout.splitlines()[-1] == overall
+
+
+def test_no_supported_files_means_nothing_to_evaluate(feature_repo: Path) -> None:
+    """WHEN only other files changed or a .py file was deleted THEN there is nothing to evaluate."""
+    _install_stub(repo=feature_repo)
+    _write(repo=feature_repo, names=("README.md",))
+    (feature_repo / "src/removed.py").unlink()
+    completed = _run(repo=feature_repo)
+    assert completed.stdout.splitlines() == [NOTHING_LINE]
+    assert _received(repo=feature_repo) is None
+
+
+def _assert_unknown(*, repo: Path, completed: subprocess.CompletedProcess[str], reason: str) -> None:
+    """A failed listing is blocked: not a skip, not nothing to evaluate, and no verifier run."""
+    assert completed.stdout.startswith(UNKNOWN_PREFIX + reason)
+    assert len(completed.stdout.splitlines()) == 1
+    assert "skipped" not in completed.stdout and "nothing to evaluate" not in completed.stdout
+    assert _received(repo=repo) is None
+
+
+def test_blocked_when_main_branch_is_missing(feature_repo: Path) -> None:
+    """WHEN the named main branch does not exist THEN the changed files are unknown."""
+    _install_stub(repo=feature_repo)
+    _write(repo=feature_repo, names=("src/edited.py",))
+    completed = _run(repo=feature_repo, main_branch="no-such-branch")
+    _assert_unknown(repo=feature_repo, completed=completed, reason="no merge-base with no-such-branch: ")
+
+
+def test_blocked_on_the_main_branch(feature_repo: Path) -> None:
+    """WHEN the block runs on the main branch itself THEN the changed files are unknown."""
+    _install_stub(repo=feature_repo)
     _git(repo=feature_repo, args=["checkout", "-q", "main"])
-    (feature_repo / "src/edited.py").write_text("x = 2\n", encoding="utf-8")
+    _write(repo=feature_repo, names=("src/edited.py",))
     _git(repo=feature_repo, args=["commit", "-q", "-am", "edit on main"])
-    output: str = _run_gate(repo=feature_repo, bin_dir=feature_repo.parent / "bin", stub_exit=0)
-    assert UNKNOWN_PREFIX + "on main, not a feature branch: " in output
-    assert SKIPPED_LINE not in output
-    assert not (feature_repo.parent / "stub_args.txt").exists()
+    completed = _run(repo=feature_repo)
+    _assert_unknown(repo=feature_repo, completed=completed, reason="on main, not a feature branch: ")
 
 
-def test_gate_run_blocks_when_git_cannot_list_files(feature_repo: Path) -> None:
-    """WHEN git finds the merge-base but cannot list files (corrupt index)
-    THEN the gate prints blocked (changed files unknown) AND never skipped AND never calls the verifier
-    """
-    _install_stub(bin_dir=feature_repo.parent / "bin")
-    (feature_repo / "src/edited.py").write_text("x = 2\n", encoding="utf-8")
-    (feature_repo / ".git/index").write_text("garbage", encoding="utf-8")
-    output: str = _run_gate(repo=feature_repo, bin_dir=feature_repo.parent / "bin", stub_exit=0)
-    assert UNKNOWN_PREFIX + "git listing failed: " in output
-    assert SKIPPED_LINE not in output
-    assert not (feature_repo.parent / "stub_args.txt").exists()
+def test_blocked_when_git_cannot_list_files(feature_repo: Path) -> None:
+    """WHEN git finds the merge-base but cannot list files (corrupt index) THEN it is blocked."""
+    _install_stub(repo=feature_repo)
+    _write(repo=feature_repo, names=("src/edited.py",))
+    _write(repo=feature_repo, names=(".git/index",), content="garbage")
+    completed = _run(repo=feature_repo)
+    _assert_unknown(repo=feature_repo, completed=completed, reason="git listing failed: ")
 
 
-def test_gate_block_runs_on_bash_3_2() -> None:
-    """WHEN the gate runs under macOS /bin/bash (3.2) THEN it uses no bash-4-only syntax."""
-    block: str = _gate_block()
+def test_block_runs_on_bash_3_2() -> None:
+    """WHEN the block runs under macOS /bin/bash (3.2) THEN it uses no bash-4-only syntax."""
+    block: str = _block()
     for bash_four_only in ("mapfile", "readarray", "declare -A", ",,}", "^^}", "&>>", "|&"):
         assert bash_four_only not in block, bash_four_only
     assert "read -r -d ''" in block
 
 
-def test_gate_run_passes_paths_with_spaces_and_quotes(feature_repo: Path) -> None:
-    """WHEN changed .py paths contain spaces, quotes and non-ASCII letters
+def test_block_passes_paths_with_spaces_and_quotes(feature_repo: Path) -> None:
+    """WHEN changed paths contain spaces, quotes and non-ASCII letters
     THEN the verifier gets each path byte for byte, unquoted and unsplit
     """
-    _install_stub(bin_dir=feature_repo.parent / "bin")
+    _install_stub(repo=feature_repo)
     quoted: str = 'src/my dir/it\'s "q".py'
     accented: str = "src/naïve módulo.py"
     (feature_repo / "src/my dir").mkdir()
-    (feature_repo / quoted).write_text("z = 1\n", encoding="utf-8")
+    _write(repo=feature_repo, names=(quoted,), content="z = 1\n")
     _git(repo=feature_repo, args=["add", quoted])
     _git(repo=feature_repo, args=["commit", "-q", "-m", "quoted"])
-    (feature_repo / quoted).write_text("z = 2\n", encoding="utf-8")
-    (feature_repo / accented).write_text("z = 1\n", encoding="utf-8")
-    _run_gate(repo=feature_repo, bin_dir=feature_repo.parent / "bin", stub_exit=0)
-    recorded: list[str] = (feature_repo.parent / "stub_args.txt").read_text(encoding="utf-8").splitlines()
-    assert recorded == ["verify", "--format", "json", quoted, accented]
+    _write(repo=feature_repo, names=(quoted, accented))
+    _run(repo=feature_repo)
+    assert _received(repo=feature_repo) == ["verify", "--format", "json", quoted, accented]

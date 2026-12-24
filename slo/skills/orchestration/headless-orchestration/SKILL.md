@@ -456,12 +456,10 @@ Dispatch Code+Test alone:
 }
 ```
 
-Only after Code+Test returns READY and its artifacts are verified, dispatch Review.
-Verifying includes the orchestrator's own run of the
-[Python verifier gate](../workflows/code-test-review.md#python-verifier-gate) in the
-child's working directory when `.py` files changed: `slo-python-verifier` must
-report 0 findings; findings return to
-Code+Test, and a missing verifier blocks with `slo install slo-python-verifier`:
+Only after Code+Test returns READY and its artifacts are verified, run the Language
+Evals step yourself by following the
+[language-evals skill](../language-evals/SKILL.md). Dispatch Review when it says to
+continue, and include its result lines in the Review prompt:
 
 ```json
 {

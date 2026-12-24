@@ -32,11 +32,16 @@ from src.agents.slo_agent.sessions.service import SloAgentSession
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
 from src.agents.providers.faux import FauxChatModel
 from src.tui.app import SloTUI
+from src.tui.components.workflow_progress.list_projection import (
+    FINISHED_SUB_AGENT_GRACE_SECONDS,
+    WorkflowListProjector,
+)
 from src.tui.widgets.assistant_stream_thinking_block import AssistantStreamThinkingBlock
 from src.tui.widgets.sub_agent_fleet_panel import FleetSessionList, SubAgentFleetPanel
 from src.tui.widgets.sub_agent_fleet_row import SubAgentFleetRow
 from src.tui.workflows.dao import HandleAdvanceOutcomeDAO, WorkflowSessionSnapshotDAO
 from src.tui.workflows.progress_coordinator import WorkflowProgressCoordinator
+from tests.tui.test_workflow_list_projection import _ManualClock
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -492,8 +497,11 @@ class TestSubAgentEventRouting:
 
     @pytest.mark.asyncio
     async def test_completed_event_removes_row(self) -> None:
-        """A completed event removes the listed sub-agent row (spec 123)."""
-        app: SloTUI = SloTUI(session=_build_session())
+        """A completed sub-agent stays listed for 5 seconds, then leaves (spec 123)."""
+        clock: _ManualClock = _ManualClock()
+        app: SloTUI = SloTUI(
+            session=_build_session(), workflow_list_projector=WorkflowListProjector(clock=clock)
+        )
 
         async with app.run_test(size=(120, 40)) as pilot:
             await _settle(app=app, pilot=pilot)
@@ -505,6 +513,11 @@ class TestSubAgentEventRouting:
 
             supplier.publish(status="completed")
             await app._render_event(_completed(task_id="task-A", session_id="s1"))
+            await _settle(app=app, pilot=pilot)
+            assert _painted_rows(app=app)["s1"] == "completed"
+
+            clock.advance(seconds=FINISHED_SUB_AGENT_GRACE_SECONDS)
+            app._request_workflow_refresh()
             await _settle(app=app, pilot=pilot)
 
             assert "s1" not in _painted_rows(app=app)

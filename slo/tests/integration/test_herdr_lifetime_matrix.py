@@ -504,11 +504,15 @@ async def _matrix140_precommit_platform(
     entered, release = asyncio.Event(), asyncio.Event()
     original = app._run_visualizer_launch
 
-    async def worker(*, parent_session_id: str, session: SloAgentSession) -> None:
+    async def worker(
+        *, parent_session_id: str, session: SloAgentSession, requested_by_operator: bool
+    ) -> None:
         """Record entry only; all policy remains in the original worker."""
         entered.set()
         await release.wait()
-        await original(parent_session_id=parent_session_id, session=session)
+        await original(
+            parent_session_id=parent_session_id, session=session, requested_by_operator=requested_by_operator
+        )
 
     logger = logging.getLogger("src.agents.slo_agent.herdr.reporter")
     viewer: asyncio.Task[None] | None = None

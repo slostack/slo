@@ -59,6 +59,7 @@ from src.tui.workflows.session_progress_screen import ProgressLog, SessionProgre
 from tests.tui._scroll_settle import pump_until
 from tests.tui.authentication._painted_output import painted_widget_strips
 from tests.tui.test_prompt_input_rules import _recording_invoke, _submit_prompt
+from tests.tui.test_workflow_list_projection import _ManualClock
 
 _DISPATCH_ID: str = "0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d"
 
@@ -144,7 +145,8 @@ class _ListApp(SloTUI):
             visualizer_launcher (Optional[Callable[..., bool]], optional): Visualizer
                 process boundary; the production launcher when None. Defaults to None.
             workflow_list_projector (Optional[WorkflowListProjector], optional): Display
-                rules of the list; the production one when None. Defaults to None.
+                rules of the list; the production rules on a clock that stands still when
+                None, so no row expires while a test runs. Defaults to None.
         """
         self.supplier = _AttachedSupplier()
         supplier = self.supplier
@@ -180,7 +182,11 @@ class _ListApp(SloTUI):
             session=session,
             workflow_service_factory=self.factory,
             visualizer_launcher=visualizer_launcher,
-            workflow_list_projector=workflow_list_projector,
+            workflow_list_projector=(
+                workflow_list_projector
+                if workflow_list_projector is not None
+                else WorkflowListProjector(clock=_ManualClock())
+            ),
         )
 
 
@@ -474,11 +480,14 @@ class TestObservationLifecycle:
             async with app.run_test(size=(120, 40)) as pilot:
                 await _settle(app=app, pilot=pilot)
 
+                # The coordinator calls its injected schedule positionally: schedule(seconds, callback).
                 five_second: list[Any] = [
-                    call for call in interval.call_args_list if call.kwargs.get("interval") == 5.0
+                    call
+                    for call in interval.call_args_list
+                    if 5.0 in (*call.args, call.kwargs.get("interval"))
                 ]
                 assert len(five_second) == 1
-                assert five_second[0].kwargs["callback"] == _coordinator(app=app).request_refresh
+                assert five_second[0].args == (app, 5.0, _coordinator(app=app).request_refresh)
                 assert set(_rows(app=app)) == {app._session.session_id, "child-00", "child-01"}
 
     @pytest.mark.asyncio
@@ -1140,8 +1149,8 @@ async def _finished_app(*, app: SloTUI, pilot: Pilot[None]) -> SubAgentFleetPane
     await _settle(app=app, pilot=pilot)
     _publish_finished(supplier=_supplier(app=app))
     await _refresh(app=app, pilot=pilot)
-    # A completed sub-agent leaves the list; the failed one stays until dismissed (spec 123 B1, B3).
-    assert set(_rows(app=app)) == {app._session.session_id, "child-failed"}
+    # The clock stands still, so the completed sub-agent is still in its 5 seconds (spec 123 B1).
+    assert set(_rows(app=app)) == {app._session.session_id, "child-completed", "child-failed"}
     return app.query_one(SubAgentFleetPanel)
 
 
@@ -1236,7 +1245,7 @@ class TestClearFinishedGroups:
             _publish_finished(supplier=_supplier(app=app), dispatch_id=str(uuid4()), sequence=2)
             await _refresh(app=app, pilot=pilot)
 
-            assert set(_rows(app=app)) == {app._session.session_id, "child-failed"}
+            assert set(_rows(app=app)) == {app._session.session_id, "child-completed", "child-failed"}
 
     @pytest.mark.asyncio
     async def test_chain_step_in_hidden_dispatch_stays_hidden_until_show(self, tmp_path: Path) -> None:
@@ -1264,8 +1273,8 @@ class TestClearFinishedGroups:
             assert _rows(app=app) == {}
             await _submit_prompt(app=app, pilot=pilot, text="/workflows tui show")
             await _settle(app=app, pilot=pilot)
-            # The completed step-1 is not listed (spec 123 B1).
-            assert set(_rows(app=app)) == {app._session.session_id, "step-2"}
+            # The clock stands still, so the completed step-1 is still listed (spec 123 B1).
+            assert set(_rows(app=app)) == {app._session.session_id, "step-1", "step-2"}
             assert app.query_one(SubAgentFleetPanel).display is True
             assert app.query_one(SubAgentFleetPanel).region.height > 0
 

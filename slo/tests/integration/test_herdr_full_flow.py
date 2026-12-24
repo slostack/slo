@@ -4,16 +4,19 @@ import asyncio
 import difflib
 import json
 import os
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from src.tui.components.chat_transcript.component import ChatTranscriptComponent
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from contextlib import ExitStack
+from typing import Optional
 
 import pytest
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk
+from langchain_core.tools import BaseTool
+from pydantic import Field, PrivateAttr
 
 from src.agents.base import LLMBuildResult
 from src.agents.providers.faux import FauxChatModel
@@ -260,6 +263,98 @@ def test_parity_normalizer_accepts_consistent_generated_identity_renaming() -> N
     assert before[1].payload.metadata["parent_entry_id"] == "before-entry-0"
 
 
+class FirstAttemptFailingFauxChatModel(FauxChatModel):
+    """Provider-boundary double that can fail its first stream before any output.
+
+    Every stream attempt is counted in one log shared by all tool-bound clones, so the
+    real pool and retry policy see a pre-output provider failure and the test can read
+    how many provider attempts the run made.
+    """
+
+    fail_first_attempt: bool = Field(
+        default=False, description="When set, the first stream attempt raises a rate-limit RuntimeError."
+    )
+    _attempt_log: list[int] = PrivateAttr(default_factory=list)
+
+    def __init__(
+        self,
+        *,
+        responses: Sequence[AIMessage],
+        chunk_scripts: Optional[Sequence[Sequence[AIMessageChunk]]] = None,
+        fail_first_attempt: bool = False,
+    ) -> None:
+        """Store the scripted responses and whether the first stream attempt fails.
+
+        Args:
+            responses (Sequence[AIMessage]): Scripted responses consumed in order.
+            chunk_scripts (Optional[Sequence[Sequence[AIMessageChunk]]]): Per-response streaming
+                chunks; one chunk per response when omitted.
+            fail_first_attempt (bool): Makes the first stream attempt raise before any output.
+        """
+        super().__init__(
+            responses=responses, chunk_scripts=chunk_scripts, fail_first_attempt=fail_first_attempt
+        )
+
+    @property
+    def attempts(self) -> int:
+        """int: Stream attempts made by this model and every clone it bound."""
+        return len(self._attempt_log)
+
+    def bind_tools(
+        self,
+        tools: Sequence[dict[str, object] | type | Callable[..., object] | BaseTool],
+        *,
+        tool_choice: Optional[str] = None,
+        **kwargs: object,
+    ) -> "FirstAttemptFailingFauxChatModel":
+        """Return a clone that keeps the failure setting and shares the attempt log.
+
+        Args:
+            tools: Upstream tool schemas, classes, callables or tools.
+            tool_choice (Optional[str]): Unused upstream tool-choice option.
+            **kwargs (object): Unused LangChain passthrough.
+
+        Returns:
+            FirstAttemptFailingFauxChatModel: Clone with the same scripts, setting and attempt log.
+        """
+        clone: FirstAttemptFailingFauxChatModel = FirstAttemptFailingFauxChatModel(
+            responses=list(self.queue),
+            chunk_scripts=list(self.chunk_queue),
+            fail_first_attempt=self.fail_first_attempt,
+        )
+        clone.bound_tools = list(tools)
+        clone._attempt_log = self._attempt_log
+        return clone
+
+    async def _astream(  # type: ignore[override]  # LangChain passes stop and run_manager by keyword
+        self,
+        messages: list[BaseMessage],
+        *,
+        stop: Optional[list[str]] = None,
+        run_manager: Optional[AsyncCallbackManagerForLLMRun] = None,
+        **kwargs: object,
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        """Count the attempt, fail the first one when told to, else stream the scripted response.
+
+        Args:
+            messages (list[BaseMessage]): Prompt messages sent to the provider boundary.
+            stop (Optional[list[str]]): Optional stop sequences.
+            run_manager (Optional[AsyncCallbackManagerForLLMRun]): LangChain callback manager.
+            **kwargs (object): Additional LangChain model options.
+
+        Yields:
+            ChatGenerationChunk: A chunk from the next scripted response.
+
+        Raises:
+            RuntimeError: On the first attempt when ``fail_first_attempt`` is set.
+        """
+        self._attempt_log.append(len(self._attempt_log) + 1)
+        if self.fail_first_attempt and self.attempts == 1:
+            raise RuntimeError("429 rate limit retry after 1 seconds")
+        async for chunk in super()._astream(messages=messages, stop=stop, run_manager=run_manager, **kwargs):
+            yield chunk
+
+
 @pytest.mark.parametrize("mode", ["enabled", "disabled", "outside"])
 @pytest.mark.parametrize("route", ["single", "retry", "fallback"])
 async def test_prompt_tool_usage_completes_while_report_cli_is_stalled(
@@ -285,22 +380,21 @@ async def test_prompt_tool_usage_completes_while_report_cli_is_stalled(
         monkeypatch.setenv(name="SLO_HERDR_DISABLED", value="1")
     if mode == "outside":
         monkeypatch.delenv(name="HERDR_ENV")
-    native_factory.return_value = LLMBuildResult(
-        llm=FauxChatModel(
-            responses=[
-                AIMessage(
-                    content="",
-                    tool_calls=[{"name": "now", "args": {}, "id": "journey-clock"}],
-                    usage_metadata={"input_tokens": 2, "output_tokens": 1, "total_tokens": 3},
-                ),
-                AIMessage(
-                    content="journey complete",
-                    usage_metadata={"input_tokens": 4, "output_tokens": 1, "total_tokens": 5},
-                ),
-            ]
-        ),
-        supports_explicit_caching=False,
+    provider: FirstAttemptFailingFauxChatModel = FirstAttemptFailingFauxChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "now", "args": {}, "id": "journey-clock"}],
+                usage_metadata={"input_tokens": 2, "output_tokens": 1, "total_tokens": 3},
+            ),
+            AIMessage(
+                content="journey complete",
+                usage_metadata={"input_tokens": 4, "output_tokens": 1, "total_tokens": 5},
+            ),
+        ],
+        fail_first_attempt=route != "single",
     )
+    native_factory.return_value = LLMBuildResult(llm=provider, supports_explicit_caching=False)
     pool = None
     if route == "fallback":
         pool = ModelPoolDAO(
@@ -312,26 +406,6 @@ async def test_prompt_tool_usage_completes_while_report_cli_is_stalled(
     session = SloAgentSession.build(
         config=SessionConfigDAO(workdir=tmp_path, model_name="gpt-5.4", model_pool_dao=pool)
     )
-    original_stream = FauxChatModel._astream
-    attempts = 0
-
-    async def provider_stream(
-        model: FauxChatModel,
-        messages: list[BaseMessage],
-        stop: list[str] | None = None,
-        run_manager: AsyncCallbackManagerForLLMRun | None = None,
-        **kwargs: object,
-    ) -> AsyncIterator[ChatGenerationChunk]:
-        """Inject only a pre-output provider failure; real pool/retry policy handles it."""
-        nonlocal attempts
-        attempts += 1
-        if route != "single" and attempts == 1:
-            raise RuntimeError("429 rate limit retry after 1 seconds")
-        async for chunk in original_stream(
-            model, messages=messages, stop=stop, run_manager=run_manager, **kwargs
-        ):
-            yield chunk
-
     events: list[AgentStreamEventDAO] = []
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -349,7 +423,6 @@ async def test_prompt_tool_usage_completes_while_report_cli_is_stalled(
     app = SloTUI(session=session)
     with (
         patch.object(NowTool, "invoke", side_effect=clock),
-        patch.object(FauxChatModel, "_astream", new=provider_stream),
         patch.object(
             CredentialResolver,
             "resolve",
@@ -388,7 +461,7 @@ async def test_prompt_tool_usage_completes_while_report_cli_is_stalled(
                 await eventually(predicate=lambda: any(event.kind == "run_completed" for event in events))
                 await eventually(predicate=lambda: not session.is_running)
                 assert session.usage_snapshot().session_totals.total_tokens == 8
-                assert attempts == (2 if route == "single" else 3)
+                assert provider.attempts == (2 if route == "single" else 3)
                 if route == "retry":
                     assert any(event.kind == "run_retrying" for event in events)
                 if route == "fallback":
@@ -1122,16 +1195,24 @@ async def test_mounted_viewer_destination_privacy(
         publications.append(publication.snapshot.model_dump_json())
         original_publish(reporter, publication=publication)
 
-    def capture_schedule(app: SloTUI, *, parent_session_id: str) -> None:
+    def capture_schedule(app: SloTUI, *, parent_session_id: str, requested_by_operator: bool = False) -> None:
         """Observe registration synchronously, before the real worker can finish."""
-        original_schedule(app, parent_session_id=parent_session_id)
+        original_schedule(
+            app, parent_session_id=parent_session_id, requested_by_operator=requested_by_operator
+        )
         registrations.append(parent_session_id in app._visualizer_launch_tasks)
 
     async def capture_launch(
-        cls: type[VisualizerLauncher], *, parent_session_id: str, session: SloAgentSession
+        cls: type[VisualizerLauncher],
+        *,
+        parent_session_id: str,
+        session: SloAgentSession,
+        requested_by_operator: bool,
     ) -> VisualizerLaunchOutcomeDAO:
         """Retain the actual destination result without substituting execution."""
-        result = await original_launch(parent_session_id=parent_session_id, session=session)
+        result = await original_launch(
+            parent_session_id=parent_session_id, session=session, requested_by_operator=requested_by_operator
+        )
         outcomes.append(result)
         return result
 

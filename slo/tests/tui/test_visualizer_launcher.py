@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import os
 import shlex
+from pathlib import Path
 from typing import Optional
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 
+from config import cfg as cfg_module
+from src.agents.slo_agent.herdr.dao import VisualizerLaunchOutcomeDAO
 from src.tui.visualizer_launcher import VisualizerLauncher
+from tests.tui.test_chat_transcript_app_integration import ObservedSession, session_config
+from tests.tui.test_workflow_visualizer_request import terminal_app_stub
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -342,49 +347,78 @@ async def test_real_platform_launch_error_outcome(monkeypatch: pytest.MonkeyPatc
     assert submitted.call_count == (failure == "spawn")
 
 
+class TestLaunchEligibility:
+    """One rule admits a launch: an operator request or the auto-visualize setting."""
+
+    @pytest.mark.parametrize(
+        argnames=("requested_by_operator", "auto_visualize", "expected"),
+        argvalues=[(False, "0", False), (False, "1", True), (True, "0", True), (True, "1", True)],
+        ids=["automatic-setting-off", "automatic-setting-on", "operator-setting-off", "operator-setting-on"],
+    )
+    def test_is_launch_allowed(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        requested_by_operator: bool,
+        auto_visualize: str,
+        expected: bool,
+    ) -> None:
+        """Only an automatic request with the setting off is refused."""
+        monkeypatch.setenv(name="SLO_AUTO_VISUALIZE", value=auto_visualize)
+
+        allowed: bool = VisualizerLauncher.is_launch_allowed(requested_by_operator=requested_by_operator)
+
+        assert allowed is expected
+
+
 class TestOperatorRequestedLaunch:
     """An explicit operator request bypasses only the auto-visualize setting."""
 
     def test_operator_request_spawns_with_auto_visualize_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """SLO_AUTO_VISUALIZE=0 still spawns when the operator asked for the viewer."""
-        monkeypatch.setenv("SLO_AUTO_VISUALIZE", "0")
+        monkeypatch.setenv(name="SLO_AUTO_VISUALIZE", value="0")
         spawned: list[list[str]] = []
 
-        result = VisualizerLauncher.launch(
+        launched: bool = VisualizerLauncher.launch(
             parent_session_id="sess-asked",
             spawn=lambda argv: spawned.append(argv),
             platform="darwin",
             requested_by_operator=True,
         )
 
-        assert result is True
+        assert launched is True
         assert "sess-asked" in spawned[0][2]
 
     def test_operator_request_keeps_the_empty_session_guard(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Bypassing the setting does not bypass the empty parent guard."""
-        monkeypatch.setenv("SLO_AUTO_VISUALIZE", "0")
+        monkeypatch.setenv(name="SLO_AUTO_VISUALIZE", value="0")
         spawned: list[list[str]] = []
 
-        result = VisualizerLauncher.launch(
+        launched: bool = VisualizerLauncher.launch(
             parent_session_id="",
             spawn=lambda argv: spawned.append(argv),
             platform="darwin",
             requested_by_operator=True,
         )
 
-        assert result is False
+        assert launched is False
         assert spawned == []
 
     async def test_async_operator_request_reaches_the_platform_spawn(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The public async route opens the platform window with auto-visualize off."""
-        monkeypatch.setenv("SLO_AUTO_VISUALIZE", "0")
-        monkeypatch.setattr(VisualizerLauncher, "_build_argv", lambda **_: ["test-terminal"])
+        monkeypatch.setenv(name="SLO_AUTO_VISUALIZE", value="0")
+        monkeypatch.setattr(
+            target=cfg_module,
+            name="VISUALIZER_TERMINAL_APP",
+            value=str(terminal_app_stub(tmp_path=tmp_path)),
+        )
+        session: ObservedSession = ObservedSession(config=session_config(tmp_path=tmp_path), trace=[])
+        assert session.workflow_visualizer_destination == "platform"
 
-        outcome = await VisualizerLauncher.launch_async(
+        outcome: VisualizerLaunchOutcomeDAO = await VisualizerLauncher.launch_async(
             parent_session_id="sess-asked",
-            session=Mock(workflow_visualizer_destination="platform"),
+            session=session,
             requested_by_operator=True,
         )
 

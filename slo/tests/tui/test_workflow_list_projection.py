@@ -1,7 +1,7 @@
 """Tests for the display rules of the workflow session list (spec 123).
 
 ``WorkflowListProjector`` is pure: it receives real snapshot DAOs and returns the
-visible snapshot. A manual clock replaces waiting for the 30-second grace period.
+visible snapshot. A manual clock replaces waiting for the grace periods.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from typing import Optional
 import pytest
 
 from src.tui.components.workflow_progress.list_projection import (
+    FINISHED_SUB_AGENT_GRACE_SECONDS,
     FINISHED_WORKFLOW_GRACE_SECONDS,
     MAX_LISTED_SUB_AGENTS,
     WorkflowListProjector,
@@ -154,13 +155,13 @@ def _projector_past_first_snapshot(*, clock: _ManualClock) -> WorkflowListProjec
         WorkflowListProjector: Projector with no history.
     """
     projector: WorkflowListProjector = WorkflowListProjector(clock=clock)
-    projector.project(snapshot=_snapshot())
+    projector.observe_and_build_visible_snapshot(snapshot=_snapshot())
     return projector
 
 
 @pytest.mark.parametrize(
-    ("counts", "expected_text"),
-    [
+    argnames=("counts", "expected_text"),
+    argvalues=[
         (
             SubAgentCountsDAO(running=6, queued=2, done=3, failed=1),
             "6 sub-agents running · 2 queued · 3 done · 1 failed · Enter: open visualizer",
@@ -176,102 +177,175 @@ def test_summary_label_shows_only_nonzero_counts(counts: SubAgentCountsDAO, expe
 
 
 class TestFinishedRows:
-    """Completed rows leave; failures stay until dismissed (B1, B2, B3)."""
+    """Completed rows leave; failures stay until dismissed, as rows in the list view (B1, B2, B3)."""
 
-    def test_completed_sub_agent_leaves_while_its_orchestrator_runs(self) -> None:
-        """B1: the completed sub-agent is hidden at once; its running sibling stays."""
-        projector: WorkflowListProjector = _projector_past_first_snapshot(clock=_ManualClock())
-        rows = _workflow(
-            orchestrator_id="orch", orchestrator_status="running", sub_agent_statuses=("completed", "running")
+    def test_completed_sub_agent_leaves_after_five_seconds_while_its_orchestrator_runs(self) -> None:
+        """B1: visible until 5 s after completion was first observed; its running sibling stays."""
+        clock: _ManualClock = _ManualClock()
+        projector: WorkflowListProjector = _projector_past_first_snapshot(clock=clock)
+        snapshot: WorkflowSessionSnapshotDAO = _snapshot(
+            *_workflow(
+                orchestrator_id="orch",
+                orchestrator_status="running",
+                sub_agent_statuses=("completed", "running"),
+            )
+        )
+        all_ids: list[str] = ["orch", "orch-sub-0", "orch-sub-1"]
+        assert (
+            _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=snapshot)) == all_ids
         )
 
-        projected: WorkflowSessionSnapshotDAO = projector.project(snapshot=_snapshot(*rows))
+        clock.advance(seconds=FINISHED_SUB_AGENT_GRACE_SECONDS - 0.5)
+        assert (
+            _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=snapshot)) == all_ids
+        )
 
-        assert _visible_ids(snapshot=projected) == ["orch", "orch-sub-1"]
+        clock.advance(seconds=0.5)
+        assert _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=snapshot)) == [
+            "orch",
+            "orch-sub-1",
+        ]
+
+    def test_sub_agent_completed_before_the_list_started_is_never_shown(self) -> None:
+        """In a resumed live workflow, sub-agents that had already completed stay hidden."""
+        projector: WorkflowListProjector = WorkflowListProjector(clock=_ManualClock())
+        snapshot: WorkflowSessionSnapshotDAO = _snapshot(
+            *_workflow(
+                orchestrator_id="orch",
+                orchestrator_status="running",
+                sub_agent_statuses=("completed", "running"),
+            )
+        )
+
+        for _ in range(2):
+            visible_snapshot: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+                snapshot=snapshot
+            )
+            assert _visible_ids(snapshot=visible_snapshot) == ["orch", "orch-sub-1"]
+
+    def test_next_expiry_is_the_earliest_remaining_grace_period(self) -> None:
+        """The projector reports when a listed row leaves next, and None when nothing will."""
+        clock: _ManualClock = _ManualClock()
+        projector: WorkflowListProjector = _projector_past_first_snapshot(clock=clock)
+        assert projector.seconds_until_next_expiry() is None
+        snapshot: WorkflowSessionSnapshotDAO = _snapshot(
+            *_workflow(
+                orchestrator_id="orch", orchestrator_status="completed", sub_agent_statuses=("completed",)
+            )
+        )
+        projector.observe_and_build_visible_snapshot(snapshot=snapshot)
+        assert projector.seconds_until_next_expiry() == FINISHED_SUB_AGENT_GRACE_SECONDS
+
+        clock.advance(seconds=FINISHED_SUB_AGENT_GRACE_SECONDS)
+        assert (
+            projector.seconds_until_next_expiry()
+            == FINISHED_WORKFLOW_GRACE_SECONDS - FINISHED_SUB_AGENT_GRACE_SECONDS
+        )
+
+        clock.advance(seconds=FINISHED_WORKFLOW_GRACE_SECONDS)
+        assert projector.seconds_until_next_expiry() is None
 
     def test_completed_orchestrator_stays_for_the_grace_period_then_leaves(self) -> None:
         """B2: visible at 29.9 s after completion was first observed, gone at 30 s."""
         clock: _ManualClock = _ManualClock()
         projector: WorkflowListProjector = _projector_past_first_snapshot(clock=clock)
-        snapshot = _snapshot(
+        snapshot: WorkflowSessionSnapshotDAO = _snapshot(
             *_workflow(
                 orchestrator_id="orch", orchestrator_status="completed", sub_agent_statuses=("completed",)
             )
         )
         clock.now = 100.0
-        assert _visible_ids(snapshot=projector.project(snapshot=snapshot)) == ["orch"]
+        assert _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=snapshot)) == [
+            "orch",
+            "orch-sub-0",
+        ]
 
         clock.now = 100.0 + FINISHED_WORKFLOW_GRACE_SECONDS - 0.1
-        assert _visible_ids(snapshot=projector.project(snapshot=snapshot)) == ["orch"]
+        assert _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=snapshot)) == [
+            "orch"
+        ]
 
         clock.now = 100.0 + FINISHED_WORKFLOW_GRACE_SECONDS
-        assert _visible_ids(snapshot=projector.project(snapshot=snapshot)) == []
+        assert _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=snapshot)) == []
 
     def test_unfinished_sub_agents_leave_with_their_completed_orchestrator(self) -> None:
         """Running sub-agents under a completed orchestrator stay for the grace period only."""
         clock: _ManualClock = _ManualClock()
         projector: WorkflowListProjector = _projector_past_first_snapshot(clock=clock)
-        snapshot = _snapshot(
+        snapshot: WorkflowSessionSnapshotDAO = _snapshot(
             *_workflow(
                 orchestrator_id="orch", orchestrator_status="completed", sub_agent_statuses=("running",)
             )
         )
-        assert _visible_ids(snapshot=projector.project(snapshot=snapshot)) == ["orch", "orch-sub-0"]
+        assert _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=snapshot)) == [
+            "orch",
+            "orch-sub-0",
+        ]
 
         clock.now = FINISHED_WORKFLOW_GRACE_SECONDS
 
-        assert _visible_ids(snapshot=projector.project(snapshot=snapshot)) == []
+        assert _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=snapshot)) == []
 
     def test_failed_and_aborted_sub_agents_stay_after_the_orchestrator_leaves(self) -> None:
-        """B3: failed or aborted sub-agents stay until the service drops them on dismiss."""
+        """B3: in the list view failed or aborted sub-agent rows outlive the orchestrator until dismissed."""
         clock: _ManualClock = _ManualClock()
         projector: WorkflowListProjector = _projector_past_first_snapshot(clock=clock)
-        snapshot = _snapshot(
+        snapshot: WorkflowSessionSnapshotDAO = _snapshot(
             *_workflow(
                 orchestrator_id="orch",
                 orchestrator_status="completed",
                 sub_agent_statuses=("failed", "aborted", "completed"),
             )
         )
-        projector.project(snapshot=snapshot)
+        projector.observe_and_build_visible_snapshot(snapshot=snapshot)
 
         clock.now = 10 * FINISHED_WORKFLOW_GRACE_SECONDS
 
-        assert _visible_ids(snapshot=projector.project(snapshot=snapshot)) == ["orch-sub-0", "orch-sub-1"]
+        assert _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=snapshot)) == [
+            "orch-sub-0",
+            "orch-sub-1",
+        ]
 
-    @pytest.mark.parametrize("orchestrator_status", ["failed", "aborted", "stalled"])
+    @pytest.mark.parametrize(argnames="orchestrator_status", argvalues=["failed", "aborted", "stalled"])
     def test_failed_aborted_or_stalled_orchestrator_stays(self, orchestrator_status: str) -> None:
         """B3: a terminal orchestrator that did not complete never expires."""
         clock: _ManualClock = _ManualClock()
         projector: WorkflowListProjector = _projector_past_first_snapshot(clock=clock)
-        snapshot = _snapshot(
+        snapshot: WorkflowSessionSnapshotDAO = _snapshot(
             *_workflow(orchestrator_id="orch", orchestrator_status=orchestrator_status, sub_agent_statuses=())
         )
-        projector.project(snapshot=snapshot)
+        projector.observe_and_build_visible_snapshot(snapshot=snapshot)
 
         clock.now = 10 * FINISHED_WORKFLOW_GRACE_SECONDS
 
-        assert _visible_ids(snapshot=projector.project(snapshot=snapshot)) == ["orch"]
+        assert _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=snapshot)) == [
+            "orch"
+        ]
 
     def test_completed_workflow_that_becomes_live_again_gets_a_new_grace_period(self) -> None:
         """Returning to live forgets the completion time; a later completion starts again."""
         clock: _ManualClock = _ManualClock()
         projector: WorkflowListProjector = _projector_past_first_snapshot(clock=clock)
-        completed = _snapshot(
+        completed_snapshot: WorkflowSessionSnapshotDAO = _snapshot(
             *_workflow(orchestrator_id="orch", orchestrator_status="completed", sub_agent_statuses=())
         )
-        running = _snapshot(
+        running_snapshot: WorkflowSessionSnapshotDAO = _snapshot(
             *_workflow(orchestrator_id="orch", orchestrator_status="running", sub_agent_statuses=())
         )
-        projector.project(snapshot=completed)
+        projector.observe_and_build_visible_snapshot(snapshot=completed_snapshot)
         clock.now = 20.0
-        projector.project(snapshot=running)
+        projector.observe_and_build_visible_snapshot(snapshot=running_snapshot)
         clock.now = 40.0
-        assert _visible_ids(snapshot=projector.project(snapshot=completed)) == ["orch"]
+        assert _visible_ids(
+            snapshot=projector.observe_and_build_visible_snapshot(snapshot=completed_snapshot)
+        ) == ["orch"]
 
         clock.now = 40.0 + FINISHED_WORKFLOW_GRACE_SECONDS
 
-        assert _visible_ids(snapshot=projector.project(snapshot=completed)) == []
+        assert (
+            _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=completed_snapshot))
+            == []
+        )
 
 
 class TestSubAgentLimit:
@@ -280,13 +354,15 @@ class TestSubAgentLimit:
     def test_five_unfinished_sub_agents_keep_the_list_view(self) -> None:
         """B4: exactly the limit, pending included, keeps every row without counts."""
         projector: WorkflowListProjector = _projector_past_first_snapshot(clock=_ManualClock())
-        rows = _workflow(
+        workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch",
             orchestrator_status="running",
             sub_agent_statuses=("running",) * 3 + ("pending",) * (MAX_LISTED_SUB_AGENTS - 3),
         )
 
-        projected: WorkflowSessionSnapshotDAO = projector.project(snapshot=_snapshot(*rows))
+        projected: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+            snapshot=_snapshot(*workflow_rows)
+        )
 
         assert len(projected.rows) == 1 + MAX_LISTED_SUB_AGENTS
         assert all(row.sub_agent_counts is None for row in projected.rows)
@@ -294,13 +370,15 @@ class TestSubAgentLimit:
     def test_sixth_unfinished_sub_agent_shows_one_summary_line(self) -> None:
         """B5: a pending sixth sub-agent switches; the line carries every total."""
         projector: WorkflowListProjector = _projector_past_first_snapshot(clock=_ManualClock())
-        rows = _workflow(
+        workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch",
             orchestrator_status="running",
             sub_agent_statuses=("running",) * 5 + ("pending",) + ("completed", "failed", "aborted"),
         )
 
-        projected: WorkflowSessionSnapshotDAO = projector.project(snapshot=_snapshot(*rows))
+        projected: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+            snapshot=_snapshot(*workflow_rows)
+        )
 
         assert _visible_ids(snapshot=projected) == ["orch"]
         assert projected.rows[0].sub_agent_counts == SubAgentCountsDAO(running=5, queued=1, done=1, failed=2)
@@ -308,18 +386,23 @@ class TestSubAgentLimit:
     def test_orchestrators_and_sidebars_are_not_counted(self) -> None:
         """B4: two live orchestrators, five sub-agents and two sidebars stay a list."""
         projector: WorkflowListProjector = _projector_past_first_snapshot(clock=_ManualClock())
-        first = _workflow(
+        first_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-a", orchestrator_status="running", sub_agent_statuses=("running",) * 3
         )
-        second = _workflow(
+        second_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-b",
             orchestrator_status="running",
             sub_agent_statuses=("running",) * 2,
             dispatch_id=_DISPATCH_B,
         )
 
-        projected: WorkflowSessionSnapshotDAO = projector.project(
-            snapshot=_snapshot(*first, _sidebar(session_id="side-1"), *second, _sidebar(session_id="side-2"))
+        projected: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+            snapshot=_snapshot(
+                *first_workflow_rows,
+                _sidebar(session_id="side-1"),
+                *second_workflow_rows,
+                _sidebar(session_id="side-2"),
+            )
         )
 
         assert len(projected.rows) == 9
@@ -328,17 +411,19 @@ class TestSubAgentLimit:
     def test_sub_agents_of_a_terminal_orchestrator_are_not_counted(self) -> None:
         """B4: running sub-agents under a failed orchestrator do not reach the limit."""
         projector: WorkflowListProjector = _projector_past_first_snapshot(clock=_ManualClock())
-        failed = _workflow(
+        failed_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-a", orchestrator_status="failed", sub_agent_statuses=("running",) * 4
         )
-        live = _workflow(
+        live_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-b",
             orchestrator_status="running",
             sub_agent_statuses=("running",) * 2,
             dispatch_id=_DISPATCH_B,
         )
 
-        projected: WorkflowSessionSnapshotDAO = projector.project(snapshot=_snapshot(*failed, *live))
+        projected: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+            snapshot=_snapshot(*failed_workflow_rows, *live_workflow_rows)
+        )
 
         assert len(projected.rows) == 8
         assert all(row.sub_agent_counts is None for row in projected.rows)
@@ -346,17 +431,19 @@ class TestSubAgentLimit:
     def test_counts_over_two_workflows_add_up_and_give_one_line_each(self) -> None:
         """B5: three plus three unfinished exceed the limit; each workflow keeps its own totals."""
         projector: WorkflowListProjector = _projector_past_first_snapshot(clock=_ManualClock())
-        first = _workflow(
+        first_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-a", orchestrator_status="running", sub_agent_statuses=("running",) * 3
         )
-        second = _workflow(
+        second_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-b",
             orchestrator_status="running",
             sub_agent_statuses=("pending", "pending", "running", "completed"),
             dispatch_id=_DISPATCH_B,
         )
 
-        projected: WorkflowSessionSnapshotDAO = projector.project(snapshot=_snapshot(*first, *second))
+        projected: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+            snapshot=_snapshot(*first_workflow_rows, *second_workflow_rows)
+        )
 
         assert _visible_ids(snapshot=projected) == ["orch-a", "orch-b"]
         assert [row.sub_agent_counts for row in projected.rows] == [
@@ -367,7 +454,7 @@ class TestSubAgentLimit:
     def test_summary_latch_holds_while_a_workflow_is_live_and_clears_when_none_is(self) -> None:
         """B6: one unfinished sub-agent keeps the summary; no live workflow ends it."""
         projector: WorkflowListProjector = _projector_past_first_snapshot(clock=_ManualClock())
-        projector.project(
+        projector.observe_and_build_visible_snapshot(
             snapshot=_snapshot(
                 *_workflow(
                     orchestrator_id="orch", orchestrator_status="running", sub_agent_statuses=("running",) * 6
@@ -375,7 +462,7 @@ class TestSubAgentLimit:
             )
         )
 
-        one_left: WorkflowSessionSnapshotDAO = projector.project(
+        one_unfinished_snapshot: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
             snapshot=_snapshot(
                 *_workflow(
                     orchestrator_id="orch",
@@ -384,17 +471,17 @@ class TestSubAgentLimit:
                 )
             )
         )
-        assert _visible_ids(snapshot=one_left) == ["orch"]
-        assert one_left.rows[0].sub_agent_counts == SubAgentCountsDAO(running=1, done=5)
+        assert _visible_ids(snapshot=one_unfinished_snapshot) == ["orch"]
+        assert one_unfinished_snapshot.rows[0].sub_agent_counts == SubAgentCountsDAO(running=1, done=5)
 
-        projector.project(
+        projector.observe_and_build_visible_snapshot(
             snapshot=_snapshot(
                 *_workflow(
                     orchestrator_id="orch", orchestrator_status="failed", sub_agent_statuses=("failed",)
                 )
             )
         )
-        next_workflow: WorkflowSessionSnapshotDAO = projector.project(
+        next_workflow_snapshot: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
             snapshot=_snapshot(
                 *_workflow(
                     orchestrator_id="orch-next",
@@ -404,30 +491,32 @@ class TestSubAgentLimit:
                 )
             )
         )
-        assert _visible_ids(snapshot=next_workflow) == ["orch-next", "orch-next-sub-0"]
-        assert next_workflow.rows[0].sub_agent_counts is None
+        assert _visible_ids(snapshot=next_workflow_snapshot) == ["orch-next", "orch-next-sub-0"]
+        assert next_workflow_snapshot.rows[0].sub_agent_counts is None
 
     def test_summary_lines_of_terminal_workflows_follow_the_finished_rules(self) -> None:
         """A completed workflow's line leaves after 30 s; a failed one stays."""
         clock: _ManualClock = _ManualClock()
         projector: WorkflowListProjector = _projector_past_first_snapshot(clock=clock)
-        live = _workflow(
+        live_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-live", orchestrator_status="running", sub_agent_statuses=("running",) * 6
         )
-        completed = _workflow(
+        completed_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-done",
             orchestrator_status="completed",
             sub_agent_statuses=("completed",),
             dispatch_id=_DISPATCH_B,
         )
-        failed = _workflow(
+        failed_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-failed",
             orchestrator_status="failed",
             sub_agent_statuses=("failed",),
             dispatch_id=_DISPATCH_C,
         )
-        snapshot = _snapshot(*live, *completed, *failed)
-        assert _visible_ids(snapshot=projector.project(snapshot=snapshot)) == [
+        snapshot: WorkflowSessionSnapshotDAO = _snapshot(
+            *live_workflow_rows, *completed_workflow_rows, *failed_workflow_rows
+        )
+        assert _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=snapshot)) == [
             "orch-live",
             "orch-done",
             "orch-failed",
@@ -435,23 +524,28 @@ class TestSubAgentLimit:
 
         clock.now = FINISHED_WORKFLOW_GRACE_SECONDS
 
-        assert _visible_ids(snapshot=projector.project(snapshot=snapshot)) == ["orch-live", "orch-failed"]
+        assert _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=snapshot)) == [
+            "orch-live",
+            "orch-failed",
+        ]
 
 
 def test_sidebar_rows_keep_their_position_in_both_views() -> None:
     """B8: the list and the summary view keep every sidebar row where the service put it."""
     projector: WorkflowListProjector = _projector_past_first_snapshot(clock=_ManualClock())
-    small = _workflow(orchestrator_id="orch", orchestrator_status="running", sub_agent_statuses=("running",))
-    list_view: WorkflowSessionSnapshotDAO = projector.project(
-        snapshot=_snapshot(_sidebar(session_id="side-1"), *small, _sidebar(session_id="side-2"))
+    small_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
+        orchestrator_id="orch", orchestrator_status="running", sub_agent_statuses=("running",)
+    )
+    list_view: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+        snapshot=_snapshot(_sidebar(session_id="side-1"), *small_workflow_rows, _sidebar(session_id="side-2"))
     )
     assert _visible_ids(snapshot=list_view) == ["side-1", "orch", "orch-sub-0", "side-2"]
 
-    busy = _workflow(
+    busy_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
         orchestrator_id="orch", orchestrator_status="running", sub_agent_statuses=("running",) * 6
     )
-    summary_view: WorkflowSessionSnapshotDAO = projector.project(
-        snapshot=_snapshot(_sidebar(session_id="side-1"), *busy, _sidebar(session_id="side-2"))
+    summary_view: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+        snapshot=_snapshot(_sidebar(session_id="side-1"), *busy_workflow_rows, _sidebar(session_id="side-2"))
     )
 
     assert _visible_ids(snapshot=summary_view) == ["side-1", "orch", "side-2"]
@@ -465,25 +559,31 @@ class TestObservationHistory:
     def test_terminal_workflows_of_the_first_snapshot_are_hidden_until_live(self) -> None:
         """B9: history stays hidden on later refreshes and shows again once live."""
         projector: WorkflowListProjector = WorkflowListProjector(clock=_ManualClock())
-        old = _workflow(
+        old_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-old", orchestrator_status="failed", sub_agent_statuses=("failed",)
         )
-        live = _workflow(
+        live_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-live",
             orchestrator_status="running",
             sub_agent_statuses=("running",),
             dispatch_id=_DISPATCH_B,
         )
 
-        first: WorkflowSessionSnapshotDAO = projector.project(snapshot=_snapshot(*old, *live))
-        second: WorkflowSessionSnapshotDAO = projector.project(snapshot=_snapshot(*old, *live))
-        assert _visible_ids(snapshot=first) == ["orch-live", "orch-live-sub-0"]
-        assert _visible_ids(snapshot=second) == ["orch-live", "orch-live-sub-0"]
+        first_visible_snapshot: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+            snapshot=_snapshot(*old_workflow_rows, *live_workflow_rows)
+        )
+        second_visible_snapshot: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+            snapshot=_snapshot(*old_workflow_rows, *live_workflow_rows)
+        )
+        assert _visible_ids(snapshot=first_visible_snapshot) == ["orch-live", "orch-live-sub-0"]
+        assert _visible_ids(snapshot=second_visible_snapshot) == ["orch-live", "orch-live-sub-0"]
 
-        revived = _workflow(
+        revived_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-old", orchestrator_status="running", sub_agent_statuses=("running",)
         )
-        assert _visible_ids(snapshot=projector.project(snapshot=_snapshot(*revived))) == [
+        assert _visible_ids(
+            snapshot=projector.observe_and_build_visible_snapshot(snapshot=_snapshot(*revived_workflow_rows))
+        ) == [
             "orch-old",
             "orch-old-sub-0",
         ]
@@ -492,103 +592,124 @@ class TestObservationHistory:
         """A workflow missing from one snapshot loses its history and its completion time."""
         clock: _ManualClock = _ManualClock()
         projector: WorkflowListProjector = WorkflowListProjector(clock=clock)
-        completed = _snapshot(
+        completed_snapshot: WorkflowSessionSnapshotDAO = _snapshot(
             *_workflow(orchestrator_id="orch", orchestrator_status="completed", sub_agent_statuses=())
         )
-        assert _visible_ids(snapshot=projector.project(snapshot=completed)) == []
+        assert (
+            _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=completed_snapshot))
+            == []
+        )
 
-        projector.project(snapshot=_snapshot())
+        projector.observe_and_build_visible_snapshot(snapshot=_snapshot())
         clock.now = 500.0
-        assert _visible_ids(snapshot=projector.project(snapshot=completed)) == ["orch"]
+        assert _visible_ids(
+            snapshot=projector.observe_and_build_visible_snapshot(snapshot=completed_snapshot)
+        ) == ["orch"]
 
-        projector.project(snapshot=_snapshot())
+        projector.observe_and_build_visible_snapshot(snapshot=_snapshot())
         clock.now = 500.0 + FINISHED_WORKFLOW_GRACE_SECONDS
-        assert _visible_ids(snapshot=projector.project(snapshot=completed)) == ["orch"]
+        assert _visible_ids(
+            snapshot=projector.observe_and_build_visible_snapshot(snapshot=completed_snapshot)
+        ) == ["orch"]
 
     def test_unreadable_first_snapshot_does_not_end_the_first_observation(self) -> None:
         """B9: old workflows stay hidden when they appear only after a failed first read."""
         projector: WorkflowListProjector = WorkflowListProjector(clock=_ManualClock())
-        running = _workflow(
+        running_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-now", orchestrator_status="running", sub_agent_statuses=("running",)
         )
-        old = _workflow(
+        old_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-old",
             orchestrator_status="failed",
             sub_agent_statuses=("failed",),
             dispatch_id=_DISPATCH_B,
         )
-        projector.project(snapshot=_snapshot(*running, notice="Workflow list unavailable."))
-        failed_now = _workflow(
+        projector.observe_and_build_visible_snapshot(
+            snapshot=_snapshot(*running_workflow_rows, notice="Workflow list unavailable.")
+        )
+        now_failed_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-now", orchestrator_status="failed", sub_agent_statuses=("failed",)
         )
 
-        recovered: WorkflowSessionSnapshotDAO = projector.project(snapshot=_snapshot(*failed_now, *old))
+        recovered_snapshot: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+            snapshot=_snapshot(*now_failed_workflow_rows, *old_workflow_rows)
+        )
 
-        assert _visible_ids(snapshot=recovered) == ["orch-now", "orch-now-sub-0"]
+        assert _visible_ids(snapshot=recovered_snapshot) == ["orch-now", "orch-now-sub-0"]
 
-    @pytest.mark.parametrize("orchestrator_status", ["completed", "failed", "stalled"])
+    @pytest.mark.parametrize(argnames="orchestrator_status", argvalues=["completed", "failed", "stalled"])
     def test_ended_workflow_of_a_late_stored_sidebar_is_history(self, orchestrator_status: str) -> None:
         """B8, B9: a stored sidebar listed after the first snapshot shows, its old workflow does not."""
         projector: WorkflowListProjector = _projector_past_first_snapshot(clock=_ManualClock())
-        stored: WorkflowSessionRowDAO = _sidebar(session_id="side", status="completed")
-        old = _workflow(
+        stored_sidebar_row: WorkflowSessionRowDAO = _sidebar(session_id="side", status="completed")
+        old_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-old",
             orchestrator_status=orchestrator_status,
             sub_agent_statuses=("failed",),
         )
 
-        projector.project(snapshot=_snapshot(stored))
-        listed: WorkflowSessionSnapshotDAO = projector.project(snapshot=_snapshot(stored, *old))
+        projector.observe_and_build_visible_snapshot(snapshot=_snapshot(stored_sidebar_row))
+        listed_snapshot: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+            snapshot=_snapshot(stored_sidebar_row, *old_workflow_rows)
+        )
 
-        assert _visible_ids(snapshot=listed) == ["side"]
+        assert _visible_ids(snapshot=listed_snapshot) == ["side"]
 
     def test_workflow_that_fails_below_a_sidebar_is_shown(self) -> None:
         """B3, B8: failures seen here stay listed, whether the sidebar was live or stored."""
         projector: WorkflowListProjector = _projector_past_first_snapshot(clock=_ManualClock())
-        running = _workflow(
+        running_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-stored", orchestrator_status="running", sub_agent_statuses=()
         )
-        projector.project(
+        projector.observe_and_build_visible_snapshot(
             snapshot=_snapshot(
-                _sidebar(session_id="live"), _sidebar(session_id="stored", status="completed"), *running
+                _sidebar(session_id="live"),
+                _sidebar(session_id="stored", status="completed"),
+                *running_workflow_rows,
             )
         )
-        failed = _workflow(orchestrator_id="orch-live", orchestrator_status="failed", sub_agent_statuses=())
-        failed_later = _workflow(
+        live_sidebar_failed_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
+            orchestrator_id="orch-live", orchestrator_status="failed", sub_agent_statuses=()
+        )
+        stored_sidebar_failed_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-stored", orchestrator_status="failed", sub_agent_statuses=()
         )
 
-        listed: WorkflowSessionSnapshotDAO = projector.project(
+        listed_snapshot: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
             snapshot=_snapshot(
                 _sidebar(session_id="live", status="completed"),
-                *failed,
+                *live_sidebar_failed_workflow_rows,
                 _sidebar(session_id="stored", status="completed"),
-                *failed_later,
+                *stored_sidebar_failed_workflow_rows,
             )
         )
 
-        assert _visible_ids(snapshot=listed) == ["live", "orch-live", "stored", "orch-stored"]
+        assert _visible_ids(snapshot=listed_snapshot) == ["live", "orch-live", "stored", "orch-stored"]
 
     def test_reset_forgets_history_completion_times_and_the_latch(self) -> None:
         """reset() makes the next snapshot the first one again and ends the summary view."""
         projector: WorkflowListProjector = _projector_past_first_snapshot(clock=_ManualClock())
-        busy = _workflow(
+        busy_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch", orchestrator_status="running", sub_agent_statuses=("running",) * 6
         )
-        projector.project(snapshot=_snapshot(*busy))
+        projector.observe_and_build_visible_snapshot(snapshot=_snapshot(*busy_workflow_rows))
 
         projector.reset()
 
-        small = _workflow(
+        small_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch", orchestrator_status="running", sub_agent_statuses=("running",)
         )
-        old = _workflow(
+        old_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
             orchestrator_id="orch-old",
             orchestrator_status="completed",
             sub_agent_statuses=(),
             dispatch_id=_DISPATCH_B,
         )
-        assert _visible_ids(snapshot=projector.project(snapshot=_snapshot(*small, *old))) == [
+        assert _visible_ids(
+            snapshot=projector.observe_and_build_visible_snapshot(
+                snapshot=_snapshot(*small_workflow_rows, *old_workflow_rows)
+            )
+        ) == [
             "orch",
             "orch-sub-0",
         ]
@@ -597,17 +718,176 @@ class TestObservationHistory:
 def test_input_snapshot_is_never_changed_and_the_notice_is_kept() -> None:
     """The projector returns a new snapshot; the service snapshot keeps every row unchanged."""
     projector: WorkflowListProjector = _projector_past_first_snapshot(clock=_ManualClock())
-    rows = _workflow(
+    workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
         orchestrator_id="orch",
         orchestrator_status="running",
         sub_agent_statuses=("running",) * 6 + ("completed",),
     )
-    snapshot: WorkflowSessionSnapshotDAO = _snapshot(*rows, notice="Workflow list may be stale.")
+    snapshot: WorkflowSessionSnapshotDAO = _snapshot(*workflow_rows, notice="Workflow list may be stale.")
     original: WorkflowSessionSnapshotDAO = snapshot.model_copy(deep=True)
 
-    projected: WorkflowSessionSnapshotDAO = projector.project(snapshot=snapshot)
+    projected: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(snapshot=snapshot)
 
     assert snapshot == original
     assert all(row.sub_agent_counts is None for row in snapshot.rows)
     assert projected.notice == "Workflow list may be stale."
     assert _visible_ids(snapshot=projected) == ["orch"]
+
+
+class TestSummaryViewKeepsFailures:
+    """The summary view never drops a failure that the list view would keep (audit D1, D2)."""
+
+    @pytest.mark.parametrize(argnames="failed_status", argvalues=["failed", "aborted"])
+    def test_expired_completed_workflow_with_a_failure_keeps_its_summary_line(
+        self, failed_status: str
+    ) -> None:
+        """D1: past the grace period the completed workflow's line stays and counts the failure."""
+        clock: _ManualClock = _ManualClock()
+        projector: WorkflowListProjector = _projector_past_first_snapshot(clock=clock)
+        completed_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
+            orchestrator_id="orch-done",
+            orchestrator_status="completed",
+            sub_agent_statuses=(failed_status, "completed"),
+        )
+        busy_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
+            orchestrator_id="orch-live",
+            orchestrator_status="running",
+            sub_agent_statuses=("running",) * 6,
+            dispatch_id=_DISPATCH_B,
+        )
+        snapshot: WorkflowSessionSnapshotDAO = _snapshot(*completed_workflow_rows, *busy_workflow_rows)
+        projector.observe_and_build_visible_snapshot(snapshot=snapshot)
+        clock.now = FINISHED_WORKFLOW_GRACE_SECONDS
+
+        visible_snapshot: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+            snapshot=snapshot
+        )
+
+        assert _visible_ids(snapshot=visible_snapshot) == ["orch-done", "orch-live"]
+        completed_line: WorkflowSessionRowDAO = visible_snapshot.rows[0]
+        assert completed_line.sub_agent_counts == SubAgentCountsDAO(done=1, failed=1)
+        assert "1 failed" in completed_line.sub_agent_counts.as_text()
+
+    def test_sub_agents_without_an_orchestrator_row_give_one_summary_line(self) -> None:
+        """D2: the line takes the first sub-agent's place, carries the workflow key and leaves when done."""
+        projector: WorkflowListProjector = _projector_past_first_snapshot(clock=_ManualClock())
+        running_sub_agent_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
+            orchestrator_id="orch", orchestrator_status="running", sub_agent_statuses=("running",) * 6
+        )[1:]
+        input_snapshot: WorkflowSessionSnapshotDAO = _snapshot(
+            _sidebar(session_id="side"), *running_sub_agent_rows
+        )
+
+        running_view: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+            snapshot=input_snapshot
+        )
+
+        assert _visible_ids(snapshot=running_view) == ["side", "orch"]
+        summary_line: WorkflowSessionRowDAO = running_view.rows[1]
+        assert summary_line.key == WorkflowSessionKeyDAO(
+            orchestrator_session_id="orch", session_id="orch", attached_dispatch_id=_DISPATCH_A
+        )
+        assert summary_line.role == "orchestrator"
+        assert summary_line.status == "running"
+        assert summary_line.sub_agent_counts == SubAgentCountsDAO(running=6)
+        assert all(row.role != "orchestrator" for row in input_snapshot.rows)
+
+        failed_sub_agent_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
+            orchestrator_id="orch", orchestrator_status="running", sub_agent_statuses=("completed", "failed")
+        )[1:]
+        failed_view: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+            snapshot=_snapshot(*failed_sub_agent_rows)
+        )
+        assert _visible_ids(snapshot=failed_view) == ["orch"]
+        assert failed_view.rows[0].status == "failed"
+        assert failed_view.rows[0].sub_agent_counts == SubAgentCountsDAO(done=1, failed=1)
+
+        completed_sub_agent_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
+            orchestrator_id="orch", orchestrator_status="running", sub_agent_statuses=("completed",) * 6
+        )[1:]
+        completed_view: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+            snapshot=_snapshot(_sidebar(session_id="side"), *completed_sub_agent_rows)
+        )
+        assert _visible_ids(snapshot=completed_view) == ["side"]
+
+    def test_retained_sub_agents_without_an_orchestrator_row_open_their_own_batch(self) -> None:
+        """D2, D4: the line of an older batch keeps its tag and never opens the current visualizer."""
+        projector: WorkflowListProjector = _projector_past_first_snapshot(clock=_ManualClock())
+        retained_sub_agent_rows: tuple[WorkflowSessionRowDAO, ...] = tuple(
+            row.model_copy(update={"retained_batch": True})
+            for row in _workflow(
+                orchestrator_id="orch", orchestrator_status="running", sub_agent_statuses=("running",) * 6
+            )[1:]
+        )
+
+        visible_snapshot: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+            snapshot=_snapshot(*retained_sub_agent_rows)
+        )
+
+        summary_line: WorkflowSessionRowDAO = visible_snapshot.rows[0]
+        assert summary_line.opens_visualizer is False
+        assert summary_line.summary_label == "[retained batch] 6 sub-agents running · Enter: open progress"
+
+
+def _interleave(
+    *, first: tuple[WorkflowSessionRowDAO, ...], second: tuple[WorkflowSessionRowDAO, ...]
+) -> tuple[WorkflowSessionRowDAO, ...]:
+    """Alternate the rows of two equally long workflows, as an unsorted service list could.
+
+    Args:
+        first (tuple[WorkflowSessionRowDAO, ...]): Rows of one workflow.
+        second (tuple[WorkflowSessionRowDAO, ...]): Rows of another workflow, same length.
+
+    Returns:
+        tuple[WorkflowSessionRowDAO, ...]: ``first[0], second[0], first[1], second[1], ...``.
+    """
+    return tuple(row for pair in zip(first, second, strict=True) for row in pair)
+
+
+def test_many_interleaved_rows_keep_their_order_and_grouping() -> None:
+    """D3: grouping in one pass keeps every row in place and each workflow's own totals."""
+    projector: WorkflowListProjector = _projector_past_first_snapshot(clock=_ManualClock())
+    first_statuses: tuple[str, ...] = ("failed",) * 200 + ("running",) * 2
+    second_statuses: tuple[str, ...] = ("aborted",) * 200 + ("running",) * 2
+    first_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
+        orchestrator_id="orch-a", orchestrator_status="running", sub_agent_statuses=first_statuses
+    )
+    second_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
+        orchestrator_id="orch-b",
+        orchestrator_status="running",
+        sub_agent_statuses=second_statuses,
+        dispatch_id=_DISPATCH_B,
+    )
+    interleaved_rows: tuple[WorkflowSessionRowDAO, ...] = (
+        _sidebar(session_id="side-1"),
+        *_interleave(first=first_rows[:101], second=second_rows[:101]),
+        _sidebar(session_id="side-2"),
+        *_interleave(first=first_rows[101:], second=second_rows[101:]),
+    )
+
+    list_view: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+        snapshot=_snapshot(*interleaved_rows)
+    )
+    assert _visible_ids(snapshot=list_view) == [row.key.session_id for row in interleaved_rows]
+
+    busy_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
+        orchestrator_id="orch-a",
+        orchestrator_status="running",
+        sub_agent_statuses=first_statuses[:-1] + ("pending",) * 5,
+    )
+    summary_view: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+        snapshot=_snapshot(
+            _sidebar(session_id="side-1"),
+            *_interleave(first=busy_rows[:101], second=second_rows[:101]),
+            _sidebar(session_id="side-2"),
+            *busy_rows[101:],
+            *second_rows[101:],
+        )
+    )
+    assert _visible_ids(snapshot=summary_view) == ["side-1", "orch-a", "orch-b", "side-2"]
+    assert [row.sub_agent_counts for row in summary_view.rows] == [
+        None,
+        SubAgentCountsDAO(running=1, queued=5, failed=200),
+        SubAgentCountsDAO(running=2, failed=200),
+        None,
+    ]

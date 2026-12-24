@@ -32,12 +32,17 @@ from src.agents.slo_agent.sessions.dao import AgentEventSubscriber, SessionConfi
 from src.agents.slo_agent.sessions.service import SloAgentSession
 from src.tui.app import SloTUI
 from src.tui.components.prompt_input.component import PromptInputComponent
+from src.tui.components.workflow_progress.list_projection import (
+    FINISHED_SUB_AGENT_GRACE_SECONDS,
+    WorkflowListProjector,
+)
 from src.tui.widgets.sub_agent_fleet_panel import SubAgentFleetPanel
 from src.tui.widgets.sub_agent_fleet_row import SubAgentFleetRow
 from src.tui.workflows.dao import WorkflowSessionRowDAO
 from src.tui.workflows.service import DetachedWorkflowAppService
 from src.tui.workflows.session_progress_screen import SessionProgressScreen
 from src.agents.slo_agent.orchestrator.workflow_registry import WorkflowHandleStore
+from tests.tui.test_workflow_list_projection import _ManualClock
 from tests.tui.workflows.test_session_snapshot import _handle
 from tests.tui.authentication._painted_output import (
     painted_text,
@@ -339,6 +344,7 @@ class SummaryUI:
     app: SloTUI
     pilot: Pilot
     dispatch: SummaryDispatch
+    clock: _ManualClock
 
     @property
     def panel(self) -> SubAgentFleetPanel:
@@ -401,32 +407,37 @@ class SummaryUI:
             None,
         )
 
-    async def wait_for_completed_child(self) -> WorkflowSessionRowDAO:
-        """Wait until the service lists the child as completed and the list no longer paints it.
+    async def refresh(self) -> None:
+        """Run one coordinator refresh to its end, the same one the five-second timer requests."""
+        coordinator = self.app._workflow_progress_coordinator
+        assert coordinator is not None
+        coordinator.request_refresh()
+        assert coordinator._task is not None
+        await coordinator._task
 
-        A completed sub-agent leaves the painted list at the next refresh (spec 123 B1);
-        the service's full list keeps the row.
+    async def wait_for_completed_child(self) -> WorkflowSessionRowDAO:
+        """Let the completed child's 5 seconds pass on the test clock; the list then drops its row.
+
+        The clock moves only after the service lists the child as completed and one whole
+        refresh has shown that to the list (spec 123 B1). The service's full list keeps the row.
 
         Returns:
             WorkflowSessionRowDAO: The completed child row from the service's full list.
         """
 
-        def is_completed_and_unpainted() -> bool:
+        def is_listed_as_completed() -> bool:
             listed_child_row: Optional[WorkflowSessionRowDAO] = self.listed_child()
-            painted_child_rows: list[SubAgentFleetRow] = [
-                row for row in self.panel.query(SubAgentFleetRow) if row.row.role == "child"
-            ]
-            return (
-                listed_child_row is not None
-                and listed_child_row.status == "completed"
-                and not painted_child_rows
-            )
+            return listed_child_row is not None and listed_child_row.status == "completed"
 
         await wait_for_condition(
             pilot=self.pilot,
-            predicate=is_completed_and_unpainted,
-            description="completed child is listed by the service and no longer painted",
+            predicate=is_listed_as_completed,
+            description="completed child is listed by the service",
         )
+        await self.refresh()
+        self.clock.advance(seconds=FINISHED_SUB_AGENT_GRACE_SECONDS)
+        await self.refresh()
+        assert [row for row in self.panel.query(SubAgentFleetRow) if row.row.role == "child"] == []
         completed_child_row: Optional[WorkflowSessionRowDAO] = self.listed_child()
         assert completed_child_row is not None
         return completed_child_row
@@ -497,10 +508,11 @@ async def summary_ui(
         )
         if not detached:
             session.attach_sub_agent_pool(pool=dispatch.pool, spawn_tools=[dispatch.tool])
-        app = SloTUI(session=session)
+        clock: _ManualClock = _ManualClock()
+        app = SloTUI(session=session, workflow_list_projector=WorkflowListProjector(clock=clock))
         async with app.run_test(size=size) as pilot:
             app.theme = theme
-            ui = SummaryUI(app, pilot, dispatch)
+            ui = SummaryUI(app=app, pilot=pilot, dispatch=dispatch, clock=clock)
             if detached:
                 await ui.wait_for_first_observation()
                 await WorkflowHandleStore(history_root=dispatch.root).write(

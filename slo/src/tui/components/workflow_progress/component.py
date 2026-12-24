@@ -13,8 +13,9 @@ results into a new owner.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from importlib.resources import files
-from typing import ClassVar, Optional
+from typing import ClassVar, Optional, TypeAlias
 
 from textual.app import ComposeResult
 from textual.containers import Vertical
@@ -28,9 +29,13 @@ from src.tui.components.workflow_progress.host import WorkflowProgressHost
 from src.tui.components.workflow_progress.list_projection import WorkflowListProjector
 from src.tui.widgets.sub_agent_fleet_panel import SubAgentFleetPanel
 from src.tui.workflows.dao import WorkflowSessionSnapshotDAO
-from src.tui.workflows.progress_coordinator import WorkflowProgressSink
+from src.tui.workflows.progress_coordinator import WorkflowObservationTimer, WorkflowProgressSink
 
 __all__ = ["WorkflowProgressComponent"]
+
+
+ScheduleExpiry: TypeAlias = Callable[[float, Callable[[], Awaitable[None]]], WorkflowObservationTimer]
+"""Run an async callback once after a delay in seconds and return its stoppable timer."""
 
 
 class WorkflowProgressComponent(Vertical):
@@ -55,6 +60,7 @@ class WorkflowProgressComponent(Vertical):
         host: WorkflowProgressHost,
         panel: Optional[SubAgentFleetPanel] = None,
         projector: Optional[WorkflowListProjector] = None,
+        schedule_expiry: Optional[ScheduleExpiry] = None,
     ) -> None:
         """Create the session panel without starting any progress listeners.
 
@@ -63,6 +69,8 @@ class WorkflowProgressComponent(Vertical):
             panel (Optional[SubAgentFleetPanel], optional): Panel to compose; a new one when None.
             projector (Optional[WorkflowListProjector], optional): Owner of the list's
                 display rules; a new one on the real clock when None.
+            schedule_expiry (Optional[ScheduleExpiry], optional): Runs a callback once after
+                a delay; this widget's ``set_timer`` when None.
         """
         super().__init__()
         self._host: WorkflowProgressHost = host
@@ -70,6 +78,12 @@ class WorkflowProgressComponent(Vertical):
         self._list_projector: WorkflowListProjector = (
             projector if projector is not None else WorkflowListProjector()
         )
+        self._schedule_expiry: ScheduleExpiry = (
+            schedule_expiry if schedule_expiry is not None else self.set_timer
+        )
+        self._expiry_timer: Optional[WorkflowObservationTimer] = None
+        # Latest full snapshot presented; repainted when a row's grace period ends.
+        self._presented_snapshot: Optional[WorkflowSessionSnapshotDAO] = None
         self._bound_sink: Optional[WorkflowProgressUpdatesAdapter] = None
         self._retiring: bool = False
         self._retirement_task: Optional[asyncio.Task[None]] = None
@@ -244,6 +258,8 @@ class WorkflowProgressComponent(Vertical):
         visible_snapshot: WorkflowSessionSnapshotDAO = (
             self._list_projector.observe_and_build_visible_snapshot(snapshot=snapshot)
         )
+        self._presented_snapshot = snapshot
+        self._restart_expiry_timer()
         try:
             await self._fleet_panel.apply_snapshot(snapshot=visible_snapshot)
         except BaseException:
@@ -258,6 +274,34 @@ class WorkflowProgressComponent(Vertical):
         self.display = self._fleet_panel.display
         if not visible_snapshot.rows and list_focused:
             self._host.return_prompt_focus()
+
+    def _restart_expiry_timer(self) -> None:
+        """Wake up when the next listed row expires, replacing any earlier wake-up."""
+        self._stop_expiry_timer()
+        delay_seconds: Optional[float] = self._list_projector.seconds_until_next_expiry()
+        if delay_seconds is not None:
+            self._expiry_timer = self._schedule_expiry(delay_seconds, self._present_after_expiry)
+
+    def _stop_expiry_timer(self) -> None:
+        """Stop and forget the pending wake-up, if any."""
+        if self._expiry_timer is None:
+            return
+        self._expiry_timer.stop()
+        self._expiry_timer = None
+
+    async def _present_after_expiry(self) -> None:
+        """Repaint the latest snapshot without its expired rows; reads no data.
+
+        A wake-up that waited behind a reset, close or newer snapshot sees the
+        current state under the delivery lock, so it never paints an older one.
+        """
+        async with self._delivery_lock:
+            if self._presented_snapshot is None or self._bound_sink is None or self._resetting:
+                return
+            try:
+                await self._present_session_rows(sink=self._bound_sink, snapshot=self._presented_snapshot)
+            except Exception:  # noqa: BLE001 - the panel logged it; the next refresh repaints
+                return
 
     async def _reset_presentation(self, *, sink: WorkflowProgressSink) -> None:
         """Clear the retiring adapter’s rows before allowing a new adapter to bind.
@@ -282,6 +326,8 @@ class WorkflowProgressComponent(Vertical):
 
         The projector forgets its observations, so the next snapshot is the first one.
         """
+        self._stop_expiry_timer()
+        self._presented_snapshot = None
         self._list_projector.reset()
         list_focused = self.is_session_list_focused()
         try:

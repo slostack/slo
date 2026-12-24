@@ -1,7 +1,7 @@
 """Tests for the display rules of the workflow session list (spec 123).
 
 ``WorkflowListProjector`` is pure: it receives real snapshot DAOs and returns the
-visible snapshot. A manual clock replaces waiting for the 30-second grace period.
+visible snapshot. A manual clock replaces waiting for the grace periods.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from typing import Optional
 import pytest
 
 from src.tui.components.workflow_progress.list_projection import (
+    FINISHED_SUB_AGENT_GRACE_SECONDS,
     FINISHED_WORKFLOW_GRACE_SECONDS,
     MAX_LISTED_SUB_AGENTS,
     WorkflowListProjector,
@@ -178,18 +179,71 @@ def test_summary_label_shows_only_nonzero_counts(counts: SubAgentCountsDAO, expe
 class TestFinishedRows:
     """Completed rows leave; failures stay until dismissed, as rows in the list view (B1, B2, B3)."""
 
-    def test_completed_sub_agent_leaves_while_its_orchestrator_runs(self) -> None:
-        """B1: the completed sub-agent is hidden at once; its running sibling stays."""
-        projector: WorkflowListProjector = _projector_past_first_snapshot(clock=_ManualClock())
-        workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
-            orchestrator_id="orch", orchestrator_status="running", sub_agent_statuses=("completed", "running")
+    def test_completed_sub_agent_leaves_after_five_seconds_while_its_orchestrator_runs(self) -> None:
+        """B1: visible until 5 s after completion was first observed; its running sibling stays."""
+        clock: _ManualClock = _ManualClock()
+        projector: WorkflowListProjector = _projector_past_first_snapshot(clock=clock)
+        snapshot: WorkflowSessionSnapshotDAO = _snapshot(
+            *_workflow(
+                orchestrator_id="orch",
+                orchestrator_status="running",
+                sub_agent_statuses=("completed", "running"),
+            )
+        )
+        all_ids: list[str] = ["orch", "orch-sub-0", "orch-sub-1"]
+        assert (
+            _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=snapshot)) == all_ids
         )
 
-        projected: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
-            snapshot=_snapshot(*workflow_rows)
+        clock.advance(seconds=FINISHED_SUB_AGENT_GRACE_SECONDS - 0.5)
+        assert (
+            _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=snapshot)) == all_ids
         )
 
-        assert _visible_ids(snapshot=projected) == ["orch", "orch-sub-1"]
+        clock.advance(seconds=0.5)
+        assert _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=snapshot)) == [
+            "orch",
+            "orch-sub-1",
+        ]
+
+    def test_sub_agent_completed_before_the_list_started_is_never_shown(self) -> None:
+        """In a resumed live workflow, sub-agents that had already completed stay hidden."""
+        projector: WorkflowListProjector = WorkflowListProjector(clock=_ManualClock())
+        snapshot: WorkflowSessionSnapshotDAO = _snapshot(
+            *_workflow(
+                orchestrator_id="orch",
+                orchestrator_status="running",
+                sub_agent_statuses=("completed", "running"),
+            )
+        )
+
+        for _ in range(2):
+            visible_snapshot: WorkflowSessionSnapshotDAO = projector.observe_and_build_visible_snapshot(
+                snapshot=snapshot
+            )
+            assert _visible_ids(snapshot=visible_snapshot) == ["orch", "orch-sub-1"]
+
+    def test_next_expiry_is_the_earliest_remaining_grace_period(self) -> None:
+        """The projector reports when a listed row leaves next, and None when nothing will."""
+        clock: _ManualClock = _ManualClock()
+        projector: WorkflowListProjector = _projector_past_first_snapshot(clock=clock)
+        assert projector.seconds_until_next_expiry() is None
+        snapshot: WorkflowSessionSnapshotDAO = _snapshot(
+            *_workflow(
+                orchestrator_id="orch", orchestrator_status="completed", sub_agent_statuses=("completed",)
+            )
+        )
+        projector.observe_and_build_visible_snapshot(snapshot=snapshot)
+        assert projector.seconds_until_next_expiry() == FINISHED_SUB_AGENT_GRACE_SECONDS
+
+        clock.advance(seconds=FINISHED_SUB_AGENT_GRACE_SECONDS)
+        assert (
+            projector.seconds_until_next_expiry()
+            == FINISHED_WORKFLOW_GRACE_SECONDS - FINISHED_SUB_AGENT_GRACE_SECONDS
+        )
+
+        clock.advance(seconds=FINISHED_WORKFLOW_GRACE_SECONDS)
+        assert projector.seconds_until_next_expiry() is None
 
     def test_completed_orchestrator_stays_for_the_grace_period_then_leaves(self) -> None:
         """B2: visible at 29.9 s after completion was first observed, gone at 30 s."""
@@ -202,7 +256,8 @@ class TestFinishedRows:
         )
         clock.now = 100.0
         assert _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=snapshot)) == [
-            "orch"
+            "orch",
+            "orch-sub-0",
         ]
 
         clock.now = 100.0 + FINISHED_WORKFLOW_GRACE_SECONDS - 0.1

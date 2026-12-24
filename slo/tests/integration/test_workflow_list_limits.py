@@ -23,6 +23,7 @@ from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHisto
 from src.agents.slo_agent.orchestrator.dao import AttachedDispatchSnapshotDAO, SubAgentStatusDAO
 from src.tui.components.workflow_progress.component import WorkflowProgressComponent
 from src.tui.components.workflow_progress.list_projection import (
+    FINISHED_SUB_AGENT_GRACE_SECONDS,
     FINISHED_WORKFLOW_GRACE_SECONDS,
     WorkflowListProjector,
 )
@@ -174,7 +175,7 @@ async def _limits_ui(
 
 
 async def test_finished_rows_leave_the_list(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """B1, B2: a completed sub-agent leaves at once; a completed workflow leaves after 30 seconds."""
+    """B1, B2: a completed sub-agent leaves after 5 seconds; a completed workflow after 30 seconds."""
     async with _limits_ui(tmp_path=tmp_path, monkeypatch=monkeypatch) as ui:
         ui.publish(statuses={"child-a": "running", "child-b": "running"})
         await ui.refresh()
@@ -182,13 +183,21 @@ async def test_finished_rows_leave_the_list(tmp_path: Path, monkeypatch: pytest.
 
         ui.publish(statuses={"child-a": "completed", "child-b": "running"})
         await ui.refresh()
+        assert ui.session_ids() == [ui.owner, "child-a", "child-b"]
+
+        ui.clock.advance(seconds=FINISHED_SUB_AGENT_GRACE_SECONDS)
+        await ui.refresh()
         assert ui.session_ids() == [ui.owner, "child-b"]
 
         ui.publish(statuses={"child-a": "completed", "child-b": "completed"})
         await ui.refresh()
+        assert ui.session_ids() == [ui.owner, "child-b"]
+
+        ui.clock.advance(seconds=FINISHED_SUB_AGENT_GRACE_SECONDS)
+        await ui.refresh()
         assert [(row.key.session_id, row.status) for row in ui.rows()] == [(ui.owner, "completed")]
 
-        ui.clock.advance(seconds=FINISHED_WORKFLOW_GRACE_SECONDS - 0.5)
+        ui.clock.advance(seconds=FINISHED_WORKFLOW_GRACE_SECONDS - FINISHED_SUB_AGENT_GRACE_SECONDS - 0.5)
         await ui.refresh()
         assert ui.session_ids() == [ui.owner]
 
@@ -208,7 +217,7 @@ async def test_sixth_sub_agent_switches_to_one_summary_line(
         five: dict[str, str] = {f"child-{index}": "running" for index in range(5)}
         ui.publish(statuses={**five, "child-done": "completed"})
         await ui.refresh()
-        assert ui.session_ids() == [ui.owner, *five]
+        assert ui.session_ids() == [ui.owner, *five, "child-done"]
 
         ui.publish(statuses={**five, "child-5": "pending", "child-done": "completed", "child-bad": "failed"})
         await ui.refresh()
@@ -272,6 +281,8 @@ async def test_open_progress_view_survives_its_sub_agent_finishing(
         key: WorkflowSessionKeyDAO = view.key
 
         ui.publish(statuses={"child-a": "completed", "child-b": "running"})
+        await ui.refresh()
+        ui.clock.advance(seconds=FINISHED_SUB_AGENT_GRACE_SECONDS)
         await ui.refresh()
 
         assert ui.session_ids() == [ui.owner, "child-b"]

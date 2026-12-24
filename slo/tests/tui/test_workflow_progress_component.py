@@ -13,6 +13,7 @@ from __future__ import annotations
 from src.tui.components.workflow_progress.events import ConfirmAbortDAO, SessionsUpdatedDAO
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from src.tui.components.chat_transcript.commands import TranscriptNoticeDAO
 from typing import ContextManager, Optional
@@ -24,6 +25,7 @@ from textual.pilot import Pilot
 from src.tui.app import SloTUI
 from src.tui.components.workflow_progress.component import WorkflowProgressComponent
 from src.tui.components.workflow_progress.list_projection import (
+    FINISHED_SUB_AGENT_GRACE_SECONDS,
     FINISHED_WORKFLOW_GRACE_SECONDS,
     WorkflowListProjector,
 )
@@ -783,6 +785,51 @@ def _workflow_snapshot(*, orchestrator_status: str, sub_agent_status: str) -> Wo
     )
 
 
+class _RecordedTimer:
+    """One requested wake-up that the test fires itself instead of waiting for it."""
+
+    def __init__(self, *, delay_seconds: float, callback: Callable[[], Awaitable[None]]) -> None:
+        """Keep the request.
+
+        Args:
+            delay_seconds (float): Requested delay.
+            callback (Callable[[], Awaitable[None]]): Work to run at the wake-up.
+        """
+        self.delay_seconds: float = delay_seconds
+        self.is_stopped: bool = False
+        self._callback: Callable[[], Awaitable[None]] = callback
+
+    def stop(self) -> None:
+        """Record that the component no longer wants the wake-up."""
+        self.is_stopped = True
+
+    async def fire(self) -> None:
+        """Run the wake-up now."""
+        await self._callback()
+
+
+class _RecordingScheduler:
+    """Collect the component's wake-up requests; no real time passes."""
+
+    def __init__(self) -> None:
+        """Start without requests."""
+        self.timers: list[_RecordedTimer] = []
+
+    def __call__(self, delay_seconds: float, callback: Callable[[], Awaitable[None]]) -> _RecordedTimer:
+        """Record one request.
+
+        Args:
+            delay_seconds (float): Requested delay.
+            callback (Callable[[], Awaitable[None]]): Work to run at the wake-up.
+
+        Returns:
+            _RecordedTimer: The timer the test fires.
+        """
+        timer: _RecordedTimer = _RecordedTimer(delay_seconds=delay_seconds, callback=callback)
+        self.timers.append(timer)
+        return timer
+
+
 class TestListProjection:
     """The component paints the projected rows, never the full snapshot (spec 123)."""
 
@@ -790,8 +837,12 @@ class TestListProjection:
     async def test_finished_sub_agent_leaves_the_list_and_its_open_progress_view_stays(
         self, tmp_path: Path
     ) -> None:
-        """B1 and B10: the row leaves at the next refresh; the service and the open view keep it."""
-        app: SloTUI = SloTUI(session=_build_session(workdir=tmp_path))
+        """B1 and B10: the row leaves after 5 seconds; the service and the open view keep it."""
+        clock: _ManualClock = _ManualClock()
+        app: SloTUI = SloTUI(
+            session=_build_session(workdir=tmp_path),
+            workflow_list_projector=WorkflowListProjector(clock=clock),
+        )
 
         async with app.run_test(size=(120, 40)) as pilot:
             await _populated_app(app=app, pilot=pilot, children=3)
@@ -813,6 +864,8 @@ class TestListProjection:
                 }
             )
 
+            await _refresh(app=app, pilot=pilot)
+            clock.advance(seconds=FINISHED_SUB_AGENT_GRACE_SECONDS)
             await _refresh(app=app, pilot=pilot)
 
             assert _base_screen_rows(app=app) == {
@@ -865,3 +918,45 @@ class TestListProjection:
             assert completed_snapshot.rows
             assert component.display is False
             assert app.focused is app._input
+
+    @pytest.mark.asyncio
+    async def test_expired_row_leaves_when_its_timer_fires_without_a_refresh(self, tmp_path: Path) -> None:
+        """The component wakes itself at the next expiry; closing it stops the wake-up."""
+        app: SloTUI = SloTUI(session=_build_session(workdir=tmp_path))
+        clock: _ManualClock = _ManualClock()
+        scheduler: _RecordingScheduler = _RecordingScheduler()
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _settle(app=app, pilot=pilot)
+            component: WorkflowProgressComponent = WorkflowProgressComponent(
+                host=app, projector=WorkflowListProjector(clock=clock), schedule_expiry=scheduler
+            )
+            await app.mount(component)
+            sink: WorkflowProgressSink = component.bind_observation()
+            for sub_agent_status in ("running", "completed"):
+                await sink.handle(
+                    event=SessionsUpdatedDAO(
+                        snapshot=_workflow_snapshot(
+                            orchestrator_status="running", sub_agent_status=sub_agent_status
+                        )
+                    )
+                )
+            assert [timer.delay_seconds for timer in scheduler.timers] == [FINISHED_SUB_AGENT_GRACE_SECONDS]
+            assert len(component.query(SubAgentFleetRow)) == 2
+
+            clock.advance(seconds=FINISHED_SUB_AGENT_GRACE_SECONDS)
+            await scheduler.timers[0].fire()
+
+            assert [row.row.key.session_id for row in component.query(SubAgentFleetRow)] == ["orch"]
+            assert len(scheduler.timers) == 1
+
+            await sink.handle(
+                event=SessionsUpdatedDAO(
+                    snapshot=_workflow_snapshot(orchestrator_status="completed", sub_agent_status="completed")
+                )
+            )
+            assert scheduler.timers[-1].delay_seconds == FINISHED_WORKFLOW_GRACE_SECONDS
+            await component.close()
+            assert scheduler.timers[-1].is_stopped is True
+            await scheduler.timers[-1].fire()
+            assert component.display is False

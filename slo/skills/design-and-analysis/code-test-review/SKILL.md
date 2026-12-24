@@ -31,8 +31,8 @@ place to avoid drift:
 
 > **Load and follow `skills/orchestration/workflows/code-test-review.md`.**
 
-That file lists the sub-skills it sequences at the top, then defines the three
-pipeline steps (Code + Test Loop → Code Review → Completion Check), evidence-gated progression, and the exit condition. Do not re-derive the
+That file lists the sub-skills it sequences at the top, then defines the four
+pipeline steps (Code + Test Loop → Language Evals → Code Review → Completion Check), evidence-gated progression, and the exit condition. Do not re-derive the
 steps from this entry — read the workflow file and execute it.
 
 Sub-skills the workflow sequences (loaded on demand per step):
@@ -41,12 +41,9 @@ Sub-skills the workflow sequences (loaded on demand per step):
   - How to test — `skills/coding/test-verification-policy/SKILL.md`: journey tests per
     sub-spec, real persistence, mocks only for third-party APIs, end-to-end only as the
     final feature check.
-  - Python verifier gate — `skills/orchestration/workflows/code-test-review.md#python-verifier-gate`:
-    `slo-python-verifier verify` on changed `.py` files after each edit, re-run by the
-    orchestrator before Step 2, findings are Blockers in Step 2; when it is missing,
-    Python is blocked and the fix is `slo install slo-python-verifier`.
-- Step 2 — `skills/design-and-analysis/review-feature-code/SKILL.md`
-- Step 3 — `skills/design-and-analysis/is-the-feature-completed/SKILL.md`
+- Step 2 — [language-evals](../../orchestration/language-evals/SKILL.md)
+- Step 3 — `skills/design-and-analysis/review-feature-code/SKILL.md`
+- Step 4 — `skills/design-and-analysis/is-the-feature-completed/SKILL.md`
 - Always-on — honor conventions from the active `SLO_SKILL_DIR` (or
   `SLO_SKILLS_DIR` compatibility alias); resolve applicable language and layer skills
   there rather than using hard-coded installation paths.

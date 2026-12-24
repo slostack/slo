@@ -456,17 +456,15 @@ Dispatch Code+Test alone:
 }
 ```
 
-Only after Code+Test returns READY and its artifacts are verified, dispatch Review.
-Verifying includes the orchestrator's own run of the
-[Python verifier gate](../workflows/code-test-review.md#python-verifier-gate) in the
-child's working directory when `.py` files changed: `slo-python-verifier` must
-report 0 findings; findings return to
-Code+Test, and a missing verifier blocks with `slo install slo-python-verifier`:
+Only after Code+Test returns READY and its artifacts are verified, run the Language
+Evals step yourself by following the
+[language-evals skill](../language-evals/SKILL.md). Dispatch Review when it says to
+continue, and include its result lines in the Review prompt:
 
 ```json
 {
   "mode": "single",
-  "tasks": [{"task_id": "phase-2-review", "prompt": "Independently review the scope and Code+Test artifacts: <insert verified paths>. Report READY or REVISE.", "cwd": "/path/to/project", "model": "gpt-6.1-sol", "reasoning_level": "high"}]
+  "tasks": [{"task_id": "phase-2-review", "prompt": "Independently review the scope and Code+Test artifacts: <insert verified paths>. Language Evals results: <insert result lines>. Report READY or REVISE.", "cwd": "/path/to/project", "model": "gpt-6.1-sol", "reasoning_level": "high"}]
 }
 ```
 
@@ -686,6 +684,7 @@ Stop:   /workflows abort <workflow-id> (TUI) or SIGTERM to the orchestrator pid 
         every later launch_workflow in the session.
 
 Step 6: Serial phases → mode="single" per phase; chain → mode="chain"
+        Code-Test-Review: run Language Evals yourself, not as a child, before Review
         Parallel phases → mode="parallel", then mode="single" for synthesis
 
 Step 7: Extract results, inspect child transcripts, handle failures / resume

@@ -136,7 +136,7 @@ Named workflows and their exact file paths (use with the `read` tool):
 
 | Workflow | File path |
 |---|---|
-| Code-Test-Review — implement a spec end-to-end (code → review → completion check) | `skills/orchestration/workflows/code-test-review.md` |
+| Code-Test-Review — implement a spec end-to-end (code → language evals → review → completion check) | `skills/orchestration/workflows/code-test-review.md` |
 | GitLab Code-Test-Review — the same loop driven from a GitLab issue | `skills/orchestration/workflows/gitlab-code-test-review.md` |
 | Specification Development — write a feature spec (context → draft → verify → tasks) | `skills/orchestration/workflows/specification-development.md` |
 | Overview — what workflows exist, Pipeline vs Parallel model, evidence-gated progression | `skills/orchestration/workflows/SKILL.md` |
@@ -150,8 +150,8 @@ Named workflows and their exact file paths (use with the `read` tool):
 
 `code-test-loop` is the coding cadence (write a unit → test → green → repeat). It
 is Step 1 *inside* the Code-Test-Review workflow, not the workflow itself.
-Loading it instead of the workflow silently drops Step 2 (Code Review) and Step 3
-(Completion Check).
+Loading it instead of the workflow silently drops Step 2 (Language Evals), Step 3
+(Code Review) and Step 4 (Completion Check).
 
 ---
 

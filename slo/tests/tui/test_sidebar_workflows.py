@@ -554,9 +554,20 @@ async def test_late_report_reaches_nobody(tmp_path: Path) -> None:
     provider = model(
         responses=[_launch(brief="Review the screener spec"), say(text="Launched."), say(text="Report read.")]
     )
+    launch_turn_ended: asyncio.Event = asyncio.Event()
     async with _fake_spawning(), sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
-        screen = await open_sidebar(world=world)
-        handle: dict[str, Any] = await _launched(world=world, screen=screen)
+        end_sidebar_turn = world.app.end_sidebar_turn
+
+        async def end_turn_and_signal(**turn: Any) -> None:
+            """Run the app's own turn-end step, then signal it; the run is already stored by then."""
+            await end_sidebar_turn(**turn)
+            launch_turn_ended.set()
+
+        with patch.object(world.app, "end_sidebar_turn", end_turn_and_signal):
+            screen = await open_sidebar(world=world)
+            handle: dict[str, Any] = await _launched(world=world, screen=screen)
+            # "Launched." is painted before the run finishes: ending the sidebar now would abort it.
+            await launch_turn_ended.wait()
         sidebar_id: str = sidebar_id_of(world=world)
         await world.pilot.click("#end-sidebar")
         await world.wait(

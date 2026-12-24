@@ -195,10 +195,14 @@ Use its baseline approval, test cadence and evidence rules without duplicating t
 Apply its Testing strategy: journey tests per sub-spec, real persistence, mocks only
 for third-party APIs, end-to-end only as the final feature check
 (`skills/coding/test-verification-policy/SKILL.md`).
+Apply the canonical [Python verifier gate](code-test-review.md#python-verifier-gate)
+when `.py` files change: verifier → type checker → tests per edit, and the
+orchestrator re-runs `slo-python-verifier` itself before Step 2.
 Keep all applicable coding conventions and GitLab issue lifecycle requirements.
 
 **READY condition:** the canonical Step 1 evidence gate is met, including all required
-nondeferred acceptance items, no introduced regressions and explicit baseline dispositions.
+nondeferred acceptance items, no introduced regressions and explicit baseline dispositions,
+and `slo-python-verifier: 0 finding(s)` when `.py` files changed.
 
 
 
@@ -216,13 +220,15 @@ This step is identical to Step 2 of the [Code-Test-Review workflow](code-test-re
 
 Conduct a structured review of the Step 1 implementation against the issue description and any linked specification:
 
-1. Extract all requirements as a checklist from the issue / spec.
-2. Inventory every implementation file by layer.
-3. Map each requirement to its implementation (Covered / Partial / Not Covered).
-4. Trace the end-to-end flow — no dead code, no disconnected workers, no unregistered queues.
-5. Analyze test coverage — untested files, missing decision branches, missing error paths.
-6. Check compliance against all applicable coding conventions.
-7. Compile findings: Glaring Gaps (must fix), Nice-to-Haves, Temporary Shortcuts.
+1. When `.py` files changed, run the [Python verifier gate](code-test-review.md#python-verifier-gate)
+   with `--format json`; every finding is a Glaring Gap (Blocker).
+2. Extract all requirements as a checklist from the issue / spec.
+3. Inventory every implementation file by layer.
+4. Map each requirement to its implementation (Covered / Partial / Not Covered).
+5. Trace the end-to-end flow — no dead code, no disconnected workers, no unregistered queues.
+6. Analyze test coverage — untested files, missing decision branches, missing error paths.
+7. Check compliance against all applicable coding conventions.
+8. Compile findings: Glaring Gaps (must fix), Nice-to-Haves, Temporary Shortcuts.
 
 If Glaring Gaps are found, return to Step 1 before the review is complete.
 
@@ -474,7 +480,7 @@ Pre-conditions: glab auth OK, feature branch checked out,
 
 Pre-Step: Find assigned Todo issue → move to In-Progress
 
-Step 1: Code + Test Loop (write unit → test → green → repeat)
+Step 1: Code + Test Loop (write unit → slo-python-verifier → type checker → test → green → repeat)
         └─ Output: acceptance-ready implementation and required gates passed
 
 Step 2: Code Review (completeness, flow, test coverage, conventions)

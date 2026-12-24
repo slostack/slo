@@ -5,6 +5,13 @@ when_to_use: For Python projects only. Apply whenever defining or revising a met
 group: languages
 kind: skill
 source_prompt: method-docstrings.md
+rules:
+  - id: google-style-docstrings
+    text: 'Docstrings use Google style with an `Args:` entry for every parameter and `Returns:` / `Raises:` where they apply.'
+    enforced_by: [ruff:D, ruff:D417, pydoclint]
+  - id: what-who-when-docs
+    text: 'Every doc comment states WHAT the code does, WHO calls it and WHEN.'
+    enforced_by: []   # reviewer judgment
 ---
 
 # Method Docstrings

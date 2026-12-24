@@ -90,6 +90,46 @@ def test_refresh_returns_builder_failure(tmp_path: Path, monkeypatch: pytest.Mon
     assert not missing.exists()
 
 
+def _rules_skill(*, root: Path, name: str, codes: str) -> Path:
+    """Create a skill that declares one rule with the given enforcement codes."""
+    return _write(
+        root=root,
+        relative=f"skills/coding/{name}/SKILL.md",
+        text=(
+            f"---\nname: {name}\ndescription: d\nwhen_to_use: w\ngroup: coding\nkind: skill\n"
+            f"rules:\n  - {{id: a, text: t, enforced_by: [{codes}]}}\n---\n# Guidance\n"
+        ),
+    )
+
+
+def test_build_lists_enforcement_codes_in_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    skills = _tree(root=tmp_path)
+    _rules_skill(root=tmp_path, name="ruled", codes="KW001, ruff:ANN001")
+    monkeypatch.setattr(build_skill_index, "_resolve_skills_dir", lambda: skills)
+
+    assert build_skill_index.main() == 0
+    lines = (skills / "INDEX.md").read_text(encoding="utf-8").splitlines()
+    suffixed = [line for line in lines if line.startswith("- **") and "Enforced by" in line]
+    assert len(suffixed) == 1
+    assert "Enforced by: verifier `KW001`; tools `ruff:ANN001`." in suffixed[0]
+
+
+def test_build_fails_and_names_file_on_malformed_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    skills = _tree(root=tmp_path)
+    broken = _rules_skill(root=tmp_path, name="broken", codes="DBOS01")
+    before = _snapshot(root=skills)
+    monkeypatch.setattr(build_skill_index, "_resolve_skills_dir", lambda: skills)
+
+    assert build_skill_index.main() == 1
+    error = capsys.readouterr().err
+    assert error.startswith("error: ")
+    assert str(broken) in error and "DBOS01" in error
+    assert not (skills / "INDEX.md").exists()
+    assert _snapshot(root=skills) == before
+
+
 @pytest.mark.parametrize("script_name", ["refresh_skills.py", "build_skill_index.py"])
 def test_script_runs_from_other_directory_without_upstream(tmp_path: Path, script_name: str) -> None:
     """Run real entry points against a copied temporary tree, never the checkout."""

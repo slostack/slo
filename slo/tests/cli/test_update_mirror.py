@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from unittest.mock import patch
 
 import pytest
 
+from src.cli.pipx_git_install import PipxGitInstaller
 from src.cli.update import ShellEnvironmentDefaults, Updater
+from tests.cli.command_runner_stubs import ScriptedAnswer, ScriptedCommandRunner, failed, ok
 
 
 @pytest.fixture(autouse=True)
@@ -17,17 +20,38 @@ def clean_repository_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(name="SLO_REPO_FALLBACK_URL", raising=False)
 
 
+def _installer(
+    *, install: list[ScriptedAnswer] | None = None, remote: list[ScriptedAnswer] | None = None
+) -> tuple[PipxGitInstaller, ScriptedCommandRunner]:
+    """Real installer over scripted programs; an omitted key fails the test if run."""
+    answers: dict[tuple[str, str], list[ScriptedAnswer]] = {}
+    if install is not None:
+        answers[("pipx", "install")] = install
+    if remote is not None:
+        answers[("git", "ls-remote")] = remote
+    runner: ScriptedCommandRunner = ScriptedCommandRunner(answers=answers, programs={})
+    return PipxGitInstaller(runner=runner, environ=os.environ), runner
+
+
+def _installs(*, runner: ScriptedCommandRunner) -> list[str]:
+    return [call.args[-1] for call in runner.commands(program="pipx", subcommand="install")]
+
+
+def _remote_urls(*, runner: ScriptedCommandRunner) -> list[str]:
+    return [call.args[-1] for call in runner.commands(program="git", subcommand="ls-remote")]
+
+
 class TestMirrorUpdate:
     """Update retries have one source switch and preserve every ref selector."""
 
     @pytest.mark.parametrize("ref", ["main", "v1.2.3", "abc123"])
     def test_outage_retries_same_ref_and_finalizes_once(self, ref: str) -> None:
         """An inaccessible primary retries the mirror before any finalization."""
-        failure = subprocess.CalledProcessError(returncode=128, cmd=["pipx"])
+        installer, runner = _installer(
+            install=[failed(returncode=128), ok()], remote=[failed(returncode=128)]
+        )
         order: list[str] = []
         with (
-            patch.object(Updater, "_pipx_install", side_effect=[failure, None]) as install,
-            patch.object(Updater, "_remote_available", return_value=False),
             patch.object(
                 ShellEnvironmentDefaults, "finalize_launcher", side_effect=lambda: order.append("launcher")
             ),
@@ -35,8 +59,8 @@ class TestMirrorUpdate:
                 ShellEnvironmentDefaults, "ensure", side_effect=lambda **kwargs: order.append("environment")
             ),
         ):
-            Updater.invoke(ref=ref)
-        assert [call.kwargs["spec"] for call in install.call_args_list] == [
+            Updater.invoke(ref=ref, installer=installer)
+        assert _installs(runner=runner) == [
             f"git+{Updater.REPO_URL}@{ref}#subdirectory=slo",
             f"git+{Updater.FALLBACK_REPO_URL}@{ref}#subdirectory=slo",
         ]
@@ -44,29 +68,23 @@ class TestMirrorUpdate:
 
     def test_build_failure_does_not_retry(self) -> None:
         """A reachable primary means pipx's error is not an outage."""
-        failure = subprocess.CalledProcessError(returncode=1, cmd=["pipx"])
-        with (
-            patch.object(Updater, "_pipx_install", side_effect=failure) as install,
-            patch.object(Updater, "_remote_available", return_value=True),
-            patch.object(ShellEnvironmentDefaults, "finalize_launcher") as finalize,
-        ):
+        installer, runner = _installer(install=[failed(returncode=1)], remote=[ok()])
+        with patch.object(ShellEnvironmentDefaults, "finalize_launcher") as finalize:
             with pytest.raises(subprocess.CalledProcessError):
-                Updater.invoke(ref="main")
-        install.assert_called_once()
+                Updater.invoke(ref="main", installer=installer)
+        assert len(_installs(runner=runner)) == 1
         finalize.assert_not_called()
 
     def test_both_installs_fail_without_finalization(self) -> None:
         """Mirror errors propagate without touching shell state or looping."""
-        failure = subprocess.CalledProcessError(returncode=1, cmd=["pipx"])
+        installer, runner = _installer(install=[failed(returncode=1)], remote=[failed(returncode=128)])
         with (
-            patch.object(Updater, "_pipx_install", side_effect=failure) as install,
-            patch.object(Updater, "_remote_available", return_value=False),
             patch.object(ShellEnvironmentDefaults, "finalize_launcher") as finalize,
             patch.object(ShellEnvironmentDefaults, "ensure") as ensure,
         ):
             with pytest.raises(subprocess.CalledProcessError):
-                Updater.invoke(ref="main")
-        assert install.call_count == 2
+                Updater.invoke(ref="main", installer=installer)
+        assert len(_installs(runner=runner)) == 2
         finalize.assert_not_called()
         ensure.assert_not_called()
 
@@ -76,18 +94,11 @@ class TestMirrorUpdate:
     ) -> None:
         """Disabled fallback propagates the original install failure immediately."""
         monkeypatch.setenv(name="SLO_REPO_FALLBACK_URL", value=fallback)
-        with (
-            patch.object(
-                Updater,
-                "_pipx_install",
-                side_effect=subprocess.CalledProcessError(returncode=1, cmd=["pipx"]),
-            ) as install,
-            patch.object(Updater, "_remote_available") as probe,
-        ):
-            with pytest.raises(subprocess.CalledProcessError):
-                Updater.invoke(ref="main")
-        install.assert_called_once()
-        probe.assert_not_called()
+        installer, runner = _installer(install=[failed(returncode=1)])
+        with pytest.raises(subprocess.CalledProcessError):
+            Updater.invoke(ref="main", installer=installer)
+        assert len(_installs(runner=runner)) == 1
+        assert _remote_urls(runner=runner) == []
 
     def test_custom_primary_does_not_fall_back_to_slo(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A fork install must never silently switch repositories."""
@@ -99,14 +110,11 @@ class TestMirrorUpdate:
 
     def test_missing_pipx_does_not_retry(self) -> None:
         """Missing local executables are not repository failures."""
-        with (
-            patch.object(Updater, "_pipx_install", side_effect=FileNotFoundError) as install,
-            patch.object(Updater, "_remote_available") as probe,
-        ):
-            with pytest.raises(FileNotFoundError):
-                Updater.invoke(ref="main")
-        install.assert_called_once()
-        probe.assert_not_called()
+        installer, runner = _installer(install=[FileNotFoundError("pipx")])
+        with pytest.raises(FileNotFoundError):
+            Updater.invoke(ref="main", installer=installer)
+        assert len(_installs(runner=runner)) == 1
+        assert _remote_urls(runner=runner) == []
 
 
 class TestMirrorReleaseLookup:
@@ -114,67 +122,51 @@ class TestMirrorReleaseLookup:
 
     @pytest.mark.parametrize(
         "failure",
-        [
-            subprocess.CalledProcessError(returncode=128, cmd=["git"]),
-            subprocess.TimeoutExpired(cmd=["git"], timeout=30),
-        ],
+        [failed(returncode=128), subprocess.TimeoutExpired(cmd=["git"], timeout=30)],
     )
-    def test_outage_resolves_numeric_latest_on_mirror(self, failure: Exception) -> None:
+    def test_outage_resolves_numeric_latest_on_mirror(self, failure: ScriptedAnswer) -> None:
         """Mirror tags use the same numeric ordering and URL as normal lookup."""
-        result = subprocess.CompletedProcess(
-            args=[], returncode=0, stdout="a\trefs/tags/v1.9.0\nb\trefs/tags/v1.10.0\n"
-        )
-        with patch.object(Updater, "_ls_remote", side_effect=[failure, result]) as remote:
-            assert Updater.resolve_latest_release_tag() == "v1.10.0"
-        assert [call.kwargs["repo_url"] for call in remote.call_args_list] == [
-            Updater.REPO_URL,
-            Updater.FALLBACK_REPO_URL,
-        ]
+        tags: str = "a\trefs/tags/v1.9.0\nb\trefs/tags/v1.10.0\n"
+        installer, runner = _installer(remote=[failure, ok(stdout=tags)])
+        assert Updater.resolve_latest_release_tag(installer=installer) == "v1.10.0"
+        assert _remote_urls(runner=runner) == [Updater.REPO_URL, Updater.FALLBACK_REPO_URL]
 
     def test_no_tags_on_reachable_primary_does_not_switch_sources(self) -> None:
         """No releases is a semantic error rather than an outage."""
-        result = subprocess.CompletedProcess(args=[], returncode=0, stdout="")
-        with patch.object(Updater, "_ls_remote", return_value=result) as remote:
-            with pytest.raises(SystemExit, match="no vX.Y.Z"):
-                Updater.resolve_latest_release_tag()
-        remote.assert_called_once()
+        installer, runner = _installer(remote=[ok(stdout="")])
+        with pytest.raises(SystemExit, match="no vX.Y.Z"):
+            Updater.resolve_latest_release_tag(installer=installer)
+        assert len(_remote_urls(runner=runner)) == 1
 
     def test_both_remotes_fail(self) -> None:
         """A mirror outage surfaces its transport error after one retry."""
-        with patch.object(
-            Updater, "_ls_remote", side_effect=subprocess.CalledProcessError(returncode=128, cmd=["git"])
-        ) as remote:
-            with pytest.raises(subprocess.CalledProcessError):
-                Updater.resolve_latest_release_tag()
-        assert remote.call_count == 2
+        installer, runner = _installer(remote=[failed(returncode=128)])
+        with pytest.raises(subprocess.CalledProcessError):
+            Updater.resolve_latest_release_tag(installer=installer)
+        assert len(_remote_urls(runner=runner)) == 2
 
     def test_disabled_fallback_stops_tag_lookup(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """An explicit opt-out applies to discovery as well as installation."""
         monkeypatch.setenv(name="SLO_REPO_FALLBACK_URL", value="")
-        with patch.object(
-            Updater, "_ls_remote", side_effect=subprocess.CalledProcessError(returncode=128, cmd=["git"])
-        ) as remote:
-            with pytest.raises(subprocess.CalledProcessError):
-                Updater.resolve_latest_release_tag()
-        remote.assert_called_once()
+        installer, runner = _installer(remote=[failed(returncode=128)])
+        with pytest.raises(subprocess.CalledProcessError):
+            Updater.resolve_latest_release_tag(installer=installer)
+        assert len(_remote_urls(runner=runner)) == 1
 
     @pytest.mark.parametrize(
         "failure",
-        [
-            subprocess.CalledProcessError(returncode=128, cmd=["git"]),
-            subprocess.TimeoutExpired(cmd=["git"], timeout=30),
-        ],
+        [failed(returncode=128), subprocess.TimeoutExpired(cmd=["git"], timeout=30)],
     )
-    def test_probe_failure_is_unavailable(self, failure: Exception) -> None:
+    def test_probe_failure_is_unavailable(self, failure: ScriptedAnswer) -> None:
         """Both nonzero git and timeout report an unavailable primary."""
-        with patch.object(Updater, "_ls_remote", side_effect=failure):
-            assert Updater._remote_available(repo_url=Updater.REPO_URL) is False
+        installer, _ = _installer(remote=[failure])
+        assert Updater._remote_available(repo_url=Updater.REPO_URL, installer=installer) is False
 
     def test_probe_has_timeout_and_does_not_embed_tokens(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Git authentication is external; sensitive setup tokens never enter argv."""
         monkeypatch.setenv(name="GITHUB_SLOSTACK_TOKEN", value="test-secret")
-        with patch("src.cli.update.subprocess.run") as run:
-            Updater._ls_remote(repo_url=Updater.FALLBACK_REPO_URL)
-        assert "test-secret" not in str(run.call_args.kwargs["args"])
-        assert run.call_args.kwargs["timeout"] == 30
-        assert run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
+        installer, runner = _installer(remote=[ok()])
+        installer.ls_remote(repo_url=Updater.FALLBACK_REPO_URL)
+        assert "test-secret" not in str(runner.calls[0].args)
+        assert runner.calls[0].timeout_seconds == 30
+        assert runner.calls[0].env["GIT_TERMINAL_PROMPT"] == "0"

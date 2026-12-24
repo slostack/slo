@@ -7,6 +7,25 @@ when_to_use: 'For Python projects only. Use when adding a new tool the agent can
 group: languages
 kind: skill
 source_prompt: build-agent-tools.md
+rules:
+  - id: tool-invoke-is-async-classmethod
+    text: 'Every `*Tool` class defines its entry point as `@classmethod async def invoke`.'
+    enforced_by: [TOOL001]
+  - id: tool-returns-daos
+    text: '`invoke` declares a DAO or a list of DAOs as its return type, never raw dicts or strings.'
+    enforced_by: [TOOL002]
+  - id: tool-bridge-shape
+    text: 'Every `@tool` function passes `args_schema=`, has a docstring, and its body is one `log_info` call plus `return await XxxTool.invoke(...)`.'
+    enforced_by: [TOOL003]
+  - id: project-logger-not-print
+    text: 'Tool code never calls `print`.'
+    enforced_by: [ruff:T201]
+  - id: use-project-logger
+    text: 'Tool code logs through the project logger (`log_info`, `log_error`), not stdlib `logging` or `sys.stdout`.'
+    enforced_by: []   # reviewer judgment; T201 sees print only
+  - id: tool-error-path-returns-empty-list
+    text: '`invoke` wraps its body in `try/except`, logs via `log_error`, and returns `[]` on failure.'
+    enforced_by: []   # reviewer judgment
 ---
 
 # Agent Tool Conventions
@@ -28,6 +47,8 @@ source_prompt: build-agent-tools.md
 ## Guidance
 
 **Applicability:** Python only; framework-specific sections apply only when that stack is in the project. Load `skills/languages/python/python-conventions/SKILL.md` and `skills/engineering/engineering-testing/SKILL.md` for shared obligations and test-category selection.
+
+**Verifier:** rules in this skill's `enforced_by` metadata with a verifier code (such as `KW001`) are checked by `slo-python-verifier verify <changed .py files>`. If the command is missing, install it with `slo install slo-python-verifier`. When the workflow runs it and what a result means: [Python verifier gate](../../../orchestration/workflows/code-test-review.md#python-verifier-gate).
 
 This document defines the rules and conventions for building agent tools in the orders-platform. Tools are the callable units that agents invoke to interact with external services, databases, and APIs.
 

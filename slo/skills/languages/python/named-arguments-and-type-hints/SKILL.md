@@ -6,6 +6,34 @@ when_to_use: For Python projects only. Apply on every method/function definition
 group: languages
 kind: skill
 source_prompt: named-arguments-and-type-hints.md
+rules:
+  - id: keyword-only-signatures
+    text: 'Every project function/method with 2 or more parameters is keyword-only, so every call into project code passes them by keyword (KW001 exemptions excepted: dunders other than `__init__`, `test_*` under `tests/`, `allow_decorator` and project `allow` entries).'
+    enforced_by: [KW001, pyright-strict]
+  - id: third-party-calls-named
+    text: 'Calls into third-party code with 2 or more arguments pass them by keyword where the callee accepts keywords.'
+    enforced_by: []   # reviewer judgment; KW001 checks project definitions only
+  - id: named-boolean-arguments
+    text: 'Parameters typed `bool` or defaulting to `True`/`False` are keyword-only, and no call passes a `True`/`False` literal positionally (ruff FBT exemptions excepted: operator dunders, setters, `@override`, value calls such as `setattr` and `dict.get`).'
+    enforced_by: [ruff:FBT001, ruff:FBT002, ruff:FBT003]
+  - id: boolean-variables-named
+    text: 'A boolean variable passed to third-party code is passed by keyword.'
+    enforced_by: []   # reviewer judgment; FBT003 sees only True/False literals
+  - id: explicit-annotations
+    text: 'Every function and method has a type hint on every parameter except `self`/`cls` (including `*args` and `**kwargs`) and a return type.'
+    enforced_by: [ruff:ANN001, ruff:ANN002, ruff:ANN003, ruff:ANN201, ruff:ANN202, ruff:ANN204, ruff:ANN205, ruff:ANN206]
+  - id: explicit-optional
+    text: '`Optional[T] = None` is used for nullable parameters, never a bare `= None`.'
+    enforced_by: [ruff:RUF013]
+  - id: specific-container-types
+    text: 'Container types are specific (`list[str]`, not `list`).'
+    enforced_by: [pyright-strict]
+  - id: truthful-return-types
+    text: 'Return types are honest: every code path returns the declared type.'
+    enforced_by: [pyright-strict]
+  - id: local-variable-hints
+    text: 'Local variable type hints are used where they aid clarity.'
+    enforced_by: []   # reviewer judgment
 ---
 
 # Named Arguments and Type Hints
@@ -27,6 +55,8 @@ source_prompt: named-arguments-and-type-hints.md
 ## Guidance
 
 **Applicability:** Python only; framework-specific sections apply only when that stack is in the project. Load `skills/languages/python/python-conventions/SKILL.md` and `skills/engineering/engineering-testing/SKILL.md` for shared obligations and test-category selection.
+
+**Verifier:** rules in this skill's `enforced_by` metadata with a verifier code (such as `KW001`) are checked by `slo-python-verifier verify <changed .py files>`. If the command is missing, install it with `slo install slo-python-verifier`. When the workflow runs it and what a result means: [Python verifier gate](../../../orchestration/workflows/code-test-review.md#python-verifier-gate).
 
 All function calls and method signatures must use **named arguments** and **explicit type hints** to enforce maximum clarity. This is a mandatory convention — not a suggestion.
 

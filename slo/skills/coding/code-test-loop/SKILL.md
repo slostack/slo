@@ -93,6 +93,9 @@ owns evidence adequacy. Neither replaces final review or completion.
 2. Implement one bounded behavioral increment, following the selected language cadence.
    A cohesive change may cross a few files or layers; line count is not its boundary.
 3. Reuse existing evidence where applicable, add missing assertions and run focused tests.
+   For Python, run in this order after each edit: `slo-python-verifier verify` on the
+   changed files, then the type checker, then the tests
+   ([Python verifier gate](../../orchestration/workflows/code-test-review.md#python-verifier-gate)).
 4. Run affected surrounding suites at coherent checkpoints, earlier for cross-cutting changes.
 5. Extend only after the increment is verified. Run full agreed gates before final acceptance.
 

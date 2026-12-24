@@ -98,7 +98,7 @@ EXPECTED_ENFORCEMENT: dict[tuple[str, str], tuple[str, ...]] = {
 VERIFIER_LINE: str = (
     "**Verifier:** rules in this skill's `enforced_by` metadata with a verifier code (such as `KW001`) "
     "are checked by `slo-python-verifier verify <changed .py files>`. If the command is missing, "
-    "install it with `slo install slo-python-verifier`."
+    "the check is skipped and the reviewer checks these rules by hand."
 )
 
 
@@ -162,11 +162,11 @@ def test_code_review_rules_keeps_uncovered_parts_as_review_items() -> None:
     assert "ruff:ANN401" not in text
 
 
-def test_skills_with_verifier_codes_name_command_and_install() -> None:
-    """A skill names the verify and install commands exactly when it lists a verifier code."""
+def test_skills_with_verifier_codes_name_command_and_fallback() -> None:
+    """A skill names the command and the by-hand fallback exactly when it lists a verifier code."""
     for skill in _skills_with_rules():
         text: str = (ROOT / skill.location).read_text(encoding="utf-8")
-        has_line: bool = VERIFIER_LINE in text and "code-test-review.md#python-verifier-gate" in text
+        has_line: bool = VERIFIER_LINE in text and "](../../../orchestration/language-evals/SKILL.md)" in text
         assert has_line == bool(skill.verifier_codes()), skill.location
 
 

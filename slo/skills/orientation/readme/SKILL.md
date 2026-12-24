@@ -233,7 +233,7 @@ When the user says "workflow" or names one, load the file from
 
 [`code-test-loop`](../../coding/code-test-loop/SKILL.md) is **not** the
 Code-Test-Review workflow — it is Step 1 inside it. Loading it instead silently
-drops the review and completion-check steps.
+drops the language-evals, review and completion-check steps.
 
 ---
 

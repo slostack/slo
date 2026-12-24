@@ -2116,7 +2116,7 @@ to get notified, run monitors and track long-running scripts.
 
 Skills are vendored convention prompts that the agent reads on demand.
 
-- **Location:** `skills/<group>/<slug>/SKILL.md` — 188 skills across 14 groups:
+- **Location:** `skills/<group>/<slug>/SKILL.md` — 189 skills across 14 groups:
   `orientation/`, `design-and-analysis/`, `coding/`, `git-ops/`, `cli/`,
   `tui/`, `integration-tests/`, `frontend-vue/`, `presentation/`,
   `user-content/`, `engineering/`, `languages/`, `samples/`, and
@@ -2170,7 +2170,8 @@ Development (`skills/orchestration/workflows/specification-development.md`).
 *Anti-pattern:* "use the code-test-review workflow" → loading
 `skills/coding/code-test-loop/SKILL.md`. `code-test-loop` is the coding
 cadence that forms Step 1 *inside* Code-Test-Review; loading it instead
-silently skips Step 2 (Code Review) and Step 3 (Completion Check).
+silently skips Step 2 (Language Evals), Step 3 (Code Review) and Step 4
+(Completion Check).
 
 **"Dynamic workflows"** (or the common misspelling "dyanmic workflows") is an
 explicit request to run the named workflow **in the current session**: the

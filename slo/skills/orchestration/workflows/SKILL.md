@@ -47,7 +47,7 @@ roster is here:
 | Workflow file | Type | Sub-skills it sequences |
 |---|---|---|
 | [specification-development.md](specification-development.md) | Pipeline | `feature-specifications` (overview), `breakdown-feature-spec-to-tasks` (sub-specs), `feature-specification-verification` (family review); optional `gather-feature-context` |
-| [code-test-review.md](code-test-review.md) | Pipeline | `code-test-loop`, `review-feature-code`, `is-the-feature-completed` (+ engineering-routing, shared testing, scoped language conventions) |
+| [code-test-review.md](code-test-review.md) | Pipeline | `code-test-loop`, `language-evals`, `review-feature-code`, `is-the-feature-completed` (+ engineering-routing, shared testing, scoped language conventions) |
 | [gitlab-code-test-review.md](gitlab-code-test-review.md) | Pipeline | Code-Test-Review sub-skills + `git-ops/gitlab-issues`, `git-ops/ship-feature` |
 
 The canonical Code-Test-Review definitions additionally require the additive
@@ -150,7 +150,7 @@ span multiple workflow turns.
 
 | Workflow | Stages belonging to one workflow turn |
 |---|---|
-| Code + Test + Review | Code and test → review; include the completion check when required |
+| Code + Test + Review | Code and test → language evals → review; include the completion check when required |
 | Specification Development | Overview → standalone engineering sub-specs → family verification (REVISE loops back to the owning step) |
 | Parallel workflow | All required branches → synthesis and any required review |
 
@@ -238,13 +238,10 @@ A normal exit, `all_completed=true` or `run_completed` means execution finished,
 not that the work passed. Check phase verdicts and required artifacts. Advance
 only on READY/COMPLETE with evidence. An author self-check is not independent review.
 
-A deterministic gate in the workflow is part of "required artifacts". The
-orchestrator runs it itself rather than trusting a child's claimed result. For
-Python this is the [Python verifier gate](code-test-review.md#python-verifier-gate):
-re-run `slo-python-verifier` on the changed files, in the child's working
-directory (its dispatch cwd or worktree), before advancing to Review;
-findings return to the implementation step, and a missing verifier or exit 2
-leaves Python blocked, never passed.
+A deterministic check in the workflow is part of "required artifacts". The
+orchestrator runs it itself rather than trusting a child's claimed result. In the
+implementation workflows this is the Language Evals step, owned by the
+[language-evals skill](../language-evals/SKILL.md).
 
 Example progress report:
 

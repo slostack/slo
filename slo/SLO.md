@@ -60,7 +60,7 @@ gates; process completion alone does not establish workflow acceptance.
   workflow, load `skills/orchestration/workflows/<name>.md` — never a skill
   with a similar-sounding name. `code-test-loop` is Step 1 *inside* the
   Code-Test-Review workflow, not the workflow itself; loading it silently skips
-  the review and completion-check steps.
+  the language-evals, review and completion-check steps.
 
 - **"Dynamic workflows" runs in the current session by default.** If the user
   says **"dynamic workflows"** (or the common misspelling **"dyanmic

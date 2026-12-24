@@ -82,7 +82,8 @@ library. A violation here is a blocker, not a suggestion.
 
 The workflow's Language Evals step runs the verifier. Read the Step 2 Language
 Evals result. Do not run the verifier again. When the evals were skipped for
-Python, check every checklist item by hand.
+Python, or there is no Step 2 result (a review outside the workflow), check every
+checklist item by hand.
 
 Skip a checklist item for a file only when every code in its
 `enforced_by` is proven for that file. A verifier code is proven for a
@@ -118,7 +119,7 @@ Each output line is `<path>: <added line>`, so the reviewer sees which file ever
 ## How to Use
 
 1. Read the diff.
-2. Read the Step 2 Language Evals result. Skip an item marked
+2. Read the Step 2 Language Evals result, if there is one. Skip an item marked
    `*enforced_by: [...]*` only as [Language Evals and the review](#language-evals-and-the-review)
    allows. Always review items without a mark.
 3. For each section below, tick every remaining check that the diff satisfies.

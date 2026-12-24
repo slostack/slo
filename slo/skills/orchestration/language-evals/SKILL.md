@@ -120,7 +120,8 @@ Review and into the final summary.
 | `nothing to evaluate` | Continue. |
 
 The last line is the overall result: any blocked language stops the workflow;
-otherwise any findings return to Step 1; otherwise continue.
+otherwise any findings return to Step 1; otherwise continue. When one language is
+blocked and another has findings, stop and report both; do not return to Step 1 yet.
 
 A verifier that is not present, for example
 `slo-python-verifier not present, evals skipped` or

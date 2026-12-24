@@ -102,8 +102,8 @@ surface unresolved specific-to-specific conflicts instead of resolving them sile
 4. **Implement, test, and review each task.**
    - Run the **Code-Test-Review** workflow per task — load and follow
      `skills/orchestration/workflows/code-test-review.md`. It sequences
-     `code-test-loop` → `review-feature-code` → `is-the-feature-completed`
-     (and lists those sub-skills at its top). Land one small unit, run its
+     `code-test-loop` → `language-evals` → `review-feature-code` →
+     `is-the-feature-completed` (and lists those sub-skills at its top). Land one small unit, run its
      tests, then continue.
    - Use `development-reviews` when the review-agent handshake applies.
 5. **Update documentation and knowledge capture.**

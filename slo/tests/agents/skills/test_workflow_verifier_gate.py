@@ -142,6 +142,7 @@ def test_skill_states_the_rules() -> None:
         "never your own checkout",
         "starts the next workflow turn",
         "it ran in the wrong folder: blocked, not skipped",
+        "When one language is blocked and another has findings, stop and report both",
         'pipx install "git+https://gitlab.com/slostack/slo-verifier.git@vX.Y.Z#subdirectory=python"',
         "read access to the private repository",
         "slo-python-verifier verify src tests",
@@ -163,6 +164,27 @@ def test_no_skill_text_says_a_missing_verifier_blocks() -> None:
             assert "slo install slo-python-verifier" not in _read(path), path
 
 
+@pytest.mark.parametrize(
+    argnames=("relative", "phrase"),
+    argvalues=(
+        ("skills/design-and-analysis/implement-feature-request/SKILL.md", "→ `language-evals` →"),
+        (
+            "skills/orchestration/headless-orchestration/SKILL.md",
+            "Language Evals results: <insert result lines>",
+        ),
+        (
+            "skills/orchestration/headless-orchestration/SKILL.md",
+            "run Language Evals yourself, not as a child",
+        ),
+        ("skills/orchestration/workflows/code-test-review.md", "running Step 2 again before the review"),
+        ("SLO.md", "skips the language-evals, review and completion-check steps"),
+    ),
+)
+def test_other_stage_lists_include_language_evals(relative: str, phrase: str) -> None:
+    """WHEN another document lists the workflow's stages THEN Language Evals is not left out."""
+    assert phrase in _flat(_read(ROOT / relative))
+
+
 def test_coding_roles_no_longer_run_the_verifier() -> None:
     """WHEN Step 1 or the coding loop is read THEN neither asks for a verifier run or result."""
     step_one: str = _section(text=_read(CANONICAL), heading="## Step 1 — Code + Test Loop")
@@ -178,7 +200,7 @@ def test_review_rules_live_in_code_review_rules_only() -> None:
     for phrase in (
         "Step 2 Language Evals result",
         "Do not run the verifier again",
-        "check every checklist item by hand",
+        "or there is no Step 2 result (a review outside the workflow), check every checklist item by hand",
         "every code in its `enforced_by` is proven for that file",
         "is proven for a changed file only when the evals passed, the code is enabled for the project",
         "is inside that code's scope",
@@ -275,7 +297,9 @@ def feature_repo(tmp_path: Path) -> Path:
     _git(repo=repo, args=["init", "-q", "-b", "main"])
     _git(repo=repo, args=["config", "user.email", "gate@example.invalid"])
     _git(repo=repo, args=["config", "user.name", "gate"])
-    _write(repo=repo, names=("src/kept.py", "src/edited.py", "src/removed.py", "README.md"), content="x = 1\n")
+    _write(
+        repo=repo, names=("src/kept.py", "src/edited.py", "src/removed.py", "README.md"), content="x = 1\n"
+    )
     _git(repo=repo, args=["add", "."])
     _git(repo=repo, args=["commit", "-q", "-m", "base"])
     _git(repo=repo, args=["checkout", "-q", "-b", "feature"])
@@ -311,7 +335,13 @@ def test_present_verifier_exit_codes(feature_repo: Path, exit_code: int, result:
     _write(repo=feature_repo, names=("src/edited.py", "src/new_module.py", "README.md"))
     (feature_repo / "src/removed.py").unlink()
     completed = _run(repo=feature_repo)
-    assert _received(repo=feature_repo) == ["verify", "--format", "json", "src/edited.py", "src/new_module.py"]
+    assert _received(repo=feature_repo) == [
+        "verify",
+        "--format",
+        "json",
+        "src/edited.py",
+        "src/new_module.py",
+    ]
     lines: list[str] = completed.stdout.splitlines()
     assert lines[-2:] == [result, overall]
     assert "slo-python-verifier 0.0.0-stub" in lines

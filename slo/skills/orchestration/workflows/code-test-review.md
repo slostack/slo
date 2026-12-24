@@ -260,7 +260,7 @@ mandatory ceremony for every change.
 
 **READY condition:** required review is complete and no blocking findings remain.
 On REVISE return to Step 1 with the finite repair list, retest and re-review affected
-work. Reuse unchanged evidence but inspect changed boundaries and any new defects.
+work, running Step 2 again before the review. Reuse unchanged evidence but inspect changed boundaries and any new defects.
 
 Report the phase result and verify its required artifacts before advancing.
 

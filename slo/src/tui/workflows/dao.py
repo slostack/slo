@@ -39,6 +39,9 @@ __all__ = [
     "SidebarPhase",
     "SidebarViewDAO",
     "SessionProgressSnapshotDAO",
+    "OPEN_PROGRESS_HINT",
+    "OPEN_VISUALIZER_HINT",
+    "RETAINED_BATCH_TAG",
     "SubAgentCountsDAO",
     "WorkflowLifecycleTarget",
     "WorkflowListGroupKeyDAO",
@@ -427,10 +430,23 @@ class WorkflowSessionKeyDAO(BaseModel):
         return self.source == "sidebar"
 
 
+RETAINED_BATCH_TAG: str = "[retained batch]"
+"""Label marker of a row from an older attached batch that a newer batch replaced."""
+
+OPEN_VISUALIZER_HINT: str = "Enter: open visualizer"
+"""Activation hint of a current workflow's summary line."""
+
+OPEN_PROGRESS_HINT: str = "Enter: open progress"
+"""Activation hint of a retained batch's summary line, which opens that batch's progress view."""
+
+
 class SubAgentCountsDAO(BaseModel):
     """Sub-agent totals painted on one workflow's summary line (spec 123).
 
-    Display only; never persisted and never membership or abort authority.
+    Display only; never persisted and never membership or abort authority. A
+    failed or aborted sub-agent stays visible until dismissed: in the list view
+    its own row stays, and in the summary view it is counted in ``failed`` on its
+    workflow's line.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -440,8 +456,14 @@ class SubAgentCountsDAO(BaseModel):
     done: int = Field(default=0, ge=0, description="Sub-agents with status completed.")
     failed: int = Field(default=0, ge=0, description="Sub-agents with status failed or aborted.")
 
-    def as_text(self) -> str:
-        """Return the complete summary-line label, omitting zero counts.
+    def as_text(self, *, activation_hint: str = OPEN_VISUALIZER_HINT) -> str:
+        """Return the counts, omitting zero counts, followed by the activation hint.
+
+        WHO: ``WorkflowSessionRowDAO.summary_label`` when a row paints its summary line.
+
+        Args:
+            activation_hint (str, optional): What Enter does on the line. Defaults to
+                ``OPEN_VISUALIZER_HINT``.
 
         Returns:
             str: For example ``6 sub-agents running · 2 queued · Enter: open visualizer``.
@@ -454,7 +476,7 @@ class SubAgentCountsDAO(BaseModel):
             (self.failed, "failed"),
         )
         parts: list[str] = [f"{count} {label}" for count, label in labels_with_counts if count]
-        return " · ".join([*parts, "Enter: open visualizer"])
+        return " · ".join([*parts, activation_hint])
 
 
 class WorkflowSessionRowDAO(BaseModel):
@@ -504,6 +526,37 @@ class WorkflowSessionRowDAO(BaseModel):
     sub_agent_counts: Optional[SubAgentCountsDAO] = Field(
         default=None, description="Display-only totals; present only on summary-view orchestrator rows."
     )
+
+    @property
+    def opens_visualizer(self) -> bool:
+        """Return whether activating this row opens its workflow's visualizer.
+
+        Only a summary line of a current batch does. A retained batch's summary
+        line, like every other row, opens the progress view of its exact key, so
+        an older batch never opens the parent's current visualizer.
+
+        Returns:
+            bool: True only for a current batch's summary line; False for every other
+                row, which opens its progress view.
+        """
+        return self.sub_agent_counts is not None and not self.retained_batch
+
+    @property
+    def summary_label(self) -> Optional[str]:
+        """Return the label of this row's summary line, or None when it is not one.
+
+        WHO: ``SubAgentFleetRow`` when it paints a summary-view orchestrator row.
+
+        Returns:
+            Optional[str]: The counts and ``Enter: open visualizer`` for a current batch;
+                ``[retained batch]`` first, then the counts and ``Enter: open progress``
+                for a retained batch; None without ``sub_agent_counts``.
+        """
+        if self.sub_agent_counts is None:
+            return None
+        if self.opens_visualizer:
+            return self.sub_agent_counts.as_text()
+        return f"{RETAINED_BATCH_TAG} {self.sub_agent_counts.as_text(activation_hint=OPEN_PROGRESS_HINT)}"
 
     @field_validator("execution_id", "dispatch_id")
     @classmethod

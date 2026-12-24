@@ -971,7 +971,7 @@ class TestAttachedAndDetachedListInRealApp:
             rows: list[WorkflowSessionRowDAO] = [
                 item.row for item in app.query_one(SubAgentFleetPanel).query(SubAgentFleetRow)
             ]
-            # The completed child-legacy row is not listed (spec 123 B1).
+            # child-legacy completed before the list started, so it is never listed (spec 123 B1).
             assert [(row.key.orchestrator_session_id, row.key.session_id) for row in rows] == [
                 (world.session.session_id, world.session.session_id),
                 (world.session.session_id, _CHILD),

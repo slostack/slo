@@ -37,7 +37,9 @@ async def test_replacement_drains_gate_using_viewer(
         app = SloTUI(session=old)
         original_close = old.close_external_reporting
 
-        async def worker(*, parent_session_id: str, session: SloAgentSession) -> None:
+        async def worker(
+            *, parent_session_id: str, session: SloAgentSession, requested_by_operator: bool
+        ) -> None:
             """Require the real submission gate during viewer cancellation cleanup."""
             assert session is old
             entered.set()
@@ -136,7 +138,7 @@ async def test_replacement_joins_actual_platform_thread(tmp_path: Path, shutdown
     )
     app = SloTUI(session=old)
 
-    def launch(*, parent_session_id: str) -> bool:
+    def launch(*, parent_session_id: str, requested_by_operator: bool) -> bool:
         """Stand in for window creation inside the actual retained thread."""
         entered.set()
         assert release.wait(timeout=10)

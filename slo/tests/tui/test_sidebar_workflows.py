@@ -557,6 +557,9 @@ async def test_late_report_reaches_nobody(tmp_path: Path) -> None:
     async with _fake_spawning(), sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
         screen = await open_sidebar(world=world)
         handle: dict[str, Any] = await _launched(world=world, screen=screen)
+        # "Launched." is painted before the run finishes: ending the sidebar now would abort it.
+        # The phase turns ready only once the turn has ended.
+        await world.wait(description="launch turn ended", predicate=lambda: screen.sidebar_phase == "ready")
         sidebar_id: str = sidebar_id_of(world=world)
         await world.pilot.click("#end-sidebar")
         await world.wait(

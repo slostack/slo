@@ -24,7 +24,7 @@ async def test_registry_captures_owner_and_deduplicates(
     release = asyncio.Event()
     owners: list[SloAgentSession] = []
 
-    async def run(*, parent_session_id: str, session: SloAgentSession) -> None:
+    async def run(*, parent_session_id: str, session: SloAgentSession, requested_by_operator: bool) -> None:
         """Hold the registered worker without performing external operations."""
         assert parent_session_id == "parent"
         owners.append(session)
@@ -75,7 +75,9 @@ async def test_shutdown_joins_viewer_before_reporter_close(
         )
         app = SloTUI(session=session)
 
-        async def run(*, parent_session_id: str, session: SloAgentSession) -> None:
+        async def run(
+            *, parent_session_id: str, session: SloAgentSession, requested_by_operator: bool
+        ) -> None:
             """Require the submission gate during cleanup to expose lock inversion."""
             entered.set()
             try:

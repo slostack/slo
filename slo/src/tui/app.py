@@ -1381,7 +1381,7 @@ class SloTUI(App):
             self._workflow_progress_coordinator = self._workflow_coordinator_factory(
                 service=self._workflow_app_service,
                 sink=self._workflow_progress_updates_adapter,
-                schedule=self._schedule_workflow_refresh,
+                schedule=self.set_interval,
             )
             self._workflow_progress_coordinator.start()
             self._retain_ui_task(coroutine=self._sidebar.load_sidebar_sessions())
@@ -1556,22 +1556,6 @@ class SloTUI(App):
             attached_capability=None if session is None else session.child_control_capability,
             attached_model_name=(lambda: "") if session is None else (lambda: session.routed_model_name),
         )
-
-    def _schedule_workflow_refresh(self, seconds: float, callback: Callable[[], None]) -> Timer:
-        """Register the coordinator's interval timer on this app.
-
-        WHO: ``WorkflowProgressCoordinator.start`` through its injected factory,
-            which invokes it positionally.
-        WHEN: Once per owning session, after mount.
-
-        Args:
-            seconds (float): Interval in seconds.
-            callback (Callable[[], None]): Tick callback.
-
-        Returns:
-            Timer: The Textual interval timer the coordinator stops on close.
-        """
-        return self.set_interval(interval=seconds, callback=callback)
 
     def _history_backed_workflow_service(self) -> Optional[DetachedWorkflowAppService]:
         """Return the workflow service for whole-workflow launch effects, if allowed.
@@ -2356,9 +2340,11 @@ class SloTUI(App):
             return
         task.cancel()
 
-    def exit(
+    # Keyword-only return_code/message (KW001); Textual's callers pass at most result positionally.
+    def exit(  # type: ignore[override]
         self,
         result: Optional[object] = None,
+        *,
         return_code: int = 0,
         message: Optional[object] = None,
     ) -> None:
@@ -3933,15 +3919,15 @@ class SloTUI(App):
             return
         if self._delivery_quiescing and self._session_is_history_backed():
             return
-        if not requested_by_operator and not VisualizerLauncher._auto_visualize_enabled():
+        if not VisualizerLauncher.is_launch_allowed(requested_by_operator=requested_by_operator):
             return
         if parent_session_id in self._visualizer_launch_tasks:
             return
-        # An automatic launch keeps its original call; only an operator request adds the flag.
-        operator_options: dict[str, bool] = {"requested_by_operator": True} if requested_by_operator else {}
         task = asyncio.create_task(
             coro=self._run_visualizer_launch(
-                parent_session_id=parent_session_id, session=self._session, **operator_options
+                parent_session_id=parent_session_id,
+                session=self._session,
+                requested_by_operator=requested_by_operator,
             )
         )
         self._visualizer_launch_tasks[parent_session_id] = task
@@ -4001,14 +3987,15 @@ class SloTUI(App):
             or self._session is not session
         ):
             return
-        operator_options: dict[str, bool] = {"requested_by_operator": True} if requested_by_operator else {}
         try:
             if self._visualizer_launcher is not None:
                 launched = self._visualizer_launcher(parent_session_id=parent_session_id)
                 outcome = VisualizerLaunchOutcomeDAO(status="opened" if launched else "failed")
             else:
                 outcome = await VisualizerLauncher.launch_async(
-                    parent_session_id=parent_session_id, session=session, **operator_options
+                    parent_session_id=parent_session_id,
+                    session=session,
+                    requested_by_operator=requested_by_operator,
                 )
         except Exception:
             outcome = VisualizerLaunchOutcomeDAO(status="failed")
@@ -4034,7 +4021,9 @@ class SloTUI(App):
         if self._visualizer_launched_for_run:
             return
         self._visualizer_launched_for_run = True
-        self._schedule_visualizer_launch(parent_session_id=self._session.session_id)
+        self._schedule_visualizer_launch(
+            parent_session_id=self._session.session_id, requested_by_operator=False
+        )
 
     async def _cleanup_sub_agent_state(self) -> None:
         """Reset per-run sub-agent state at the end of a run.

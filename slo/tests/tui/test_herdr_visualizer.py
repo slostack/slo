@@ -47,7 +47,7 @@ async def test_platform_join_reports_terminal_result(opened: bool) -> None:
     with patch.object(VisualizerLauncher, "launch", return_value=opened) as launch:
         outcome = await VisualizerLauncher._launch_platform_joined(parent_session_id="parent")
     assert outcome.status == ("opened" if opened else "failed")
-    launch.assert_called_once_with(parent_session_id="parent")
+    launch.assert_called_once_with(parent_session_id="parent", requested_by_operator=False)
 
 
 async def test_platform_join_retrieves_error() -> None:
@@ -65,7 +65,7 @@ async def test_platform_join_retains_thread_through_repeated_cancel() -> None:
     finished = threading.Event()
     loop = asyncio.get_running_loop()
 
-    def launch(*, parent_session_id: str) -> bool:
+    def launch(*, parent_session_id: str, requested_by_operator: bool) -> bool:
         """Hold an offline launch at a deterministic thread barrier."""
         assert parent_session_id == "parent"
         loop.call_soon_threadsafe(entered.set)

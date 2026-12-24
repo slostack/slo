@@ -1,6 +1,8 @@
 """First runnable Feature 98 journey; real app/service/coordinator, no execution."""
 
+import sys
 from pathlib import Path
+from types import FrameType
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import AsyncIterator, Any
@@ -34,6 +36,7 @@ from src.tui.app import SloTUI
 from src.tui.components.prompt_input.component import PromptInputComponent
 from src.tui.widgets.sub_agent_fleet_panel import SubAgentFleetPanel
 from src.tui.widgets.sub_agent_fleet_row import SubAgentFleetRow
+from src.tui.workflows.dao import WorkflowSessionRowDAO
 from src.tui.workflows.service import AttachedChildAbort, DetachedWorkflowAppService
 
 
@@ -267,7 +270,9 @@ async def test_show_restores_cached_identity_and_text_when_file_disappears(tmp_p
         await ui.command("/clear")
         (ui.root / "detached-parent/fleet.json").unlink()
         await ui.show()
-        restored = [row for row in ui.rows if row.key in {row.key for row in original}]
+        restored: list[WorkflowSessionRowDAO] = [
+            row for row in ui.rows if row.key in {row.key for row in original}
+        ]
         assert [row.key for row in restored] == [row.key for row in original]
         assert [row.task_text for row in restored] == [row.task_text for row in original]
 
@@ -313,31 +318,44 @@ async def test_visibility_commands_do_not_change_execution(tmp_path: Path) -> No
         assert ui.factory.abort_calls == []
 
 
+class ForbiddenCallRecorder:
+    """Profile callback that records calls into credential resolution, visualizer launch or relaunch."""
+
+    def __init__(self) -> None:
+        """Start with no recorded forbidden calls."""
+        self.forbidden_calls: list[str] = []
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> None:
+        """Record the frame's ``module.function`` when a call enters a forbidden boundary.
+
+        Python's ``sys.setprofile`` calls this positionally for every profiling event.
+
+        Args:
+            frame (FrameType): Frame of the event.
+            event (str): Profiling event name; only ``"call"`` is recorded.
+            arg (object): Event argument; unused.
+        """
+        module: str = str(frame.f_globals.get("__name__", ""))
+        if event == "call" and (
+            module == "src.auth.credential_resolver"
+            or (module == "src.tui.visualizer_launcher" and frame.f_code.co_name == "launch")
+            or module == "src.agents.slo_agent.orchestrator.relaunch"
+        ):
+            self.forbidden_calls.append(f"{module}.{frame.f_code.co_name}")
+
+
 async def test_visibility_commands_do_not_cross_launch_or_auth_boundaries(tmp_path: Path) -> None:
-    import sys
-    from types import FrameType
-
     async with running_visibility(tmp_path) as ui:
-        forbidden_calls: list[str] = []
-
-        def record_forbidden(frame: FrameType, event: str, arg: object) -> None:
-            module = str(frame.f_globals.get("__name__", ""))
-            if event == "call" and (
-                module == "src.auth.credential_resolver"
-                or (module == "src.tui.visualizer_launcher" and frame.f_code.co_name == "launch")
-                or module == "src.agents.slo_agent.orchestrator.relaunch"
-            ):
-                forbidden_calls.append(f"{module}.{frame.f_code.co_name}")
-
+        recorder: ForbiddenCallRecorder = ForbiddenCallRecorder()
         previous = sys.getprofile()
-        sys.setprofile(record_forbidden)
+        sys.setprofile(recorder)
         try:
             await ui.hide()
             await ui.command("/clear")
             await ui.show()
         finally:
             sys.setprofile(previous)
-        assert forbidden_calls == []
+        assert recorder.forbidden_calls == []
 
 
 async def test_new_waits_for_old_service_disposal_before_session_assignment(tmp_path: Path) -> None:

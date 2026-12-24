@@ -166,7 +166,7 @@ class TestVisualizerRetarget:
                 await app._render_event(event)
                 await _join_viewers(app)
 
-            mock_launch.assert_called_once_with(parent_session_id="orch-1")
+            mock_launch.assert_called_once_with(parent_session_id="orch-1", requested_by_operator=False)
             assert app.query_one(ChatTranscriptComponent)._adapter is not None
             assert any(
                 "Opened workflow visualizer in a new window." in content
@@ -240,7 +240,7 @@ class TestVisualizerRetarget:
                 )
                 await _join_viewers(app)
 
-            mock_launch.assert_called_once_with(parent_session_id="orch-1")
+            mock_launch.assert_called_once_with(parent_session_id="orch-1", requested_by_operator=False)
 
     @pytest.mark.asyncio
     async def test_launch_failure_writes_manual_command_hint(self, tmp_path: Path) -> None:
@@ -574,7 +574,7 @@ class TestChannelLifecycleReconcile:
 
         assert state_after_started == "running"
         assert [(label.workflow_id, label.state) for label in labels] == [("wf-1", "running")]
-        launch.assert_called_once_with(parent_session_id="orch-1")
+        launch.assert_called_once_with(parent_session_id="orch-1", requested_by_operator=False)
 
     @pytest.mark.asyncio
     async def test_the_operators_own_prompt_never_reconciles_workflow_handles(self, tmp_path: Path) -> None:

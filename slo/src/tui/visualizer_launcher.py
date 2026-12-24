@@ -30,7 +30,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-from functools import partial
 from typing import TYPE_CHECKING, Callable, Optional
 
 from config import cfg as cfg_module
@@ -88,6 +87,23 @@ class VisualizerLauncher:
     """
 
     @classmethod
+    def is_launch_allowed(cls, *, requested_by_operator: bool) -> bool:
+        """Decide whether the auto-visualize setting admits a visualizer launch.
+
+        The only place that combines an operator request with the setting: an
+        explicit operator request is always admitted, an automatic one only while
+        auto-visualize is enabled. Every other launch guard stays with its caller.
+
+        Args:
+            requested_by_operator (bool): ``True`` when the operator explicitly asked
+                for the viewer; ``False`` for an automatic launch.
+
+        Returns:
+            bool: ``True`` when the launch may proceed past the setting.
+        """
+        return requested_by_operator or cls._auto_visualize_enabled()
+
+    @classmethod
     def launch(
         cls,
         *,
@@ -118,7 +134,7 @@ class VisualizerLauncher:
             bool: ``True`` when a terminal window was spawned, ``False`` when the
                 launch was skipped or failed.
         """
-        if not requested_by_operator and not cls._auto_visualize_enabled():
+        if not cls.is_launch_allowed(requested_by_operator=requested_by_operator):
             return False
         if not parent_session_id:
             return False
@@ -150,15 +166,13 @@ class VisualizerLauncher:
             asyncio.CancelledError: Platform work is joined before propagation;
                 shared Herdr work remains owned by the session adapter.
         """
-        if not requested_by_operator and not cls._auto_visualize_enabled():
+        if not cls.is_launch_allowed(requested_by_operator=requested_by_operator):
             return VisualizerLaunchOutcomeDAO(status="skipped")
         destination = session.workflow_visualizer_destination
         if destination == "platform":
-            # An automatic launch keeps its original call; only an operator request adds the flag.
-            operator_options: dict[str, bool] = (
-                {"requested_by_operator": True} if requested_by_operator else {}
+            return await cls._launch_platform_joined(
+                parent_session_id=parent_session_id, requested_by_operator=requested_by_operator
             )
-            return await cls._launch_platform_joined(parent_session_id=parent_session_id, **operator_options)
         if destination == "herdr":
             return await session.open_workflow_visualizer(parent_session_id=parent_session_id)
         return VisualizerLaunchOutcomeDAO(status="failed")
@@ -183,10 +197,11 @@ class VisualizerLauncher:
         Raises:
             asyncio.CancelledError: After the retained platform thread finishes.
         """
-        launch: Callable[..., bool] = (
-            partial(cls.launch, requested_by_operator=True) if requested_by_operator else cls.launch
+        task = asyncio.create_task(
+            coro=asyncio.to_thread(
+                cls.launch, parent_session_id=parent_session_id, requested_by_operator=requested_by_operator
+            )
         )
-        task = asyncio.create_task(coro=asyncio.to_thread(launch, parent_session_id=parent_session_id))
         cancelled = await HerdrTaskJoin.wait(task=task)
         try:
             opened = task.result()

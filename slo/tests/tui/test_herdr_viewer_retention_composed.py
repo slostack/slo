@@ -99,10 +99,17 @@ async def exercise_retained_viewer(
     finalizers_release = asyncio.Event()
     original_worker = SloTUI._run_visualizer_launch
 
-    async def worker(app: SloTUI, *, parent_session_id: str, session: SloAgentSession) -> None:
+    async def worker(
+        app: SloTUI, *, parent_session_id: str, session: SloAgentSession, requested_by_operator: bool
+    ) -> None:
         """Run the real gateway before exercising a gate-dependent worker finalizer."""
         try:
-            await original_worker(app, parent_session_id=parent_session_id, session=session)
+            await original_worker(
+                app,
+                parent_session_id=parent_session_id,
+                session=session,
+                requested_by_operator=requested_by_operator,
+            )
         finally:
             async with app._prompt_submission_lock:
                 finalizers_entered.add(parent_session_id)

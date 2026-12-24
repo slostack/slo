@@ -1122,16 +1122,24 @@ async def test_mounted_viewer_destination_privacy(
         publications.append(publication.snapshot.model_dump_json())
         original_publish(reporter, publication=publication)
 
-    def capture_schedule(app: SloTUI, *, parent_session_id: str) -> None:
+    def capture_schedule(app: SloTUI, *, parent_session_id: str, requested_by_operator: bool = False) -> None:
         """Observe registration synchronously, before the real worker can finish."""
-        original_schedule(app, parent_session_id=parent_session_id)
+        original_schedule(
+            app, parent_session_id=parent_session_id, requested_by_operator=requested_by_operator
+        )
         registrations.append(parent_session_id in app._visualizer_launch_tasks)
 
     async def capture_launch(
-        cls: type[VisualizerLauncher], *, parent_session_id: str, session: SloAgentSession
+        cls: type[VisualizerLauncher],
+        *,
+        parent_session_id: str,
+        session: SloAgentSession,
+        requested_by_operator: bool,
     ) -> VisualizerLaunchOutcomeDAO:
         """Retain the actual destination result without substituting execution."""
-        result = await original_launch(parent_session_id=parent_session_id, session=session)
+        result = await original_launch(
+            parent_session_id=parent_session_id, session=session, requested_by_operator=requested_by_operator
+        )
         outcomes.append(result)
         return result
 

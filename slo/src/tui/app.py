@@ -3933,15 +3933,15 @@ class SloTUI(App):
             return
         if self._delivery_quiescing and self._session_is_history_backed():
             return
-        if not requested_by_operator and not VisualizerLauncher._auto_visualize_enabled():
+        if not VisualizerLauncher.is_launch_allowed(requested_by_operator=requested_by_operator):
             return
         if parent_session_id in self._visualizer_launch_tasks:
             return
-        # An automatic launch keeps its original call; only an operator request adds the flag.
-        operator_options: dict[str, bool] = {"requested_by_operator": True} if requested_by_operator else {}
         task = asyncio.create_task(
             coro=self._run_visualizer_launch(
-                parent_session_id=parent_session_id, session=self._session, **operator_options
+                parent_session_id=parent_session_id,
+                session=self._session,
+                requested_by_operator=requested_by_operator,
             )
         )
         self._visualizer_launch_tasks[parent_session_id] = task
@@ -4001,14 +4001,15 @@ class SloTUI(App):
             or self._session is not session
         ):
             return
-        operator_options: dict[str, bool] = {"requested_by_operator": True} if requested_by_operator else {}
         try:
             if self._visualizer_launcher is not None:
                 launched = self._visualizer_launcher(parent_session_id=parent_session_id)
                 outcome = VisualizerLaunchOutcomeDAO(status="opened" if launched else "failed")
             else:
                 outcome = await VisualizerLauncher.launch_async(
-                    parent_session_id=parent_session_id, session=session, **operator_options
+                    parent_session_id=parent_session_id,
+                    session=session,
+                    requested_by_operator=requested_by_operator,
                 )
         except Exception:
             outcome = VisualizerLaunchOutcomeDAO(status="failed")
@@ -4034,7 +4035,9 @@ class SloTUI(App):
         if self._visualizer_launched_for_run:
             return
         self._visualizer_launched_for_run = True
-        self._schedule_visualizer_launch(parent_session_id=self._session.session_id)
+        self._schedule_visualizer_launch(
+            parent_session_id=self._session.session_id, requested_by_operator=False
+        )
 
     async def _cleanup_sub_agent_state(self) -> None:
         """Reset per-run sub-agent state at the end of a run.

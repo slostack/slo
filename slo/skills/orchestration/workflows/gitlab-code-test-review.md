@@ -70,10 +70,11 @@ base is non-blocking; follow `skills/design-and-analysis/locate-knowledge-base/S
 |---|---|
 | Pre-step — Issue pickup | `skills/git-ops/gitlab-issues/SKILL.md` |
 | 1 — Code + Test Loop | `skills/coding/code-test-loop/SKILL.md` |
-| 2 — Code Review | `skills/design-and-analysis/review-feature-code/SKILL.md` |
-| 3 — Completion Check | `skills/design-and-analysis/is-the-feature-completed/SKILL.md` |
-| 4 — Create MR | `skills/git-ops/ship-feature/SKILL.md` (through MR creation), `skills/git-ops/gitlab-issues/SKILL.md` |
-| 5 — Merge + close | `skills/git-ops/ship-feature/SKILL.md` (merge step), `skills/git-ops/gitlab-issues/SKILL.md` |
+| 2 — Language Evals | [language-evals](../language-evals/SKILL.md) |
+| 3 — Code Review | `skills/design-and-analysis/review-feature-code/SKILL.md` |
+| 4 — Completion Check | `skills/design-and-analysis/is-the-feature-completed/SKILL.md` |
+| 5 — Create MR | `skills/git-ops/ship-feature/SKILL.md` (through MR creation), `skills/git-ops/gitlab-issues/SKILL.md` |
+| 6 — Merge + close | `skills/git-ops/ship-feature/SKILL.md` (merge step), `skills/git-ops/gitlab-issues/SKILL.md` |
 | Commit conventions | `skills/git-ops/branching-and-commit-conventions/SKILL.md` |
 
 ---
@@ -169,7 +170,7 @@ Identify the issue to work on, confirm it is assigned to you, and advance its la
 - Issue is now labeled `In-Progress`
 
 **Context carried forward:**
-- Issue IID (used in Steps 4 and 5)
+- Issue IID (used in Steps 5 and 6)
 - Issue title and description (drives the implementation)
 - Feature branch name
 
@@ -195,14 +196,10 @@ Use its baseline approval, test cadence and evidence rules without duplicating t
 Apply its Testing strategy: journey tests per sub-spec, real persistence, mocks only
 for third-party APIs, end-to-end only as the final feature check
 (`skills/coding/test-verification-policy/SKILL.md`).
-Apply the canonical [Python verifier gate](code-test-review.md#python-verifier-gate)
-when `.py` files change: verifier → type checker → tests per edit, and the
-orchestrator re-runs `slo-python-verifier` itself before Step 2.
 Keep all applicable coding conventions and GitLab issue lifecycle requirements.
 
 **READY condition:** the canonical Step 1 evidence gate is met, including all required
-nondeferred acceptance items, no introduced regressions and explicit baseline dispositions,
-and `slo-python-verifier: 0 finding(s)` when `.py` files changed.
+nondeferred acceptance items, no introduced regressions and explicit baseline dispositions.
 
 
 
@@ -212,16 +209,31 @@ Report the phase result and verify its required artifacts before advancing.
 
 ---
 
-## Step 2 — Code Review
+## Step 2 — Language Evals
 
-**Governing skill:** `skills/design-and-analysis/review-feature-code/SKILL.md`
+**Governing skill:** [language-evals](../language-evals/SKILL.md)
 
 This step is identical to Step 2 of the [Code-Test-Review workflow](code-test-review.md). All rules apply without exception.
 
+**READY condition:** the skill's overall result is to continue. Findings return to
+Step 1; a blocked result stops the workflow.
+
+---
+
+Report the phase result and verify its required artifacts before advancing.
+
+---
+
+## Step 3 — Code Review
+
+**Governing skill:** `skills/design-and-analysis/review-feature-code/SKILL.md`
+
+This step is identical to Step 3 of the [Code-Test-Review workflow](code-test-review.md). All rules apply without exception.
+
 Conduct a structured review of the Step 1 implementation against the issue description and any linked specification:
 
-1. When `.py` files changed, run the [Python verifier gate](code-test-review.md#python-verifier-gate)
-   with `--format json`; every finding is a Glaring Gap (Blocker).
+1. Read the Step 2 result. For Python changes, follow
+   [Language Evals and the review](../../languages/python/code-review-rules/SKILL.md#language-evals-and-the-review).
 2. Extract all requirements as a checklist from the issue / spec.
 3. Inventory every implementation file by layer.
 4. Map each requirement to its implementation (Covered / Partial / Not Covered).
@@ -240,14 +252,14 @@ Report the phase result and verify its required artifacts before advancing.
 
 ---
 
-## Step 3 — Completion Check
+## Step 4 — Completion Check
 
 **Governing skill:** `skills/design-and-analysis/is-the-feature-completed/SKILL.md`
 
-This step is identical to Step 3 of the [Code-Test-Review workflow](code-test-review.md). All rules apply without exception.
+This step is identical to Step 4 of the [Code-Test-Review workflow](code-test-review.md). All rules apply without exception.
 
 Reconcile the accepted checklist against the original issue/specification and current
-implementation and executable evidence using canonical Step 3. Identify missing items
+implementation and executable evidence using canonical Step 4. Identify missing items
 by source and closure condition; do not use a completion percentage as a readiness gate.
 
 **READY condition:** every required nondeferred item is verified, independent review
@@ -262,7 +274,7 @@ Report the phase result and verify its required artifacts before advancing.
 
 ---
 
-## Step 4 — Create MR and Advance to Code-Review
+## Step 5 — Create MR and Advance to Code-Review
 
 **GitLab skills used:** `ship-feature` (Steps 1–8 only — up to and including MR creation; not merge), `gitlab-issues`
 
@@ -270,14 +282,14 @@ Report the phase result and verify its required artifacts before advancing.
 
 Open the MR for the completed feature branch and move the GitLab issue from `In-Progress` to `Code-Review`.
 
-### 4a — Detect platform and verify auth
+### 5a — Detect platform and verify auth
 
 ```bash
 git remote get-url origin
 source ~/.zshrc && glab version && glab auth status
 ```
 
-### 4b — Stage and commit
+### 5b — Stage and commit
 
 Stage only the files relevant to the feature. Never use `git add -A` blindly.
 
@@ -312,13 +324,13 @@ EOF
 )"
 ```
 
-### 4c — Push branch
+### 5c — Push branch
 
 ```bash
 git push -u origin HEAD
 ```
 
-### 4d — Open MR
+### 5d — Open MR
 
 ```bash
 source ~/.zshrc && glab mr create \
@@ -331,7 +343,7 @@ source ~/.zshrc && glab mr create \
 
 Capture the MR URL.
 
-### 4e — Advance issue label
+### 5e — Advance issue label
 
 Move the issue from `In-Progress` to `Code-Review`:
 
@@ -352,24 +364,24 @@ source ~/.zshrc && glab issue view <iid> --repo <group/project>
 
 ---
 
-**[PAUSE — MANDATORY before Step 5]**
+**[PAUSE — MANDATORY before Step 6]**
 
 Explicit operator authorization to merge is required.
 
 Present:
 
-> "Step 4 complete.
+> "Step 5 complete.
 >
 > MR: <URL>
 > Issue #N is now `Code-Review`.
 >
 > Awaiting review and your instruction to merge. When you are ready, say 'merge' or 'ship it'."
 
-Do **not** proceed to Step 5 without an explicit merge instruction from the operator.
+Do **not** proceed to Step 6 without an explicit merge instruction from the operator.
 
 ---
 
-## Step 5 — Merge MR and Close Issue
+## Step 6 — Merge MR and Close Issue
 
 **Triggered by:** explicit operator instruction to merge ("merge", "ship it", "land it", "merge the MR")
 
@@ -379,7 +391,7 @@ Do **not** proceed to Step 5 without an explicit merge instruction from the oper
 
 Merge the MR, return to main, and close the GitLab issue.
 
-### 5a — Merge MR
+### 6a — Merge MR
 
 ```bash
 source ~/.zshrc && glab mr merge --yes <MR_NUMBER>
@@ -393,7 +405,7 @@ source ~/.zshrc && glab mr merge <MR_NUMBER> --squash=false --remove-source-bran
 
 If there are merge conflicts, stop immediately, report the conflict, and ask the user how to proceed. Do not force-merge.
 
-### 5b — Return to main and pull
+### 6b — Return to main and pull
 
 ```bash
 git checkout main
@@ -403,7 +415,7 @@ git log --oneline -3
 
 Confirm the latest commit is the merge commit.
 
-### 5c — Close the issue
+### 6c — Close the issue
 
 Use the GraphQL mutation to transition the issue to `Closed` state:
 
@@ -425,7 +437,7 @@ To get the global ID if not already known:
 source ~/.zshrc && glab api graphql -f query='{ project(fullPath: "<group/project>") { workItem(iid: "<iid>") { id iid state } } }'
 ```
 
-### 5d — Released label (conditional)
+### 6d — Released label (conditional)
 
 Apply only when the user explicitly asks ("mark it as released", "move to Released", "it's deployed"):
 
@@ -449,10 +461,11 @@ The GitLab Code-Test-Review Workflow is complete when:
 
 - **Pre-Step:** Issue is `In-Progress`, feature branch is checked out.
 - **Step 1:** Acceptance-ready behaviors verified; all required gates pass with explicit baseline dispositions.
-- **Step 2:** Code review report complete, no Glaring Gaps remain.
-- **Step 3:** All required nondeferred items verified; independent review accepted and required gates pass.
-- **Step 4:** MR is open, issue is `Code-Review`.
-- **Step 5:** MR is merged, `main` is updated, issue is `Closed` (and `Released` if requested).
+- **Step 2:** Language Evals result is to continue.
+- **Step 3:** Code review report complete, no Glaring Gaps remain.
+- **Step 4:** All required nondeferred items verified; independent review accepted and required gates pass.
+- **Step 5:** MR is open, issue is `Code-Review`.
+- **Step 6:** MR is merged, `main` is updated, issue is `Closed` (and `Released` if requested).
 
 ---
 
@@ -464,7 +477,7 @@ The following rules remain in effect throughout this entire workflow:
 - All always-on coding conventions from `CLAUDE.md` apply to every line of code written.
 - Secret scanning before every commit — eye-scan all staged content for API keys, tokens, bcrypt hashes, and private keys.
 - **Confirmation before commit, push, or PR** — never commit, push, or create an MR without showing the operator the commit message and awaiting explicit approval.
-- **Step 5 is always gated** — never merge or close an issue without an explicit operator instruction.
+- **Step 6 is always gated** — never merge or close an issue without an explicit operator instruction.
 - `glab` commands require `source ~/.zshrc &&` prefix because `GITLAB_TOKEN` is set there.
 - Never use `git add -A` or `git add .` blindly — always stage by explicit path and verify with `git diff --cached --stat`.
 
@@ -480,25 +493,28 @@ Pre-conditions: glab auth OK, feature branch checked out,
 
 Pre-Step: Find assigned Todo issue → move to In-Progress
 
-Step 1: Code + Test Loop (write unit → slo-python-verifier → type checker → test → green → repeat)
+Step 1: Code + Test Loop (write unit → type checker → test → green → repeat)
         └─ Output: acceptance-ready implementation and required gates passed
 
-Step 2: Code Review (completeness, flow, test coverage, conventions)
+Step 2: Language Evals (language-evals skill)
+        └─ Output: result lines; return to Step 1 on findings
+
+Step 3: Code Review (completeness, flow, test coverage, conventions)
         └─ Output: review report; return to Step 1 if Glaring Gaps
 
-Step 3: Completion Check (original-spec reconciliation and current evidence)
+Step 4: Completion Check (original-spec reconciliation and current evidence)
         └─ Output: completion assessment; return to Step 1 if incomplete
 
-Step 4: Create MR + move issue to Code-Review
+Step 5: Create MR + move issue to Code-Review
         └─ Output: MR URL, issue is Code-Review
         └─ [MANDATORY GATE — await merge instruction]
 
-Step 5: Merge MR + Close issue (triggered by operator)
+Step 6: Merge MR + Close issue (triggered by operator)
         └─ Output: main updated, issue Closed (+ Released if requested)
 
 Label transitions:
   Todo → In-Progress  (pre-step)
-  In-Progress → Code-Review  (step 4)
-  Code-Review → Closed  (step 5)
-  Closed + Released  (step 5, if user requests)
+  In-Progress → Code-Review  (step 5)
+  Code-Review → Closed  (step 6)
+  Closed + Released  (step 6, if user requests)
 ```

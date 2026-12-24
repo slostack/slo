@@ -35,7 +35,7 @@ rules:
 
 **Applicability:** Python only; framework-specific sections apply only when that stack is in the project. Load `skills/languages/python/python-conventions/SKILL.md` and `skills/engineering/engineering-testing/SKILL.md` for shared obligations and test-category selection.
 
-**Verifier:** rules in this skill's `enforced_by` metadata with a verifier code (such as `KW001`) are checked by `slo-python-verifier verify <changed .py files>`. If the command is missing, install it with `slo install slo-python-verifier`. When the workflow runs it and what a result means: [Python verifier gate](../../../orchestration/workflows/code-test-review.md#python-verifier-gate).
+**Verifier:** rules in this skill's `enforced_by` metadata with a verifier code (such as `KW001`) are checked by `slo-python-verifier verify <changed .py files>`. If the command is missing, the check is skipped and the reviewer checks these rules by hand. How it runs and what a result means: [language-evals skill](../../../orchestration/language-evals/SKILL.md).
 
 A domain consists of 3 files and in some cases additional files. 
 

@@ -61,7 +61,7 @@ never substitutes for the full workflow.
 - "use the code-test-review workflow"
 - "run the code-test-review workflow"
 - "implement this spec" / "build this feature" (end-to-end, not just coding)
-- any multi-step pipeline: code → review → completion check
+- any multi-step pipeline: code → language evals → review → completion check
 
 **→ STOP. Do not continue reading this skill.**
 
@@ -73,8 +73,9 @@ skills/orchestration/workflows/code-test-review.md
 
 This skill (`code-test-loop`) is the **coding cadence only** — write one unit, test it, go green, repeat. It is **Step 1 inside** the Code-Test-Review workflow. Loading this skill when the user asked for the workflow silently drops:
 
-- Step 2 — Code Review (`skills/design-and-analysis/review-feature-code/SKILL.md`)
-- Step 3 — Completion Check (`skills/design-and-analysis/is-the-feature-completed/SKILL.md`)
+- Step 2 — Language Evals (`skills/orchestration/language-evals/SKILL.md`)
+- Step 3 — Code Review (`skills/design-and-analysis/review-feature-code/SKILL.md`)
+- Step 4 — Completion Check (`skills/design-and-analysis/is-the-feature-completed/SKILL.md`)
 
 Only continue reading this file if:
 1. The user specifically asked for the coding cadence / code-test loop on its own, OR
@@ -93,9 +94,7 @@ owns evidence adequacy. Neither replaces final review or completion.
 2. Implement one bounded behavioral increment, following the selected language cadence.
    A cohesive change may cross a few files or layers; line count is not its boundary.
 3. Reuse existing evidence where applicable, add missing assertions and run focused tests.
-   For Python, run in this order after each edit: `slo-python-verifier verify` on the
-   changed files, then the type checker, then the tests
-   ([Python verifier gate](../../orchestration/workflows/code-test-review.md#python-verifier-gate)).
+   For Python, run the type checker, then the tests, after each edit.
 4. Run affected surrounding suites at coherent checkpoints, earlier for cross-cutting changes.
 5. Extend only after the increment is verified. Run full agreed gates before final acceptance.
 

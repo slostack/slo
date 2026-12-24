@@ -204,7 +204,17 @@ async def seed_workflow(
 
 
 @asynccontextmanager
-async def mounted(root: Path, launcher: FiniteLauncher | None = None) -> AsyncIterator[VisibilityUI]:
+async def mounted(*, root: Path, launcher: FiniteLauncher | None = None) -> AsyncIterator[VisibilityUI]:
+    """Mount the TUI on the resumed legacy session and yield its test view.
+
+    Args:
+        root (Path): Test directory that holds the session's workdir and history.
+        launcher (FiniteLauncher | None): Workflow resume launcher the TUI uses; None keeps the
+            TUI default.
+
+    Yields:
+        VisibilityUI: The mounted app and its Pilot, valid until the context exits.
+    """
     app = SloTUI(session=resumed_session(root=root), workflow_resume_launcher=launcher)
     async with app.run_test(size=(120, 40)) as pilot:
         yield VisibilityUI(app, pilot)
@@ -228,7 +238,7 @@ async def dismiss_durably(ui: VisibilityUI) -> None:
 
 
 async def test_legacy_replay_restores_prompt_and_fleet(legacy_history: Path) -> None:
-    async with mounted(legacy_history) as ui:
+    async with mounted(root=legacy_history) as ui:
         await ui.listed(2)
         assert ui.app.query_one(UserMessageBlock).text == "persisted legacy prompt"
         # The workflow was already stalled when the session resumed: history, not painted (spec 123 B9).
@@ -236,7 +246,7 @@ async def test_legacy_replay_restores_prompt_and_fleet(legacy_history: Path) -> 
 
 
 async def test_durable_dismiss_marks_handle_failed(legacy_history: Path) -> None:
-    async with mounted(legacy_history) as ui:
+    async with mounted(root=legacy_history) as ui:
         await ui.listed(2)
         await ui.command("/workflows dismiss wf-legacy")
         await ui.acknowledged("workflow wf-legacy dismissed (stalled → failed)")
@@ -247,7 +257,7 @@ async def test_durable_dismiss_marks_handle_failed(legacy_history: Path) -> None
 
 
 async def test_durable_dismiss_unmounts_fleet(legacy_history: Path) -> None:
-    async with mounted(legacy_history) as ui:
+    async with mounted(root=legacy_history) as ui:
         await ui.listed(2)
         await dismiss_durably(ui)
         assert ui.keys == ()
@@ -256,7 +266,7 @@ async def test_durable_dismiss_unmounts_fleet(legacy_history: Path) -> None:
 
 async def test_local_show_does_not_reverse_durable_dismiss(legacy_history: Path) -> None:
     store = WorkflowHandleStore(history_root=legacy_history / "history")
-    async with mounted(legacy_history) as ui:
+    async with mounted(root=legacy_history) as ui:
         await ui.listed(2)
         keys: tuple[WorkflowSessionKeyDAO, ...] = ui.listed_keys
         await dismiss_durably(ui)
@@ -269,14 +279,14 @@ async def test_local_show_does_not_reverse_durable_dismiss(legacy_history: Path)
 
 
 async def test_restart_does_not_inherit_hidden_groups(legacy_history: Path) -> None:
-    async with mounted(legacy_history) as ui:
+    async with mounted(root=legacy_history) as ui:
         await ui.listed(2)
         await dismiss_durably(ui)
         await ui.command("/workflows tui show")
         await ui.rows(2)
         keys = ui.keys
         await ui.hide()
-    async with mounted(legacy_history) as restarted:
+    async with mounted(root=legacy_history) as restarted:
         # The restarted list is not hidden; its failed workflow is history and not painted (spec 123 B9).
         await restarted.listed(2)
         assert restarted.listed_keys == keys
@@ -285,7 +295,7 @@ async def test_restart_does_not_inherit_hidden_groups(legacy_history: Path) -> N
 
 async def test_new_session_does_not_inherit_hidden_legacy_groups(legacy_history: Path) -> None:
     store = WorkflowHandleStore(history_root=legacy_history / "history")
-    async with mounted(legacy_history) as ui:
+    async with mounted(root=legacy_history) as ui:
         await ui.listed(2)
         await dismiss_durably(ui)
         await ui.command("/workflows tui show")
@@ -338,7 +348,7 @@ async def hidden_resume(root: Path, *, current: bool, fail: bool = False) -> Asy
     await seed_workflow(root / "history", current=current)
     store = WorkflowHandleStore(history_root=root / "history", pid_alive=lambda pid: False)
     launcher = FiniteLauncher(store=store, fail=fail)
-    async with mounted(root, launcher) as ui:
+    async with mounted(root=root, launcher=launcher) as ui:
         # Failed before mounting, the workflow is history and not painted (spec 123 B9).
         await ui.listed(2)
         keys: tuple[WorkflowSessionKeyDAO, ...] = ui.listed_keys
@@ -419,7 +429,7 @@ async def refused_foreign_resume(root: Path) -> AsyncIterator[tuple[VisibilityUI
     store = WorkflowHandleStore(history_root=root / "history", pid_alive=lambda pid: False)
     launcher = FiniteLauncher(store=store, fail=False)
     original = (tree_state(root / "history/foreign-owner"), tree_state(root / "history/foreign-parent"))
-    async with mounted(root, launcher) as ui:
+    async with mounted(root=root, launcher=launcher) as ui:
         await ui.command("/workflows resume wf-foreign")
         await ui.acknowledged("no workflow wf-foreign")
         yield ui, launcher, original

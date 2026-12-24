@@ -141,7 +141,7 @@ def _painted(*, app: App, widget: Widget) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _same_color(actual: str, expected: str | None) -> bool:
+def _same_color(*, actual: str, expected: str | None) -> bool:
     """Compare hex colours allowing Textual's 1-step text-alpha blending drift."""
     assert expected is not None
     a = [int(actual.lstrip("#")[i : i + 2], 16) for i in (0, 2, 4)]
@@ -173,7 +173,7 @@ def _relative_luminance(hex_color: str) -> float:
     return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
 
 
-def _contrast(foreground: str, background: str) -> float:
+def _contrast(*, foreground: str, background: str) -> float:
     """Return the WCAG contrast ratio between two hex colours."""
     high, low = sorted((_relative_luminance(foreground), _relative_luminance(background)), reverse=True)
     return (high + 0.05) / (low + 0.05)
@@ -218,9 +218,12 @@ async def test_selected_row_uses_theme_band_and_stays_readable(theme_name: str, 
             row = session_list.children[index]
             assert isinstance(row, SubAgentFleetRow)
             band: str = row.styles.background.hex
-            assert _same_color(band, expected_band)
+            assert _same_color(actual=band, expected=expected_band)
             for cell in (row._status_glyph, row._status_word, row._session_id, row._task_label):
-                assert _contrast(cell.styles.color.hex, band) >= 4.5, (row.row.status, cell.classes)
+                assert _contrast(foreground=cell.styles.color.hex, background=band) >= 4.5, (
+                    row.row.status,
+                    cell.classes,
+                )
 
 
 class TestSubAgentFleetRow:
@@ -236,10 +239,14 @@ class TestSubAgentFleetRow:
         async with _RowHost(rows=[row]).run_test(size=(120, 10)) as pilot:
             await pilot.pause()
             assert _painted(app=pilot.app, widget=row) == "◍ running    child-1: Audit the parser"
-            assert _same_color(row._status_glyph.styles.color.hex, SLO_DEFAULT_THEME.warning)
-            assert _same_color(row._status_word.styles.color.hex, SLO_DEFAULT_THEME.warning)
-            assert _same_color(row._session_id.styles.color.hex, SLO_DEFAULT_THEME.variables["text-dim"])
-            assert _same_color(row._task_label.styles.color.hex, SLO_DEFAULT_THEME.variables["text-muted"])
+            assert _same_color(actual=row._status_glyph.styles.color.hex, expected=SLO_DEFAULT_THEME.warning)
+            assert _same_color(actual=row._status_word.styles.color.hex, expected=SLO_DEFAULT_THEME.warning)
+            assert _same_color(
+                actual=row._session_id.styles.color.hex, expected=SLO_DEFAULT_THEME.variables["text-dim"]
+            )
+            assert _same_color(
+                actual=row._task_label.styles.color.hex, expected=SLO_DEFAULT_THEME.variables["text-muted"]
+            )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -263,8 +270,8 @@ class TestSubAgentFleetRow:
             await pilot.pause()
             assert str(row._status_glyph.render()) == glyph
             assert str(row._status_word.render()) == status
-            assert _same_color(row._status_glyph.styles.color.hex, color)
-            assert _same_color(row._status_word.styles.color.hex, color)
+            assert _same_color(actual=row._status_glyph.styles.color.hex, expected=color)
+            assert _same_color(actual=row._status_word.styles.color.hex, expected=color)
             assert row.row.status == status
 
     @pytest.mark.asyncio
@@ -277,7 +284,7 @@ class TestSubAgentFleetRow:
         async with _RowHost(rows=[row]).run_test(size=(120, 10)) as pilot:
             await pilot.pause()
             assert _painted(app=pilot.app, widget=row) == f"● completed  {ORCHESTRATOR_ID}: Orchestrator"
-            assert _same_color(row._status_glyph.styles.color.hex, SLO_DEFAULT_THEME.success)
+            assert _same_color(actual=row._status_glyph.styles.color.hex, expected=SLO_DEFAULT_THEME.success)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1282,7 +1289,8 @@ class _RenderCostHost(_PanelHost):
         """
         return _LayoutRecordingScreen()
 
-    def update_styles(self, node: DOMNode, animate: bool = True) -> None:
+    # Keyword-only animate narrows Textual's signature; Textual always passes it by name (dom.py).
+    def update_styles(self, node: DOMNode, *, animate: bool = True) -> None:  # type: ignore[override]
         """Record the restyled node, then restyle it natively.
 
         Args:

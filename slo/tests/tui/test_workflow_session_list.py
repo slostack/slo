@@ -480,11 +480,14 @@ class TestObservationLifecycle:
             async with app.run_test(size=(120, 40)) as pilot:
                 await _settle(app=app, pilot=pilot)
 
+                # The coordinator calls its injected schedule positionally: schedule(seconds, callback).
                 five_second: list[Any] = [
-                    call for call in interval.call_args_list if call.kwargs.get("interval") == 5.0
+                    call
+                    for call in interval.call_args_list
+                    if 5.0 in (*call.args, call.kwargs.get("interval"))
                 ]
                 assert len(five_second) == 1
-                assert five_second[0].kwargs["callback"] == _coordinator(app=app).request_refresh
+                assert five_second[0].args == (app, 5.0, _coordinator(app=app).request_refresh)
                 assert set(_rows(app=app)) == {app._session.session_id, "child-00", "child-01"}
 
     @pytest.mark.asyncio

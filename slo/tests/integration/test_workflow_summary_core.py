@@ -39,6 +39,7 @@ from src.tui.components.workflow_progress.list_projection import (
 from src.tui.widgets.sub_agent_fleet_panel import SubAgentFleetPanel
 from src.tui.widgets.sub_agent_fleet_row import SubAgentFleetRow
 from src.tui.workflows.dao import WorkflowSessionRowDAO
+from src.tui.workflows.progress_coordinator import WorkflowProgressCoordinator
 from src.tui.workflows.service import DetachedWorkflowAppService
 from src.tui.workflows.session_progress_screen import SessionProgressScreen
 from src.agents.slo_agent.orchestrator.workflow_registry import WorkflowHandleStore
@@ -409,7 +410,7 @@ class SummaryUI:
 
     async def refresh(self) -> None:
         """Run one coordinator refresh to its end, the same one the five-second timer requests."""
-        coordinator = self.app._workflow_progress_coordinator
+        coordinator: Optional[WorkflowProgressCoordinator] = self.app._workflow_progress_coordinator
         assert coordinator is not None
         coordinator.request_refresh()
         assert coordinator._task is not None

@@ -529,7 +529,7 @@ class TestBindStartupFailures:
                 def partial_start() -> None:
                     # The timer was acquired (registered on the app) before the
                     # failure: cleanup must stop it, not leave a live reader.
-                    coordinator._timer = app._schedule_workflow_refresh(5.0, coordinator.request_refresh)
+                    coordinator._timer = app.set_interval(interval=5.0, callback=coordinator.request_refresh)
                     raise start_error
 
                 coordinator.start = partial_start  # type: ignore[method-assign]

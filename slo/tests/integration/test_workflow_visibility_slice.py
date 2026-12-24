@@ -34,6 +34,7 @@ from src.tui.app import SloTUI
 from src.tui.components.prompt_input.component import PromptInputComponent
 from src.tui.widgets.sub_agent_fleet_panel import SubAgentFleetPanel
 from src.tui.widgets.sub_agent_fleet_row import SubAgentFleetRow
+from src.tui.workflows.dao import WorkflowSessionRowDAO
 from src.tui.workflows.service import AttachedChildAbort, DetachedWorkflowAppService
 
 
@@ -267,7 +268,9 @@ async def test_show_restores_cached_identity_and_text_when_file_disappears(tmp_p
         await ui.command("/clear")
         (ui.root / "detached-parent/fleet.json").unlink()
         await ui.show()
-        restored = [row for row in ui.rows if row.key in {row.key for row in original}]
+        restored: list[WorkflowSessionRowDAO] = [
+            row for row in ui.rows if row.key in {row.key for row in original}
+        ]
         assert [row.key for row in restored] == [row.key for row in original]
         assert [row.task_text for row in restored] == [row.task_text for row in original]
 

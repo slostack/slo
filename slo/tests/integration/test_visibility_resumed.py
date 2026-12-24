@@ -2,7 +2,7 @@
 
 from pathlib import Path
 from contextlib import asynccontextmanager
-from typing import AsyncIterator, Literal
+from typing import AsyncIterator, Literal, Optional
 from textual.pilot import Pilot
 from src.auth.credential_dao import AuthType, CredentialDAO, ProviderName
 from dataclasses import dataclass
@@ -21,6 +21,9 @@ from src.tui.app import SloTUI
 from src.tui.components.prompt_input.component import PromptInputComponent
 from src.tui.widgets.sub_agent_fleet_row import SubAgentFleetRow
 from src.tui.widgets.user_message_block import UserMessageBlock
+from src.tui.workflows.dao import WorkflowSessionKeyDAO
+from src.tui.workflows.progress_coordinator import WorkflowProgressCoordinator
+from src.tui.workflows.service import DetachedWorkflowAppService
 from tests.tui.authentication._painted_output import wait_for_condition
 from tests.tui.workflows.test_session_snapshot import _Files, _entry, _handle, _EXEC_A
 from tests.tui.workflows.test_visibility_loader_slice import tree_state
@@ -116,9 +119,14 @@ class VisibilityUI:
         return tuple(row.row.key for row in self.app.query(SubAgentFleetRow))
 
     @property
-    def listed_keys(self) -> tuple:
-        """Return the keys of the service's full list, painted or not."""
-        service = self.app._workflow_app_service
+    def listed_keys(self) -> tuple[WorkflowSessionKeyDAO, ...]:
+        """Return the keys of the service's full list, painted or not.
+
+        Returns:
+            tuple[WorkflowSessionKeyDAO, ...]: Keys of every listed row; empty before a
+                service exists.
+        """
+        service: Optional[DetachedWorkflowAppService] = self.app._workflow_app_service
         return () if service is None else tuple(row.key for row in service.current_list_snapshot().rows)
 
     async def command(self, text: str) -> None:
@@ -144,8 +152,11 @@ class VisibilityUI:
 
         A workflow already terminal in the first observation is history and is not
         painted (spec 123 B9), so the service's full list proves the fleet was read.
+
+        Args:
+            count (int): Number of rows the service must list.
         """
-        coordinator = self.app._workflow_progress_coordinator
+        coordinator: Optional[WorkflowProgressCoordinator] = self.app._workflow_progress_coordinator
         await wait_for_condition(
             pilot=self.pilot,
             predicate=lambda: len(self.listed_keys) == count
@@ -247,7 +258,7 @@ async def test_local_show_does_not_reverse_durable_dismiss(legacy_history: Path)
     store = WorkflowHandleStore(history_root=legacy_history / "history")
     async with mounted(legacy_history) as ui:
         await ui.listed(2)
-        keys = ui.listed_keys
+        keys: tuple[WorkflowSessionKeyDAO, ...] = ui.listed_keys
         await dismiss_durably(ui)
         persisted = await store.read(owner_session_id="legacy-owner", workflow_id="wf-legacy")
         await ui.command("/workflows tui show")
@@ -330,7 +341,7 @@ async def hidden_resume(root: Path, *, current: bool, fail: bool = False) -> Asy
     async with mounted(root, launcher) as ui:
         # Failed before mounting, the workflow is history and not painted (spec 123 B9).
         await ui.listed(2)
-        keys = ui.listed_keys
+        keys: tuple[WorkflowSessionKeyDAO, ...] = ui.listed_keys
         await ui.hide()
         yield ResumeUI(ui, store, launcher, keys)
 

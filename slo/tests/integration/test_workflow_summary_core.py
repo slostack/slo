@@ -35,6 +35,7 @@ from src.tui.components.prompt_input.component import PromptInputComponent
 from src.tui.widgets.sub_agent_fleet_panel import SubAgentFleetPanel
 from src.tui.widgets.sub_agent_fleet_row import SubAgentFleetRow
 from src.tui.workflows.dao import WorkflowSessionRowDAO
+from src.tui.workflows.service import DetachedWorkflowAppService
 from src.tui.workflows.session_progress_screen import SessionProgressScreen
 from src.agents.slo_agent.orchestrator.workflow_registry import WorkflowHandleStore
 from tests.tui.workflows.test_session_snapshot import _handle
@@ -382,8 +383,13 @@ class SummaryUI:
         )
 
     def listed_child(self) -> Optional[WorkflowSessionRowDAO]:
-        """Return the child row of the service's full list, painted or not."""
-        service = self.app._workflow_app_service
+        """Return the child row of the service's full list, painted or not.
+
+        Returns:
+            Optional[WorkflowSessionRowDAO]: The dispatch's child row; None before a
+                service exists or while the service does not list the child.
+        """
+        service: Optional[DetachedWorkflowAppService] = self.app._workflow_app_service
         if service is None:
             return None
         return next(
@@ -400,21 +406,30 @@ class SummaryUI:
 
         A completed sub-agent leaves the painted list at the next refresh (spec 123 B1);
         the service's full list keeps the row.
+
+        Returns:
+            WorkflowSessionRowDAO: The completed child row from the service's full list.
         """
 
         def is_completed_and_unpainted() -> bool:
-            listed = self.listed_child()
-            painted = [row for row in self.panel.query(SubAgentFleetRow) if row.row.role == "child"]
-            return listed is not None and listed.status == "completed" and not painted
+            listed_child_row: Optional[WorkflowSessionRowDAO] = self.listed_child()
+            painted_child_rows: list[SubAgentFleetRow] = [
+                row for row in self.panel.query(SubAgentFleetRow) if row.row.role == "child"
+            ]
+            return (
+                listed_child_row is not None
+                and listed_child_row.status == "completed"
+                and not painted_child_rows
+            )
 
         await wait_for_condition(
             pilot=self.pilot,
             predicate=is_completed_and_unpainted,
             description="completed child is listed by the service and no longer painted",
         )
-        listed = self.listed_child()
-        assert listed is not None
-        return listed
+        completed_child_row: Optional[WorkflowSessionRowDAO] = self.listed_child()
+        assert completed_child_row is not None
+        return completed_child_row
 
     async def wait_for_first_observation(self) -> None:
         """Wait until the coordinator finished the first refresh after mount."""
@@ -452,6 +467,21 @@ async def summary_ui(
     The pending child is painted first. A workflow already terminal in the first
     observation is history and never painted (spec 123 B9), so the stalled detached
     handle is written after it, and ``completed`` completes the child after mounting.
+
+    Args:
+        tmp_path (Path): Test-owned root for the dispatch and session history.
+        prompt (str): Full task text the child is dispatched with.
+        label (str): Task summary the child is dispatched with.
+        child_id (str): Session id of the dispatched child.
+        detached (bool): Observe the workflow through a stalled detached handle instead
+            of the attached pool.
+        completed (bool, optional): Complete the child after its pending row is painted.
+            Defaults to False.
+        theme (str, optional): Textual theme name. Defaults to "slo-default".
+        size (tuple[int, int], optional): Terminal size of the app. Defaults to (120, 40).
+
+    Yields:
+        SummaryUI: The mounted app, pilot and dispatch for one test.
     """
     async with summary_dispatch(tmp_path=tmp_path, prompt=prompt, label=label, child_id=child_id) as dispatch:
         session = SloAgentSession(
@@ -622,9 +652,9 @@ async def test_completion_preserves_summary_and_prompt(
     ) as ui:
         await ui.dispatch.complete()
         await ui.command("/workflows tui show")
-        completed = await ui.wait_for_completed_child()
-        assert completed.task_summary == label
-        assert completed.task_text == prompt
+        completed_child_row: WorkflowSessionRowDAO = await ui.wait_for_completed_child()
+        assert completed_child_row.task_summary == label
+        assert completed_child_row.task_text == prompt
 
 
 @pytest.mark.usefixtures("authenticated_summary_ui")
@@ -661,12 +691,16 @@ async def test_summary_show_restores_identity_and_content(
     async with summary_ui(
         tmp_path=tmp_path, prompt=prompt, label=label, child_id=child_id, detached=detached, completed=True
     ) as ui:
-        original = await ui.wait_for_completed_child()
+        original_child_row: WorkflowSessionRowDAO = await ui.wait_for_completed_child()
         await ui.dismiss()
         await ui.command("/workflows tui show")
-        restored = await ui.wait_for_completed_child()
-        assert restored.key == original.key
-        assert (restored.task_summary, restored.task_text, restored.task_text_complete) == (
+        restored_child_row: WorkflowSessionRowDAO = await ui.wait_for_completed_child()
+        assert restored_child_row.key == original_child_row.key
+        assert (
+            restored_child_row.task_summary,
+            restored_child_row.task_text,
+            restored_child_row.task_text_complete,
+        ) == (
             label,
             prompt,
             True,
@@ -687,8 +721,8 @@ async def test_completed_summary_row_leaves_the_list(
     async with summary_ui(
         tmp_path=tmp_path, prompt=prompt, label=label, child_id=child_id, detached=detached, completed=True
     ) as ui:
-        completed = await ui.wait_for_completed_child()
-        assert completed.task_summary == label
+        completed_child_row: WorkflowSessionRowDAO = await ui.wait_for_completed_child()
+        assert completed_child_row.task_summary == label
         assert [row for row in ui.panel.query(SubAgentFleetRow) if row.row.role == "child"] == []
 
 

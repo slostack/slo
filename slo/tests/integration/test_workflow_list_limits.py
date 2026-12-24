@@ -32,6 +32,7 @@ from src.tui.workflows.dao import SubAgentCountsDAO, WorkflowSessionKeyDAO, Work
 from src.tui.workflows.session_progress_screen import SessionProgressScreen
 from tests.integration.test_workflow_visibility_slice import workflow_credentials  # noqa: F401
 from tests.tui.authentication._painted_output import wait_for_condition
+from tests.tui.test_prompt_input_rules import _submit_prompt
 from tests.tui.test_workflow_list_projection import _ManualClock
 from tests.tui.test_workflow_session_list import _ListApp, _painted_text, _refresh, _settle
 
@@ -76,6 +77,9 @@ class _LimitsUI:
 
         Args:
             session_id (str): Row session id.
+
+        Returns:
+            SubAgentFleetRow: The painted row whose key has that session id.
         """
         return next(widget for widget in self.painted_rows() if widget.row.key.session_id == session_id)
 
@@ -105,6 +109,15 @@ class _LimitsUI:
         """Run one coordinator refresh, the same one the five-second timer requests."""
         await _refresh(app=self.app, pilot=self.pilot)
 
+    async def command(self, *, text: str) -> None:
+        """Type one slash command into the prompt and let its refresh paint.
+
+        Args:
+            text (str): Slash command line, for example ``/workflows tui dismiss``.
+        """
+        await _submit_prompt(app=self.app, pilot=self.pilot, text=text)
+        await _settle(app=self.app, pilot=self.pilot)
+
     def progress_screens(self) -> list[SessionProgressScreen]:
         """Return every progress view on the screen stack."""
         return [screen for screen in self.app.screen_stack if isinstance(screen, SessionProgressScreen)]
@@ -129,11 +142,18 @@ async def _limits_ui(
     visualized: list[str] = []
 
     def launch_visualizer(*, parent_session_id: str) -> bool:
-        """Record the request at the process boundary instead of opening a window."""
+        """Record the request at the process boundary instead of opening a window.
+
+        Args:
+            parent_session_id (str): Orchestrator whose visualizer was requested.
+
+        Returns:
+            bool: Always True, as a successful launch.
+        """
         visualized.append(parent_session_id)
         return True
 
-    monkeypatch.setenv("SLO_AUTO_VISUALIZE", "0")
+    monkeypatch.setenv(name="SLO_AUTO_VISUALIZE", value="0")
     history_root: Optional[Path] = tmp_path / "history" if with_sidebar else None
     app: _ListApp = _ListApp(
         workdir=tmp_path,
@@ -179,7 +199,7 @@ async def test_finished_rows_leave_the_list(tmp_path: Path, monkeypatch: pytest.
         assert ui.app.focused is ui.app._input
 
 
-@pytest.mark.parametrize("activation", ["enter", "click"])
+@pytest.mark.parametrize(argnames="activation", argvalues=["enter", "click"])
 async def test_sixth_sub_agent_switches_to_one_summary_line(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, activation: str
 ) -> None:
@@ -192,6 +212,7 @@ async def test_sixth_sub_agent_switches_to_one_summary_line(
 
         ui.publish(statuses={**five, "child-5": "pending", "child-done": "completed", "child-bad": "failed"})
         await ui.refresh()
+        summary: WorkflowSessionRowDAO
         [summary] = ui.rows()
         assert summary.key.session_id == ui.owner
         assert summary.sub_agent_counts == SubAgentCountsDAO(running=5, queued=1, done=1, failed=1)
@@ -246,6 +267,7 @@ async def test_open_progress_view_survives_its_sub_agent_finishing(
         await ui.refresh()
         await ui.pilot.click(ui.row_widget(session_id="child-a"))
         await _settle(app=ui.app, pilot=ui.pilot)
+        view: SessionProgressScreen
         [view] = ui.progress_screens()
         key: WorkflowSessionKeyDAO = view.key
 
@@ -304,5 +326,37 @@ async def test_sidebar_row_stays_in_both_views(tmp_path: Path, monkeypatch: pyte
             pilot=ui.pilot,
             predicate=lambda: [screen.key.session_id for screen in ui.progress_screens()] == [sidebar_id],
             description="the sidebar row opens its progress view",
+        )
+        assert ui.visualized == []
+
+
+async def test_retained_batch_summary_line_opens_that_batch_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Audit D4: a retained batch's summary line says so and opens that batch's progress view."""
+    async with _limits_ui(tmp_path=tmp_path, monkeypatch=monkeypatch) as ui:
+        ui.publish(statuses={f"child-{index}": "running" for index in range(6)})
+        await ui.refresh()
+        await ui.command(text="/workflows tui dismiss")
+        ui.publish(statuses={f"next-{index}": "running" for index in range(6)}, dispatch_id=_SECOND_DISPATCH)
+        await ui.refresh()
+        await ui.command(text="/workflows tui show")
+
+        summary_lines: tuple[WorkflowSessionRowDAO, ...] = ui.rows()
+        assert [(row.key.attached_dispatch_id, row.retained_batch) for row in summary_lines] == [
+            (_SECOND_DISPATCH, False),
+            (_FIRST_DISPATCH, True),
+        ]
+        current_line: SubAgentFleetRow
+        retained_line: SubAgentFleetRow
+        current_line, retained_line = ui.painted_rows()
+        assert "[retained batch]" not in _painted_text(app=ui.app, widget=current_line)
+        assert "[retained batch] 6 sub-agents running" in _painted_text(app=ui.app, widget=retained_line)
+
+        await ui.pilot.click(retained_line)
+        await wait_for_condition(
+            pilot=ui.pilot,
+            predicate=lambda: [screen.key for screen in ui.progress_screens()] == [retained_line.row.key],
+            description="the retained summary line opens its own batch's progress view",
         )
         assert ui.visualized == []

@@ -241,7 +241,9 @@ class WorkflowProgressComponent(Vertical):
         if sink is not self._bound_sink or self._retiring or self._delivery_closed:
             return
         list_focused: bool = self.is_session_list_focused()
-        visible_snapshot: WorkflowSessionSnapshotDAO = self._list_projector.project(snapshot=snapshot)
+        visible_snapshot: WorkflowSessionSnapshotDAO = (
+            self._list_projector.observe_and_build_visible_snapshot(snapshot=snapshot)
+        )
         try:
             await self._fleet_panel.apply_snapshot(snapshot=visible_snapshot)
         except BaseException:

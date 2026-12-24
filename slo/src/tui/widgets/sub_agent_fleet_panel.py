@@ -7,7 +7,8 @@ stable native ``ListView`` of ``SubAgentFleetRow`` items keyed by the composite
 ``(orchestrator_session_id, session_id)``. It never reads files, owns execution
 status or runs a timer; the application supplies snapshots and receives the
 ``SessionSelected`` key on Enter or click, or ``VisualizerRequested`` for a
-summary line (spec 123).
+current batch's summary line (spec 123); a retained batch's summary line posts
+``SessionSelected`` with its full composite key.
 
 Layout (heading plus at most five rows, 25% of the screen, one row on short
 screens, a resize notice below 60x20) lives in ``src/tui/app.tcss``.
@@ -117,7 +118,7 @@ class SubAgentFleetPanel(Vertical):
             self.key: WorkflowSessionKeyDAO = key
 
     class VisualizerRequested(Message):
-        """Request the visualizer for one workflow shown as a summary line."""
+        """Request the visualizer for one current workflow shown as a summary line."""
 
         def __init__(self, *, parent_session_id: str) -> None:
             """Capture the workflow's orchestrator on native activation.
@@ -362,8 +363,9 @@ class SubAgentFleetPanel(Vertical):
     def _selected(self, event: ListView.Selected) -> None:
         """Forward native click/Enter activation to the application.
 
-        A summary line (a row with ``sub_agent_counts``) requests its workflow's
-        visualizer; any other row requests inspection of its exact key.
+        A row that ``opens_visualizer`` (a current batch's summary line) requests
+        its workflow's visualizer; any other row, a retained batch's summary line
+        included, requests inspection of its exact composite key.
 
         Args:
             event (ListView.Selected): Activation from this panel's ListView.
@@ -372,7 +374,7 @@ class SubAgentFleetPanel(Vertical):
         if not isinstance(event.item, SubAgentFleetRow):
             return
         row: WorkflowSessionRowDAO = event.item.row
-        if row.sub_agent_counts is not None:
+        if row.opens_visualizer:
             self.post_message(self.VisualizerRequested(parent_session_id=row.key.orchestrator_session_id))
             return
         self.post_message(self.SessionSelected(key=row.key))

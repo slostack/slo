@@ -40,9 +40,12 @@ from src.tui.workflows.dao import (
     WorkflowSessionSnapshotDAO,
 )
 from src.tui.workflows.progress_coordinator import WorkflowProgressCoordinator, WorkflowProgressSink
+from src.tui.workflows.service import DetachedWorkflowAppService
+from src.tui.workflows.session_progress_screen import SessionProgressScreen
 from tests.tui.test_workflow_list_projection import _ManualClock
 from tests.tui.test_workflow_session_list import (
     _DISPATCH_ID,
+    _AttachedSupplier,
     _build_session,
     _coordinator,
     _populated_app,
@@ -794,8 +797,9 @@ class TestListProjection:
             await _populated_app(app=app, pilot=pilot, children=3)
             await pilot.click(_row_widget(app=app, session_id="child-01"))
             await _settle(app=app, pilot=pilot)
-            [screen] = _progress_screens(app=app)
-            supplier = _supplier(app=app)
+            opened_screens: list[SessionProgressScreen] = _progress_screens(app=app)
+            assert len(opened_screens) == 1
+            supplier: _AttachedSupplier = _supplier(app=app)
             supplier.snapshot = supplier.snapshot.model_copy(
                 update={
                     "entries": tuple(
@@ -816,9 +820,9 @@ class TestListProjection:
                 "child-00": "aborted",
                 "child-02": "running",
             }
-            assert _progress_screens(app=app) == [screen]
-            assert app.screen is screen
-            service = app._workflow_app_service
+            assert _progress_screens(app=app) == opened_screens
+            assert app.screen is opened_screens[0]
+            service: Optional[DetachedWorkflowAppService] = app._workflow_app_service
             assert service is not None
             full_snapshot: WorkflowSessionSnapshotDAO = await service.load_session_snapshot()
             assert {row.key.session_id: row.status for row in full_snapshot.rows}["child-01"] == "completed"
@@ -846,18 +850,18 @@ class TestListProjection:
             component.focus_sessions()
             await pilot.pause()
             assert component.is_session_list_focused() is True
-            completed: WorkflowSessionSnapshotDAO = _workflow_snapshot(
+            completed_snapshot: WorkflowSessionSnapshotDAO = _workflow_snapshot(
                 orchestrator_status="completed", sub_agent_status="completed"
             )
-            await sink.handle(event=SessionsUpdatedDAO(snapshot=completed))
+            await sink.handle(event=SessionsUpdatedDAO(snapshot=completed_snapshot))
             await pilot.pause()
             assert component.display is True
             assert component.is_session_list_focused() is True
 
             clock.now = FINISHED_WORKFLOW_GRACE_SECONDS
-            await sink.handle(event=SessionsUpdatedDAO(snapshot=completed))
+            await sink.handle(event=SessionsUpdatedDAO(snapshot=completed_snapshot))
             await pilot.pause()
 
-            assert completed.rows
+            assert completed_snapshot.rows
             assert component.display is False
             assert app.focused is app._input

@@ -8,8 +8,9 @@ visual clipping cannot change the selected session. The
 row has no execution authority; it restyles the existing session/task data only.
 
 A summary line (spec 123) is an orchestrator row carrying ``sub_agent_counts``:
-its label is the counts text, and the stylesheet shortens its session cell so
-the counts stay readable beside a UUID on an 80-column line.
+its label is the row's ``summary_label`` (a retained batch's line starts with
+``[retained batch]``), and the stylesheet shortens its session cell so the
+counts stay readable beside a UUID on an 80-column line.
 
 Refreshes are cheap (spec 123, B11): the row remembers what it painted and a
 refresh touches only cells whose text changed, without a layout where the cell
@@ -18,13 +19,15 @@ size is fixed, and restyles only when its CSS classes change.
 
 from __future__ import annotations
 
+from typing import Optional
+
 from pydantic import BaseModel, ConfigDict
 from textual.app import ComposeResult
 from textual.containers import Horizontal
 from textual.widgets import ListItem, Static
 
 from src.agents.slo_agent.orchestrator.task_preview import TASK_SUMMARY_FALLBACK
-from src.tui.workflows.dao import WorkflowSessionRowDAO
+from src.tui.workflows.dao import RETAINED_BATCH_TAG, WorkflowSessionRowDAO
 
 __all__ = ["SubAgentFleetRow"]
 
@@ -82,14 +85,15 @@ class _RowPaintDAO(BaseModel):
             row (WorkflowSessionRowDAO): Row being painted.
 
         Returns:
-            str: The counts label for a summary line, ``Orchestrator`` for the parent,
-                else the TaskPreview label or the fixed fallback when nothing
+            str: The row's summary label for a summary line, ``Orchestrator`` for the
+                parent, else the TaskPreview label or the fixed fallback when nothing
                 displayable remains.
         """
-        if row.sub_agent_counts is not None:
-            return row.sub_agent_counts.as_text()
+        summary_label: Optional[str] = row.summary_label
+        if summary_label is not None:
+            return summary_label
         if row.role == "orchestrator":
-            return ORCHESTRATOR_LABEL + (" [retained batch]" if row.retained_batch else "")
+            return ORCHESTRATOR_LABEL + (f" {RETAINED_BATCH_TAG}" if row.retained_batch else "")
         return row.task_summary or TASK_SUMMARY_FALLBACK
 
 
@@ -143,14 +147,14 @@ class SubAgentFleetRow(ListItem):
             row (WorkflowSessionRowDAO): Same-key replacement snapshot row.
         """
         self.row = row
-        paint: _RowPaintDAO = _RowPaintDAO.for_row(row=row)
-        if paint == self._paint:
+        current_row_paint: _RowPaintDAO = _RowPaintDAO.for_row(row=row)
+        if current_row_paint == self._paint:
             return
-        self._repaint_cells(previous=self._paint, current=paint)
-        self._restyle(previous=self._paint, current=paint)
-        self._paint = paint
+        self._repaint_cells(previous_row_paint=self._paint, current_row_paint=current_row_paint)
+        self._restyle(previous_row_paint=self._paint, current_row_paint=current_row_paint)
+        self._paint = current_row_paint
 
-    def _repaint_cells(self, *, previous: _RowPaintDAO, current: _RowPaintDAO) -> None:
+    def _repaint_cells(self, *, previous_row_paint: _RowPaintDAO, current_row_paint: _RowPaintDAO) -> None:
         """Update the cells whose text changed.
 
         The glyph (2 cells), status word (11 cells) and label (``1fr``, one
@@ -158,28 +162,28 @@ class SubAgentFleetRow(ListItem):
         ``auto``-width session cell can change size.
 
         Args:
-            previous (_RowPaintDAO): What the row painted until now.
-            current (_RowPaintDAO): What the row paints from now on.
+            previous_row_paint (_RowPaintDAO): What the row painted until now.
+            current_row_paint (_RowPaintDAO): What the row paints from now on.
         """
         cell_changes: tuple[tuple[Static, str, str, bool], ...] = (
-            (self._status_glyph, previous.glyph, current.glyph, False),
-            (self._status_word, previous.word, current.word, False),
-            (self._session_id, previous.session, current.session, True),
-            (self._task_label, previous.label, current.label, False),
+            (self._status_glyph, previous_row_paint.glyph, current_row_paint.glyph, False),
+            (self._status_word, previous_row_paint.word, current_row_paint.word, False),
+            (self._session_id, previous_row_paint.session, current_row_paint.session, True),
+            (self._task_label, previous_row_paint.label, current_row_paint.label, False),
         )
         for cell, previous_text, current_text, size_can_change in cell_changes:
             if previous_text != current_text:
                 cell.update(content=current_text, layout=size_can_change)
 
-    def _restyle(self, *, previous: _RowPaintDAO, current: _RowPaintDAO) -> None:
+    def _restyle(self, *, previous_row_paint: _RowPaintDAO, current_row_paint: _RowPaintDAO) -> None:
         """Swap the row's status and summary classes in one style update, if they changed.
 
         Args:
-            previous (_RowPaintDAO): What the row painted until now.
-            current (_RowPaintDAO): What the row paints from now on.
+            previous_row_paint (_RowPaintDAO): What the row painted until now.
+            current_row_paint (_RowPaintDAO): What the row paints from now on.
         """
-        if previous.classes == current.classes:
+        if previous_row_paint.classes == current_row_paint.classes:
             return
-        self.remove_class(*(previous.classes - current.classes), update=False)
-        self.add_class(*(current.classes - previous.classes), update=False)
+        self.remove_class(*(previous_row_paint.classes - current_row_paint.classes), update=False)
+        self.add_class(*(current_row_paint.classes - previous_row_paint.classes), update=False)
         self.update_node_styles()

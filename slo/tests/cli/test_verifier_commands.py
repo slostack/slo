@@ -103,7 +103,11 @@ def test_install_runs_pipx_at_the_latest_tag_and_prints_the_version(
 @pytest.mark.parametrize(
     ("command", "expected"),
     [
-        (UPDATE_ALL, f"{NAME} updated: 0.1.0 -> 0.2.0\n{GO_NAME} skipped (not installed)\n"),
+        (
+            UPDATE_ALL,
+            f"{NAME} updated: 0.1.0 -> 0.2.0\n{GO_NAME} skipped (not installed)\n"
+            "slo-typescript-verifier skipped (not installed)\n",
+        ),
         (NAMED_UPDATE, f"{NAME} updated: 0.1.0 -> 0.2.0\n"),
     ],
     ids=["all", "named"],
@@ -131,7 +135,10 @@ def test_update_all_skips_verifiers_that_are_not_installed(
         TyperDispatch.update_verifiers(name=None, methods=methods_with(runner=runner, prefix=tmp_path)) == 0
     )
 
-    assert capsys.readouterr().out == f"{NAME} skipped (not installed)\n{GO_NAME} skipped (not installed)\n"
+    assert capsys.readouterr().out == (
+        f"{NAME} skipped (not installed)\n{GO_NAME} skipped (not installed)\n"
+        "slo-typescript-verifier skipped (not installed)\n"
+    )
     assert runner.journal == ["pipx list"]
 
 
@@ -174,7 +181,8 @@ def test_unknown_name_exits_1_listing_known_verifiers(
     assert command[1](name="slo-ruby-verifier", methods=methods_with(runner=runner, prefix=tmp_path)) == 1
 
     assert capsys.readouterr().err == (
-        f"{command[0]}: unknown verifier 'slo-ruby-verifier'; known verifiers: {NAME}, {GO_NAME}\n"
+        f"{command[0]}: unknown verifier 'slo-ruby-verifier'; "
+        f"known verifiers: {NAME}, {GO_NAME}, slo-typescript-verifier\n"
     )
     assert runner.calls == []
 

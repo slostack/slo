@@ -12,6 +12,7 @@ from src.cli.pipx_git_install import NoReleaseTagError
 __all__ = [
     "GOLANG_VERIFIER",
     "PYTHON_VERIFIER",
+    "TYPESCRIPT_VERIFIER",
     "VERIFIER_REPO_URL",
     "PYTHON_VERIFIER_REPO_URL",
     "PipxInstallError",
@@ -85,8 +86,8 @@ class VerifierRegistryEntry:
     """One installable verifier; ``name`` is also its executable."""
 
     name: str
-    language: Literal["python", "golang"]
-    install_method: Literal["pipx-git", "git-go"]
+    language: Literal["python", "golang", "typescript"]
+    install_method: Literal["pipx-git", "git-go", "git-npm"]
     repo_url: str
     subdirectory: str
 
@@ -143,12 +144,23 @@ GOLANG_VERIFIER: Final[VerifierRegistryEntry] = VerifierRegistryEntry(
     repo_url=VERIFIER_REPO_URL,
     subdirectory="golang",
 )
+TYPESCRIPT_VERIFIER: Final[VerifierRegistryEntry] = VerifierRegistryEntry(
+    name="slo-typescript-verifier",
+    language="typescript",
+    install_method="git-npm",
+    repo_url=VERIFIER_REPO_URL,
+    subdirectory="typescript",
+)
 
 
 class VerifierRegistry:
     """The verifiers slo can install."""
 
-    ENTRIES: ClassVar[tuple[VerifierRegistryEntry, ...]] = (PYTHON_VERIFIER, GOLANG_VERIFIER)
+    ENTRIES: ClassVar[tuple[VerifierRegistryEntry, ...]] = (
+        PYTHON_VERIFIER,
+        GOLANG_VERIFIER,
+        TYPESCRIPT_VERIFIER,
+    )
 
     @classmethod
     def entry_named(cls, *, name: str) -> VerifierRegistryEntry:

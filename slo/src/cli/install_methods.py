@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import tempfile
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
 from src.cli.pipx_git_install import (
+    CommandRunner,
     CompletedCommand,
     PipxGitInstaller,
     PipxGitSource,
@@ -22,6 +24,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "GitGoMethod",
+    "GitNpmMethod",
     "InstallMethod",
     "InstallMethods",
     "InstallStepError",
@@ -181,6 +184,93 @@ class GitGoMethod:
         return match[1]
 
 
+class GitNpmMethod:
+    """Clone the release tag, build and pack the package, install it into ~/.local, delete the clone."""
+
+    NOT_FOUND_AFTER_INSTALL: ClassVar[str] = "npm does not list it after a successful install"
+    MINIMUM_NODE: ClassVar[tuple[int, int]] = (22, 12)  # `engines` in typescript/package.json
+
+    def __init__(self, *, build: ReleaseBuild, prefix: Path) -> None:
+        """Keep the shared build steps and the npm prefix (production: ~/.local)."""
+        self.build: ReleaseBuild = build
+        self.prefix: Path = prefix  # production: ~/.local
+
+    def require_prerequisites(self) -> None:
+        """Require git, node and npm on PATH, and Node 22.12 or newer.
+
+        Raises:
+            PrerequisiteMissingError: git, node or npm is not on PATH (checked in that order).
+            InstallStepError: Node is older than 22.12, or its version cannot be read.
+            subprocess.CalledProcessError: `node --version` exited non-zero.
+        """
+        self.build.require_programs(programs=("git", "node", "npm"))
+        found: str = self.build.run(args=["node", "--version"], capture_output=True).strip()
+        match: re.Match[str] | None = re.match(pattern=r"v(\d+)\.(\d+)\.", string=found)
+        if match is None or (int(match[1]), int(match[2])) < self.MINIMUM_NODE:
+            raise InstallStepError(f"Node.js 22.12 or newer is required; found {found}")
+
+    def install_release(self, *, entry: VerifierRegistryEntry, tag: str) -> None:
+        """Build the tag's <subdirectory> package, pack it and install the tarball under prefix.
+
+        Raises:
+            subprocess.CalledProcessError: git clone or an npm step exited non-zero.
+            InstallStepError: `npm pack --json` printed unreadable output.
+            OSError: git or npm cannot be started.
+        """
+        with self.build.checkout(entry=entry, tag=tag) as package:
+            folder: str = str(package)
+            self.build.run(args=["npm", "ci", "--ignore-scripts", "--prefix", folder])
+            self.build.run(args=["npm", "run", "build", "--prefix", folder])
+            packed: str = self.build.run(
+                args=["npm", "pack", folder, "--json", "--pack-destination", folder], capture_output=True
+            )
+            tarball: Path = package / self._packed_filename(output=packed)
+            self.build.run(
+                args=[
+                    "npm",
+                    "install",
+                    "--global",
+                    "--prefix",
+                    str(self.prefix),
+                    "--ignore-scripts",
+                    str(tarball),
+                ]
+            )
+        self.build.installer.warn_when_local_bin_missing()
+
+    def installed_version(self, *, entry: VerifierRegistryEntry) -> str | None:
+        """Return the version npm lists under prefix, or None when npm is missing or does not list it.
+
+        Raises:
+            InstallStepError: `npm ls --json` printed unreadable output.
+            OSError: npm cannot be started.
+        """
+        runner: CommandRunner = self.build.installer.runner
+        if runner.which(program="npm") is None:
+            return None
+        # npm can report a missing prefix or unrelated broken packages and still emit usable JSON.
+        completed: CompletedCommand = runner.run(
+            args=["npm", "ls", "--global", "--prefix", str(self.prefix), "--json", "--depth=0"],
+            env=self.build.installer.environ,
+            capture_output=True,
+            timeout_seconds=None,
+        )
+        try:
+            package: dict[str, str] | None = (
+                json.loads(completed.stdout).get("dependencies", {}).get(entry.name)
+            )
+            return None if package is None else package["version"]
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            raise InstallStepError("npm ls --global --json returned unreadable output") from error
+
+    @staticmethod
+    def _packed_filename(*, output: str) -> str:
+        try:
+            return str(json.loads(output)[0]["filename"])
+        except (ValueError, KeyError, IndexError, TypeError) as error:
+            raise InstallStepError("npm pack --json returned unreadable output") from error
+
+
 class InstallMethods:
     """The install methods by name, plus the shared release-tag lookup."""
 
@@ -203,6 +293,7 @@ class InstallMethods:
             by_name={
                 "pipx-git": PipxGitMethod(installer=installer),
                 "git-go": GitGoMethod(build=build, prefix=prefix),
+                "git-npm": GitNpmMethod(build=build, prefix=prefix),
             },
         )
 

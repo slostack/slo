@@ -21,6 +21,9 @@ from tests.cli.command_runner_stubs import (
 )
 
 NAME: str = "slo-python-verifier"
+GO_NAME: str = "slo-golang-verifier"
+GO_PROGRAMS: dict[str, str] = {"git": "/usr/bin/git", "go": "/usr/bin/go"}
+GO_TAG: str = "abc\trefs/tags/v0.3.0\n"
 REPO: str = "https://gitlab.com/slostack/slo-verifier.git"
 TAGS_V020: str = TAGS_V010 + "def\trefs/tags/v0.2.0\n"
 PIPX: dict[str, str] = {"pipx": "/stub/pipx"}
@@ -97,9 +100,16 @@ def test_install_runs_pipx_at_the_latest_tag_and_prints_the_version(
     assert "UV_EXTRA_INDEX_URL" not in install.env
 
 
-@pytest.mark.parametrize("command", [UPDATE_ALL, NAMED_UPDATE], ids=["all", "named"])
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (UPDATE_ALL, f"{NAME} updated: 0.1.0 -> 0.2.0\n{GO_NAME} skipped (not installed)\n"),
+        (NAMED_UPDATE, f"{NAME} updated: 0.1.0 -> 0.2.0\n"),
+    ],
+    ids=["all", "named"],
+)
 def test_update_reinstalls_the_installed_verifier_at_the_latest_tag(
-    command: tuple[str, Command], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    command: tuple[str, Command], expected: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     runner: ScriptedCommandRunner = scripted(
         tags=ok(stdout=TAGS_V020), listing=[listed(version="0.1.0"), listed(version="0.2.0")]
@@ -107,7 +117,7 @@ def test_update_reinstalls_the_installed_verifier_at_the_latest_tag(
 
     assert command[1](name=NAME, methods=methods_with(runner=runner, prefix=tmp_path)) == 0
 
-    assert capsys.readouterr().out == f"{NAME} updated: 0.1.0 -> 0.2.0\n"
+    assert capsys.readouterr().out == expected
     requirement: str = runner.commands(program="pipx", subcommand="install")[0].args[-1]
     assert requirement.endswith("@v0.2.0#subdirectory=python")
 
@@ -121,7 +131,7 @@ def test_update_all_skips_verifiers_that_are_not_installed(
         TyperDispatch.update_verifiers(name=None, methods=methods_with(runner=runner, prefix=tmp_path)) == 0
     )
 
-    assert capsys.readouterr().out == f"{NAME} skipped (not installed)\n"
+    assert capsys.readouterr().out == f"{NAME} skipped (not installed)\n{GO_NAME} skipped (not installed)\n"
     assert runner.journal == ["pipx list"]
 
 
@@ -164,7 +174,7 @@ def test_unknown_name_exits_1_listing_known_verifiers(
     assert command[1](name="slo-ruby-verifier", methods=methods_with(runner=runner, prefix=tmp_path)) == 1
 
     assert capsys.readouterr().err == (
-        f"{command[0]}: unknown verifier 'slo-ruby-verifier'; known verifiers: {NAME}\n"
+        f"{command[0]}: unknown verifier 'slo-ruby-verifier'; known verifiers: {NAME}, {GO_NAME}\n"
     )
     assert runner.calls == []
 
@@ -244,3 +254,125 @@ def test_failed_install_step_exits_1_with_its_reason(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == f"slo install: could not install {NAME}: {reason}\n"
+
+
+def test_install_golang_verifier_prints_the_version(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    binary: Path = tmp_path / "bin" / GO_NAME
+    binary.parent.mkdir()
+    binary.touch()
+    runner: ScriptedCommandRunner = ScriptedCommandRunner(
+        answers={
+            ("git", "ls-remote"): [ok(stdout=GO_TAG)],
+            ("git", "clone"): [ok()],
+            ("go", "-C"): [ok()],
+            (str(binary), "--version"): [ok(stdout=f"{GO_NAME} 0.3.0\n")],
+        },
+        programs=GO_PROGRAMS,
+    )
+    assert (
+        TyperDispatch.install_verifier(name=GO_NAME, methods=methods_with(runner=runner, prefix=tmp_path))
+        == 0
+    )
+    assert capsys.readouterr().out == f"{GO_NAME} 0.3.0 installed\n"
+    assert runner.journal == ["git ls-remote", "git clone", "go -C", f"{binary} --version"]
+
+
+@pytest.mark.parametrize(("programs", "missing"), [({"git": "/usr/bin/git"}, "go"), ({}, "git")])
+def test_install_golang_verifier_without_go_exits_1(
+    programs: dict[str, str], missing: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runner: ScriptedCommandRunner = ScriptedCommandRunner(answers={}, programs=programs)
+    assert (
+        TyperDispatch.install_verifier(name=GO_NAME, methods=methods_with(runner=runner, prefix=tmp_path))
+        == 1
+    )
+    assert (
+        capsys.readouterr().err
+        == f"slo install: {missing} is required but was not found on PATH; install {missing}, then re-run this command\n"
+    )
+    assert runner.calls == []
+
+
+@pytest.mark.parametrize(
+    ("clone", "build", "present", "reason"),
+    [
+        (failed(returncode=128), ok(), False, "'git clone' exited with code 128"),
+        (ok(), failed(returncode=1), False, "'go -C' exited with code 1"),
+        (ok(), ok(), True, f"{GO_NAME} --version returned unreadable output"),
+        (ok(), ok(), False, "the binary is missing after a successful install"),
+    ],
+)
+def test_failed_golang_install_step_exits_1_with_its_reason(
+    clone: ScriptedAnswer,
+    build: ScriptedAnswer,
+    present: bool,
+    reason: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    binary: Path = tmp_path / "bin" / GO_NAME
+    if present:
+        binary.parent.mkdir()
+        binary.touch()
+    runner: ScriptedCommandRunner = ScriptedCommandRunner(
+        answers={
+            ("git", "ls-remote"): [ok(stdout=GO_TAG)],
+            ("git", "clone"): [clone],
+            ("go", "-C"): [build],
+            (str(binary), "--version"): [ok(stdout="hello\n")],
+        },
+        programs=GO_PROGRAMS,
+    )
+    assert (
+        TyperDispatch.install_verifier(name=GO_NAME, methods=methods_with(runner=runner, prefix=tmp_path))
+        == 1
+    )
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"slo install: could not install {GO_NAME}: {reason}\n"
+
+
+def test_named_update_of_golang_verifier_reinstalls_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    binary: Path = tmp_path / "bin" / GO_NAME
+    binary.parent.mkdir()
+    binary.touch()
+    runner: ScriptedCommandRunner = ScriptedCommandRunner(
+        answers={
+            ("git", "ls-remote"): [ok(stdout="abc\trefs/tags/v0.4.0\n")],
+            ("git", "clone"): [ok()],
+            ("go", "-C"): [ok()],
+            (str(binary), "--version"): [ok(stdout=f"{GO_NAME} 0.3.0\n"), ok(stdout=f"{GO_NAME} 0.4.0\n")],
+        },
+        programs=GO_PROGRAMS,
+    )
+    assert (
+        TyperDispatch.update_verifiers(name=GO_NAME, methods=methods_with(runner=runner, prefix=tmp_path))
+        == 0
+    )
+    assert capsys.readouterr().out == f"{GO_NAME} updated: 0.3.0 -> 0.4.0\n"
+    assert runner.journal == [
+        f"{binary} --version",
+        "git ls-remote",
+        "git clone",
+        "go -C",
+        f"{binary} --version",
+    ]
+
+
+def test_named_update_of_missing_golang_verifier_exits_1(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runner: ScriptedCommandRunner = ScriptedCommandRunner(answers={}, programs={})
+    assert (
+        TyperDispatch.update_verifiers(name=GO_NAME, methods=methods_with(runner=runner, prefix=tmp_path))
+        == 1
+    )
+    assert (
+        capsys.readouterr().err
+        == f"slo verifier update: {GO_NAME} is not installed; run: slo install {GO_NAME}\n"
+    )
+    assert runner.calls == []

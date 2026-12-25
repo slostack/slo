@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
@@ -19,7 +20,14 @@ from src.cli.pipx_git_install import (
 if TYPE_CHECKING:
     from src.cli.verifier_registry import VerifierRegistryEntry
 
-__all__ = ["InstallMethod", "InstallMethods", "InstallStepError", "PipxGitMethod", "ReleaseBuild"]
+__all__ = [
+    "GitGoMethod",
+    "InstallMethod",
+    "InstallMethods",
+    "InstallStepError",
+    "PipxGitMethod",
+    "ReleaseBuild",
+]
 
 
 class InstallStepError(ValueError):
@@ -130,6 +138,49 @@ class ReleaseBuild:
         return completed.stdout
 
 
+class GitGoMethod:
+    """Clone the release tag, `go install` the command into ~/.local/bin, delete the clone."""
+
+    NOT_FOUND_AFTER_INSTALL: ClassVar[str] = "the binary is missing after a successful install"
+
+    def __init__(self, *, build: ReleaseBuild, prefix: Path) -> None:
+        """Keep the shared build steps; binaries go to prefix/bin (production: ~/.local/bin)."""
+        self.build: ReleaseBuild = build
+        self.bin_dir: Path = prefix / "bin"
+
+    def require_prerequisites(self) -> None:
+        """Raise PrerequisiteMissingError naming git or go, whichever is missing first."""
+        self.build.require_programs(programs=("git", "go"))
+
+    def install_release(self, *, entry: VerifierRegistryEntry, tag: str) -> None:
+        """Build ./cmd/<entry.name> from the tag's <subdirectory> with GOBIN=bin_dir.
+
+        Raises:
+            subprocess.CalledProcessError: git clone or go install exited non-zero.
+            OSError: git or go cannot be started.
+        """
+        environment: dict[str, str] = {**self.build.installer.environ, "GOBIN": str(self.bin_dir)}
+        with self.build.checkout(entry=entry, tag=tag) as package:
+            self.build.run(args=["go", "-C", str(package), "install", f"./cmd/{entry.name}"], env=environment)
+        self.build.installer.warn_when_local_bin_missing()
+
+    def installed_version(self, *, entry: VerifierRegistryEntry) -> str | None:
+        """Run `<bin_dir>/<name> --version`; None when the file does not exist.
+
+        Raises:
+            InstallStepError: The output is not "<name> X.Y.Z".
+            subprocess.CalledProcessError: The binary exited non-zero.
+        """
+        binary: Path = self.bin_dir / entry.name
+        if not binary.is_file():
+            return None
+        output: str = self.build.run(args=[str(binary), "--version"], capture_output=True)
+        match: re.Match[str] | None = re.fullmatch(rf"{re.escape(entry.name)} (\d+\.\d+\.\d+)\s*", output)
+        if match is None:
+            raise InstallStepError(f"{entry.name} --version returned unreadable output")
+        return match[1]
+
+
 class InstallMethods:
     """The install methods by name, plus the shared release-tag lookup."""
 
@@ -146,10 +197,12 @@ class InstallMethods:
     @classmethod
     def with_prefix(cls, *, installer: PipxGitInstaller, prefix: Path) -> InstallMethods:
         """Build every method; tests pass a scripted installer and a temporary prefix."""
+        build: ReleaseBuild = ReleaseBuild(installer=installer)
         return cls(
             installer=installer,
             by_name={
                 "pipx-git": PipxGitMethod(installer=installer),
+                "git-go": GitGoMethod(build=build, prefix=prefix),
             },
         )
 

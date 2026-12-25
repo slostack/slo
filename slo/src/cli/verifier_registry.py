@@ -72,7 +72,7 @@ def _failure_reason(*, error: Exception) -> str:
             return f"'{' '.join(cmd[:2])}' timed out after {seconds:g} s"
         case OSError(filename=filename, strerror=strerror):
             return f"could not start '{filename}': {strerror}"
-        case InstallStepError():
+        case InstallStepError():  # new; before ValueError, because it is one
             return str(error)
         case ValueError():
             return "pipx list --json returned unreadable output"
@@ -106,7 +106,7 @@ class VerifierRegistryEntry:
         """
         method: InstallMethod = methods.method_for(entry=self)
         try:
-            method.require_prerequisites()
+            method.require_prerequisites()  # PrerequisiteMissingError is not in _INSTALL_FAILURES: the CLI prints it
             tag: str = methods.latest_release_tag(repo_url=self.repo_url)
             method.install_release(entry=self, tag=tag)
             version: str | None = method.installed_version(entry=self)

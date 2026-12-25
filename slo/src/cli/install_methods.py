@@ -78,7 +78,7 @@ class PipxGitMethod:
 
 
 class ReleaseBuild:
-    """Shared release build steps: required programs, the clone of the release tag, one build step."""
+    """The steps git-go and git-npm share: required programs, the clone of the release tag, one build step."""
 
     def __init__(self, *, installer: PipxGitInstaller) -> None:
         """Keep the installer: it owns the runner, the environment and the git environment."""

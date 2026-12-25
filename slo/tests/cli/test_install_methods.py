@@ -64,7 +64,7 @@ class TestGitGoMethod:
         )
         assert clone.env["GIT_TERMINAL_PROMPT"] == "0"
         assert install.args == ("go", "-C", str(source / "golang"), "install", "./cmd/slo-golang-verifier")
-        assert install.env["GOBIN"] == str(tmp_path / "bin")
+        assert install.env == {**method.build.installer.environ, "GOBIN": str(tmp_path / "bin")}
         assert not source.parent.exists()
 
     def test_clone_is_deleted_when_go_install_fails(self, tmp_path: Path) -> None:

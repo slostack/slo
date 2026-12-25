@@ -97,9 +97,16 @@ def test_install_runs_pipx_at_the_latest_tag_and_prints_the_version(
     assert "UV_EXTRA_INDEX_URL" not in install.env
 
 
-@pytest.mark.parametrize("command", [UPDATE_ALL, NAMED_UPDATE], ids=["all", "named"])
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (UPDATE_ALL, f"{NAME} updated: 0.1.0 -> 0.2.0\nslo-typescript-verifier skipped (not installed)\n"),
+        (NAMED_UPDATE, f"{NAME} updated: 0.1.0 -> 0.2.0\n"),
+    ],
+    ids=["all", "named"],
+)
 def test_update_reinstalls_the_installed_verifier_at_the_latest_tag(
-    command: tuple[str, Command], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    command: tuple[str, Command], expected: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     runner: ScriptedCommandRunner = scripted(
         tags=ok(stdout=TAGS_V020), listing=[listed(version="0.1.0"), listed(version="0.2.0")]
@@ -107,7 +114,7 @@ def test_update_reinstalls_the_installed_verifier_at_the_latest_tag(
 
     assert command[1](name=NAME, methods=methods_with(runner=runner, prefix=tmp_path)) == 0
 
-    assert capsys.readouterr().out == f"{NAME} updated: 0.1.0 -> 0.2.0\n"
+    assert capsys.readouterr().out == expected
     requirement: str = runner.commands(program="pipx", subcommand="install")[0].args[-1]
     assert requirement.endswith("@v0.2.0#subdirectory=python")
 
@@ -121,7 +128,9 @@ def test_update_all_skips_verifiers_that_are_not_installed(
         TyperDispatch.update_verifiers(name=None, methods=methods_with(runner=runner, prefix=tmp_path)) == 0
     )
 
-    assert capsys.readouterr().out == f"{NAME} skipped (not installed)\n"
+    assert capsys.readouterr().out == (
+        f"{NAME} skipped (not installed)\nslo-typescript-verifier skipped (not installed)\n"
+    )
     assert runner.journal == ["pipx list"]
 
 
@@ -164,7 +173,7 @@ def test_unknown_name_exits_1_listing_known_verifiers(
     assert command[1](name="slo-ruby-verifier", methods=methods_with(runner=runner, prefix=tmp_path)) == 1
 
     assert capsys.readouterr().err == (
-        f"{command[0]}: unknown verifier 'slo-ruby-verifier'; known verifiers: {NAME}\n"
+        f"{command[0]}: unknown verifier 'slo-ruby-verifier'; known verifiers: {NAME}, slo-typescript-verifier\n"
     )
     assert runner.calls == []
 

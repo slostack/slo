@@ -8,6 +8,7 @@ from typing import Callable
 
 import pytest
 
+from src.cli.install_methods import InstallMethods
 from src.cli.pipx_git_install import PipxGitInstaller
 from src.cli.typer_dispatch import TyperDispatch
 from tests.cli.command_runner_stubs import (
@@ -29,6 +30,11 @@ Command = Callable[..., int]
 def installer_with(*, runner: ScriptedCommandRunner) -> PipxGitInstaller:
     """Real installer, scripted programs; PATH contains ~/.local/bin so no warning prints."""
     return PipxGitInstaller(runner=runner, environ={"PATH": str(Path.home() / ".local" / "bin")})
+
+
+def methods_with(*, runner: ScriptedCommandRunner, prefix: Path) -> InstallMethods:
+    """Real install methods over scripted programs; binaries live under prefix/bin."""
+    return InstallMethods.with_prefix(installer=installer_with(runner=runner), prefix=prefix)
 
 
 def listed(*, version: str | None) -> ScriptedAnswer:
@@ -54,25 +60,26 @@ def scripted(
 
 INSTALL: tuple[str, Command] = (
     "slo install",
-    lambda *, name, installer: TyperDispatch.install_verifier(name=name, installer=installer),
+    lambda *, name, methods: TyperDispatch.install_verifier(name=name, methods=methods),
 )
 NAMED_UPDATE: tuple[str, Command] = (
     "slo verifier update",
-    lambda *, name, installer: TyperDispatch.update_verifiers(name=name, installer=installer),
+    lambda *, name, methods: TyperDispatch.update_verifiers(name=name, methods=methods),
 )
 UPDATE_ALL: tuple[str, Command] = (
     "slo verifier update",
-    lambda *, name, installer: TyperDispatch.update_verifiers(name=None, installer=installer),
+    lambda *, name, methods: TyperDispatch.update_verifiers(name=None, methods=methods),
 )
 
 
 def test_install_runs_pipx_at_the_latest_tag_and_prints_the_version(
+    tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     runner: ScriptedCommandRunner = scripted()
-    installer: PipxGitInstaller = installer_with(runner=runner)
+    methods: InstallMethods = methods_with(runner=runner, prefix=tmp_path)
 
-    assert TyperDispatch.install_verifier(name=NAME, installer=installer) == 0
+    assert TyperDispatch.install_verifier(name=NAME, methods=methods) == 0
 
     assert capsys.readouterr().out == f"{NAME} 0.1.0 installed\n"
     assert runner.journal == ["git ls-remote", "pipx install", "pipx list"]
@@ -82,7 +89,7 @@ def test_install_runs_pipx_at_the_latest_tag_and_prints_the_version(
         "install",
         "--force",
         "--python",
-        installer.pinned_python(),
+        methods.installer.pinned_python(),
         f"git+{REPO}@v0.1.0#subdirectory=python",
     )
     assert install.capture_output is False
@@ -92,34 +99,41 @@ def test_install_runs_pipx_at_the_latest_tag_and_prints_the_version(
 
 @pytest.mark.parametrize("command", [UPDATE_ALL, NAMED_UPDATE], ids=["all", "named"])
 def test_update_reinstalls_the_installed_verifier_at_the_latest_tag(
-    command: tuple[str, Command], capsys: pytest.CaptureFixture[str]
+    command: tuple[str, Command], tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     runner: ScriptedCommandRunner = scripted(
         tags=ok(stdout=TAGS_V020), listing=[listed(version="0.1.0"), listed(version="0.2.0")]
     )
 
-    assert command[1](name=NAME, installer=installer_with(runner=runner)) == 0
+    assert command[1](name=NAME, methods=methods_with(runner=runner, prefix=tmp_path)) == 0
 
     assert capsys.readouterr().out == f"{NAME} updated: 0.1.0 -> 0.2.0\n"
     requirement: str = runner.commands(program="pipx", subcommand="install")[0].args[-1]
     assert requirement.endswith("@v0.2.0#subdirectory=python")
 
 
-def test_update_all_skips_verifiers_that_are_not_installed(capsys: pytest.CaptureFixture[str]) -> None:
+def test_update_all_skips_verifiers_that_are_not_installed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     runner: ScriptedCommandRunner = scripted(listing=[listed(version=None)])
 
-    assert TyperDispatch.update_verifiers(name=None, installer=installer_with(runner=runner)) == 0
+    assert (
+        TyperDispatch.update_verifiers(name=None, methods=methods_with(runner=runner, prefix=tmp_path)) == 0
+    )
 
     assert capsys.readouterr().out == f"{NAME} skipped (not installed)\n"
     assert runner.journal == ["pipx list"]
 
 
 def test_named_update_of_a_verifier_that_is_not_installed_exits_1(
+    tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     runner: ScriptedCommandRunner = scripted(listing=[listed(version=None)])
 
-    assert TyperDispatch.update_verifiers(name=NAME, installer=installer_with(runner=runner)) == 1
+    assert (
+        TyperDispatch.update_verifiers(name=NAME, methods=methods_with(runner=runner, prefix=tmp_path)) == 1
+    )
 
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -129,11 +143,11 @@ def test_named_update_of_a_verifier_that_is_not_installed_exits_1(
 
 @pytest.mark.parametrize("command", [INSTALL, UPDATE_ALL], ids=["install", "update-all"])
 def test_missing_pipx_exits_1_naming_pipx_before_any_command(
-    command: tuple[str, Command], capsys: pytest.CaptureFixture[str]
+    command: tuple[str, Command], tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     runner: ScriptedCommandRunner = scripted(programs={})
 
-    assert command[1](name=NAME, installer=installer_with(runner=runner)) == 1
+    assert command[1](name=NAME, methods=methods_with(runner=runner, prefix=tmp_path)) == 1
 
     assert capsys.readouterr().err == (
         f"{command[0]}: pipx is required but was not found on PATH; install pipx, then re-run this command\n"
@@ -143,11 +157,11 @@ def test_missing_pipx_exits_1_naming_pipx_before_any_command(
 
 @pytest.mark.parametrize("command", [INSTALL, NAMED_UPDATE], ids=["install", "update"])
 def test_unknown_name_exits_1_listing_known_verifiers(
-    command: tuple[str, Command], capsys: pytest.CaptureFixture[str]
+    command: tuple[str, Command], tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     runner: ScriptedCommandRunner = scripted(programs={})
 
-    assert command[1](name="slo-ruby-verifier", installer=installer_with(runner=runner)) == 1
+    assert command[1](name="slo-ruby-verifier", methods=methods_with(runner=runner, prefix=tmp_path)) == 1
 
     assert capsys.readouterr().err == (
         f"{command[0]}: unknown verifier 'slo-ruby-verifier'; known verifiers: {NAME}\n"
@@ -155,10 +169,14 @@ def test_unknown_name_exits_1_listing_known_verifiers(
     assert runner.calls == []
 
 
-def test_pipx_failure_exits_1_naming_the_failed_step(capsys: pytest.CaptureFixture[str]) -> None:
+def test_pipx_failure_exits_1_naming_the_failed_step(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     runner: ScriptedCommandRunner = scripted(install=failed(returncode=1))
 
-    assert TyperDispatch.install_verifier(name=NAME, installer=installer_with(runner=runner)) == 1
+    assert (
+        TyperDispatch.install_verifier(name=NAME, methods=methods_with(runner=runner, prefix=tmp_path)) == 1
+    )
 
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -166,10 +184,12 @@ def test_pipx_failure_exits_1_naming_the_failed_step(capsys: pytest.CaptureFixtu
     assert runner.journal == ["git ls-remote", "pipx install"]
 
 
-def test_repository_without_release_tags_exits_1(capsys: pytest.CaptureFixture[str]) -> None:
+def test_repository_without_release_tags_exits_1(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     runner: ScriptedCommandRunner = scripted(tags=ok())
 
-    assert TyperDispatch.install_verifier(name=NAME, installer=installer_with(runner=runner)) == 1
+    assert (
+        TyperDispatch.install_verifier(name=NAME, methods=methods_with(runner=runner, prefix=tmp_path)) == 1
+    )
 
     assert capsys.readouterr().err == (
         f"slo install: could not install {NAME}: no vX.Y.Z release tags found on {REPO}\n"
@@ -177,20 +197,24 @@ def test_repository_without_release_tags_exits_1(capsys: pytest.CaptureFixture[s
     assert runner.journal == ["git ls-remote"]
 
 
-def test_unreadable_pipx_state_exits_1(capsys: pytest.CaptureFixture[str]) -> None:
+def test_unreadable_pipx_state_exits_1(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     runner: ScriptedCommandRunner = scripted(listing=[failed(returncode=1)])
 
-    assert TyperDispatch.update_verifiers(name=None, installer=installer_with(runner=runner)) == 1
+    assert (
+        TyperDispatch.update_verifiers(name=None, methods=methods_with(runner=runner, prefix=tmp_path)) == 1
+    )
 
     assert capsys.readouterr().err == (
         f"slo verifier update: could not install {NAME}: 'pipx list' exited with code 1\n"
     )
 
 
-def test_missing_git_exits_1_naming_git(capsys: pytest.CaptureFixture[str]) -> None:
+def test_missing_git_exits_1_naming_git(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     runner: ScriptedCommandRunner = scripted(tags=FileNotFoundError(2, "No such file or directory", "git"))
 
-    assert TyperDispatch.install_verifier(name=NAME, installer=installer_with(runner=runner)) == 1
+    assert (
+        TyperDispatch.install_verifier(name=NAME, methods=methods_with(runner=runner, prefix=tmp_path)) == 1
+    )
 
     assert capsys.readouterr().err == (
         f"slo install: could not install {NAME}: could not start 'git': No such file or directory\n"
@@ -211,9 +235,11 @@ def test_missing_git_exits_1_naming_git(capsys: pytest.CaptureFixture[str]) -> N
     ids=["timeout", "unreadable-list", "not-listed"],
 )
 def test_failed_install_step_exits_1_with_its_reason(
-    runner: ScriptedCommandRunner, reason: str, capsys: pytest.CaptureFixture[str]
+    runner: ScriptedCommandRunner, reason: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert TyperDispatch.install_verifier(name=NAME, installer=installer_with(runner=runner)) == 1
+    assert (
+        TyperDispatch.install_verifier(name=NAME, methods=methods_with(runner=runner, prefix=tmp_path)) == 1
+    )
 
     captured = capsys.readouterr()
     assert captured.out == ""

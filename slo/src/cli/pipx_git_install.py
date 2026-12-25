@@ -176,7 +176,7 @@ class PipxGitInstaller:
         args: list[str] = ["git", "ls-remote", *options, repo_url]
         completed: CompletedCommand = self.runner.run(
             args=args,
-            env=self._git_environment(),
+            env=self.git_environment(),
             capture_output=True,
             timeout_seconds=self.REMOTE_TIMEOUT_SECONDS,
         )
@@ -239,7 +239,7 @@ class PipxGitInstaller:
         )
         if completed.returncode != 0:
             raise subprocess.CalledProcessError(returncode=completed.returncode, cmd=args)
-        self._warn_when_local_bin_missing()
+        self.warn_when_local_bin_missing()
 
     def installed_version(self, *, package: str) -> str | None:
         """Return the pipx-installed version of package, or None when pipx does not list it.
@@ -292,8 +292,8 @@ class PipxGitInstaller:
             return None
         return completed.stdout.strip() or None
 
-    def _git_environment(self) -> dict[str, str]:
-        """Keep existing Git auth, but prevent interactive and stalled HTTP fetches."""
+    def git_environment(self) -> dict[str, str]:
+        """Return a copy of the environment preserving Git auth but preventing prompts and stalled fetches."""
         env: dict[str, str] = dict(self.environ)
         env["GIT_TERMINAL_PROMPT"] = "0"
         env.setdefault("GIT_HTTP_LOW_SPEED_LIMIT", "1")
@@ -307,7 +307,7 @@ class PipxGitInstaller:
         so a stale pyenv shim would abort the install. The index goes ahead of extra
         indexes the caller already configured.
         """
-        env: dict[str, str] = self._git_environment()
+        env: dict[str, str] = self.git_environment()
         if "PIPX_DEFAULT_BACKEND" not in env and self._uv_present_but_broken():
             env["PIPX_DEFAULT_BACKEND"] = "pip"
         if source.package_index_url:
@@ -326,7 +326,8 @@ class PipxGitInstaller:
             return True
         return completed.returncode != 0
 
-    def _warn_when_local_bin_missing(self) -> None:
+    def warn_when_local_bin_missing(self) -> None:
+        """Warn on stderr if the local executable directory is absent from PATH."""
         local_bin: str = str(Path.home() / ".local" / "bin")
         if local_bin in self.environ.get("PATH", "").split(os.pathsep):
             return

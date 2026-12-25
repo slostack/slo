@@ -6,10 +6,13 @@ import subprocess
 from dataclasses import dataclass
 from typing import ClassVar, Final, Literal, Sequence
 
-from src.cli.pipx_git_install import NoReleaseTagError, PipxGitInstaller, PipxGitSource
+from src.cli.install_methods import InstallMethod, InstallMethods, InstallStepError
+from src.cli.pipx_git_install import NoReleaseTagError
 
 __all__ = [
+    "GOLANG_VERIFIER",
     "PYTHON_VERIFIER",
+    "VERIFIER_REPO_URL",
     "PYTHON_VERIFIER_REPO_URL",
     "PipxInstallError",
     "UnknownVerifierError",
@@ -19,7 +22,8 @@ __all__ = [
     "VerifierRegistryEntry",
 ]
 
-PYTHON_VERIFIER_REPO_URL: Final[str] = "https://gitlab.com/slostack/slo-verifier.git"
+VERIFIER_REPO_URL: Final[str] = "https://gitlab.com/slostack/slo-verifier.git"
+PYTHON_VERIFIER_REPO_URL: Final[str] = VERIFIER_REPO_URL  # kept: public name
 
 
 class VerifierDistributionError(Exception):
@@ -35,7 +39,7 @@ class UnknownVerifierError(VerifierDistributionError):
 
 
 class VerifierNotInstalledError(VerifierDistributionError):
-    """A named update of a verifier pipx does not list."""
+    """A named update of a verifier that is not installed."""
 
     def __init__(self, *, name: str) -> None:
         """Say how to install it."""
@@ -43,7 +47,7 @@ class VerifierNotInstalledError(VerifierDistributionError):
 
 
 class PipxInstallError(VerifierDistributionError):
-    """A git or pipx step failed."""
+    """An install step failed."""
 
     def __init__(self, *, name: str, reason: str) -> None:
         """Name the verifier and the reason."""
@@ -68,6 +72,8 @@ def _failure_reason(*, error: Exception) -> str:
             return f"'{' '.join(cmd[:2])}' timed out after {seconds:g} s"
         case OSError(filename=filename, strerror=strerror):
             return f"could not start '{filename}': {strerror}"
+        case InstallStepError():  # new; before ValueError, because it is one
+            return str(error)
         case ValueError():
             return "pipx list --json returned unreadable output"
         case _:
@@ -76,46 +82,49 @@ def _failure_reason(*, error: Exception) -> str:
 
 @dataclass(frozen=True)
 class VerifierRegistryEntry:
-    """One installable verifier; ``name`` is also its pipx package and executable."""
+    """One installable verifier; ``name`` is also its executable."""
 
     name: str
-    language: Literal["python"]
-    install_method: Literal["pipx-git"]
+    language: Literal["python", "golang"]
+    install_method: Literal["pipx-git", "git-go"]
     repo_url: str
     subdirectory: str
 
-    def install_latest(self, *, installer: PipxGitInstaller) -> str:
-        """Install this verifier at its latest release tag.
+    def install_latest(self, *, methods: InstallMethods) -> str:
+        """Check prerequisites, install at the latest tag, return the installed version.
 
         Args:
-            installer: Runs git and pipx.
+            methods (InstallMethods): The install methods and the release-tag lookup.
 
         Returns:
-            The version pipx now lists.
+            str: The version the method now finds.
 
         Raises:
-            PipxInstallError: A git or pipx step failed.
+            PrerequisiteMissingError: A program the method needs is not on PATH.
+            PipxInstallError: A git, pipx, go, node or npm step failed, Node is too old,
+                or the installed copy cannot be read.
         """
+        method: InstallMethod = methods.method_for(entry=self)
         try:
-            tag: str = installer.latest_release_tag(repo_url=self.repo_url)
-            installer.install(
-                source=PipxGitSource(repo_url=self.repo_url, subdirectory=self.subdirectory), ref=tag
-            )
-            version: str | None = installer.installed_version(package=self.name)
+            method.require_prerequisites()  # PrerequisiteMissingError is not in _INSTALL_FAILURES: the CLI prints it
+            tag: str = methods.latest_release_tag(repo_url=self.repo_url)
+            method.install_release(entry=self, tag=tag)
+            version: str | None = method.installed_version(entry=self)
         except _INSTALL_FAILURES as error:
             raise PipxInstallError(name=self.name, reason=_failure_reason(error=error)) from error
         if version is None:
-            raise PipxInstallError(name=self.name, reason="pipx does not list it after a successful install")
+            raise PipxInstallError(name=self.name, reason=method.NOT_FOUND_AFTER_INSTALL)
         return version
 
-    def installed_version(self, *, installer: PipxGitInstaller) -> str | None:
-        """Return the installed version, or None when pipx does not list this verifier.
+    def installed_version(self, *, methods: InstallMethods) -> str | None:
+        """Return the installed version, or None when the method finds no installed copy.
 
         Raises:
-            PipxInstallError: ``pipx list`` failed.
+            PrerequisiteMissingError: pipx-git only: pipx is not on PATH.
+            PipxInstallError: Reading the installed version failed.
         """
         try:
-            return installer.installed_version(package=self.name)
+            return methods.method_for(entry=self).installed_version(entry=self)
         except _INSTALL_FAILURES as error:
             raise PipxInstallError(name=self.name, reason=_failure_reason(error=error)) from error
 
@@ -124,15 +133,22 @@ PYTHON_VERIFIER: Final[VerifierRegistryEntry] = VerifierRegistryEntry(
     name="slo-python-verifier",
     language="python",
     install_method="pipx-git",
-    repo_url=PYTHON_VERIFIER_REPO_URL,
+    repo_url=VERIFIER_REPO_URL,
     subdirectory="python",
+)
+GOLANG_VERIFIER: Final[VerifierRegistryEntry] = VerifierRegistryEntry(
+    name="slo-golang-verifier",
+    language="golang",
+    install_method="git-go",
+    repo_url=VERIFIER_REPO_URL,
+    subdirectory="golang",
 )
 
 
 class VerifierRegistry:
     """The verifiers slo can install."""
 
-    ENTRIES: ClassVar[tuple[VerifierRegistryEntry, ...]] = (PYTHON_VERIFIER,)
+    ENTRIES: ClassVar[tuple[VerifierRegistryEntry, ...]] = (PYTHON_VERIFIER, GOLANG_VERIFIER)
 
     @classmethod
     def entry_named(cls, *, name: str) -> VerifierRegistryEntry:

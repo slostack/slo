@@ -6,7 +6,7 @@ src/cli/app.py (`_install`, `verifier_app`) and dispatch through src/cli/typer_d
 
 from __future__ import annotations
 
-from src.cli.pipx_git_install import PipxGitInstaller
+from src.cli.install_methods import InstallMethods
 from src.cli.verifier_registry import VerifierNotInstalledError, VerifierRegistry, VerifierRegistryEntry
 
 __all__ = ["InstallVerifierAppService", "UpdateVerifiersAppService"]
@@ -15,45 +15,42 @@ __all__ = ["InstallVerifierAppService", "UpdateVerifiersAppService"]
 class InstallVerifierAppService:
     """Install one registered verifier at its latest release."""
 
-    def __init__(self, *, name: str, installer: PipxGitInstaller) -> None:
-        """Take the verifier name and the installer that runs git and pipx."""
+    def __init__(self, *, name: str, methods: InstallMethods) -> None:
+        """Take the verifier name and the install methods."""
         self.name: str = name
-        self.installer: PipxGitInstaller = installer
+        self.methods: InstallMethods = methods
 
     def invoke(self) -> str:
-        """Return the line to print, e.g. 'slo-python-verifier 0.1.0 installed'.
+        """Return the line to print, e.g. 'slo-python-verifier 0.3.0 installed'.
 
         Raises:
             UnknownVerifierError: name is not in the registry.
-            PrerequisiteMissingError: pipx is not on PATH.
-            PipxInstallError: a git or pipx step failed.
+            PrerequisiteMissingError: a program the entry's method needs is not on PATH.
+            PipxInstallError: an install step failed.
         """
         entry: VerifierRegistryEntry = VerifierRegistry.entry_named(name=self.name)
-        self.installer.require_pipx()
-        version: str = entry.install_latest(installer=self.installer)
+        version: str = entry.install_latest(methods=self.methods)
         return f"{entry.name} {version} installed"
 
 
 class UpdateVerifiersAppService:
     """Reinstall installed verifiers at their latest release; skip the rest."""
 
-    def __init__(self, *, name: str | None, installer: PipxGitInstaller) -> None:
-        """Take one verifier name, or None for all, and the installer."""
+    def __init__(self, *, name: str | None, methods: InstallMethods) -> None:
+        """Take one verifier name, or None for all, and the install methods."""
         self.name: str | None = name
-        self.installer: PipxGitInstaller = installer
+        self.methods: InstallMethods = methods
 
     def invoke(self) -> list[str]:
         """Return one output line per selected verifier, in registry order.
 
         Raises:
             UnknownVerifierError: name is not in the registry.
-            PrerequisiteMissingError: pipx is not on PATH.
+            PrerequisiteMissingError: a program a method needs is not on PATH (pipx is checked before `pipx list`).
             VerifierNotInstalledError: the named verifier is not installed.
-            PipxInstallError: a git or pipx step failed; later verifiers are not touched.
+            PipxInstallError: an install step failed; later verifiers are not touched.
         """
-        entries: tuple[VerifierRegistryEntry, ...] = self._selected_entries()
-        self.installer.require_pipx()
-        return [self._update(entry=entry) for entry in entries]
+        return [self._update(entry=entry) for entry in self._selected_entries()]
 
     def _selected_entries(self) -> tuple[VerifierRegistryEntry, ...]:
         if self.name is None:
@@ -61,10 +58,10 @@ class UpdateVerifiersAppService:
         return (VerifierRegistry.entry_named(name=self.name),)
 
     def _update(self, *, entry: VerifierRegistryEntry) -> str:
-        previous: str | None = entry.installed_version(installer=self.installer)
+        previous: str | None = entry.installed_version(methods=self.methods)
         if previous is None:
             return self._not_installed(entry=entry)
-        current: str = entry.install_latest(installer=self.installer)
+        current: str = entry.install_latest(methods=self.methods)
         return f"{entry.name} updated: {previous} -> {current}"
 
     def _not_installed(self, *, entry: VerifierRegistryEntry) -> str:

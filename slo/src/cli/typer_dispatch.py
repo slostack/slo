@@ -52,7 +52,8 @@ from src.cli.headless_logging import headless_logging
 from uuid import uuid4
 
 from src.cli.headless_request import resolve_session_id, validate_session_id
-from src.cli.pipx_git_install import PipxGitInstaller, PrerequisiteMissingError
+from src.cli.install_methods import InstallMethods
+from src.cli.pipx_git_install import PrerequisiteMissingError
 from src.cli.session_config import InteractiveSessionConfig
 from src.cli.update import Updater
 from src.cli.verifier_commands import InstallVerifierAppService, UpdateVerifiersAppService
@@ -451,18 +452,18 @@ class TyperDispatch:
         Updater.invoke(development=development, ref=ref)
 
     @classmethod
-    def install_verifier(cls, *, name: str, installer: Optional[PipxGitInstaller] = None) -> int:
+    def install_verifier(cls, *, name: str, methods: Optional[InstallMethods] = None) -> int:
         """Run ``slo install NAME`` and print the result.
 
         Args:
             name (str): Registered verifier name.
-            installer (Optional[PipxGitInstaller]): ``None`` uses real subprocesses.
+            methods (Optional[InstallMethods]): ``None`` uses real subprocesses and ``~/.local``.
 
         Returns:
             int: Exit code (0 or 1).
         """
         service: InstallVerifierAppService = InstallVerifierAppService(
-            name=name, installer=installer or PipxGitInstaller.for_this_process()
+            name=name, methods=methods or InstallMethods.for_this_process()
         )
         try:
             line: str = service.invoke()
@@ -473,18 +474,18 @@ class TyperDispatch:
         return 0
 
     @classmethod
-    def update_verifiers(cls, *, name: Optional[str], installer: Optional[PipxGitInstaller] = None) -> int:
+    def update_verifiers(cls, *, name: Optional[str], methods: Optional[InstallMethods] = None) -> int:
         """Run ``slo verifier update [NAME]`` and print one line per verifier.
 
         Args:
-            name (Optional[str]): One verifier, or ``None`` for every installed one.
-            installer (Optional[PipxGitInstaller]): ``None`` uses real subprocesses.
+            name (Optional[str]): One verifier, or ``None`` for every registered one.
+            methods (Optional[InstallMethods]): ``None`` uses real subprocesses and ``~/.local``.
 
         Returns:
             int: Exit code (0 or 1).
         """
         service: UpdateVerifiersAppService = UpdateVerifiersAppService(
-            name=name, installer=installer or PipxGitInstaller.for_this_process()
+            name=name, methods=methods or InstallMethods.for_this_process()
         )
         try:
             lines: list[str] = service.invoke()

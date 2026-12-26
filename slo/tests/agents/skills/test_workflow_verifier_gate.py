@@ -478,6 +478,21 @@ def test_sql_only_change_reaches_the_named_verifier(feature_repo: Path) -> None:
     assert completed.stdout.splitlines()[-1] == FINDINGS_LINE
 
 
+@pytest.mark.parametrize(
+    argnames=("newline", "indent"), argvalues=(("\r\n", ""), ("\n", "  ")), ids=("crlf", "indented")
+)
+def test_sql_is_sent_for_crlf_and_indented_config(feature_repo: Path, newline: str, indent: str) -> None:
+    """WHEN the config has CRLF line ends or indented lines THEN its source is still seen."""
+    _configure(repo=feature_repo, verifiers=("python",))
+    config: Path = feature_repo / ".slo/verify.toml"
+    lines: list[str] = config.read_text(encoding="utf-8").splitlines()
+    config.write_bytes("".join(f"{indent}{line}{newline}" for line in lines).encode())
+    _install_stub(repo=feature_repo)
+    _write(repo=feature_repo, names=("b.sql",))
+    _run(repo=feature_repo)
+    assert _received(repo=feature_repo) == ["verify", "--format", "json", "b.sql"]
+
+
 def test_prisma_file_reaches_the_named_verifier(feature_repo: Path) -> None:
     """WHEN schema.prisma changed and a source names typescript THEN only the TypeScript verifier gets it."""
     _configure(repo=feature_repo, verifiers=("typescript",))
@@ -536,8 +551,16 @@ def test_sql_path_with_spaces_and_quotes_is_unchanged(feature_repo: Path) -> Non
         None,
         '[python]\nenabled = ["KW001"]\n',
         '[database]\n\n# [[database.source]]\n# name = "app"\n# verifier = "python"\n',
+        '# [[database.source]]\nverifier = "python"\n',
+        '[[database.source]]\n# verifier = "python"\n',
     ),
-    ids=("no-config", "python-table-only", "commented-out-source"),
+    ids=(
+        "no-config",
+        "python-table-only",
+        "commented-out-source",
+        "commented-out-header",
+        "commented-out-verifier",
+    ),
 )
 def test_sql_without_a_database_source_is_ignored(feature_repo: Path, config: str | None) -> None:
     """WHEN no [[database.source]] is configured THEN .sql and .prisma files are left out as today."""
@@ -594,6 +617,8 @@ def test_database_findings_wait_for_the_user() -> None:
         "When both kinds are present, ask about the database findings first",
         "With no user, send only the ordinary findings.",
         "When only database findings are left, do not return to Step 1, whatever the last line says.",
+        "With no user to ask, or no answer, change nothing.",
+        "Never choose a new key, index, table or query shape on your own.",
         "Never write a reason yourself.",
         "Never run `--write-baseline` or edit a baseline file",
         "- <path>:<line> <CODE> accepted: \"<the user's reason>\"",

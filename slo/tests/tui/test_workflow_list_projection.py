@@ -11,6 +11,7 @@ from typing import Optional
 import pytest
 
 from src.tui.components.workflow_progress.list_projection import (
+    FINISHED_SIDEBAR_GRACE_SECONDS,
     FINISHED_SUB_AGENT_GRACE_SECONDS,
     FINISHED_WORKFLOW_GRACE_SECONDS,
     MAX_LISTED_SUB_AGENTS,
@@ -553,6 +554,33 @@ def test_sidebar_rows_keep_their_position_in_both_views() -> None:
     assert summary_view.rows[2].sub_agent_counts is None
 
 
+@pytest.mark.parametrize("ended_status", ["completed", "failed", "interrupted"])
+def test_ended_sidebar_leaves_after_its_grace_period(ended_status: str) -> None:
+    """An ended sidebar leaves after 30 seconds; its running workflow stays."""
+    clock: _ManualClock = _ManualClock()
+    projector: WorkflowListProjector = _projector_past_first_snapshot(clock=clock)
+    workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
+        orchestrator_id="orch", orchestrator_status="running", sub_agent_statuses=()
+    )
+    projector.observe_and_build_visible_snapshot(
+        snapshot=_snapshot(_sidebar(session_id="side"), *workflow_rows)
+    )
+    ended: WorkflowSessionSnapshotDAO = _snapshot(
+        _sidebar(session_id="side", status=ended_status), *workflow_rows
+    )
+
+    assert _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=ended)) == [
+        "side",
+        "orch",
+    ]
+    assert projector.seconds_until_next_expiry() == FINISHED_SIDEBAR_GRACE_SECONDS
+
+    clock.advance(seconds=FINISHED_SIDEBAR_GRACE_SECONDS)
+
+    assert _visible_ids(snapshot=projector.observe_and_build_visible_snapshot(snapshot=ended)) == ["orch"]
+    assert projector.seconds_until_next_expiry() is None
+
+
 class TestObservationHistory:
     """Terminal workflows of the first snapshot are history (B9); absence forgets state."""
 
@@ -639,7 +667,7 @@ class TestObservationHistory:
 
     @pytest.mark.parametrize(argnames="orchestrator_status", argvalues=["completed", "failed", "stalled"])
     def test_ended_workflow_of_a_late_stored_sidebar_is_history(self, orchestrator_status: str) -> None:
-        """B8, B9: a stored sidebar listed after the first snapshot shows, its old workflow does not."""
+        """B8, B9: neither a stored sidebar listed after the first snapshot nor its old workflow shows."""
         projector: WorkflowListProjector = _projector_past_first_snapshot(clock=_ManualClock())
         stored_sidebar_row: WorkflowSessionRowDAO = _sidebar(session_id="side", status="completed")
         old_workflow_rows: tuple[WorkflowSessionRowDAO, ...] = _workflow(
@@ -653,7 +681,7 @@ class TestObservationHistory:
             snapshot=_snapshot(stored_sidebar_row, *old_workflow_rows)
         )
 
-        assert _visible_ids(snapshot=listed_snapshot) == ["side"]
+        assert _visible_ids(snapshot=listed_snapshot) == []
 
     def test_workflow_that_fails_below_a_sidebar_is_shown(self) -> None:
         """B3, B8: failures seen here stay listed, whether the sidebar was live or stored."""
@@ -684,7 +712,7 @@ class TestObservationHistory:
             )
         )
 
-        assert _visible_ids(snapshot=listed_snapshot) == ["live", "orch-live", "stored", "orch-stored"]
+        assert _visible_ids(snapshot=listed_snapshot) == ["live", "orch-live", "orch-stored"]
 
     def test_reset_forgets_history_completion_times_and_the_latch(self) -> None:
         """reset() makes the next snapshot the first one again and ends the summary view."""

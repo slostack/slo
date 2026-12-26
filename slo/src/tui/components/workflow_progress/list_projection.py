@@ -25,6 +25,7 @@ from src.tui.workflows.dao import (
 )
 
 __all__ = [
+    "FINISHED_SIDEBAR_GRACE_SECONDS",
     "FINISHED_SUB_AGENT_GRACE_SECONDS",
     "FINISHED_WORKFLOW_GRACE_SECONDS",
     "MAX_LISTED_SUB_AGENTS",
@@ -37,6 +38,9 @@ FINISHED_SUB_AGENT_GRACE_SECONDS: float = 5.0
 FINISHED_WORKFLOW_GRACE_SECONDS: float = 30.0
 """How long a completed orchestrator row stays after completion was first observed.
 In the summary view its line stays longer while it counts a failed or aborted sub-agent."""
+
+FINISHED_SIDEBAR_GRACE_SECONDS: float = 30.0
+"""How long the row of a sidebar that was live here stays after its end was first observed."""
 
 MAX_LISTED_SUB_AGENTS: int = 5
 """Most unfinished sub-agents, over all live workflows, shown as individual rows."""
@@ -216,7 +220,8 @@ class WorkflowListProjector:
     """Own which workflow rows the list shows, for one observation lifetime.
 
     Rows are grouped by ``(orchestrator_session_id, attached_dispatch_id)``;
-    sidebar rows are kept apart and always shown in place. The projector performs
+    sidebar rows are kept apart, shown in place while live and for a grace period after
+    they end; a sidebar that was never live here is not listed. The projector performs
     no I/O and runs no timer; its owner asks when the next row expires. Each refresh calls
     ``observe_and_build_visible_snapshot``, which also expires finished rows. State
     about a workflow absent from a snapshot is forgotten.
@@ -236,6 +241,8 @@ class WorkflowListProjector:
         self._known_workflows: frozenset[_WorkflowGroupKey] = frozenset()
         # Sidebars seen live here; the workflows of any other sidebar predate this list.
         self._sidebars_seen_live: frozenset[str] = frozenset()
+        # Clock reading when each sidebar seen live here was first observed ended, however it ended.
+        self._sidebar_end_observed_at: dict[str, float] = {}
         # Workflows that had ended before this list started; hidden until they are live again.
         self._history: frozenset[_WorkflowGroupKey] = frozenset()
         # Clock reading when each non-history workflow was first observed completed.
@@ -277,6 +284,7 @@ class WorkflowListProjector:
         self._has_observed_first_snapshot = False
         self._known_workflows = frozenset()
         self._sidebars_seen_live = frozenset()
+        self._sidebar_end_observed_at = {}
         self._history = frozenset()
         self._completion_observed_at = {}
         self._sub_agent_completion_observed_at = {}
@@ -302,6 +310,10 @@ class WorkflowListProjector:
                 observed_at + FINISHED_WORKFLOW_GRACE_SECONDS
                 for observed_at in self._completion_observed_at.values()
             ),
+            *(
+                observed_at + FINISHED_SIDEBAR_GRACE_SECONDS
+                for observed_at in self._sidebar_end_observed_at.values()
+            ),
         )
         return min((expiry - now for expiry in expiry_times if expiry > now), default=None)
 
@@ -322,7 +334,7 @@ class WorkflowListProjector:
             groups (dict[_WorkflowGroupKey, _WorkflowGroupDAO]): Its workflows.
             now (float): Clock reading of this refresh.
         """
-        self._observe_live_sidebars(rows=snapshot.rows)
+        self._observe_sidebars(rows=snapshot.rows, now=now)
         self._observe_workflows(groups=groups, now=now)
         # Only a fully read list ends the first observation.
         self._has_observed_first_snapshot |= snapshot.notice is None
@@ -354,11 +366,12 @@ class WorkflowListProjector:
         )
         return WorkflowSessionSnapshotDAO(rows=visible_rows, notice=snapshot.notice)
 
-    def _observe_live_sidebars(self, *, rows: tuple[WorkflowSessionRowDAO, ...]) -> None:
-        """Remember which listed sidebars were live at some point; forget absent ones.
+    def _observe_sidebars(self, *, rows: tuple[WorkflowSessionRowDAO, ...], now: float) -> None:
+        """Remember which listed sidebars were live and when each ended; forget absent ones.
 
         Args:
             rows (tuple[WorkflowSessionRowDAO, ...]): Full snapshot rows.
+            now (float): Clock reading of this refresh.
         """
         self._sidebars_seen_live = frozenset(
             row.key.session_id
@@ -366,6 +379,13 @@ class WorkflowListProjector:
             if row.key.is_sidebar
             and (row.status in _LIVE_SIDEBAR_STATUSES or row.key.session_id in self._sidebars_seen_live)
         )
+        self._sidebar_end_observed_at = {
+            row.key.session_id: self._sidebar_end_observed_at.get(row.key.session_id, now)
+            for row in rows
+            if row.key.session_id in self._sidebars_seen_live
+            and row.key.is_sidebar
+            and row.status not in _LIVE_SIDEBAR_STATUSES
+        }
 
     def _observe_workflows(self, *, groups: dict[_WorkflowGroupKey, _WorkflowGroupDAO], now: float) -> None:
         """Record history and completion times; forget workflows that are absent or live again.
@@ -467,7 +487,7 @@ class WorkflowListProjector:
             Optional[WorkflowSessionRowDAO]: The visible row, or None.
         """
         if row.key.is_sidebar:
-            return row
+            return self._project_sidebar(row=row, now=now)
         group_key: _WorkflowGroupKey = _WorkflowGroupDAO.key_of(row=row)
         if group_key in self._history:
             return None
@@ -478,6 +498,22 @@ class WorkflowListProjector:
         if self._is_summary_view:
             return self._project_sub_agent_in_summary_view(row=row, group=group)
         return self._project_sub_agent(row=row, is_expired=is_expired, now=now)
+
+    def _project_sidebar(self, *, row: WorkflowSessionRowDAO, now: float) -> Optional[WorkflowSessionRowDAO]:
+        """Return a live sidebar's row, or an ended one's during its grace period.
+
+        Args:
+            row (WorkflowSessionRowDAO): One sidebar row.
+            now (float): Clock reading of this refresh.
+
+        Returns:
+            Optional[WorkflowSessionRowDAO]: The visible row, or None once it expired or when
+                the sidebar was never live here.
+        """
+        if row.status in _LIVE_SIDEBAR_STATUSES:
+            return row
+        ended_at: Optional[float] = self._sidebar_end_observed_at.get(row.key.session_id)
+        return row if ended_at is not None and now - ended_at < FINISHED_SIDEBAR_GRACE_SECONDS else None
 
     def _project_orchestrator(
         self, *, row: WorkflowSessionRowDAO, group: _WorkflowGroupDAO, is_expired: bool

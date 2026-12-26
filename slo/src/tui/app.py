@@ -2676,6 +2676,9 @@ class SloTUI(App):
         if isinstance(result.sidebar_request, SidebarRequestDAO):
             await self._open_sidebar(request=result.sidebar_request, line=line)
             return
+        if isinstance(result.sidebar_refusal, str):
+            self.show_sidebar_notice(message=result.sidebar_refusal)
+            return
         if isinstance(result.code_path, str):
             self._schedule_editor_launch(argument=result.code_path)
             return

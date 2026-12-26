@@ -13,6 +13,16 @@ SessionProgressScreen {
     padding: 1 2;
 }
 
+/* Ctrl+F: the box covers the whole terminal until it is pressed again. */
+SessionProgressScreen.-full-screen {
+    padding: 0;
+}
+
+SessionProgressScreen.-full-screen #progress-box {
+    width: 100%;
+    height: 100%;
+}
+
 /* Header: three identity rows (plus Subagent Task for children) that wrap and scroll
    within a bounded box, so the detail below stays reachable at 60x20. */
 

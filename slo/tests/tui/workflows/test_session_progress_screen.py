@@ -1208,6 +1208,56 @@ class TestPopulatedComposerLayout:
             ]
 
 
+class TestFullScreen:
+    """Ctrl+F toggles the view between the whole terminal and its normal size."""
+
+    @pytest.mark.parametrize(argnames="size", argvalues=[(60, 20), (100, 30), (160, 50)])
+    async def test_ctrl_f_toggles_the_whole_terminal(self, size: tuple[int, int]) -> None:
+        """The box fills the terminal, returns to its old size, and buttons stay visible."""
+        app: _ScreenHost = _ScreenHost()
+        async with app.run_test(size=size) as pilot:
+            await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=_entries(count=3)))
+            screen: SessionProgressScreen = app.screen_under_test
+            box: Widget = screen.query_one("#progress-box")
+            normal = box.region
+
+            await pilot.press("ctrl+f")
+            await pilot.pause()
+            assert (box.region.width, box.region.height) == size
+            assert box.region.contains_region(screen.query_one("#minimize").region)
+
+            await pilot.press("ctrl+f")
+            await pilot.pause()
+            assert box.region == normal
+
+    @pytest.mark.parametrize("following", [True, False])
+    async def test_log_text_uses_the_new_width_and_keeps_position(self, following: bool) -> None:
+        """Wrapped answers are written again at the new width; the reader stays in place."""
+        prose: TranscriptEntryDAO = TranscriptEntryDAO(kind="assistant", answer="several words " * 60)
+        app: _ScreenHost = _ScreenHost()
+        # Without a real terminal Rich wraps at 80 columns, so both widths stay below that.
+        async with app.run_test(size=(80, 30)) as pilot:
+            await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=(*_entries(count=60), prose)))
+            log: ProgressLog = _log(app=app)
+            if not following:
+                log.scroll_to(y=5, animate=False, force=True)
+                await pilot.pause()
+            narrow_lines: int = len(log.lines)
+
+            await pilot.press("ctrl+f")
+            await pilot.pause()
+            await pilot.pause()
+
+            assert len(log.lines) < narrow_lines
+            assert log.scroll_offset.y == (log.max_scroll_y if following else 5)
+
+            await pilot.press("ctrl+f")
+            await pilot.pause()
+            await pilot.pause()
+            assert len(log.lines) == narrow_lines
+            assert log.scroll_offset.y == (log.max_scroll_y if following else 5)
+
+
 class TestRestoreConvergence:
     """A restore clamped by unfinished layout retries until the saved offsets land."""
 

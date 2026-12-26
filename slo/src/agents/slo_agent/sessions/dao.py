@@ -7,6 +7,7 @@ Canonical location for ``SessionConfigDAO`` and the
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from pathlib import Path
 from typing import Awaitable, Callable, Literal, Optional
@@ -17,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, ModelWrapValidatorHandler, Va
 from src.agents.hooks import Hook, ShouldStopAfterTurnHook
 from src.agents.providers.model_pool import ModelPoolDAO
 from src.agents.model_catalog.dao import ModelCatalogSnapshotDAO
-from src.agents.slo_agent.history.dao import SessionRole, SidebarSessionDAO
+from src.agents.slo_agent.history.dao import SIDEBAR_SUBJECT_MAX_BYTES, SessionRole, SidebarSessionDAO
 from src.auth.credential_dao import AuthType
 from src.channels.dao import SessionSettingsDAO
 from src.agents.slo_agent.history.filesystem_store import default_history_root
@@ -35,6 +36,7 @@ __all__ = [
     "SessionConfigDAO",
     "SidebarModelDAO",
     "SidebarRequestDAO",
+    "SidebarRequestError",
 ]
 
 
@@ -82,18 +84,25 @@ SIDEBAR_RAW_BODY_MAX_BYTES: int = 16_384
 SIDEBAR_EXCERPT_MAX_BYTES: int = 8_192
 """Largest quoted excerpt, in UTF-8 bytes."""
 
-SIDEBAR_USAGE: str = "Usage: /sidebar <subject> (optional Markdown quote)."
-"""The one refusal line shown for every unparsable ``/sidebar`` draft."""
+SIDEBAR_USAGE: str = "Usage: /sidebar <subject> (optional Markdown quote or code block)."
+"""Notice shown when a ``/sidebar`` draft has no subject."""
+
+_FENCE_OPENING: re.Pattern[str] = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
+"""Opening line of a Markdown code fence; group 1 is its marker."""
+
+
+class SidebarRequestError(ValueError):
+    """A ``/sidebar`` draft was refused; the message is the exact notice for the operator."""
 
 
 class SidebarRequestDAO(BaseModel):
-    """What the operator asked a sidebar to discuss: a subject and an optional quoted excerpt (118.a.2 §3)."""
+    """What the operator asked a sidebar to discuss: a subject and an optional quote or code excerpt (118.a.2 §3)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     sidebar_subject: str = Field(description="Nonblank subject, at most 512 UTF-8 bytes.")
     excerpt: Optional[str] = Field(
-        default=None, description="Quoted reference text, at most 8,192 UTF-8 bytes."
+        default=None, description="Quoted text and code blocks, at most 8,192 UTF-8 bytes."
     )
 
     @model_validator(mode="after")
@@ -116,10 +125,11 @@ class SidebarRequestDAO(BaseModel):
         """Parse the text after ``/sidebar`` into a request.
 
         Grammar: the separator before the body is ASCII spaces or one line break (a leading tab,
-        no-break space or other whitespace is refused); the raw body is at most 16,384 UTF-8 bytes; CRLF and CR become LF; control
-        characters other than tab and LF are rejected; one contiguous quote block (lines that start
-        with up to three spaces and ``>``) becomes the excerpt; every other line, trimmed and joined
-        with single spaces, becomes the subject.
+        no-break space or other whitespace is refused); the raw body is at most 16,384 UTF-8 bytes;
+        CRLF and CR become LF; control characters other than tab and LF are rejected. Fenced code
+        blocks (kept exactly as typed, fences included) and quote blocks (lines that start with up
+        to three spaces and ``>``, unquoted) form the excerpt, in order, separated by one blank
+        line. Every other line, trimmed and joined with single spaces, becomes the subject.
 
         Args:
             arguments (str): Everything after the command token and its separator.
@@ -128,25 +138,80 @@ class SidebarRequestDAO(BaseModel):
             SidebarRequestDAO: The validated request.
 
         Raises:
-            ValueError: On any grammar violation, or when the subject or excerpt is out of bounds.
+            SidebarRequestError: On any grammar violation, or when the subject or excerpt is out
+                of bounds; its text is the notice for the operator.
         """
-        if len(arguments.encode("utf-8", errors="replace")) > SIDEBAR_RAW_BODY_MAX_BYTES:
-            raise ValueError("sidebar body exceeds 16384 UTF-8 bytes")
+        cls._require_within(label="Sidebar text", text=arguments, max_bytes=SIDEBAR_RAW_BODY_MAX_BYTES)
         if arguments[:1].isspace() and arguments[:1] not in " \r\n":
-            raise ValueError("sidebar separator must be ASCII spaces or one line break")
+            raise SidebarRequestError("Put a space or a line break after /sidebar.")
         body: str = arguments.replace("\r\n", "\n").replace("\r", "\n")
         if any(unicodedata.category(character) == "Cc" and character not in "\t\n" for character in body):
-            raise ValueError("sidebar body contains control characters")
-        lines: list[str] = body.split("\n")
-        quote_indexes: list[int] = [
-            index for index, line in enumerate(lines) if cls._is_quote_line(line=line)
-        ]
-        excerpt: Optional[str] = cls._excerpt_from(lines=lines, quote_indexes=quote_indexes)
-        quote_span: range = range(quote_indexes[0], quote_indexes[-1] + 1) if quote_indexes else range(0)
-        subject: str = " ".join(
-            line.strip() for index, line in enumerate(lines) if index not in quote_span and line.strip()
+            raise SidebarRequestError("Sidebar text contains control characters.")
+        subject, excerpt = cls._split_body(lines=body.split("\n"))
+        if not subject:
+            raise SidebarRequestError(SIDEBAR_USAGE)
+        cls._require_within(label="Sidebar subject", text=subject, max_bytes=SIDEBAR_SUBJECT_MAX_BYTES)
+        cls._require_within(
+            label="Quoted text and code", text=excerpt or "", max_bytes=SIDEBAR_EXCERPT_MAX_BYTES
         )
         return cls(sidebar_subject=subject, excerpt=excerpt)
+
+    @staticmethod
+    def _require_within(*, label: str, text: str, max_bytes: int) -> None:
+        """Refuse text larger than its limit, naming both sizes.
+
+        Args:
+            label (str): What the text is, as shown to the operator.
+            text (str): Text to measure.
+            max_bytes (int): Largest accepted size in UTF-8 bytes.
+
+        Raises:
+            SidebarRequestError: When the text is too large.
+        """
+        size: int = len(text.encode("utf-8", errors="replace"))
+        if size > max_bytes:
+            raise SidebarRequestError(f"{label} is {size:,} bytes; the limit is {max_bytes:,}.")
+
+    @classmethod
+    def _split_body(cls, *, lines: list[str]) -> tuple[str, Optional[str]]:
+        """Separate the subject lines from the fenced and quoted blocks.
+
+        A fence is recognized before a quote, so ``>`` inside code stays code. An unclosed
+        fence runs to the end of the body, as in Markdown.
+
+        Args:
+            lines (list[str]): The LF-normalized body lines.
+
+        Returns:
+            tuple[str, Optional[str]]: The subject, and the excerpt or ``None`` when there is none.
+        """
+        subject_parts: list[str] = []
+        blocks: list[str] = []
+        index: int = 0
+        while index < len(lines):
+            start: int = index
+            fence: Optional[re.Match[str]] = _FENCE_OPENING.match(lines[index])
+            index += 1
+            if fence is not None:
+                while index < len(lines) and not cls._closes_fence(line=lines[index], marker=fence[1]):
+                    index += 1
+                index = min(index + 1, len(lines))
+                blocks.append("\n".join(lines[start:index]))
+            elif cls._is_quote_line(line=lines[start]):
+                while index < len(lines) and cls._is_quote_line(line=lines[index]):
+                    index += 1
+                blocks.append(cls._unquote(lines=lines[start:index]))
+            elif lines[start].strip():
+                subject_parts.append(lines[start].strip())
+        excerpt: str = "\n\n".join(block for block in blocks if block)
+        return " ".join(subject_parts), excerpt or None
+
+    @staticmethod
+    def _closes_fence(*, line: str, marker: str) -> bool:
+        """Return whether a line closes the fence that ``marker`` opened."""
+        closing: str = line.strip()
+        indent: int = len(line) - len(line.lstrip(" "))
+        return indent <= 3 and len(closing) >= len(marker) and not closing.strip(marker[0])
 
     @staticmethod
     def _is_quote_line(*, line: str) -> bool:
@@ -154,36 +219,15 @@ class SidebarRequestDAO(BaseModel):
         indent: int = len(line) - len(line.lstrip(" "))
         return indent <= 3 and line[indent:].startswith(">")
 
-    @classmethod
-    def _excerpt_from(cls, *, lines: list[str], quote_indexes: list[int]) -> Optional[str]:
-        """Build the excerpt from the single quote block, or ``None`` when there is none.
-
-        Args:
-            lines (list[str]): The LF-normalized body lines.
-            quote_indexes (list[int]): Indexes of the quote lines, ascending.
-
-        Returns:
-            Optional[str]: The unquoted block without outer blank lines, or ``None`` when empty.
-
-        Raises:
-            ValueError: When a non-blank, non-quote line sits inside the quote region.
-        """
-        if not quote_indexes:
-            return None
-        block: list[str] = []
-        for line in lines[quote_indexes[0] : quote_indexes[-1] + 1]:
-            if not line.strip():
-                block.append("")
-                continue
-            if not cls._is_quote_line(line=line):
-                raise ValueError("sidebar body has more than one quote block")
-            unquoted: str = line.lstrip(" ")[1:]
-            block.append(unquoted[1:] if unquoted.startswith(" ") else unquoted)
+    @staticmethod
+    def _unquote(*, lines: list[str]) -> str:
+        """Remove the quote markers of one block and its outer blank lines."""
+        block: list[str] = [line.lstrip(" ")[1:].removeprefix(" ") for line in lines]
         while block and not block[0].strip():
             block.pop(0)
         while block and not block[-1].strip():
             block.pop()
-        return "\n".join(block) or None
+        return "\n".join(block)
 
 
 class SidebarModelDAO(BaseModel):

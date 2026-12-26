@@ -319,26 +319,21 @@ async def _store_sidebar(*, history_root: Path, parent_session_id: str, workdir:
     return sidebar_id
 
 
-async def test_sidebar_row_stays_in_both_views(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """B8: a sidebar row keeps its place in the list and summary views and still opens."""
+async def test_sidebar_that_ended_earlier_is_not_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stored sidebar the service knows stays out of the list and summary views."""
     async with _limits_ui(tmp_path=tmp_path, monkeypatch=monkeypatch, with_sidebar=True) as ui:
-        sidebar_id: str = ui.sidebar_id
         ui.publish(statuses={"child-a": "running", "child-b": "running"})
         await ui.refresh()
-        assert ui.session_ids() == [ui.owner, "child-a", "child-b", sidebar_id]
+        service = ui.app._workflow_app_service
+        assert service is not None
+        assert ui.sidebar_id in [row.key.session_id for row in service.current_list_snapshot().rows]
+        assert ui.session_ids() == [ui.owner, "child-a", "child-b"]
 
         ui.publish(statuses={f"child-{index}": "running" for index in range(6)})
         await ui.refresh()
-        assert ui.session_ids() == [ui.owner, sidebar_id]
-        assert ui.rows()[1].role == "sidebar" and ui.rows()[1].sub_agent_counts is None
-
-        await ui.pilot.click(ui.row_widget(session_id=sidebar_id))
-        await wait_for_condition(
-            pilot=ui.pilot,
-            predicate=lambda: [screen.key.session_id for screen in ui.progress_screens()] == [sidebar_id],
-            description="the sidebar row opens its progress view",
-        )
-        assert ui.visualized == []
+        assert ui.session_ids() == [ui.owner]
 
 
 async def test_retained_batch_summary_line_opens_that_batch_progress(

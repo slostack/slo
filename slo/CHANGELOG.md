@@ -60,8 +60,8 @@ time. Slo installs it from the latest release tag of the `slo-verifier` reposito
 
 ### Known limits
 
-- The Go and TypeScript installs need a `slo-verifier` release that contains those
-  verifiers. The latest one on 2026-12-26, v0.2.0, has only the Python verifier.
+- The Go and TypeScript verifiers need `slo-verifier` v0.3.0 or newer, which is what
+  `slo install` picks up as the latest release.
 - The `slo-verifier` repository is private, so installing needs read access to it.
 - `slo verifier update` without a name also needs pipx, because it checks the Python
   verifier first.

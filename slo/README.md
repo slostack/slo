@@ -301,6 +301,115 @@ Never source development settings for tests. `make test` runs the full non-E2E
 suite; `make smoke` runs only smoke tests; `make lint` checks **src and tests**.
 A passing test suite does not waive a failing static or live-acceptance gate.
 
+### 1.6 Language Verifiers (optional)
+
+#### What a verifier is
+
+A verifier is a separate program that reads a project's source files and reports,
+the same way every time, where the code breaks Slo's coding rules. Each report
+names the file, the line, a code and a message.
+
+```text
+your project's files  ──►  verifier  ──►  findings (file, line, code, message)
+                                              │
+                                              ▼
+                                Slo's Language Evals workflow step
+```
+
+Slo runs the verifiers in the Language Evals step of its coding workflows. They
+are optional: when one is not installed, Slo skips that check and goes on.
+
+There is one verifier per language:
+
+| Verifier | Checks |
+|---|---|
+| `slo-python-verifier` | Python |
+| `slo-golang-verifier` | Go |
+| `slo-typescript-verifier` | TypeScript |
+
+From version 0.4.0 they can also check database schemas and queries. That check
+is off until a project adds database settings to `.slo/verify.toml`.
+
+#### What each one needs first
+
+Slo downloads the verifiers from the private repository
+`gitlab.com/slostack/slo-verifier`. Your `git` must already be able to read it:
+Slo turns off git's password prompt and never puts a token in the address.
+
+| Verifier | Programs on your `PATH` |
+|---|---|
+| `slo-python-verifier` | `git`, `pipx` (the verifier needs Python 3.11 or newer) |
+| `slo-golang-verifier` | `git`, `go` (Go 1.26 or newer) |
+| `slo-typescript-verifier` | `git`, `node` 22.12 or newer, `npm` |
+
+If a program is missing, Slo stops and names it. Slo checks the Node version
+itself. For Go, a Go older than 1.26 (from 1.21 on) fetches Go 1.26 for the build
+by itself; with Go 1.22.2 the install printed `go: downloading go1.26.0`.
+
+All three end up in `~/.local/bin`, which must be on your `PATH`. Slo warns you
+when it is not.
+
+#### Install
+
+Install each verifier you want with `slo install <name>`:
+
+```bash
+slo install slo-python-verifier
+slo install slo-golang-verifier
+slo install slo-typescript-verifier
+```
+
+Each install first prints the output of `pipx`, `go` or `npm`, then one line from
+Slo:
+
+```text
+slo-python-verifier 0.4.0 installed
+slo-golang-verifier 0.4.0 installed
+slo-typescript-verifier 0.4.0 installed
+```
+
+Slo installs the latest release tag (`vX.Y.Z`) of the repository.
+
+#### Update
+
+Update Slo first, then the verifiers:
+
+```bash
+slo update
+slo verifier update
+```
+
+`slo update` installs the latest Slo release (see [§1.2](#12-the-production-path--installsh)).
+Among its output:
+
+```text
+  installed package slo 0.45.0, installed using Python 3.11.7
+```
+
+`slo verifier update` reinstalls every installed verifier at its latest release
+and skips the ones you have not installed. It prints one line for each:
+
+```text
+slo-python-verifier updated: 0.3.0 -> 0.4.0
+slo-golang-verifier updated: 0.3.0 -> 0.4.0
+slo-typescript-verifier updated: 0.3.0 -> 0.4.0
+```
+
+To update only one, name it:
+
+```bash
+slo verifier update slo-python-verifier
+```
+
+```text
+slo-python-verifier updated: 0.3.0 -> 0.4.0
+```
+
+#### More
+
+The verifier README explains every check and the `.slo/verify.toml` settings:
+https://gitlab.com/slostack/slo-verifier/-/blob/main/README.md
+
 ---
 
 ## Experimental Claude SDK bridge

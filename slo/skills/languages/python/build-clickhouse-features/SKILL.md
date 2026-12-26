@@ -489,9 +489,9 @@ async def test_prices_of_one_company_skip_granules(isolated_market_data_database
 - Use the real table definition. The `Memory` engine used by other tests has no sort key.
 - Insert at least 100,000 rows. With one granule there is nothing to skip.
 - The two settings are needed from ClickHouse 25.9 on, as its documentation says. Leave them out on an older server that does not know them.
-- To see the test fail, filter on `close_price > 0` instead. That column is not in the sort key, so nothing is skipped. ClickHouse may then leave out the `PrimaryKey` part, and the helper fails with the plan text.
+- To see the test fail, filter on `close_price > 0` instead. That column is not in the sort key, so nothing is skipped. The `PrimaryKey` part stays in the plan with every granule left, and `left < total` fails.
 
-The example has not been run against a server; the exact text layout is **unverified**. The test proves the sort key for this one filter only.
+The example was run on ClickHouse 26.3.77.6, where the `PrimaryKey` part stays in the plan for both filters. The test proves the sort key for this one filter only.
 
 ### Schema Sync for Tests
 

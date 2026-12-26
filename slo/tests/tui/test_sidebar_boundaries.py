@@ -28,7 +28,7 @@ from src.agents.slo_agent.history.sidebar_context import (
     SidebarOpeningDAO,
 )
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
-from src.agents.slo_agent.sessions.dao import SIDEBAR_USAGE, SidebarRequestDAO
+from src.agents.slo_agent.sessions.dao import SIDEBAR_USAGE, SidebarRequestDAO, SidebarRequestError
 from src.channels.dao import ChannelMessageDAO
 from src.desktop.commands.catalog import DesktopSlashCommandCatalog
 from src.agents.slo_agent.sessions.service import SloAgentSession
@@ -80,7 +80,7 @@ async def test_sidebar_is_local_to_textual(tmp_path: Path) -> None:
         await journey.stop()
 
 
-# (line, expected subject, expected excerpt); a ``None`` subject means the usage refusal.
+# (line, expected subject, expected excerpt); a ``None`` subject means a refusal.
 GRAMMAR_CASES: list[tuple[str, Optional[str], Optional[str]]] = [
     ("/sidebar Why?", "Why?", None),
     ("/sidebar\nWhy?", "Why?", None),
@@ -91,7 +91,17 @@ GRAMMAR_CASES: list[tuple[str, Optional[str], Optional[str]]] = [
     ("/sidebar Q\n    > four spaces", "Q > four spaces", None),
     ("/sidebar Q\n> a\tb", "Q", "a\tb"),
     ("/sidebar Q" + "\n" * 16_382 + "R", "Q R", None),
+    ("/sidebar Q\n> a\nmiddle\n> b", "Q middle", "a\n\nb"),
+    ("/sidebar Q\n> a\n\n> b", "Q", "a\n\nb"),
+    ("/sidebar Q\n```python\nif x:\n    return 1\n```", "Q", "```python\nif x:\n    return 1\n```"),
+    ("/sidebar Q\n~~~\n> not a quote\n```\n~~~\nmore", "Q more", "~~~\n> not a quote\n```\n~~~"),
+    ("/sidebar Q\n````\n```\n````", "Q", "````\n```\n````"),
+    ("/sidebar Q\n```\nunclosed\n\n  code", "Q", "```\nunclosed\n\n  code"),
+    ("/sidebar Q\n> a\n```\nb\n```", "Q", "a\n\n```\nb\n```"),
+    ("/sidebar Q ```inline``` code", "Q ```inline``` code", None),
     ("/sidebar", None, None),
+    ("/sidebar\n```\nonly code\n```", None, None),
+    ("/sidebar Q\n```\n" + "b" * 8_193 + "\n```", None, None),
     ("/sidebar   ", None, None),
     ("/sidebar\tWhy?", None, None),
     ("/sidebar\u00a0Why?", None, None),
@@ -99,7 +109,6 @@ GRAMMAR_CASES: list[tuple[str, Optional[str], Optional[str]]] = [
     ("/sidebar Why?\x07", None, None),
     ("/sidebar Why?\x7f", None, None),
     ("/sidebar > only a quote", None, None),
-    ("/sidebar Q\n> a\nmiddle\n> b", None, None),
     ("/sidebar Q" + "\n" * 16_383 + "R", None, None),
     ("/sidebar " + "a" * 513, None, None),
     ("/sidebar Q\n> " + "b" * 8_193, None, None),
@@ -118,8 +127,8 @@ async def test_sidebar_request_validation(
     )
     if subject is None:
         assert result.sidebar_request is None
-        assert result.rendered == SIDEBAR_USAGE
-        with pytest.raises(ValueError):
+        assert result.rendered is None
+        with pytest.raises(SidebarRequestError, match=re.escape(str(result.sidebar_refusal))):
             SidebarRequestDAO.parse(arguments=line.removeprefix("/sidebar").lstrip(" \n"))
         return
     assert result.sidebar_request == SidebarRequestDAO(sidebar_subject=subject, excerpt=excerpt)
@@ -127,6 +136,23 @@ async def test_sidebar_request_validation(
         SidebarRequestDAO.parse(arguments=line.removeprefix("/sidebar").lstrip(" \r\n"))
         == result.sidebar_request
     )
+
+
+@pytest.mark.parametrize(
+    ("line", "notice"),
+    [
+        ("/sidebar", SIDEBAR_USAGE),
+        ("/sidebar " + "a" * 996, "Sidebar subject is 996 bytes; the limit is 512."),
+        ("/sidebar Q\n> " + "b" * 8_193, "Quoted text and code is 8,193 bytes; the limit is 8,192."),
+    ],
+    ids=["no-subject", "subject-size", "excerpt-size"],
+)
+async def test_sidebar_refusal_says_why(tmp_path: Path, line: str, notice: str) -> None:
+    """A refused draft names what is wrong with it."""
+    result: SlashCommandResultDAO = await SlashRouter.dispatch(
+        line=line, session=_router_session(tmp_path=tmp_path)
+    )
+    assert result.sidebar_refusal == notice
 
 
 async def test_sidebar_request_validation_of_the_request_paste(tmp_path: Path) -> None:

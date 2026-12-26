@@ -360,10 +360,7 @@ def test_cli_refuses_sidebar_resume_by_id_or_name(tmp_path: Path, command: list[
     with patch("src.cli.typer_dispatch.FilesystemSessionHistoryStore", return_value=store):
         result = CliRunner().invoke(app=app, args=[*command, reference])
     assert result.exit_code == 2, result.output
-    assert (
-        f"{sidebar_id} is a sidebar discussion; open it from its parent session's [Sidebar] row."
-        in result.output
-    )
+    assert f"{sidebar_id} is a sidebar discussion and cannot be opened as a session." in result.output
 
 
 # Spec 122 admitted direct models with operator-decided 1,000,000-token windows.

@@ -537,7 +537,7 @@ class TyperDispatch:
         if metadata.sidebar is None:
             return
         typer.echo(
-            f"{session_id} is a sidebar discussion; open it from its parent session's [Sidebar] row.",
+            f"{session_id} is a sidebar discussion and cannot be opened as a session.",
             err=True,
         )
         raise typer.Exit(code=2)

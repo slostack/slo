@@ -40,6 +40,7 @@ from src.tui.app import SloTUI
 from src.tui.components.prompt_input.component import PromptInputComponent
 from src.tui.sidebar.errors import SIDEBAR_NOTICES
 from src.tui.widgets.sub_agent_fleet_panel import SubAgentFleetPanel
+from src.tui.workflows.dao import WorkflowSessionRowDAO
 from src.tui.workflows.session_progress_screen import SessionProgressScreen
 from tests.conftest import GatedFauxChatModel
 from tests.tui.authentication._painted_output import wait_for_condition
@@ -276,11 +277,10 @@ async def test_sidebar_rejects_invalid_drafts_and_disables_path_suggestions(
     async with sidebar_world(tmp_path=tmp_path, models=[model]) as world:
         await world.submit(line=draft)
         await world.wait(
-            description="usage line in the transcript",
-            predicate=lambda: any(
-                text.startswith("Usage: /sidebar") for text, _ in transcript_lines(app=world.app)
-            ),
+            description="refusal notice",
+            predicate=lambda: any("sidebar" in notice.lower() for notice in world.notices()),
         )
+        assert not any("/sidebar" in text for text, _ in transcript_lines(app=world.app))
         assert world.draft().strip() == draft.strip()
         assert world.progress_screen() is None
         assert world.sidebar_ids() == []
@@ -344,6 +344,15 @@ async def test_sidebar_uses_shared_progress_screen(tmp_path: Path, size: tuple[i
             assert screen.query("#sidebar-editor")
             panel: SubAgentFleetPanel = world.app.query_one(SubAgentFleetPanel)
             assert [item.row.key for item in panel._rows] == [screen.key]
+            editor = screen.query_one("#sidebar-editor")
+            editor.load_text("draft words")  # type: ignore[attr-defined]
+            editor.focus()
+            for expected in (True, False):
+                await world.pilot.press("ctrl+f")
+                await world.pilot.pause()
+                region = screen.query_one("#progress-box").region
+                assert ((region.width, region.height) == size) is expected
+                assert screen.focused is editor and editor.text == "draft words"  # type: ignore[attr-defined]
         finally:
             release.set()
         await world.pilot.click("#end-sidebar")
@@ -687,9 +696,41 @@ def _log_text(*, screen: SessionProgressScreen) -> str:
     return "\n".join(strip.text for strip in screen._compositor.render_strips())
 
 
+def _known_sidebar_rows(*, world: SidebarWorld) -> dict[str, WorkflowSessionRowDAO]:
+    """Return the service's sidebar rows by session id, whether or not the list shows them."""
+    service = world.app._workflow_app_service
+    rows = () if service is None else service.current_list_snapshot().rows
+    return {row.key.session_id: row for row in rows if row.key.is_sidebar}
+
+
 def _open_row(*, world: SidebarWorld, key: object) -> None:
     """Select a list row exactly as the fleet panel does."""
     world.app.query_one(SubAgentFleetPanel).post_message(SubAgentFleetPanel.SessionSelected(key=key))  # type: ignore[arg-type]
+
+
+async def test_sidebar_opens_with_a_code_block(tmp_path: Path) -> None:
+    """Enter opens a sidebar about pasted code, and the model gets that code with its layout."""
+    code: str = (
+        "```python\nasync def start_api_workflow[R](\n    *, workflow_id: str, kwargs: dict[str, Any],\n"
+        ") -> WorkflowHandleAsync[R]:\n"
+        + "    # The run is owned by the API queue, so only the API process recovers it.\n" * 10
+        + "    return await DBOS.enqueue_workflow_with_options_async(options, **kwargs)\n\n```"
+    )
+    release: asyncio.Event = asyncio.Event()
+    release.set()
+    provider: GatedFauxChatModel = gated(content="Because of the queue.", release=release)
+    async with sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
+        await world.submit(line=f"/sidebar Why does this code read like this\n\n{code}\n")
+        await world.wait(description="sidebar modal", predicate=lambda: world.progress_screen() is not None)
+        (sidebar_id,) = world.sidebar_ids()
+        await world.wait(
+            description="answer stored",
+            predicate=lambda: world.completed_runs(session_id=sidebar_id) == 1,
+        )
+        assert world.draft() == ""
+        opening, question = provider.provider_calls[0][1:3]
+        assert code in opening
+        assert question == "Why does this code read like this"
 
 
 async def test_sidebar_discusses_ends_and_reopens(tmp_path: Path) -> None:
@@ -871,10 +912,11 @@ async def test_sidebar_history_is_scoped_read_only_and_durable(tmp_path: Path) -
     async with sidebar_world(tmp_path=tmp_path, models=[provider]) as world:
         panel: SubAgentFleetPanel = world.app.query_one(SubAgentFleetPanel)
         await world.wait(
-            description="stored rows listed",
-            predicate=lambda: sum(1 for item in panel._rows if item.row.key.is_sidebar) == 3,
+            description="stored rows known",
+            predicate=lambda: len(_known_sidebar_rows(world=world)) == 3,
         )
-        rows = {item.row.key.session_id: item.row for item in panel._rows if item.row.key.is_sidebar}
+        rows = _known_sidebar_rows(world=world)
+        assert not any(item.row.key.is_sidebar for item in panel._rows), "earlier sidebars are not listed"
         assert set(rows) == {ids["done"], ids["open"], ids["nolog"]}
         assert rows[ids["done"]].status == "completed"
         assert rows[ids["open"]].status == "interrupted"
@@ -924,11 +966,6 @@ async def test_sidebar_history_is_scoped_read_only_and_durable(tmp_path: Path) -
 
     async with sidebar_world(tmp_path=tmp_path, models=[answer(content="x")], session_id=OTHER_ID) as other:
         await other.wait(
-            description="other parent's row listed",
-            predicate=lambda: any(
-                item.row.key.session_id == ids["other"]
-                for item in other.app.query_one(SubAgentFleetPanel)._rows
-            ),
+            description="other parent's row known",
+            predicate=lambda: set(_known_sidebar_rows(world=other)) == {ids["other"]},
         )
-        listed = {item.row.key.session_id for item in other.app.query_one(SubAgentFleetPanel)._rows}
-        assert listed == {ids["other"]}

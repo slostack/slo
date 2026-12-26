@@ -13,11 +13,11 @@ from src.schedules.service import ScheduleService
 from src.agents.slo_agent.preferences.dao import UserPreferencesDAO, UserPreferencesStoreCorruptError
 from src.agents.slo_agent.preferences.service import UserPreferencesStore
 from src.agents.slo_agent.sessions.dao import (
-    SIDEBAR_USAGE,
     ContextWindowSnapshotDAO,
     ManualCompactionResultDAO,
     ManualCompactionStatus,
     SidebarRequestDAO,
+    SidebarRequestError,
 )
 from src.agents.slo_agent.sessions.service import SloAgentSession
 from src.agents.slo_agent.sessions.usage import SessionUsageSnapshotDAO
@@ -160,6 +160,9 @@ class SlashCommandResultDAO(BaseModel):
     )
     sidebar_request: Optional[SidebarRequestDAO] = Field(
         default=None, description="Parsed /sidebar request for the TUI to open; the router never executes it."
+    )
+    sidebar_refusal: Optional[str] = Field(
+        default=None, description="Why a /sidebar draft was refused; the TUI shows it as a local notice."
     )
 
     @model_validator(mode="after")
@@ -644,13 +647,13 @@ class SlashRouter:
             session (SloAgentSession): Active session, unused.
 
         Returns:
-            SlashCommandResultDAO: The parsed request, or the usage line when the draft is refused.
+            SlashCommandResultDAO: The parsed request, or the notice that says why the draft is refused.
         """
         del session
         try:
             return SlashCommandResultDAO(sidebar_request=SidebarRequestDAO.parse(arguments=rest))
-        except ValueError:
-            return SlashCommandResultDAO(rendered=SIDEBAR_USAGE)
+        except SidebarRequestError as error:
+            return SlashCommandResultDAO(sidebar_refusal=str(error))
 
     @classmethod
     async def _handle_code(cls, *, rest: str, session: SloAgentSession) -> SlashCommandResultDAO:

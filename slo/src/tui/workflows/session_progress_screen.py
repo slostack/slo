@@ -63,16 +63,18 @@ _STATUS_FALLBACK: tuple[str, str] = ("·", "text-muted")
 PROGRESS_RESET_VIEW_NOTICE: str = "Progress view reset; earlier position unavailable"
 """Shown after a non-append repaint until the reader next navigates."""
 
-NAVIGATION_HINT: str = "↑↓ scroll · ←→ pan · PgUp/PgDn · End latest · Esc minimize"
+NAVIGATION_HINT: str = "↑↓ scroll · ←→ pan · PgUp/PgDn · End latest · Esc minimize · Ctrl+F full screen"
 """Fixed keyboard hint painted under the log."""
 
-SIDEBAR_LIVE_HINT: str = "↑↓ scroll · ←→ pan · PgUp/PgDn · End latest"
+SIDEBAR_LIVE_HINT: str = "↑↓ scroll · ←→ pan · PgUp/PgDn · End latest · Ctrl+F full screen"
 """Scrolling hint of a live sidebar; what Enter and Escape do is the key hint above the editor."""
 
 SIDEBAR_IDLE_INTERRUPT_HINT: str = "Press Esc to end the sidebar."
 """Shown when Ctrl+C reaches a sidebar that has no turn to stop."""
 
-SIDEBAR_HISTORY_HINT: str = "↑↓ scroll · ←→ pan · PgUp/PgDn · End latest · Esc close history"
+SIDEBAR_HISTORY_HINT: str = (
+    "↑↓ scroll · ←→ pan · PgUp/PgDn · End latest · Esc close history · Ctrl+F full screen"
+)
 """Keyboard hint of a read-only sidebar reread."""
 
 SEND_LABEL: str = "Send to parent"
@@ -235,6 +237,8 @@ class SessionProgressScreen(ModalScreen[None]):
     CSS_PATH = "session_progress_screen.tcss"
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding(key="escape", action="minimize", description="Minimize", priority=True),
+        # Priority, so it also works while an editor in this view holds focus.
+        Binding(key="ctrl+f", action="toggle_full_screen", description="full screen", priority=True),
         # Textual ignores the app's bindings while a modal is open, so a sidebar repeats the
         # transcript keys it needs; ``check_action`` leaves them off in workflow views.
         Binding(key="ctrl+o", action="toggle_details", description="expand/collapse all"),
@@ -758,6 +762,32 @@ class SessionProgressScreen(ModalScreen[None]):
         if action in self._SIDEBAR_ACTIONS:
             return self._pane is not None
         return True
+
+    def action_toggle_full_screen(self) -> None:
+        """Grow this view to the whole terminal, or return it to its normal size.
+
+        The sidebar transcript reflows by itself. The workflow log wraps text when it is
+        written, so it is written again once the new width is laid out.
+        """
+        viewport: Optional[ProgressViewportDAO] = (
+            self._delivery_viewport() if self._log is not None and self._last_readable is not None else None
+        )
+        self.toggle_class("-full-screen")
+        if viewport is not None:
+            self.call_after_refresh(self._rewrap_log, viewport=viewport)
+
+    def _rewrap_log(self, *, viewport: ProgressViewportDAO) -> None:
+        """Write the painted entries again at the log's current width.
+
+        Args:
+            viewport (ProgressViewportDAO): Reader's position before the size changed.
+        """
+        if not self.is_live or self._last_readable is None:
+            return
+        self._workflow_log.clear()
+        for entry in self._last_readable.entries:
+            WorkflowTranscriptRenderer.write_entry(log=self._workflow_log, entry=entry)
+        self._schedule_restore(viewport=viewport)
 
     def action_toggle_details(self) -> None:
         """Expand or collapse every transcript block without waiting for the pane."""

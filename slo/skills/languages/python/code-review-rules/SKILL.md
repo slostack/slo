@@ -107,6 +107,10 @@ would cover. Review every other item.
 
 Judge the reason on every new `# slo: ignore[...]` line; a vague or false reason is a Blocker.
 
+For a database code (`DB`, `CH` or `QRY`), also follow "Database and caching" in
+[review-feature-code](../../../design-and-analysis/review-feature-code/SKILL.md):
+the reason must be the user's own.
+
 Spend that attention on new suppressions. List them with:
 
 ```bash

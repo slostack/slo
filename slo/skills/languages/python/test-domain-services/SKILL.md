@@ -394,6 +394,81 @@ When the query has filters (state, customer_id, date window), write one
 test per filter that proves a row is included AND a sibling test that
 proves a non-matching row is excluded.
 
+### Query plan and query count
+
+**Plan test.** Ask the database for its plan and look for the index by name.
+
+| Database | Statement | The plan must show | It must not show |
+|---|---|---|---|
+| PostgreSQL | `EXPLAIN` | the index name | `Seq Scan on <table>` |
+| SQLite | `EXPLAIN QUERY PLAN` | `SEARCH` and the index name | `SCAN` |
+| MySQL, MariaDB | `EXPLAIN` in its default table form | the index name in the `key` column | `ALL` in the `type` column |
+
+PostgreSQL, MySQL and MariaDB rightly read a very small table from start to end. So insert a few thousand rows with many different values, then refresh the statistics with `ANALYZE <table>`. On MySQL and MariaDB the statement is `ANALYZE TABLE <table>`. It commits, so use a disposable database there, not a rolled-back session.
+
+SQLite does not need the rows. Never test the time taken.
+
+**Count test.** Call the real code with 1 row and with 20, and expect the same number of reads. Two things can hide an N+1:
+
+- An ORM session keeps objects it has seen. Clear it after inserting the test rows.
+- If every row points to the same parent, the parent is read once. Give each row its own parent.
+
+Both tests must be seen to fail once: drop the index, and read the parents one by one.
+
+`async_db_session` is the project's own rolled-back session on its migrated test database. `seed_conversations` and `list_conversations_with_doctors` stand for the project's helper and the code under test. The index name is Sentinel's (`db/medask/versions/`, `conversations_doctor_id_updated_at_idx`).
+
+```python
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+import pytest
+from sqlalchemy import Connection, event, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+
+@contextmanager
+def recorded_reads(*, connection: Connection) -> Iterator[list[str]]:
+    """Collect every SELECT sent on this connection while the block runs."""
+    reads: list[str] = []
+
+    def record(conn, cursor, statement, parameters, context, executemany) -> None:
+        if statement.lstrip().upper().startswith(("SELECT", "WITH")):
+            reads.append(statement)
+
+    event.listen(connection, "before_cursor_execute", record)
+    try:
+        yield reads
+    finally:
+        event.remove(connection, "before_cursor_execute", record)
+
+
+@pytest.mark.asyncio
+async def test_conversations_of_a_doctor_are_found_by_index(async_db_session: AsyncSession) -> None:
+    doctor_ids = await seed_conversations(db_session=async_db_session, doctors=200, each=10)
+    await async_db_session.execute(text("ANALYZE conversations"))
+    rows = await async_db_session.execute(
+        text("EXPLAIN SELECT id FROM conversations WHERE doctor_id = :doctor_id"),
+        {"doctor_id": doctor_ids[0]},
+    )
+    plan = "\n".join(str(row[-1]) for row in rows)
+    assert "conversations_doctor_id_updated_at_idx" in plan, plan
+    assert "Seq Scan" not in plan, plan
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [1, 20])
+async def test_listing_conversations_uses_two_reads(async_db_session: AsyncSession, count: int) -> None:
+    await seed_conversations(db_session=async_db_session, doctors=count, each=1)
+    async_db_session.expunge_all()
+    connection = await async_db_session.connection()
+    with recorded_reads(connection=connection.sync_connection) as reads:
+        listed = await list_conversations_with_doctors(db_session=async_db_session)
+    assert len(listed) == count
+    assert len(reads) == 2, reads  # the conversations, then all their doctors
+```
+
+On SQLite, use `EXPLAIN QUERY PLAN` and check for `SCAN` instead of `Seq Scan`. `row[-1]` is the plan text on both.
+
 ---
 
 ## 10. The `autocommit` flag

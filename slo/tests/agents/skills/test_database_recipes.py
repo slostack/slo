@@ -19,6 +19,7 @@ RECIPES: tuple[tuple[str, str, str], ...] = (
         PLAN_AND_COUNT_HEADING,
         "### Testing infrastructure failures",
     ),
+    ("languages/python/build-clickhouse-features/SKILL.md", SORT_KEY_HEADING, "### Schema Sync for Tests"),
 )
 SHARED_PLAN_AND_COUNT_TEXT: tuple[str, ...] = (
     "**Plan test.** Ask the database for its plan and look for the index by name.",

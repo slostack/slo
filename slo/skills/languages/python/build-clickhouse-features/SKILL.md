@@ -449,6 +449,50 @@ await async_clickhouse_client.execute("""
 """)
 ```
 
+### Sort key use
+
+ClickHouse stores rows in blocks called **granules**, 8,192 rows each by default. `EXPLAIN indexes = 1` shows how many granules are left after each index, as `Granules: 1/13` ([EXPLAIN](https://clickhouse.com/docs/sql-reference/statements/explain)). If the sort key helps, the first number is smaller.
+
+The example uses QuantSnap's `equity_price_daily`, sorted by `fincode` first (`src/domains/market_data/equity_price_daily/model.py:33-35`). `isolated_market_data_database` is its existing fixture: it creates a database with a random `qs_test_` name on a guarded test server and drops it afterwards (`tests/conftest.py:94-119`). `create_and_fill_equity_prices` stands for the project's helper, which creates the table from its real definition and inserts the rows.
+
+```python
+import re
+
+import pytest
+
+from src.connectors.async_clickhouse import CHClient
+
+
+async def primary_key_granules(*, database: str, condition: str) -> tuple[int, int]:
+    """Return the granules left after the primary key, and the granules before it."""
+    rows = await CHClient.fetchall_dict(
+        query=(
+            f"EXPLAIN indexes = 1 SELECT close_price FROM {database}.equity_price_daily WHERE {condition} "
+            "SETTINGS use_query_condition_cache = 0, use_skip_indexes_on_data_read = 0"
+        )
+    )
+    plan = "\n".join(str(row["explain"]) for row in rows)
+    found = re.search(r"PrimaryKey\b.*?Granules: (\d+)/(\d+)", plan, flags=re.DOTALL)
+    assert found, plan
+    return int(found[1]), int(found[2])
+
+
+@pytest.mark.asyncio
+async def test_prices_of_one_company_skip_granules(isolated_market_data_database: str) -> None:
+    database: str = isolated_market_data_database
+    await create_and_fill_equity_prices(database=database, companies=100, days=1_000)
+    left, total = await primary_key_granules(database=database, condition="fincode = 7")
+    assert total > 1, "too few rows to skip anything"
+    assert left < total
+```
+
+- Use the real table definition. The `Memory` engine used by other tests has no sort key.
+- Insert at least 100,000 rows. With one granule there is nothing to skip.
+- The two settings are needed from ClickHouse 25.9 on, as its documentation says. Leave them out on an older server that does not know them.
+- To see the test fail, filter on `close_price > 0` instead. That column is not in the sort key, so nothing is skipped. ClickHouse may then leave out the `PrimaryKey` part, and the helper fails with the plan text.
+
+The example has not been run against a server; the exact text layout is **unverified**. The test proves the sort key for this one filter only.
+
 ### Schema Sync for Tests
 
 Use `ClickHouseClientUtils` in `tests/utils/clickhouse_client_utils.py` to sync Postgres schemas to ClickHouse for integration tests:

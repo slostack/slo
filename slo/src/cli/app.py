@@ -353,7 +353,7 @@ def _update(
 def _install(
     name: str = typer.Argument(..., help="Verifier to install, e.g. slo-python-verifier."),
 ) -> None:
-    """Install a language verifier with pipx at its latest release."""
+    """Install a language verifier at its latest release."""
     raise typer.Exit(code=TyperDispatch.install_verifier(name=name))
 
 

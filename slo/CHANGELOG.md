@@ -1,5 +1,76 @@
 # Changelog
 
+## [0.43.0] — 2026-12-26
+
+Changes since v0.42.0. This release adds commands that install and update the
+Python, Go and TypeScript verifiers, runs them as their own workflow step
+(spec 121), and keeps the terminal UI's workflow list short and cheap to refresh
+(spec 123).
+
+### Language verifiers
+
+A verifier is a separate program that checks Slo's coding rules the same way every
+time. Slo installs it from the latest release tag of the `slo-verifier` repository.
+
+| Command | Needs on `PATH` |
+|---|---|
+| `slo install slo-python-verifier` | git, pipx |
+| `slo install slo-golang-verifier` | git, go |
+| `slo install slo-typescript-verifier` | git, npm, Node.js 22.12 or newer |
+
+- The Go and TypeScript verifiers are now installable. They are built from the
+  release tag and placed in `~/.local/bin`; they do not need pipx.
+- `slo verifier update` covers all three. It reinstalls each installed verifier at
+  the latest release and skips the ones that are not installed.
+  `slo verifier update <name>` updates one.
+- A missing program is named in the error, and the command exits with code 1.
+
+### Workflows and skills
+
+- The code-test-review workflows have a new step, **Language Evals**, between
+  Code + Test and Code Review. It runs the verifier of each changed language on the
+  changed files.
+  - Findings go back to Code + Test. A verifier that cannot run stops the workflow.
+  - A verifier that is not installed is reported as
+    `<verifier> not present, evals skipped`, and the workflow goes on.
+- Python skills now name the check that proves each rule, and `skills/INDEX.md`
+  lists those checks. The reviewer skips a rule only when its check is proven for
+  that file.
+- Skill examples that broke these rules are corrected: JWT claims are written inside
+  `jwt.encode(...)`, and tests use `flush()` instead of `commit()`.
+
+### Terminal UI — workflow list
+
+- **Ongoing workflow tasks** no longer keeps every finished row:
+  - a completed sub-agent leaves after 5 seconds, a completed workflow after 30;
+  - failed and aborted work stays until `/workflows tui dismiss`;
+  - workflows that had already ended when the session was opened are not listed.
+- With more than 5 unfinished sub-agents, the list shows one line per workflow with
+  its counts, until no workflow is running. Failed sub-agents stay counted there.
+- Enter or a click on such a line opens the visualizer for that workflow, even with
+  `SLO_AUTO_VISUALIZE=0`. A line marked `[retained batch]` opens that batch's
+  progress view instead.
+- Hiding a row changes only the display. The work itself is not affected.
+
+### Fixes
+
+- Typing no longer freezes every few seconds in sessions with many workflows. A
+  refresh now repaints only the rows that changed, and the spinner no longer lays
+  out the whole screen.
+
+### Known limits
+
+- The Go and TypeScript verifiers need `slo-verifier` v0.3.0 or newer, which is what
+  `slo install` picks up as the latest release.
+- The `slo-verifier` repository is private, so installing needs read access to it.
+- `slo verifier update` without a name also needs pipx, because it checks the Python
+  verifier first.
+- Run the Language Evals step from the module or project root. It sees only changed
+  files in the folder it runs in and below.
+- The Language Evals step does not send `.vue` files to the TypeScript verifier.
+- `slo install` and `slo verifier` are now commands. To open a folder with one of
+  those names, use `slo ./install` or `slo ./verifier`.
+
 ## [0.42.0] — 2026-12-23
 
 Changes since v0.41.0. This release adds the `slo mcp` commands for adding and

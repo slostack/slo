@@ -572,3 +572,78 @@ def test_blocked_sql_run_wins_over_findings(feature_repo: Path) -> None:
     completed = _run(repo=feature_repo)
     assert _received(repo=feature_repo, name="slo-golang-verifier") == ["verify", "--format", "json", "b.sql"]
     assert completed.stdout.splitlines()[-1] == BLOCKED_LINE
+
+
+def test_database_findings_wait_for_the_user() -> None:
+    """WHEN the skill is read THEN database findings are the user's decision, never the agent's."""
+    skill: str = _read(SKILL)
+    assert "### Database findings" in skill
+    assert skill.index("### Database findings") < skill.index("### CI and pre-commit")
+    text: str = _flat(skill)
+    for phrase in (
+        "Ordinary findings return to Step 1 to be fixed.",
+        "Database findings follow [Database findings](#database-findings).",
+        "otherwise ordinary findings return to Step 1 and database findings wait for the user; otherwise continue.",
+        "A database finding has a code that starts with `DB`, `CH` or `QRY`.",
+        "An `LNT000` whose message names one of these codes belongs to the same finding.",
+        "Ask: fix the design, or accept it with your reason?",
+        "Without a reason, ask for one.",
+        "If the finding is still there, show it and ask again. Do not try another fix.",
+        "Report each database finding as `awaiting the user's decision` and stop the workflow.",
+        "This is not a pass and not a completed run.",
+        "When both kinds are present, ask about the database findings first",
+        "With no user, send only the ordinary findings.",
+        "When only database findings are left, do not return to Step 1, whatever the last line says.",
+        "Never write a reason yourself.",
+        "Never run `--write-baseline` or edit a baseline file",
+        "- <path>:<line> <CODE> accepted: \"<the user's reason>\"",
+    ):
+        assert phrase in text, phrase
+    assert "otherwise any findings return to Step 1" not in text
+
+
+def test_partition_key_needs_a_yes() -> None:
+    """WHEN the skill is read THEN partition_key is switched on only after a clear yes from the user."""
+    text: str = _flat(_read(SKILL))
+    for phrase in (
+        "Before you set `partition_key = true` under `[database]`, ask the user",
+        "wait for a clear yes",
+        "With no user, leave it off and say so in the final summary.",
+    ):
+        assert phrase in text, phrase
+
+
+@pytest.mark.parametrize(
+    argnames=("workflow", "phrases"),
+    argvalues=(
+        (
+            CANONICAL,
+            (
+                "the result lines the skill prints and the user's database decisions, carried into Step 3 and "
+                "the final summary.",
+                "Language Evals result is to continue (passed, skipped or nothing to evaluate), with no database "
+                "finding awaiting a decision.",
+                "ordinary findings return to Step 1, database findings wait for the user",
+            ),
+        ),
+        (
+            GITLAB,
+            (
+                "Language Evals result is to continue, with no database finding awaiting a decision.",
+                "return to Step 1 on ordinary findings, wait for the user on database findings",
+            ),
+        ),
+    ),
+)
+def test_undecided_database_finding_is_not_ready(workflow: Path, phrases: tuple[str, ...]) -> None:
+    """WHEN a workflow is read THEN an undecided database finding stops it before Step 3."""
+    text: str = _read(workflow)
+    step: str = _flat(_section(text=text, heading="## Step 2 — Language Evals"))
+    assert (
+        "**READY condition:** the skill's overall result is to continue. Ordinary findings return to Step 1; "
+        "a blocked result stops the workflow. Database findings wait for the user's decision, as the skill "
+        "describes. With no user to ask, the workflow stops here as `awaiting the user's decision`. That is "
+        "not READY, and Step 3 does not start."
+    ) in step
+    for phrase in phrases:
+        assert phrase in _flat(text), phrase

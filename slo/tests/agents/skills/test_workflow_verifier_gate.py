@@ -454,3 +454,121 @@ def test_block_passes_paths_with_spaces_and_quotes(feature_repo: Path) -> None:
     _write(repo=feature_repo, names=(quoted, accented))
     _run(repo=feature_repo)
     assert _received(repo=feature_repo) == ["verify", "--format", "json", quoted, accented]
+
+
+def _configure(*, repo: Path, verifiers: tuple[str, ...]) -> None:
+    """Write a .slo/verify.toml with one [[database.source]] for each verifier name."""
+    sources: list[str] = [
+        f'[[database.source]]\nname = "{name}_db"\nsystem = "postgresql"\nverifier = "{name}"\n'
+        f'migration = "filename"\npaths = ["db/*.sql"]\n'
+        for name in verifiers
+    ]
+    (repo / ".slo").mkdir(exist_ok=True)
+    (repo / ".slo/verify.toml").write_text("[database]\n\n" + "\n".join(sources), encoding="utf-8")
+
+
+def test_sql_only_change_reaches_the_named_verifier(feature_repo: Path) -> None:
+    """WHEN only a .sql file changed and a source names python THEN the Python verifier gets exactly that path."""
+    _configure(repo=feature_repo, verifiers=("python",))
+    _install_stub(repo=feature_repo, exit_code=1)
+    (feature_repo / "db").mkdir()
+    _write(repo=feature_repo, names=("db/0042.sql",), content="CREATE TABLE t (id int);\n")
+    completed = _run(repo=feature_repo)
+    assert _received(repo=feature_repo) == ["verify", "--format", "json", "db/0042.sql"]
+    assert completed.stdout.splitlines()[-1] == FINDINGS_LINE
+
+
+def test_prisma_file_reaches_the_named_verifier(feature_repo: Path) -> None:
+    """WHEN schema.prisma changed and a source names typescript THEN only the TypeScript verifier gets it."""
+    _configure(repo=feature_repo, verifiers=("typescript",))
+    for name in VERIFIERS:
+        _install_stub(repo=feature_repo, name=name)
+    _write(repo=feature_repo, names=("schema.prisma",), content="model User { id Int @id }\n")
+    completed = _run(repo=feature_repo)
+    assert _received(repo=feature_repo, name="slo-typescript-verifier") == [
+        "verify",
+        "--format",
+        "json",
+        "schema.prisma",
+    ]
+    for name in ("slo-python-verifier", "slo-golang-verifier", "slo-javascript-verifier"):
+        assert _received(repo=feature_repo, name=name) is None, name
+    assert completed.stdout.splitlines()[-1] == CONTINUE_LINE
+
+
+def test_sql_and_source_files_share_one_run(feature_repo: Path) -> None:
+    """WHEN a .py and a .sql file changed THEN both arrive in one verifier call."""
+    _configure(repo=feature_repo, verifiers=("python",))
+    _install_stub(repo=feature_repo)
+    _write(repo=feature_repo, names=("a.py", "b.sql"))
+    completed = _run(repo=feature_repo)
+    assert _received(repo=feature_repo) == ["verify", "--format", "json", "a.py", "b.sql"]
+    assert completed.stdout.splitlines().count("slo-python-verifier: passed (exit 0)") == 1
+
+
+def test_sql_reaches_every_named_verifier(feature_repo: Path) -> None:
+    """WHEN Python and Go sources exist THEN both get the .sql file AND TypeScript does not run."""
+    _configure(repo=feature_repo, verifiers=("python", "golang"))
+    for name in VERIFIERS:
+        _install_stub(repo=feature_repo, name=name)
+    _write(repo=feature_repo, names=("b.sql",))
+    _run(repo=feature_repo)
+    for name in ("slo-python-verifier", "slo-golang-verifier"):
+        assert _received(repo=feature_repo, name=name) == ["verify", "--format", "json", "b.sql"], name
+    for name in ("slo-typescript-verifier", "slo-javascript-verifier"):
+        assert _received(repo=feature_repo, name=name) is None, name
+
+
+def test_sql_path_with_spaces_and_quotes_is_unchanged(feature_repo: Path) -> None:
+    """WHEN a .sql path has spaces, quotes and non-ASCII letters THEN it arrives byte for byte."""
+    _configure(repo=feature_repo, verifiers=("python",))
+    _install_stub(repo=feature_repo)
+    quoted: str = 'db/my dir/it\'s "naïve".sql'
+    (feature_repo / "db/my dir").mkdir(parents=True)
+    _write(repo=feature_repo, names=(quoted,))
+    _run(repo=feature_repo)
+    assert _received(repo=feature_repo) == ["verify", "--format", "json", quoted]
+
+
+@pytest.mark.parametrize(
+    argnames="config",
+    argvalues=(
+        None,
+        '[python]\nenabled = ["KW001"]\n',
+        '[database]\n\n# [[database.source]]\n# name = "app"\n# verifier = "python"\n',
+    ),
+    ids=("no-config", "python-table-only", "commented-out-source"),
+)
+def test_sql_without_a_database_source_is_ignored(feature_repo: Path, config: str | None) -> None:
+    """WHEN no [[database.source]] is configured THEN .sql and .prisma files are left out as today."""
+    if config is not None:
+        (feature_repo / ".slo").mkdir()
+        (feature_repo / ".slo/verify.toml").write_text(config, encoding="utf-8")
+    _install_stub(repo=feature_repo)
+    _write(repo=feature_repo, names=("b.sql", "schema.prisma"))
+    completed = _run(repo=feature_repo)
+    assert completed.stdout.splitlines() == [NOTHING_LINE]
+    assert completed.stderr == ""
+    assert _received(repo=feature_repo) is None
+
+
+def test_verifier_key_without_a_source_is_ignored(feature_repo: Path) -> None:
+    """WHEN a verifier = "python" line exists without a [[database.source]] THEN nothing changes."""
+    (feature_repo / ".slo").mkdir()
+    (feature_repo / ".slo/verify.toml").write_text('[tool]\nverifier = "python"\n', encoding="utf-8")
+    _install_stub(repo=feature_repo)
+    _write(repo=feature_repo, names=("b.sql",))
+    completed = _run(repo=feature_repo)
+    assert completed.stdout.splitlines() == [NOTHING_LINE]
+    assert _received(repo=feature_repo) is None
+
+
+def test_blocked_sql_run_wins_over_findings(feature_repo: Path) -> None:
+    """WHEN Go exits 2 on a .sql file and Python exits 1 THEN the last line is blocked."""
+    _configure(repo=feature_repo, verifiers=("python", "golang"))
+    _install_stub(repo=feature_repo, exit_code=1)
+    _install_stub(repo=feature_repo, name="slo-golang-verifier", exit_code=2)
+    _write(repo=feature_repo, names=("b.sql",))
+    completed = _run(repo=feature_repo)
+    assert _received(repo=feature_repo, name="slo-golang-verifier") == ["verify", "--format", "json", "b.sql"]
+    assert completed.stdout.splitlines()[-1] == BLOCKED_LINE

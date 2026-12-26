@@ -44,8 +44,13 @@ checks that the verifier is present, and only then runs it.
 | Go | `.go` | `slo-golang-verifier` |
 | TypeScript | `.ts .tsx .mts .cts` | `slo-typescript-verifier` |
 | JavaScript | `.js .jsx .mjs .cjs` | `slo-javascript-verifier` |
+| Database schema | `.sql .prisma` | Every verifier named by a `verifier = "<language>"` line in a `[[database.source]]` of `.slo/verify.toml` |
 
 Only `slo-python-verifier` exists today.
+
+Without a `[[database.source]]`, `.sql` and `.prisma` files are left out. The block
+does not match paths: each verifier ignores the `.sql` and `.prisma` files that its
+own sources do not list.
 
 ```bash
 reason=""
@@ -66,12 +71,20 @@ else
   findings=0
   blocked=0
   for language in python golang typescript javascript; do
+    has_source=no
+    if grep -Eqs '^[[:space:]]*\[\[[[:space:]]*database\.source' .slo/verify.toml &&
+       grep -Eqs "^[[:space:]]*verifier[[:space:]]*=[[:space:]]*[\"']$language[\"']" .slo/verify.toml; then
+      has_source=yes
+    fi
     files=()
     while IFS= read -r -d '' path; do
       case "$language:$path" in
         python:*.py | golang:*.go) files+=("$path") ;;
         typescript:*.ts | typescript:*.tsx | typescript:*.mts | typescript:*.cts) files+=("$path") ;;
         javascript:*.js | javascript:*.jsx | javascript:*.mjs | javascript:*.cjs) files+=("$path") ;;
+      esac
+      case "$has_source:$path" in
+        yes:*.sql | yes:*.prisma) files+=("$path") ;;
       esac
     done <"$list"
     [ "${#files[@]}" -eq 0 ] && continue

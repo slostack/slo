@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.44.0] — 2026-12-26
+
+Changes since v0.43.0. This release lets `/sidebar` take pasted code, adds a
+full-screen view for sidebar and progress dialogs, and removes finished sidebars
+from the workflow list.
+
+### Sidebar — code blocks
+
+- `/sidebar` accepts fenced Markdown code blocks (three or more backticks, or
+  `~~~`). The code reaches the sidebar exactly as typed, with its line breaks and
+  indentation, and only your question becomes the subject.
+  - Several quotes and code blocks may be combined, up to 8,192 bytes together.
+  - A `>` inside a code block stays code.
+  - The opening fence must start on its own line.
+- A refused `/sidebar` draft shows a notice that says why, with the size and the
+  limit when the text is too long. The draft stays in the editor.
+
+### Full-screen dialogs
+
+- Ctrl+F switches a sidebar or a workflow progress view between full screen and its
+  normal size. It also works while you type, and the draft is kept.
+- A dialog always opens at its normal size.
+
+### Workflow list
+
+- An ended sidebar leaves **Ongoing workflow tasks** after 30 seconds. Workflows it
+  started stay listed while they run.
+- Sidebars from earlier runs are no longer listed when a session is opened.
+
+### Fixes
+
+- A `/sidebar` draft with a long code block no longer appears to do nothing on Enter.
+  The code was counted as part of the subject, which has a 512-byte limit.
+- Short code blocks no longer lose their line breaks and indentation.
+
+### Changed behavior
+
+- The terminal UI can no longer reopen a sidebar once its row has left the list. Its
+  stored history is not deleted.
+
 ## [0.43.0] — 2026-12-26
 
 Changes since v0.42.0. This release adds commands that install and update the

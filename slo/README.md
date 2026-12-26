@@ -316,8 +316,9 @@ your project's files  ──►  verifier  ──►  findings (file, line, code
                                 Slo's Language Evals workflow step
 ```
 
-Slo runs the verifiers in the Language Evals step of its coding workflows. They
-are optional: when one is not installed, Slo skips that check and goes on.
+Slo runs the verifiers in the Language Evals step of its coding workflows: after
+the code is written and tested, before it is reviewed. They are optional: when one
+is not installed, Slo skips that check and goes on.
 
 There is one verifier per language:
 
@@ -335,6 +336,14 @@ is off until a project adds database settings to `.slo/verify.toml`.
 Slo downloads the verifiers from the private repository
 `gitlab.com/slostack/slo-verifier`. Your `git` must already be able to read it:
 Slo turns off git's password prompt and never puts a token in the address.
+Check your access first:
+
+```bash
+GIT_TERMINAL_PROMPT=0 git ls-remote --tags --refs https://gitlab.com/slostack/slo-verifier.git
+```
+
+With access, git lists the release tags. Without it, git stops with an error, and
+`slo install` would fail with `'git ls-remote' exited with code 128`.
 
 | Verifier | Programs on your `PATH` |
 |---|---|
@@ -386,8 +395,8 @@ Among its output:
   installed package slo 0.45.0, installed using Python 3.11.7
 ```
 
-`slo verifier update` reinstalls every installed verifier at its latest release
-and skips the ones you have not installed. It prints one line for each:
+`slo verifier update` reinstalls every installed verifier at its latest release.
+After the output of `pipx`, `go` and `npm`, it prints one line for each verifier:
 
 ```text
 slo-python-verifier updated: 0.3.0 -> 0.4.0
@@ -395,11 +404,16 @@ slo-golang-verifier updated: 0.3.0 -> 0.4.0
 slo-typescript-verifier updated: 0.3.0 -> 0.4.0
 ```
 
+A verifier you have not installed is left alone; its line says
+`skipped (not installed)`.
+
 To update only one, name it:
 
 ```bash
 slo verifier update slo-python-verifier
 ```
+
+The last line is:
 
 ```text
 slo-python-verifier updated: 0.3.0 -> 0.4.0
@@ -407,7 +421,8 @@ slo-python-verifier updated: 0.3.0 -> 0.4.0
 
 #### More
 
-The verifier README explains every check and the `.slo/verify.toml` settings:
+The verifier README explains the checks and the `.slo/verify.toml` settings. It is
+in the same private repository, so you need access to read it:
 https://gitlab.com/slostack/slo-verifier/-/blob/main/README.md
 
 ---

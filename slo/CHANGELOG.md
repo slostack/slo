@@ -2,16 +2,25 @@
 
 ## [0.45.0] — 2026-12-26
 
-Changes since v0.44.0. This release teaches Slo's skills and workflows to work with
-the database checks of the language verifiers (spec 121, part d.7). It changes skill
-and workflow text, their tests, the README and the version number. Slo's program
-code is unchanged.
+Slo is a coding agent for the command line. This release prepares it for the new
+database checks of its language verifiers: the agent now shows you what they find and
+leaves the decision to you.
 
-**About 0.44.0.** v0.44.0 was tagged, but its release pipeline did not finish, so it
-was never published through the installer. Its changes arrive with this release: code
-blocks in `/sidebar`, full-screen dialogs with Ctrl+F, and finished sidebars leaving
-the workflow list.
-See the 0.44.0 section of `CHANGELOG.md` for the details.
+Compared with 0.44.0, only the instructions the agent follows (its skills and
+workflows), their tests, the README and the version number changed. Slo's program code
+is the same.
+
+### If you do not have 0.44.0 yet
+
+Version 0.44.0 has a git tag, but its release pipeline stopped at the test job. So no
+GitLab release was created, and the installer at `https://get-slo.sh/install.sh` stayed
+on 0.43.0. `slo update` installs the newest git tag, so it could already give you
+0.44.0. Run `slo --version` to see which one you have.
+
+- **0.44.0:** you already have its changes. Only the changes below are new.
+- **0.43.0 or older:** you also get the changes of 0.44.0: code blocks in `/sidebar`,
+  full-screen dialogs with Ctrl+F, and finished sidebars leaving the workflow list. See
+  the [0.44.0 notes](https://gitlab.com/core-27/slo/-/blob/v0.44.0/slo/CHANGELOG.md).
 
 ### How to update
 
@@ -22,8 +31,8 @@ slo update
 slo verifier update
 ```
 
-`slo verifier update` reinstalls each installed verifier at its latest release and
-skips the ones you have not installed. It prints one line for each:
+`slo verifier update` reinstalls each installed verifier at its latest release. After
+the output of the install tools, it prints one line for each verifier:
 
 ```text
 slo-python-verifier updated: 0.3.0 -> 0.4.0
@@ -31,64 +40,79 @@ slo-golang-verifier updated: 0.3.0 -> 0.4.0
 slo-typescript-verifier updated: 0.3.0 -> 0.4.0
 ```
 
+A verifier you have not installed is left alone and shown as `skipped (not installed)`.
+
 ### Background: database checks in the verifiers
 
-A verifier is a separate program that reads a project's source files and reports,
-the same way every time, where the code breaks Slo's coding rules. Version 0.4.0 of
-the three verifiers (`slo-python-verifier`, `slo-golang-verifier`,
-`slo-typescript-verifier`) adds database checks:
+A verifier is a separate, optional program that reads a project's source files and
+reports, the same way every time, where the code breaks Slo's coding rules. Each report
+is called a finding and has a code. Version 0.4.0 of the three verifiers
+(`slo-python-verifier`, `slo-golang-verifier`, `slo-typescript-verifier`) adds database
+checks:
 
 | Codes | What they look at |
 |---|---|
 | `DB001`–`DB006` | Tables, keys, names and indexes in schema files |
-| `CH001` | ClickHouse tables: engine and sort key |
+| `CH001` | ClickHouse tables: the storage engine, and the sort key (the order rows are stored in) |
 | `QRY001`, `QRY002` | Queries: a limit on list reads, no read for each item of a loop |
 
-These checks are off until a project adds a `[database]` table with at least one
-`[[database.source]]` to `.slo/verify.toml`. The verifier README explains the
-settings: https://gitlab.com/slostack/slo-verifier/-/blob/main/README.md
+These checks are off until a project adds at least one `[[database.source]]` block to
+its settings file, `.slo/verify.toml`. The
+[verifier README](https://gitlab.com/slostack/slo-verifier/-/blob/main/README.md)
+explains the settings. That repository is private, so you need access to read it.
 
-### Language Evals: SQL and Prisma files
+### SQL and Prisma files are now checked
+
+Slo's coding workflows have a step called Language Evals. It runs the verifiers on the
+files that changed, after the code is written and tested and before it is reviewed.
 
 - Changed `.sql` and `.prisma` files now go to every verifier that a
   `[[database.source]]` names with `verifier = "<language>"`.
 - Without a `[[database.source]]`, these files are left out, as before.
 
-### Database findings are the user's decision
+### Database findings are your decision
 
-A finding with a code that starts with `DB`, `CH` or `QRY` is about the user's data
-and product, so the agent no longer fixes it on its own.
+A finding with a code that starts with `DB`, `CH` or `QRY` is about your data and
+product, so the agent does not fix it on its own.
 
 - The agent shows the finding and asks: fix the design, or accept it with a reason?
-- **Fix:** the agent makes the change the user described.
-- **Accept:** the agent adds one `slo: ignore[...]` comment with the user's own
-  words. It never writes a reason itself.
-- With no user to ask, nothing is changed. The workflow stops and reports each
-  finding as `awaiting the user's decision`. This is not a pass.
-- The agent never runs `--write-baseline`, never edits a baseline file, and asks
-  before it turns on `partition_key`.
-- A "Database decisions" list travels to Code Review and the final summary.
+- **Fix:** the agent makes the change you described.
+- **Accept:** the agent adds one `slo: ignore[...]` comment with your own words. It
+  never writes a reason itself.
+- **Nobody to ask:** the agent changes nothing for these findings. The workflow stops
+  and reports each one as `awaiting the user's decision`. This is not a pass.
+- The agent never edits a baseline, the file that lists old findings a project has
+  chosen to hide, and never runs `--write-baseline`, the option that writes it.
+- The agent asks before it turns on `partition_key`, the setting that requires a
+  partition key column (it says which part of the data a row belongs to) in every table.
+- A "Database decisions" list goes to the code review and into the final summary.
 
-The Code-Test-Review and GitLab Code-Test-Review workflows follow these rules in
-Step 2 (Language Evals). Ordinary findings still return to Step 1 to be fixed.
+The Code-Test-Review and GitLab Code-Test-Review workflows follow these rules. All other
+findings still go back to the coding step to be fixed.
 
 ### New test recipes
 
-- **Query plan and query count** in the Python, Go and TypeScript
-  domain-service test skills. A plan test proves a query uses its index. A count
-  test proves a list makes the same number of reads for 1 row as for 20 (no N+1).
-- **Sort key use** in `build-clickhouse-features`. A test reads
-  `EXPLAIN indexes = 1` to prove a filter skips data through the sort key. It was
-  run on ClickHouse 26.3.77.6.
+A recipe is example test code the agent can adapt to your project.
+
+- **Query plan and query count**, in the Python, Go and TypeScript domain-service test
+  skills. A plan test proves that a query uses its index. A count test proves that a
+  list makes the same number of reads for 1 row as for 20.
+- **Sort key use**, in the `build-clickhouse-features` skill. The test proves that
+  ClickHouse uses the sort key to skip data. The example was run on ClickHouse
+  26.3.77.6.
 
 ### New review items
 
-- `review-feature-code` has a "Database and caching" checklist: caching must be a
-  stated decision, BRIN must fit the row order, the ClickHouse sort key must fit
-  the real queries, every accepted database finding must be the user's decision,
-  and the database baseline may only shrink.
-- `code-review-rules` (Python) points to that checklist for `DB`, `CH` and `QRY`
-  suppressions.
+The `review-feature-code` skill has a new "Database and caching" checklist:
+
+- The design says what is cached, or why nothing is.
+- A BRIN index (a small PostgreSQL index) is used only where rows are stored roughly in
+  the order of the indexed column.
+- The ClickHouse sort key fits the queries the code really runs.
+- Every accepted database finding was the user's decision.
+- The database baseline only gets shorter.
+
+The Python `code-review-rules` skill points to this checklist for database findings.
 
 ### README
 
@@ -99,14 +123,15 @@ Step 2 (Language Evals). Ordinary findings still return to Step 1 to be fixed.
 
 - **Projects without database settings:** nothing changes. `.sql` and `.prisma`
   files are left out and the verifiers run no database checks.
-- **Projects with database settings:** database findings wait for the user instead
-  of going back to Step 1. A run with no user stops at Step 2.
+- **Projects with database settings:** database findings wait for you instead of going
+  back to the coding step. A run with nobody to ask stops at Language Evals when a
+  database finding is left.
 
 ### Known limits
 
 - The database checks need verifier 0.4.0 or newer. Run `slo verifier update`.
 - The Language Evals step finds `[[database.source]]` and `verifier = "..."` lines
-  by text. It does not read the TOML file in full.
+  by text. It does not read the settings file in full.
 - The new test recipes are text to copy. Slo does not run them for you.
 
 ## [0.44.0] — 2026-12-26

@@ -233,10 +233,12 @@ Report the phase result and verify its required artifacts before advancing.
 After Step 1 is READY, the orchestrator (in a solo run, the single agent) follows
 that skill in the working directory Step 1 edited.
 
-**Output:** the result lines the skill prints, carried into Step 3 and the final summary.
+**Output:** the result lines the skill prints and the user's database decisions, carried into Step 3 and the final summary.
 
-**READY condition:** the skill's overall result is to continue. Findings return to
-Step 1; a blocked result stops the workflow.
+**READY condition:** the skill's overall result is to continue. Ordinary findings
+return to Step 1; a blocked result stops the workflow. Database findings wait for the
+user's decision, as the skill describes. With no user to ask, the workflow stops here
+as `awaiting the user's decision`. That is not READY, and Step 3 does not start.
 
 Report the phase result and verify its required artifacts before advancing.
 
@@ -293,7 +295,7 @@ external blockers honestly. Only the operator may approve explicit deferral.
 ## Exit Condition
 
 - Step 1: acceptance-ready implementation with passing required evidence and gates.
-- Step 2: Language Evals result is to continue (passed, skipped or nothing to evaluate).
+- Step 2: Language Evals result is to continue (passed, skipped or nothing to evaluate), with no database finding awaiting a decision.
 - Step 3: final independent review accepted, with no blocking findings.
 - Step 4: original-spec reconciliation confirms no unapproved omissions or unverified
   required items; approved exceptions and deferrals are visible in the final result.
@@ -323,7 +325,7 @@ The following rules remain in effect throughout this workflow:
 Acceptance contract + routing + baseline
 Step 1: Runnable slice → early integration feedback → acceptance-ready hardening + gates
         (journey tests per sub-spec; end-to-end only as the final feature check)
-Step 2: Language Evals (language-evals skill); findings return to Step 1
+Step 2: Language Evals (language-evals skill); ordinary findings return to Step 1, database findings wait for the user
 Step 3: Independent final review → bounded repairs through Step 1 when needed
 Step 4: Completion check against the original specification and current evidence
 ```

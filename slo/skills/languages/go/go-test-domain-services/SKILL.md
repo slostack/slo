@@ -565,6 +565,93 @@ func TestCouponService_ListByCampaignID(t *testing.T) {
 When a query has multiple filters (state, customer ID, date window), write one
 include/exclude pair per filter clause.
 
+### Query plan and query count
+
+**Plan test.** Ask the database for its plan and look for the index by name.
+
+| Database | Statement | The plan must show | It must not show |
+|---|---|---|---|
+| PostgreSQL | `EXPLAIN` | the index name | `Seq Scan on <table>` |
+| SQLite | `EXPLAIN QUERY PLAN` | `SEARCH` and the index name | `SCAN` |
+| MySQL, MariaDB | `EXPLAIN` in its default table form | the index name in the `key` column | `ALL` in the `type` column |
+
+PostgreSQL, MySQL and MariaDB rightly read a very small table from start to end. So insert a few thousand rows with many different values, then refresh the statistics with `ANALYZE <table>`. On MySQL and MariaDB the statement is `ANALYZE TABLE <table>`. It commits, so use a disposable database there, not a rolled-back session.
+
+SQLite does not need the rows. Never test the time taken.
+
+**Count test.** Call the real code with 1 row and with 20, and expect the same number of reads. Two things can hide an N+1:
+
+- An ORM session keeps objects it has seen. Clear it after inserting the test rows.
+- If every row points to the same parent, the parent is read once. Give each row its own parent.
+
+Both tests must be seen to fail once: drop the index, and read the parents one by one.
+
+**Plan test.** Atlas already has the example to copy: `TestEventLog_AppliedTimestampsByAuthor_UsesCoveringIndexSeek` in `internal/sync/eventlog_test.go:318-345`. It opens the migrated store, runs `EXPLAIN QUERY PLAN`, and checks for `SEARCH`, the index name and no `SCAN`.
+
+**Count test.** This small wrapper opens the same database and counts its queries. `database/sql` sends both direct and prepared queries through `Stmt.Query` here, so one counter sees them all.
+
+```go
+// readCounter opens connections that count every query they run.
+type readCounter struct {
+	driver driver.Driver
+	dsn    string
+	reads  atomic.Int64
+}
+
+func (c *readCounter) Driver() driver.Driver { return c.driver }
+
+func (c *readCounter) Connect(context.Context) (driver.Conn, error) {
+	conn, err := c.driver.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return countedConn{Conn: conn, reads: &c.reads}, nil
+}
+
+type countedConn struct {
+	driver.Conn
+	reads *atomic.Int64
+}
+
+func (c countedConn) Prepare(query string) (driver.Stmt, error) {
+	stmt, err := c.Conn.Prepare(query)
+	if err != nil {
+		return nil, err
+	}
+	return countedStmt{Stmt: stmt, reads: c.reads}, nil
+}
+
+type countedStmt struct {
+	driver.Stmt
+	reads *atomic.Int64
+}
+
+func (s countedStmt) Query(args []driver.Value) (driver.Rows, error) {
+	s.reads.Add(1)
+	return s.Stmt.Query(args)
+}
+
+func TestListEventsWithNodes_UsesTwoReads(t *testing.T) {
+	for _, count := range []int{1, 20} {
+		t.Run(strconv.Itoa(count), func(t *testing.T) {
+			migrated, dsn := openMigrated(t)        // the project's helper
+			seedEventsFromNodes(t, migrated, count) // each event from its own node
+
+			counter := &readCounter{driver: migrated.Driver(), dsn: dsn}
+			db := sql.OpenDB(counter)
+			defer db.Close()
+
+			events, err := ListEventsWithNodes(t.Context(), db)
+			require.NoError(t, err)
+			require.Len(t, events, count)
+			require.EqualValues(t, 2, counter.reads.Load()) // the events, then all their nodes
+		})
+	}
+}
+```
+
+The code under test must accept an open `*sql.DB`. Atlas's `NewStore` opens its own (`internal/storage/store.go:20-29`), so Atlas can copy the plan test today, but the count test only for code that takes a `*sql.DB`. Named arguments (`sql.Named`) do not work through this wrapper; the query then fails with an error.
+
 ---
 
 ## 9. Commit visibility, flush, and refresh

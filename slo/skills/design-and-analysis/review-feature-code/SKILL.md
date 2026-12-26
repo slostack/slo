@@ -5,6 +5,16 @@ when_to_use: Use as a structured pre-landing review for a feature PR.
 group: design-and-analysis
 kind: workflow
 source_prompt: review-feature-code.md
+rules:
+  - id: caching-is-a-stated-decision
+    text: 'A design that reads data says what is cached, when it expires and what invalidates it, or why nothing is cached.'
+    enforced_by: []   # reviewer judgment
+  - id: brin-fits-row-order
+    text: 'A BRIN index is used only where rows are stored roughly in the order of the indexed column.'
+    enforced_by: []   # reviewer judgment; DB006 checks the column type only
+  - id: clickhouse-sort-key-fits-queries
+    text: 'The first ClickHouse ORDER BY columns match the most common filters of the real queries.'
+    enforced_by: []   # reviewer judgment; CH001 checks only that a sort key exists
 ---
 
 # Review Feature Code
@@ -219,6 +229,36 @@ Load their applicable language, application/domain, documentation and testing sk
 | `skills/languages/python/method-docstrings/SKILL.md` | Google-style docstrings on all public methods |
 | `skills/design-and-analysis/ubiquitous-language/SKILL.md` | One concept, one canonical name across every layer — no synonyms anywhere in the diff |
 | `skills/coding/code-test-loop/SKILL.md` | Evidence of verified behavioral increments and required test ordering, not bulk unverified implementation |
+
+#### Database and caching (all stacks)
+
+Apply this when the change adds or alters a table, an index, or a read of stored or
+remote data.
+
+- [ ] **Caching is a stated decision.** The specification or the merge request says
+      what is cached, when an entry expires, and what makes it wrong earlier. Or it
+      says why nothing is cached. Saying nothing is a Glaring Gap. So is a cache with
+      no expiry, no invalidation and no size limit.
+- [ ] **BRIN fits the order of the rows.** A BRIN index helps only when rows are
+      stored roughly in the order of the indexed column, such as a creation time in a
+      table that only grows. If rows arrive or change out of order, ask for a B-tree.
+- [ ] **The ClickHouse sort key fits the real queries.** List the filters the code
+      runs on the table. The most common ones must use the first `ORDER BY` columns.
+      Ask for the "Sort key use" test when it is not clear.
+- [ ] **Each accepted database finding is the user's decision.** For every new
+      suppression of a `DB`, `CH` or `QRY` code, the "Database decisions" list of the
+      Language Evals step has the same place, code and words. With no such record, ask
+      the user. A reason the user did not give is a Glaring Gap.
+- [ ] **The database baseline only shrinks.** A new entry, or a new rule under
+      `adopted`, is a Glaring Gap unless the user confirms they ran the adoption.
+
+List the new suppressions with their files:
+
+    git -c core.quotePath=false diff --relative -U0 "$(git merge-base HEAD <main-branch>)" |
+      awk '/^\+\+\+ /{file=substr($0, 5)} /^\+.*slo: ignore\[[^]]*(DB|CH|QRY)[0-9]/{print file ": " substr($0, 2)}'
+
+New untracked files have no diff; read them directly. The baseline files are the ones
+named under `[database.baseline]` in `.slo/verify.toml`.
 
 #### FastAPI / Python Conventions
 

@@ -215,8 +215,10 @@ Report the phase result and verify its required artifacts before advancing.
 
 This step is identical to Step 2 of the [Code-Test-Review workflow](code-test-review.md). All rules apply without exception.
 
-**READY condition:** the skill's overall result is to continue. Findings return to
-Step 1; a blocked result stops the workflow.
+**READY condition:** the skill's overall result is to continue. Ordinary findings
+return to Step 1; a blocked result stops the workflow. Database findings wait for the
+user's decision, as the skill describes. With no user to ask, the workflow stops here
+as `awaiting the user's decision`. That is not READY, and Step 3 does not start.
 
 ---
 
@@ -461,7 +463,7 @@ The GitLab Code-Test-Review Workflow is complete when:
 
 - **Pre-Step:** Issue is `In-Progress`, feature branch is checked out.
 - **Step 1:** Acceptance-ready behaviors verified; all required gates pass with explicit baseline dispositions.
-- **Step 2:** Language Evals result is to continue.
+- **Step 2:** Language Evals result is to continue, with no database finding awaiting a decision.
 - **Step 3:** Code review report complete, no Glaring Gaps remain.
 - **Step 4:** All required nondeferred items verified; independent review accepted and required gates pass.
 - **Step 5:** MR is open, issue is `Code-Review`.
@@ -497,7 +499,7 @@ Step 1: Code + Test Loop (write unit → type checker → test → green → rep
         └─ Output: acceptance-ready implementation and required gates passed
 
 Step 2: Language Evals (language-evals skill)
-        └─ Output: result lines; return to Step 1 on findings
+        └─ Output: result lines; return to Step 1 on ordinary findings, wait for the user on database findings
 
 Step 3: Code Review (completeness, flow, test coverage, conventions)
         └─ Output: review report; return to Step 1 if Glaring Gaps

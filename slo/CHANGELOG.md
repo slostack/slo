@@ -1,5 +1,139 @@
 # Changelog
 
+## [0.45.0] — 2026-12-26
+
+Slo is a coding agent for the command line. This release prepares it for the new
+database checks of its language verifiers: the agent now shows you what they find and
+leaves the decision to you.
+
+Compared with 0.44.0, only the instructions the agent follows (its skills and
+workflows), their tests, the README and the version number changed. Slo's program code
+is the same.
+
+### If you do not have 0.44.0 yet
+
+Version 0.44.0 has a git tag, but its release pipeline stopped at the test job. So no
+GitLab release was created, and the installer at `https://get-slo.sh/install.sh` stayed
+on 0.43.0. `slo update` installs the newest git tag, so it could already give you
+0.44.0. Run `slo --version` to see which one you have.
+
+- **0.44.0:** you already have its changes. Only the changes below are new.
+- **0.43.0 or older:** you also get the changes of 0.44.0: code blocks in `/sidebar`,
+  full-screen dialogs with Ctrl+F, and finished sidebars leaving the workflow list. See
+  the [0.44.0 notes](https://gitlab.com/core-27/slo/-/blob/v0.44.0/slo/CHANGELOG.md).
+
+### How to update
+
+First update Slo, then the verifiers you have installed:
+
+```bash
+slo update
+slo verifier update
+```
+
+`slo verifier update` reinstalls each installed verifier at its latest release. After
+the output of the install tools, it prints one line for each verifier:
+
+```text
+slo-python-verifier updated: 0.3.0 -> 0.4.0
+slo-golang-verifier updated: 0.3.0 -> 0.4.0
+slo-typescript-verifier updated: 0.3.0 -> 0.4.0
+```
+
+A verifier you have not installed is left alone and shown as `skipped (not installed)`.
+
+### Background: database checks in the verifiers
+
+A verifier is a separate, optional program that reads a project's source files and
+reports, the same way every time, where the code breaks Slo's coding rules. Each report
+is called a finding and has a code. Version 0.4.0 of the three verifiers
+(`slo-python-verifier`, `slo-golang-verifier`, `slo-typescript-verifier`) adds database
+checks:
+
+| Codes | What they look at |
+|---|---|
+| `DB001`–`DB006` | Tables, keys, names and indexes in schema files |
+| `CH001` | ClickHouse tables: the storage engine, and the sort key (the order rows are stored in) |
+| `QRY001`, `QRY002` | Queries: a limit on list reads, no read for each item of a loop |
+
+These checks are off until a project adds at least one `[[database.source]]` block to
+its settings file, `.slo/verify.toml`. The
+[verifier README](https://gitlab.com/slostack/slo-verifier/-/blob/main/README.md)
+explains the settings. That repository is private, so you need access to read it.
+
+### SQL and Prisma files are now checked
+
+Slo's coding workflows have a step called Language Evals. It runs the verifiers on the
+files that changed, after the code is written and tested and before it is reviewed.
+
+- Changed `.sql` and `.prisma` files now go to every verifier that a
+  `[[database.source]]` names with `verifier = "<language>"`.
+- Without a `[[database.source]]`, these files are left out, as before.
+
+### Database findings are your decision
+
+A finding with a code that starts with `DB`, `CH` or `QRY` is about your data and
+product, so the agent does not fix it on its own.
+
+- The agent shows the finding and asks: fix the design, or accept it with a reason?
+- **Fix:** the agent makes the change you described.
+- **Accept:** the agent adds one `slo: ignore[...]` comment with your own words. It
+  never writes a reason itself.
+- **Nobody to ask:** the agent changes nothing for these findings. The workflow stops
+  and reports each one as `awaiting the user's decision`. This is not a pass.
+- The agent never edits a baseline, the file that lists old findings a project has
+  chosen to hide, and never runs `--write-baseline`, the option that writes it.
+- The agent asks before it turns on `partition_key`, the setting that requires a
+  partition key column (it says which part of the data a row belongs to) in every table.
+- A "Database decisions" list goes to the code review and into the final summary.
+
+The Code-Test-Review and GitLab Code-Test-Review workflows follow these rules. All other
+findings still go back to the coding step to be fixed.
+
+### New test recipes
+
+A recipe is example test code the agent can adapt to your project.
+
+- **Query plan and query count**, in the Python, Go and TypeScript domain-service test
+  skills. A plan test proves that a query uses its index. A count test proves that a
+  list makes the same number of reads for 1 row as for 20.
+- **Sort key use**, in the `build-clickhouse-features` skill. The test proves that
+  ClickHouse uses the sort key to skip data. The example was run on ClickHouse
+  26.3.77.6.
+
+### New review items
+
+The `review-feature-code` skill has a new "Database and caching" checklist:
+
+- The design says what is cached, or why nothing is.
+- A BRIN index (a small PostgreSQL index) is used only where rows are stored roughly in
+  the order of the indexed column.
+- The ClickHouse sort key fits the queries the code really runs.
+- Every accepted database finding was the user's decision.
+- The database baseline only gets shorter.
+
+The Python `code-review-rules` skill points to this checklist for database findings.
+
+### README
+
+- New section 1.6, "Language Verifiers": what they are, what each needs, how to
+  install and update them.
+
+### Changed behavior
+
+- **Projects without database settings:** nothing changes. `.sql` and `.prisma`
+  files are left out and the verifiers run no database checks.
+- **Projects with database settings:** database findings wait for you instead of going
+  back to the coding step. A run with nobody to ask stops at Language Evals when a
+  database finding is left.
+
+### Known limits
+
+- The database checks need verifier 0.4.0 or newer. Run `slo verifier update`.
+- The Language Evals step finds `[[database.source]]` and `verifier = "..."` lines
+  by text. It does not read the settings file in full.
+- The new test recipes are text to copy. Slo does not run them for you.
+
 ## [0.44.0] — 2026-12-26
 
 Changes since v0.43.0. This release lets `/sidebar` take pasted code, adds a

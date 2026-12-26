@@ -158,6 +158,92 @@ describe('UserService', (): void => {
 })
 ```
 
+### Query plan and query count
+
+**Plan test.** Ask the database for its plan and look for the index by name.
+
+| Database | Statement | The plan must show | It must not show |
+|---|---|---|---|
+| PostgreSQL | `EXPLAIN` | the index name | `Seq Scan on <table>` |
+| SQLite | `EXPLAIN QUERY PLAN` | `SEARCH` and the index name | `SCAN` |
+| MySQL, MariaDB | `EXPLAIN` in its default table form | the index name in the `key` column | `ALL` in the `type` column |
+
+PostgreSQL, MySQL and MariaDB rightly read a very small table from start to end. So insert a few thousand rows with many different values, then refresh the statistics with `ANALYZE <table>`. On MySQL and MariaDB the statement is `ANALYZE TABLE <table>`. It commits, so use a disposable database there, not a rolled-back session.
+
+SQLite does not need the rows. Never test the time taken.
+
+**Count test.** Call the real code with 1 row and with 20, and expect the same number of reads. Two things can hide an N+1:
+
+- An ORM session keeps objects it has seen. Clear it after inserting the test rows.
+- If every row points to the same parent, the parent is read once. Give each row its own parent.
+
+Both tests must be seen to fail once: drop the index, and read the parents one by one.
+
+This is slo-desktop's shape. `CatalogDatabase.open` creates and migrates a real file. The spies let every call through to SQLite and only count it.
+
+```ts
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync, StatementSync } from 'node:sqlite'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { CatalogDatabase } from '../src/main/catalog/catalogDatabase'
+
+let directory: string
+let filePath: string
+
+beforeEach(() => {
+  directory = mkdtempSync(join(tmpdir(), 'catalog-queries-'))
+  filePath = join(directory, 'desktop.db')
+})
+afterEach(() => rmSync(directory, { recursive: true, force: true }))
+
+function countReads({ work }: { readonly work: () => void }): number {
+  const spies = (['all', 'get', 'iterate'] as const).map((name) => vi.spyOn(StatementSync.prototype, name))
+  try {
+    work()
+    return spies.reduce((total, spy) => total + spy.mock.calls.length, 0)
+  } finally {
+    spies.forEach((spy) => spy.mockRestore())
+  }
+}
+
+it('finds a search document by index', () => {
+  CatalogDatabase.open({ filePath }).close()
+  const database = new DatabaseSync(filePath)
+  try {
+    const plan: string = database
+      .prepare('EXPLAIN QUERY PLAN SELECT was_truncated FROM session_search_documents WHERE node_id = ? AND session_id = ?')
+      .all('local', 'session-1')
+      .map((row) => String(row.detail))
+      .join('\n')
+    expect(plan).toContain('SEARCH session_search_documents USING INDEX')
+    expect(plan).not.toContain('SCAN')
+  } finally {
+    database.close()
+  }
+})
+
+it.each([1, 20])('lists the folders of %i nodes with two reads', (nodeCount) => {
+  const catalog: CatalogDatabase = CatalogDatabase.open({ filePath })
+  try {
+    for (let index = 0; index < nodeCount; index++) {
+      catalog.replaceProjectFolderSnapshot({
+        nodeId: `node-${index}`, revision: '1', readAt: '2026-12-26T00:00:00Z', folders: [],
+      })
+    }
+    let listed = 0
+    const reads: number = countReads({ work: () => { listed = catalog.listProjectFolderCache().length } })
+    expect(listed).toBe(nodeCount)
+    expect(reads).toBe(2) // all folders, then all snapshots
+  } finally {
+    catalog.close()
+  }
+})
+```
+
+Other libraries have their own query log, which replaces the spies: `verbose` in better-sqlite3, `log` in Kysely, `logger` in Drizzle, and `$on('query')` in Prisma.
+
 ### Testing infrastructure failures
 
 - Do not mock the repository to simulate "DB timeout".

@@ -94,6 +94,9 @@ EXPECTED_ENFORCEMENT: dict[tuple[str, str], tuple[str, ...]] = {
     ("build-dbos-workflow-orchestration-pattern", "enqueue-deduplication-id"): (),
     ("test-verification-policy", "no-patching"): ("ruff:TID251",),
     ("test-verification-policy", "injected-stubs-for-collaborators"): (),
+    ("review-feature-code", "caching-is-a-stated-decision"): (),
+    ("review-feature-code", "brin-fits-row-order"): (),
+    ("review-feature-code", "clickhouse-sort-key-fits-queries"): (),
 }
 VERIFIER_LINE: str = (
     "**Verifier:** rules in this skill's `enforced_by` metadata with a verifier code (such as `KW001`) "
@@ -160,6 +163,27 @@ def test_code_review_rules_keeps_uncovered_parts_as_review_items() -> None:
     ):
         assert item in text
     assert "ruff:ANN401" not in text
+
+
+def test_review_covers_caching_and_user_decisions() -> None:
+    """Spec 121.d.7 test 13: the shared review step has the five database items; Python review points to it."""
+    review: str = (SKILLS / "design-and-analysis/review-feature-code/SKILL.md").read_text(encoding="utf-8")
+    section: str = review.split("#### Database and caching (all stacks)\n", 1)[1].split("\n#### ", 1)[0]
+    assert review.index("#### Universal Conventions (all stacks)") < review.index("#### Database and caching")
+    for item in (
+        "- [ ] **Caching is a stated decision.**",
+        "- [ ] **BRIN fits the order of the rows.**",
+        "- [ ] **The ClickHouse sort key fits the real queries.**",
+        "- [ ] **Each accepted database finding is the user's decision.**",
+        "- [ ] **The database baseline only shrinks.**",
+    ):
+        assert item in section, item
+    python_rules: str = (SKILLS / "languages/python/code-review-rules/SKILL.md").read_text(encoding="utf-8")
+    assert (
+        "For a database code (`DB`, `CH` or `QRY`), also follow \"Database and caching\" in\n"
+        "[review-feature-code](../../../design-and-analysis/review-feature-code/SKILL.md):\n"
+        "the reason must be the user's own."
+    ) in python_rules
 
 
 def test_skills_with_verifier_codes_name_command_and_fallback() -> None:

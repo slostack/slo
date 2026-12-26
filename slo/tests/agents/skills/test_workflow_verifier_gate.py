@@ -454,3 +454,196 @@ def test_block_passes_paths_with_spaces_and_quotes(feature_repo: Path) -> None:
     _write(repo=feature_repo, names=(quoted, accented))
     _run(repo=feature_repo)
     assert _received(repo=feature_repo) == ["verify", "--format", "json", quoted, accented]
+
+
+def _configure(*, repo: Path, verifiers: tuple[str, ...]) -> None:
+    """Write a .slo/verify.toml with one [[database.source]] for each verifier name."""
+    sources: list[str] = [
+        f'[[database.source]]\nname = "{name}_db"\nsystem = "postgresql"\nverifier = "{name}"\n'
+        f'migration = "filename"\npaths = ["db/*.sql"]\n'
+        for name in verifiers
+    ]
+    (repo / ".slo").mkdir(exist_ok=True)
+    (repo / ".slo/verify.toml").write_text("[database]\n\n" + "\n".join(sources), encoding="utf-8")
+
+
+def test_sql_only_change_reaches_the_named_verifier(feature_repo: Path) -> None:
+    """WHEN only a .sql file changed and a source names python THEN the Python verifier gets exactly that path."""
+    _configure(repo=feature_repo, verifiers=("python",))
+    _install_stub(repo=feature_repo, exit_code=1)
+    (feature_repo / "db").mkdir()
+    _write(repo=feature_repo, names=("db/0042.sql",), content="CREATE TABLE t (id int);\n")
+    completed = _run(repo=feature_repo)
+    assert _received(repo=feature_repo) == ["verify", "--format", "json", "db/0042.sql"]
+    assert completed.stdout.splitlines()[-1] == FINDINGS_LINE
+
+
+def test_prisma_file_reaches_the_named_verifier(feature_repo: Path) -> None:
+    """WHEN schema.prisma changed and a source names typescript THEN only the TypeScript verifier gets it."""
+    _configure(repo=feature_repo, verifiers=("typescript",))
+    for name in VERIFIERS:
+        _install_stub(repo=feature_repo, name=name)
+    _write(repo=feature_repo, names=("schema.prisma",), content="model User { id Int @id }\n")
+    completed = _run(repo=feature_repo)
+    assert _received(repo=feature_repo, name="slo-typescript-verifier") == [
+        "verify",
+        "--format",
+        "json",
+        "schema.prisma",
+    ]
+    for name in ("slo-python-verifier", "slo-golang-verifier", "slo-javascript-verifier"):
+        assert _received(repo=feature_repo, name=name) is None, name
+    assert completed.stdout.splitlines()[-1] == CONTINUE_LINE
+
+
+def test_sql_and_source_files_share_one_run(feature_repo: Path) -> None:
+    """WHEN a .py and a .sql file changed THEN both arrive in one verifier call."""
+    _configure(repo=feature_repo, verifiers=("python",))
+    _install_stub(repo=feature_repo)
+    _write(repo=feature_repo, names=("a.py", "b.sql"))
+    completed = _run(repo=feature_repo)
+    assert _received(repo=feature_repo) == ["verify", "--format", "json", "a.py", "b.sql"]
+    assert completed.stdout.splitlines().count("slo-python-verifier: passed (exit 0)") == 1
+
+
+def test_sql_reaches_every_named_verifier(feature_repo: Path) -> None:
+    """WHEN Python and Go sources exist THEN both get the .sql file AND TypeScript does not run."""
+    _configure(repo=feature_repo, verifiers=("python", "golang"))
+    for name in VERIFIERS:
+        _install_stub(repo=feature_repo, name=name)
+    _write(repo=feature_repo, names=("b.sql",))
+    _run(repo=feature_repo)
+    for name in ("slo-python-verifier", "slo-golang-verifier"):
+        assert _received(repo=feature_repo, name=name) == ["verify", "--format", "json", "b.sql"], name
+    for name in ("slo-typescript-verifier", "slo-javascript-verifier"):
+        assert _received(repo=feature_repo, name=name) is None, name
+
+
+def test_sql_path_with_spaces_and_quotes_is_unchanged(feature_repo: Path) -> None:
+    """WHEN a .sql path has spaces, quotes and non-ASCII letters THEN it arrives byte for byte."""
+    _configure(repo=feature_repo, verifiers=("python",))
+    _install_stub(repo=feature_repo)
+    quoted: str = 'db/my dir/it\'s "naïve".sql'
+    (feature_repo / "db/my dir").mkdir(parents=True)
+    _write(repo=feature_repo, names=(quoted,))
+    _run(repo=feature_repo)
+    assert _received(repo=feature_repo) == ["verify", "--format", "json", quoted]
+
+
+@pytest.mark.parametrize(
+    argnames="config",
+    argvalues=(
+        None,
+        '[python]\nenabled = ["KW001"]\n',
+        '[database]\n\n# [[database.source]]\n# name = "app"\n# verifier = "python"\n',
+    ),
+    ids=("no-config", "python-table-only", "commented-out-source"),
+)
+def test_sql_without_a_database_source_is_ignored(feature_repo: Path, config: str | None) -> None:
+    """WHEN no [[database.source]] is configured THEN .sql and .prisma files are left out as today."""
+    if config is not None:
+        (feature_repo / ".slo").mkdir()
+        (feature_repo / ".slo/verify.toml").write_text(config, encoding="utf-8")
+    _install_stub(repo=feature_repo)
+    _write(repo=feature_repo, names=("b.sql", "schema.prisma"))
+    completed = _run(repo=feature_repo)
+    assert completed.stdout.splitlines() == [NOTHING_LINE]
+    assert completed.stderr == ""
+    assert _received(repo=feature_repo) is None
+
+
+def test_verifier_key_without_a_source_is_ignored(feature_repo: Path) -> None:
+    """WHEN a verifier = "python" line exists without a [[database.source]] THEN nothing changes."""
+    (feature_repo / ".slo").mkdir()
+    (feature_repo / ".slo/verify.toml").write_text('[tool]\nverifier = "python"\n', encoding="utf-8")
+    _install_stub(repo=feature_repo)
+    _write(repo=feature_repo, names=("b.sql",))
+    completed = _run(repo=feature_repo)
+    assert completed.stdout.splitlines() == [NOTHING_LINE]
+    assert _received(repo=feature_repo) is None
+
+
+def test_blocked_sql_run_wins_over_findings(feature_repo: Path) -> None:
+    """WHEN Go exits 2 on a .sql file and Python exits 1 THEN the last line is blocked."""
+    _configure(repo=feature_repo, verifiers=("python", "golang"))
+    _install_stub(repo=feature_repo, exit_code=1)
+    _install_stub(repo=feature_repo, name="slo-golang-verifier", exit_code=2)
+    _write(repo=feature_repo, names=("b.sql",))
+    completed = _run(repo=feature_repo)
+    assert _received(repo=feature_repo, name="slo-golang-verifier") == ["verify", "--format", "json", "b.sql"]
+    assert completed.stdout.splitlines()[-1] == BLOCKED_LINE
+
+
+def test_database_findings_wait_for_the_user() -> None:
+    """WHEN the skill is read THEN database findings are the user's decision, never the agent's."""
+    skill: str = _read(SKILL)
+    assert "### Database findings" in skill
+    assert skill.index("### Database findings") < skill.index("### CI and pre-commit")
+    text: str = _flat(skill)
+    for phrase in (
+        "Ordinary findings return to Step 1 to be fixed.",
+        "Database findings follow [Database findings](#database-findings).",
+        "otherwise ordinary findings return to Step 1 and database findings wait for the user; otherwise continue.",
+        "A database finding has a code that starts with `DB`, `CH` or `QRY`.",
+        "An `LNT000` whose message names one of these codes belongs to the same finding.",
+        "Ask: fix the design, or accept it with your reason?",
+        "Without a reason, ask for one.",
+        "If the finding is still there, show it and ask again. Do not try another fix.",
+        "Report each database finding as `awaiting the user's decision` and stop the workflow.",
+        "This is not a pass and not a completed run.",
+        "When both kinds are present, ask about the database findings first",
+        "With no user, send only the ordinary findings.",
+        "When only database findings are left, do not return to Step 1, whatever the last line says.",
+        "Never write a reason yourself.",
+        "Never run `--write-baseline` or edit a baseline file",
+        "- <path>:<line> <CODE> accepted: \"<the user's reason>\"",
+    ):
+        assert phrase in text, phrase
+    assert "otherwise any findings return to Step 1" not in text
+
+
+def test_partition_key_needs_a_yes() -> None:
+    """WHEN the skill is read THEN partition_key is switched on only after a clear yes from the user."""
+    text: str = _flat(_read(SKILL))
+    for phrase in (
+        "Before you set `partition_key = true` under `[database]`, ask the user",
+        "wait for a clear yes",
+        "With no user, leave it off and say so in the final summary.",
+    ):
+        assert phrase in text, phrase
+
+
+@pytest.mark.parametrize(
+    argnames=("workflow", "phrases"),
+    argvalues=(
+        (
+            CANONICAL,
+            (
+                "the result lines the skill prints and the user's database decisions, carried into Step 3 and "
+                "the final summary.",
+                "Language Evals result is to continue (passed, skipped or nothing to evaluate), with no database "
+                "finding awaiting a decision.",
+                "ordinary findings return to Step 1, database findings wait for the user",
+            ),
+        ),
+        (
+            GITLAB,
+            (
+                "Language Evals result is to continue, with no database finding awaiting a decision.",
+                "return to Step 1 on ordinary findings, wait for the user on database findings",
+            ),
+        ),
+    ),
+)
+def test_undecided_database_finding_is_not_ready(workflow: Path, phrases: tuple[str, ...]) -> None:
+    """WHEN a workflow is read THEN an undecided database finding stops it before Step 3."""
+    text: str = _read(workflow)
+    step: str = _flat(_section(text=text, heading="## Step 2 — Language Evals"))
+    assert (
+        "**READY condition:** the skill's overall result is to continue. Ordinary findings return to Step 1; "
+        "a blocked result stops the workflow. Database findings wait for the user's decision, as the skill "
+        "describes. With no user to ask, the workflow stops here as `awaiting the user's decision`. That is "
+        "not READY, and Step 3 does not start."
+    ) in step
+    for phrase in phrases:
+        assert phrase in _flat(text), phrase

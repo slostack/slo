@@ -44,8 +44,13 @@ checks that the verifier is present, and only then runs it.
 | Go | `.go` | `slo-golang-verifier` |
 | TypeScript | `.ts .tsx .mts .cts` | `slo-typescript-verifier` |
 | JavaScript | `.js .jsx .mjs .cjs` | `slo-javascript-verifier` |
+| Database schema | `.sql .prisma` | Every verifier named by a `verifier = "<language>"` line in a `[[database.source]]` of `.slo/verify.toml` |
 
 Only `slo-python-verifier` exists today.
+
+Without a `[[database.source]]`, `.sql` and `.prisma` files are left out. The block
+does not match paths: each verifier ignores the `.sql` and `.prisma` files that its
+own sources do not list.
 
 ```bash
 reason=""
@@ -66,12 +71,20 @@ else
   findings=0
   blocked=0
   for language in python golang typescript javascript; do
+    has_source=no
+    if grep -Eqs '^[[:space:]]*\[\[[[:space:]]*database\.source' .slo/verify.toml &&
+       grep -Eqs "^[[:space:]]*verifier[[:space:]]*=[[:space:]]*[\"']$language[\"']" .slo/verify.toml; then
+      has_source=yes
+    fi
     files=()
     while IFS= read -r -d '' path; do
       case "$language:$path" in
         python:*.py | golang:*.go) files+=("$path") ;;
         typescript:*.ts | typescript:*.tsx | typescript:*.mts | typescript:*.cts) files+=("$path") ;;
         javascript:*.js | javascript:*.jsx | javascript:*.mjs | javascript:*.cjs) files+=("$path") ;;
+      esac
+      case "$has_source:$path" in
+        yes:*.sql | yes:*.prisma) files+=("$path") ;;
       esac
     done <"$list"
     [ "${#files[@]}" -eq 0 ] && continue
@@ -115,13 +128,14 @@ Review and into the final summary.
 |---|---|
 | `passed` | Continue. |
 | `not present, evals skipped` | Continue with the next language, then the next workflow step. |
-| `findings` | Return the findings to Step 1 to be fixed. This starts the next workflow turn; then run this step again. |
+| `findings` | Sort the printed JSON by `code`. Ordinary findings return to Step 1 to be fixed. This starts the next workflow turn; then run this step again. Database findings follow [Database findings](#database-findings). |
 | `blocked` | Stop and report the reason. |
 | `nothing to evaluate` | Continue. |
 
 The last line is the overall result: any blocked language stops the workflow;
-otherwise any findings return to Step 1; otherwise continue. When one language is
-blocked and another has findings, stop and report both; do not return to Step 1 yet.
+otherwise ordinary findings return to Step 1 and database findings wait for the
+user; otherwise continue. When one language is blocked and another has findings,
+stop and report both; do not return to Step 1 yet.
 
 A verifier that is not present, for example
 `slo-python-verifier not present, evals skipped` or
@@ -131,6 +145,45 @@ retry or a question to the user. Do not install it. Never report it as passed.
 One safeguard: if Step 1 reported added or edited files in a supported language
 but the block says there is nothing to evaluate, it ran in the wrong folder:
 blocked, not skipped. Run it again in the right one.
+
+### Database findings
+
+A database finding has a code that starts with `DB`, `CH` or `QRY`. An `LNT000`
+whose message names one of these codes belongs to the same finding. The choice is
+the user's, because it is about their data and product.
+
+1. Show the path, line, code and message as printed.
+2. Ask: fix the design, or accept it with your reason?
+3. Do exactly what the user chose, then run this step again:
+   - **Fix:** Step 1 makes the change the user described. This starts the next turn.
+   - **Accept:** add one comment on the reported line, with that code and the user's
+     own words. Use `--` in SQL, `#` in Python code, and `//` in Go, TypeScript,
+     Vue and Prisma code. Without a reason, ask for one.
+4. If the finding is still there, show it and ask again. Do not try another fix.
+
+With no user to ask, or no answer, change nothing. Report each database finding as
+`awaiting the user's decision` and stop the workflow. This is not a pass and not a
+completed run.
+
+When both kinds are present, ask about the database findings first, then send the
+ordinary findings and any chosen fix to Step 1. With no user, send only the ordinary
+findings. When only database findings are left, do not return to Step 1, whatever the
+last line says.
+
+Never choose a new key, index, table or query shape on your own. Never write a reason
+yourself. Never run `--write-baseline` or edit a baseline file: when a rule has not
+been adopted yet, give the user the command to run.
+
+Before you set `partition_key = true` under `[database]`, ask the user whether this
+project splits its data by a partition key, and wait for a clear yes. With no user,
+leave it off and say so in the final summary.
+
+Carry this list to Code Review and into the final summary:
+
+    Database decisions
+    - <path>:<line> <CODE> awaiting the user's decision
+    - <path>:<line> <CODE> fixed: <what the user chose>
+    - <path>:<line> <CODE> accepted: "<the user's reason>"
 
 ### CI and pre-commit
 

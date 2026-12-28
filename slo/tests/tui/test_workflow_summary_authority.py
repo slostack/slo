@@ -5,13 +5,11 @@ from pathlib import Path
 import pytest
 
 from src.agents.slo_agent.orchestrator.task_preview import TASK_SUMMARY_FALLBACK
-from tests.tui.test_workflow_visualizer_loader import (
-    _Layout,
-    _PARENT,
-    _EXEC_A,
-    _EXEC_B,
-    _observer,
-    _status,
+from tests.tui.test_workflow_visualizer_loader import _EXEC_A, _EXEC_B, _observer
+from tests.tui.workflow_history_files import (
+    PARENT_SESSION_ID as _PARENT,
+    WorkflowHistoryFiles,
+    build_fleet_entry,
 )
 
 
@@ -41,7 +39,7 @@ def file_snapshot(*, root: Path) -> dict[str, tuple[bytes, int, int]]:
 )
 async def test_summary_authority_is_local_and_read_only(tmp_path: Path, modern: bool, mutation: str) -> None:
     """Only admitted tag or complete explicit legacy text can describe a task."""
-    layout = _Layout(root=tmp_path)
+    layout = WorkflowHistoryFiles(root=tmp_path)
     prompt = "Read AGENTS.md.\nTask: Compare repository branch policy\nDo not commit."
     label = "Contrast [branch] commit and spawn policies"
     if modern:
@@ -58,7 +56,7 @@ async def test_summary_authority_is_local_and_read_only(tmp_path: Path, modern: 
     if mutation == "unlabeled-missing-context":
         preview = "Read AGENTS.md..."
     layout.fleet(
-        entries=[_status(child="child", execution_id=_EXEC_A if modern else "", preview=preview)],
+        entries=[build_fleet_entry(child="child", execution_id=_EXEC_A if modern else "", preview=preview)],
         run_id=None if not modern else "11111111-1111-4111-8111-111111111111",
     )
     context = tmp_path / _PARENT / "children" / "child" / "spawn_context.json"
@@ -99,18 +97,22 @@ async def test_summary_authority_is_local_and_read_only(tmp_path: Path, modern: 
 )
 async def test_new_incarnation_never_inherits_old_summary(tmp_path: Path, mutation: str) -> None:
     """Missing or crossed publication evidence must not label a new execution with old work."""
-    layout = _Layout(root=tmp_path)
+    layout = WorkflowHistoryFiles(root=tmp_path)
     old_prompt = "Task: Delete obsolete branch records\n"
     old_label = "Delete obsolete branch records"
     new_label = "Audit current commit policy"
     layout.running_child(child="child", execution_id=_EXEC_A, prompt=old_prompt)
     layout.fleet(
-        entries=[_status(child="child", execution_id=_EXEC_A, preview="Task summary v1: " + old_label)]
+        entries=[
+            build_fleet_entry(child="child", execution_id=_EXEC_A, preview="Task summary v1: " + old_label)
+        ]
     )
     fleet_path = tmp_path / _PARENT / "fleet.json"
     old_fleet = fleet_path.read_bytes()
     layout.fleet(
-        entries=[_status(child="child", execution_id=_EXEC_B, preview="Task summary v1: " + new_label)]
+        entries=[
+            build_fleet_entry(child="child", execution_id=_EXEC_B, preview="Task summary v1: " + new_label)
+        ]
     )
     index = tmp_path / _PARENT / "execution-index.v1.json"
     if mutation == "index-ahead":

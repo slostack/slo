@@ -28,6 +28,7 @@ __all__ = [
     "ChildAbortTargetDAO",
     "DetachedWorkflowUiEffect",
     "ENDED_ORCHESTRATOR_STATUSES",
+    "ERROR_OUTPUT_TAG",
     "DetachedWorkflowUiEffectDAO",
     "HandleAdvanceOutcomeDAO",
     "LiveWorkflowLabelDAO",
@@ -436,6 +437,9 @@ ENDED_ORCHESTRATOR_STATUSES: frozenset[str] = frozenset({"completed", "failed", 
 RETAINED_BATCH_TAG: str = "[retained batch]"
 """Label marker of a row from an older attached batch that a newer batch replaced."""
 
+ERROR_OUTPUT_TAG: str = "[error output]"
+"""Label marker of a failed row whose agent wrote error output."""
+
 
 class SubAgentCountsDAO(BaseModel):
     """Agent totals painted on a workflow's summary line (spec 123) and in the visualizer's header.
@@ -545,6 +549,9 @@ class WorkflowSessionRowDAO(BaseModel):
     )
     sub_agent_counts: Optional[SubAgentCountsDAO] = Field(
         default=None, description="Display-only totals; present only on summary-view orchestrator rows."
+    )
+    has_error_output: bool = Field(
+        default=False, description="Display only; a failed agent whose error output has content."
     )
 
     @property

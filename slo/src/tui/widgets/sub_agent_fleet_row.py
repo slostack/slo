@@ -34,7 +34,12 @@ from textual.widget import Widget
 from textual.widgets import ListItem, Static
 
 from src.agents.slo_agent.orchestrator.task_preview import TASK_SUMMARY_FALLBACK
-from src.tui.workflows.dao import RETAINED_BATCH_TAG, WorkflowSessionKeyDAO, WorkflowSessionRowDAO
+from src.tui.workflows.dao import (
+    ERROR_OUTPUT_TAG,
+    RETAINED_BATCH_TAG,
+    WorkflowSessionKeyDAO,
+    WorkflowSessionRowDAO,
+)
 
 __all__ = ["FleetRowLine", "PinnedOrchestratorLine", "SessionLabel", "SubAgentFleetRow"]
 
@@ -124,14 +129,17 @@ class _RowPaintDAO(BaseModel):
         Returns:
             str: The row's summary label for a summary line, ``Orchestrator`` for the
                 parent, else the TaskPreview label or the fixed fallback when nothing
-                displayable remains.
+                displayable remains. Except on a summary line, ``[error output]`` comes
+                first when the row carries it.
         """
         summary_label: Optional[str] = row.summary_label
         if summary_label is not None:
             return summary_label
+        error_tag: str = f"{ERROR_OUTPUT_TAG} " if row.has_error_output else ""
         if row.role == "orchestrator":
-            return ORCHESTRATOR_LABEL + (f" {RETAINED_BATCH_TAG}" if row.retained_batch else "")
-        return row.task_summary or TASK_SUMMARY_FALLBACK
+            retained_tag: str = f" {RETAINED_BATCH_TAG}" if row.retained_batch else ""
+            return error_tag + ORCHESTRATOR_LABEL + retained_tag
+        return error_tag + (row.task_summary or TASK_SUMMARY_FALLBACK)
 
 
 class FleetRowLine(Widget):

@@ -288,6 +288,48 @@ class TestSubAgentFleetRow:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        ("session_id", "updates", "label"),
+        [
+            ("child-1", {"has_error_output": True}, "[error output] Run e2e"),
+            ("child-1", {}, "Run e2e"),
+            (ORCHESTRATOR_ID, {"has_error_output": True}, "[error output] Orchestrator"),
+            (
+                ORCHESTRATOR_ID,
+                {"has_error_output": True, "retained_batch": True},
+                "[error output] Orchestrator [retained batch]",
+            ),
+            (ORCHESTRATOR_ID, {"retained_batch": True}, "Orchestrator [retained batch]"),
+            (
+                ORCHESTRATOR_ID,
+                {"has_error_output": True, "sub_agent_counts": SubAgentCountsDAO(failed=1)},
+                "1 failed",
+            ),
+        ],
+        ids=[
+            "tagged-sub-agent",
+            "untagged-sub-agent",
+            "tagged-orchestrator",
+            "tagged-retained-orchestrator",
+            "retained-orchestrator",
+            "summary-line",
+        ],
+    )
+    async def test_error_output_tag_comes_first_in_the_label(
+        self, session_id: str, updates: dict[str, object], label: str
+    ) -> None:
+        """The tag leads every kind of row except a summary line, and is painted literally."""
+        tagged_row: WorkflowSessionRowDAO = _row(
+            session_id=session_id, task_text="Run e2e", task_summary="Run e2e", status="failed"
+        ).model_copy(update=updates)
+        row: SubAgentFleetRow = SubAgentFleetRow(row=tagged_row)
+
+        async with _RowHost(rows=[row]).run_test(size=(120, 10)) as pilot:
+            await pilot.pause()
+            assert str(row._task_label.render()) == label
+            assert label in _painted(app=pilot.app, widget=row)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         "task_text", ["", "   \n\t ", "\x1b\x07\x9b"], ids=["empty", "blank", "controls"]
     )
     async def test_child_without_displayable_task_uses_fallback(self, task_text: str) -> None:

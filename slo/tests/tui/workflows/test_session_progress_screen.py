@@ -617,6 +617,45 @@ class TestContentUpdates:
             assert "12:30:05" in state
 
 
+class TestRefreshText:
+    """The dialog says how often it is refreshed only in the words it was given."""
+
+    async def test_refresh_text_repaints_only_the_status_line(self) -> None:
+        """New text repaints the status line once; the same text and the transcript stay untouched."""
+        app: _ScreenHost = _ScreenHost()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=_entries(count=5)))
+            screen: SessionProgressScreen = app.screen_under_test
+            state: Static = screen.query_one("#session-state", Static)
+            lines: list[int] = [id(line) for line in _log(app=app).lines]
+            assert _state_text(app=app) == "◍ running · Updated 12:30:05"
+
+            screen.show_refresh_text(text="Refresh every 0.5s")
+            await pilot.pause()
+            painted: object = state.content
+            assert _state_text(app=app) == "◍ running · Refresh every 0.5s · Updated 12:30:05"
+
+            screen.show_refresh_text(text="Refresh every 0.5s")
+            await pilot.pause()
+
+            # Every repaint stores a new content object, so the same object means no repaint.
+            assert state.content is painted
+            assert [id(line) for line in _log(app=app).lines] == lines
+
+    async def test_refresh_text_given_before_mounting_is_painted(self) -> None:
+        """Text replaced before the dialog is on screen appears with its first content."""
+        screen: SessionProgressScreen = SessionProgressScreen(
+            key=_KEY, viewport=ProgressViewportDAO(), refresh_text="Refresh every 1s"
+        )
+        screen.show_refresh_text(text="Follow off")
+        app: _ScreenHost = _ScreenHost()
+        app.screen_under_test = screen
+        async with app.run_test(size=(100, 30)) as pilot:
+            await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=_entries(count=1)))
+
+            assert _state_text(app=app) == "◍ running · Follow off · Updated 12:30:05"
+
+
 class TestNavigationWins:
     """User navigation between delivery and layout cancels the scheduled restoration."""
 

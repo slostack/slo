@@ -220,6 +220,7 @@ class SessionProgressScreen(ModalScreen[None]):
         viewport: ProgressViewportDAO,
         composer: Optional["AgentComposerComponent"] = None,
         sidebar_view: Optional[SidebarViewDAO] = None,
+        refresh_text: str = "",
         activity_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """Bind observation identity, saved position and an optional agent composer.
@@ -231,11 +232,14 @@ class SessionProgressScreen(ModalScreen[None]):
                 orchestrator's own row (108.3 §5); child rows get none (108.4).
             sidebar_view (Optional[SidebarViewDAO]): Sidebar mode and subject; ``None`` keeps the
                 workflow controls (Minimize, Abort child…).
+            refresh_text (str): How often this view is refreshed, as its app words it; an
+                empty text is left out of the status line.
             activity_clock (Callable[[], float]): Seconds clock of a sidebar's activity line.
         """
         super().__init__()
         self.key: WorkflowSessionKeyDAO = key
         self._sidebar_view: Optional[SidebarViewDAO] = sidebar_view
+        self._refresh_text: str = refresh_text
         self._composer: Optional["AgentComposerComponent"] = composer
         self._log: Optional[ProgressTranscript] = (
             ProgressTranscript(id="session-log", viewport=viewport) if sidebar_view is None else None
@@ -394,6 +398,19 @@ class SessionProgressScreen(ModalScreen[None]):
         if self._log is not None:
             self._log.apply_snapshot(snapshot=snapshot)
         self._render_state()
+
+    def show_refresh_text(self, *, text: str) -> None:
+        """Replace how often this view says it is refreshed; the same text repaints nothing.
+
+        Args:
+            text (str): New text for the status line; empty leaves it out. The transcript
+                is not touched.
+        """
+        if text == self._refresh_text:
+            return
+        self._refresh_text = text
+        if self.is_mounted:
+            self._render_state()
 
     def _is_older_sidebar_state(self, *, snapshot: SessionProgressSnapshotDAO) -> bool:
         """Return whether ``snapshot`` shows a live sidebar state older than one already painted.
@@ -738,11 +755,12 @@ class SessionProgressScreen(ModalScreen[None]):
         """Return the last readable status and update time, or a waiting placeholder.
 
         Returns:
-            list[str]: Status, refresh cadence and update time; a single loading
-                notice before any readable snapshot.
+            list[str]: Status, the refresh text when there is one, and update time; a
+                single loading notice before any readable snapshot.
         """
         readable: Optional[SessionProgressSnapshotDAO] = self._last_readable
         if readable is None:
             return [SIDEBAR_PREPARING_NOTICE if self._sidebar_editor is not None else "Loading progress…"]
         updated: str = datetime.fromisoformat(readable.observed_at).strftime("%H:%M:%S")
-        return [readable.status, "Refresh every 5s", f"Updated {updated}"]
+        refresh: list[str] = [self._refresh_text] if self._refresh_text else []
+        return [readable.status, *refresh, f"Updated {updated}"]

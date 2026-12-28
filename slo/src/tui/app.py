@@ -121,6 +121,7 @@ from src.tui.workflows.dao import (
     WorkflowSessionSnapshotDAO,
 )
 from src.tui.workflows.progress_coordinator import (
+    REFRESH_INTERVAL_SECONDS,
     WorkflowProgressCoordinator,
     WorkflowProgressSink,
     WorkflowProgressSource,
@@ -3623,6 +3624,10 @@ class SloTUI(App):
             on_closed (Callable[[None], None]): Callback after the view leaves the stack.
         """
         return self.push_screen(screen=screen, callback=on_closed)
+
+    def progress_refresh_text(self) -> str:
+        """Return how often an open progress view is refreshed, for its status line."""
+        return f"Refresh every {REFRESH_INTERVAL_SECONDS:g}s"
 
     def progress_composer_for(self, *, key: WorkflowSessionKeyDAO) -> Optional["AgentComposerComponent"]:
         """Build the agent composer for one workflow session key (108.3 §5, 108.4).

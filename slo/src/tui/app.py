@@ -90,7 +90,13 @@ from src.tui.slash_router import SlashCommandAdmissionDAO, SlashCommandResultDAO
 from src.tui.session_event_presentation import SessionEventPresentation, SessionEventPresentationDAO
 from src.tui.model_catalog import ModelSuggestionProjection
 from src.tui.slash_suggestion_engine import SlashSuggestionEngine, SlashSuggestionStateDAO
-from src.tui.theme import SLO_DARK_THEME, SLO_DEFAULT_THEME
+from src.tui.theme import (
+    DEFAULT_SLO_THEME_NAME,
+    SLO_DARK_THEME,
+    SLO_DEFAULT_THEME,
+    SLO_THEME_NAMES,
+    non_default_theme_name,
+)
 from src.tui.thinking_spinner import ThinkingSpinner
 from src.tui.tree_export_format import TreeExportFormat
 from src.tui.editor_launcher import EditorLauncher
@@ -282,7 +288,7 @@ class SloTUI(App):
         ),
     ]
 
-    DEFAULT_THEME: str = SLO_DARK_THEME.name
+    DEFAULT_THEME: str = DEFAULT_SLO_THEME_NAME
     """The Textual theme applied on install and at startup (slo-dark, near-black/green)."""
 
     def __init__(
@@ -321,6 +327,9 @@ class SloTUI(App):
             browser_host (Optional[BrowserHost]): Optional injected host that
                 decides whether link clicks may open a browser. ``None`` uses
                 ``BrowserHost.current()``.
+            visualizer_launcher (Optional[Callable[..., bool]]): Optional injected launcher,
+                called with ``parent_session_id`` and ``theme_name`` (None for the default
+                theme). ``None`` uses ``VisualizerLauncher``.
             path_reader: Optional off-thread path reader; defaults to real immediate enumeration.
             editor_launcher: Optional local editor validation/submission boundary.
             workflow_resume_launcher: Optional workflow process/capture launch boundary.
@@ -755,7 +764,8 @@ class SloTUI(App):
 
         If the current theme is neither of the two, switches to slo-dark.
         """
-        next_theme: str = SLO_DEFAULT_THEME.name if self.theme == SLO_DARK_THEME.name else SLO_DARK_THEME.name
+        default_name, other_name = SLO_THEME_NAMES
+        next_theme: str = other_name if self.theme == default_name else default_name
         self.theme = next_theme
         if self._chat_transcript is not None:
             await self._chat_transcript.handle(
@@ -3972,7 +3982,7 @@ class SloTUI(App):
     async def _run_visualizer_launch(
         self, *, parent_session_id: str, session: SloAgentSession, requested_by_operator: bool = False
     ) -> None:
-        """Delegate a still-current captured request to the existing async gateway.
+        """Delegate a still-current captured request, with the active theme, to the async gateway.
 
         Args:
             parent_session_id: Requested workflow parent.
@@ -3990,15 +4000,19 @@ class SloTUI(App):
             or self._session is not session
         ):
             return
+        theme_name: Optional[str] = non_default_theme_name(theme_name=self.theme)
         try:
             if self._visualizer_launcher is not None:
-                launched = self._visualizer_launcher(parent_session_id=parent_session_id)
+                launched = self._visualizer_launcher(
+                    parent_session_id=parent_session_id, theme_name=theme_name
+                )
                 outcome = VisualizerLaunchOutcomeDAO(status="opened" if launched else "failed")
             else:
                 outcome = await VisualizerLauncher.launch_async(
                     parent_session_id=parent_session_id,
                     session=session,
                     requested_by_operator=requested_by_operator,
+                    theme_name=theme_name,
                 )
         except Exception:
             outcome = VisualizerLaunchOutcomeDAO(status="failed")

@@ -23,6 +23,7 @@ from src.agents.slo_agent.history.dao import (
 )
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.orchestrator.task_preview import TASK_SUMMARY_PREFIX
+from src.channels.gateway import ChannelGateway
 from src.tui.widgets.sub_agent_fleet_panel import FleetSessionList, SubAgentFleetPanel
 from src.tui.widgets.sub_agent_fleet_row import PinnedOrchestratorLine, SubAgentFleetRow
 from src.tui.workflow_visualizer import app as app_module
@@ -61,6 +62,7 @@ def _visualizer(
     follow: bool = False,
     refresh_seconds: float = 1.0,
     store: Optional[FilesystemSessionHistoryStore] = None,
+    gateway: Optional[ChannelGateway] = None,
 ) -> WorkflowVisualizerApp:
     """Build the app over the real loader and store; following is off unless the journey needs it."""
     config: HeadlessWorkflowVisualizerConfigDAO = HeadlessWorkflowVisualizerConfigDAO(
@@ -71,6 +73,7 @@ def _visualizer(
         loader=WorkflowVisualizerLoader(
             config=config, store=store or FilesystemSessionHistoryStore(root=files.root)
         ),
+        gateway=gateway,
     )
 
 
@@ -192,7 +195,8 @@ async def test_lists_every_agent_finished_ones_included(history_files: WorkflowH
             == "follow off · 3 running · 1 queued · 3 done · 2 failed"
         )
         assert app.query_one("#workflow-notice").display is False
-        assert _painted_text(app=app, selector="#visualizer-footer").endswith("f follow · q quit")
+        footer: str = _painted_text(app=app, selector="#visualizer-footer")
+        assert footer == "Enter open and message · i details · d error output · f follow · q quit"
         assert app.theme == "slo-dark"
         assert app.query_one(".workflow-sessions-heading", Static).display is False
         assert not app.query(".-summary")
@@ -215,24 +219,6 @@ async def test_unknown_session_shows_a_notice(history_files: WorkflowHistoryFile
         await pump_until(pilot=pilot, predicate=lambda: not app.is_running)
 
     assert app.return_code == 0
-
-
-@pytest.mark.asyncio
-async def test_enter_opens_nothing_yet(history_files: WorkflowHistoryFiles) -> None:
-    """A16: Enter on a row opens no dialog and reports nothing; the list keeps focus."""
-    history_files.fleet(entries=[build_fleet_entry(child="child-1")])
-    app: WorkflowVisualizerApp = _visualizer(files=history_files)
-
-    async with app.run_test(size=_SIZE, notifications=True) as pilot:
-        await _wait_for_sessions(pilot=pilot, app=app, count=2)
-        await pump_until(pilot=pilot, predicate=lambda: isinstance(app.focused, FleetSessionList))
-
-        await pilot.press("down", "enter")
-        await pilot.pause()
-
-        assert len(app.screen_stack) == 1
-        assert list(app._notifications) == []
-        assert isinstance(app.focused, FleetSessionList)
 
 
 class _HeldHistoryStore(FilesystemSessionHistoryStore):

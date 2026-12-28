@@ -76,6 +76,10 @@ AgentPane ContentSwitcher {
     height: 1fr;
     background: $surface;
     scrollbar-size: 1 1;
+    /* Without a thumb the reserved column looks like the rest of the pane. */
+    scrollbar-background: $surface;
+    scrollbar-background-hover: $surface;
+    scrollbar-background-active: $surface;
 }
 
 #agent-pane-notice {

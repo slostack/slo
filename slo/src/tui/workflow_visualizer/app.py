@@ -15,11 +15,13 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.content import Content
 from textual.widgets import Static
+from textual.worker import Worker
 
 from src.tui.components.workflow_progress.component import WorkflowProgressComponent
 from src.tui.components.workflow_progress.list_projection import AllAgentsProjector
 from src.tui.theme import DEFAULT_SLO_THEME_NAME, SLO_THEMES
 from src.tui.widgets.sub_agent_fleet_panel import SubAgentFleetPanel
+from src.tui.workflow_visualizer.dao import AgentPaneView
 from src.tui.workflow_visualizer.observation_sink import VisualizerObservationSink
 from src.tui.workflow_visualizer.source import WorkflowVisualizerSource
 from src.tui.workflow_visualizer.widgets.agent_pane import AgentPane
@@ -44,7 +46,12 @@ if TYPE_CHECKING:
 
 __all__ = ["FOOTER_KEYS", "WorkflowVisualizerApp"]
 
-FOOTER_KEYS: tuple[tuple[str, str], ...] = (("f", "follow"), ("q", "quit"))
+FOOTER_KEYS: tuple[tuple[str, str], ...] = (
+    ("i", "details"),
+    ("d", "error output"),
+    ("f", "follow"),
+    ("q", "quit"),
+)
 """Keys the footer names, in order, each with what it does; ``r`` works without being listed."""
 
 FINISHED_NOTICE: str = "Workflow finished. Press r to read it again."
@@ -69,6 +76,8 @@ class WorkflowVisualizerApp(App[None]):
         Binding(key="q", action="quit", description="quit"),
         Binding(key="r", action="refresh", description="refresh"),
         Binding(key="f", action="toggle_follow", description="follow"),
+        Binding(key="i", action="toggle_view('details')", description="details"),
+        Binding(key="d", action="toggle_view('error_output')", description="error output"),
     ]
 
     def __init__(
@@ -101,6 +110,8 @@ class WorkflowVisualizerApp(App[None]):
             projector=AllAgentsProjector(),
         )
         self._pane: AgentPane = AgentPane()
+        # Latest read of the error output or the details; None until one was needed.
+        self._pane_read: Optional[Worker[None]] = None
         self._coordinator: Optional[WorkflowProgressCoordinator] = None
         # The user's wish; a finished workflow is not refreshed even while it is True.
         self._wants_follow: bool = config.follow
@@ -133,7 +144,7 @@ class WorkflowVisualizerApp(App[None]):
 
     @on(SubAgentFleetPanel.SessionHighlighted)
     def _preview_highlighted_agent(self, event: SubAgentFleetPanel.SessionHighlighted) -> None:
-        """Clear the pane for the newly highlighted agent, then have its progress read.
+        """Clear the pane for the newly highlighted agent, then have what it shows read.
 
         Args:
             event (SubAgentFleetPanel.SessionHighlighted): Highlight change of the shared list.
@@ -141,6 +152,51 @@ class WorkflowVisualizerApp(App[None]):
         self._pane.show_agent(key=event.key)
         if self._coordinator is not None:
             self._coordinator.preview(key=event.key)
+        self._start_pane_read()
+
+    def action_toggle_view(self, view: AgentPaneView) -> None:
+        """Show this view of the highlighted agent, or the preview when it is already shown.
+
+        Args:
+            view (AgentPaneView): View whose key was pressed; Textual passes it by position.
+        """
+        if self._pane.agent_key is None:
+            return
+        self._pane.toggle(view=view)
+        self._start_pane_read()
+
+    def _start_pane_read(self) -> None:
+        """Read the visible view for the highlighted agent; replaces an older read.
+
+        The preview is not read here: the coordinator delivers it.
+        """
+        key: Optional[WorkflowSessionKeyDAO] = self._pane.agent_key
+        if key is None or self._pane.view == "preview":
+            return
+        self._pane_read = self.run_worker(
+            work=self._read_pane_view(key=key, view=self._pane.view), group="agent-pane-view", exclusive=True
+        )
+
+    def _refresh_pane_view(self) -> None:
+        """Read the visible view again, unless a read is still running.
+
+        A file that takes longer to read than the refresh interval would otherwise be
+        cancelled every time and never shown.
+        """
+        if self._pane_read is None or self._pane_read.is_finished:
+            self._start_pane_read()
+
+    async def _read_pane_view(self, *, key: WorkflowSessionKeyDAO, view: AgentPaneView) -> None:
+        """Read one view of one agent and hand it to the pane, which drops an outdated result.
+
+        Args:
+            key (WorkflowSessionKeyDAO): Agent highlighted when the read started.
+            view (AgentPaneView): View visible when the read started.
+        """
+        if view == "error_output":
+            self._pane.apply_error_output(error_output=await self._source.load_error_output(key=key))
+        elif view == "details":
+            self._pane.apply_details(details=await self._source.load_agent_details(key=key))
 
     def action_refresh(self) -> None:
         """Read the workflow once now, whether or not the window follows."""
@@ -187,6 +243,7 @@ class WorkflowVisualizerApp(App[None]):
         if snapshot.rows and not self._was_list_focused:
             self._was_list_focused = True
             self._component.focus_sessions()
+        self._refresh_pane_view()
 
     def _stop_following_when_finished(self) -> None:
         """Refresh on the timer only while the user wants it and an agent can still change.

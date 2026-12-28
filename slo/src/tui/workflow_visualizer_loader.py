@@ -68,7 +68,6 @@ from src.agents.slo_agent.orchestrator.layout import OrchestrationLayout
 from src.agents.slo_agent.orchestrator.process import CHILD_INACTIVITY_TIMEOUT_SECONDS
 from src.agents.slo_agent.orchestrator.task_preview import TaskPreview, TASK_SUMMARY_FALLBACK
 from src.tui.jsonl_tail import JsonlTail
-from src.tui.tree_export_format import TreeExportFormat
 from src.tui.workflows.dao import (
     SessionProgressAvailability,
     SessionProgressHeaderDAO,
@@ -134,22 +133,20 @@ class WorkflowSessionNotFoundError(ValueError):
 
 
 class HeadlessWorkflowVisualizerConfigDAO(BaseModel):
-    """Configuration DAO for ``HeadlessWorkflowVisualizer``.
+    """What to read and how often: the options of one ``WorkflowVisualizerLoader``.
 
     Attributes:
         session_reference (str): Session id or unique name to inspect. Bounded
             observation treats it as the exact, already validated parent id.
         follow (bool): When ``True``, poll for live updates.
         refresh_seconds (float): Polling cadence in seconds.
-        detail_format (TreeExportFormat): Initial right-pane transcript rendering
-            mode. ``TEXTUAL`` (default) uses Rich colour styles; ``MARKDOWN`` uses
-            markdown sigils; ``HTML`` uses HTML-comment role tags.
     """
 
-    session_reference: str
-    follow: bool = True
-    refresh_seconds: float = _DEFAULT_REFRESH_SECONDS
-    detail_format: TreeExportFormat = TreeExportFormat.TEXTUAL
+    session_reference: str = Field(description="Session id or unique name to inspect.")
+    follow: bool = Field(default=True, description="Whether to poll for live updates.")
+    refresh_seconds: float = Field(
+        default=_DEFAULT_REFRESH_SECONDS, description="Polling cadence in seconds."
+    )
 
 
 class ChildSessionSummaryDAO(BaseModel):
@@ -502,7 +499,7 @@ class WorkflowVisualizerLoader:
         WHAT: Legacy full load for the external ``slo visualize`` list: resolves a
             name reference and reads the complete parent history; child discovery
             and file reads share the bounded observation path.
-        WHO: Called by HeadlessWorkflowVisualizer for its first refresh only;
+        WHO: Called by WorkflowVisualizerSource until its session is resolved;
             later follow ticks use ``load_observation_group``.
         WHEN: Never from live polling (the TUI's five-second poll or the
             external viewer's follow ticks).
@@ -768,33 +765,6 @@ class WorkflowVisualizerLoader:
             filename="spawn_context.json",
         )
         return self._read_optional_model(path=path, model=SpawnContextDAO)
-
-    def load_child_stderr_lines(
-        self,
-        *,
-        parent_session_id: str,
-        child_session_id: str,
-    ) -> list[str]:
-        """Return captured stderr lines for one child session.
-
-        Args:
-            parent_session_id (str): Parent session id.
-            child_session_id (str): Child session id.
-
-        Returns:
-            list[str]: Decoded stderr lines; empty when no capture exists.
-        """
-        stderr_path: Path = self._child_capture_path(
-            parent_session_id=parent_session_id,
-            child_session_id=child_session_id,
-            filename="stderr.jsonl",
-        )
-        if not stderr_path.exists():
-            return []
-        try:
-            return stderr_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            return []
 
     def load_node_stderr_lines(
         self,
@@ -2290,7 +2260,7 @@ class _ObservationReader:
 
 
 # ---------------------------------------------------------------------------
-# Live capture projection (feature 94 a.3: moved from HeadlessWorkflowVisualizer)
+# Live capture projection (feature 94 a.3)
 # ---------------------------------------------------------------------------
 
 PROGRESS_MAX_ENTRIES: int = 2_000

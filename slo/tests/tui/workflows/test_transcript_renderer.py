@@ -86,6 +86,12 @@ class TestWriteEntry:
         assert _plain(writes=thinking.writes)[1] == "t" * 2000
         assert _plain(writes=tool.writes)[1] == "o" * 800
 
+    def test_user_message_rendered_as_markdown(self) -> None:
+        """A user message body is written through Markdown."""
+        log = _write(entry=TranscriptEntryDAO(kind="user", content="do **this**"))
+
+        assert any(isinstance(content, Markdown) for content, _ in log.writes)
+
     @pytest.mark.parametrize("kind", ["thinking", "assistant"])
     def test_reasoning_uses_markdown_without_rewriting_source(self, kind: str) -> None:
         """Both capture thinking and replay reasoning preserve Markdown and literal spaces."""
@@ -166,35 +172,3 @@ class TestLiteralHtmlAndTerminalFacts:
         )
 
         assert _plain(writes=log.writes)[:3] == ["● bash", '{"command": "ls -la"}', "ok"]
-
-
-class TestFormatEntry:
-    """``format_entry`` keeps the textual single-Text formatting."""
-
-    def test_thinking_entry_renders_header(self) -> None:
-        """Thinking entries carry the thinking header and body."""
-        text = WorkflowTranscriptRenderer.format_entry(
-            entry=TranscriptEntryDAO(kind="thinking", content="deep")
-        )
-
-        assert text.plain == "~ Thinking\ndeep\n"
-
-    def test_assistant_entry_renders_reasoning_then_answer(self) -> None:
-        """Assistant entries show reasoning before the answer."""
-        text = WorkflowTranscriptRenderer.format_entry(
-            entry=TranscriptEntryDAO(kind="assistant", reasoning="r", answer="a")
-        )
-
-        assert text.plain == "◀ Assistant\n~ reasoning\nr\na\n"
-
-    @pytest.mark.parametrize(
-        ("entry", "expected"),
-        [
-            (TranscriptEntryDAO(kind="user", content="u"), "▶ User\nu\n"),
-            (TranscriptEntryDAO(kind="assistant", content="c"), "◀ Assistant\nc\n"),
-            (TranscriptEntryDAO(kind="tool", output="o" * 600), "● tool\n" + "o" * 500 + "\n"),
-        ],
-    )
-    def test_remaining_kinds(self, entry: TranscriptEntryDAO, expected: str) -> None:
-        """User, assistant-content and tool entries keep their layout and caps."""
-        assert WorkflowTranscriptRenderer.format_entry(entry=entry).plain == expected

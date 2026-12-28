@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 from unittest.mock import patch
 
@@ -147,6 +148,11 @@ class TestVisualizeCommand:
 
         assert result.exit_code == 1
         assert result.stderr == f"Unknown --theme '{theme_name}'. Valid values: slo-dark, slo-default.\n"
+
+
+def test_old_visualizer_module_is_gone() -> None:
+    """``slo visualize`` has one implementation; the old module cannot be imported."""
+    assert importlib.util.find_spec("src.tui.headless_workflow_visualizer") is None
 
 
 class TestVerifierCommands:

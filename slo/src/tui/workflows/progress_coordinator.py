@@ -44,7 +44,7 @@ REFRESH_INTERVAL_SECONDS: float = 5.0
 
 _MAX_READS_PER_DRAIN: int = 2
 """Initial refresh plus at most one coalesced refresh before waiting for the next tick.
-A changed wanted agent is read even beyond this limit."""
+A changed wanted agent and a finished workflow's last read are read even beyond this limit."""
 
 
 class WorkflowObservationTimer(Protocol):
@@ -131,6 +131,9 @@ class WorkflowProgressCoordinator:
         # True from a change of the wanted agent until the next read begins. Comparing keys
         # would miss A -> B -> A during one read of A, whose result is already discarded.
         self._wanted_agent_changed: bool = False
+        # True from ``request_last_read`` until the next read begins: that read is made even
+        # when the running drain has used its two reads, because the timer is stopped by then.
+        self._last_read_wanted: bool = False
         # Bumped on every select/preview/minimize/close; a read applies only if unchanged.
         self._generation: int = 0
         self._presentation_revision: int = 0
@@ -272,6 +275,20 @@ class WorkflowProgressCoordinator:
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._drain())
 
+    def request_last_read(self) -> None:
+        """Read once more even if the running drain has reached its limit of two reads.
+
+        WHAT: Marks one read as owed and requests a refresh. A workflow's end can be
+            reported shortly before its last transcript lines are on disk, and after
+            the end no timer ticks, so this read must not be dropped by the limit.
+        WHO: The visualizer, right after it notices that its workflow finished.
+        WHEN: Any time before close; after close it does nothing.
+        """
+        if self._closed:
+            return
+        self._last_read_wanted = True
+        self.request_refresh()
+
     async def close(self) -> None:
         """Stop and join observation before the app replaces or unmounts its session.
 
@@ -318,16 +335,20 @@ class WorkflowProgressCoordinator:
         WHAT: Requests arriving during a read set ``_pending``; after two reads any
             remaining request is dropped until the next scheduled tick, so slow
             reads never become a busy loop. A changed wanted agent is always read,
-            because without a timer no tick would correct the view. Each pass clears
-            the flag first, so a failing read cannot loop. Unexpected errors are
+            because without a timer no tick would correct the view; so is a finished
+            workflow's last read, for which no tick follows either. Each pass clears
+            the flags first, so a failing read cannot loop. Unexpected errors are
             reported once per refresh through the sink; cancellation propagates to ``close``.
         """
         reads: int = 0
         while not self._closed and (
-            self._wanted_agent_changed or (self._pending and reads < _MAX_READS_PER_DRAIN)
+            self._wanted_agent_changed
+            or self._last_read_wanted
+            or (self._pending and reads < _MAX_READS_PER_DRAIN)
         ):
             self._pending = False
             self._wanted_agent_changed = False
+            self._last_read_wanted = False
             reads += 1
             await self._refresh_reporting_failure()
         self._pending = False

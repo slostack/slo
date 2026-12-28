@@ -972,6 +972,53 @@ class TestFollowing:
 
         assert harness.sink.events == ["sessions"]
 
+    async def test_the_last_read_follows_an_end_seen_on_the_first_read(self, harness: _Harness) -> None:
+        """The end noticed on a drain's first read stops the timer and is followed by one more read."""
+        harness.service.list_gate = asyncio.Event()
+        harness.coordinator.start()
+        await harness.service.list_entered.wait()
+
+        harness.coordinator.set_following(following=False)
+        harness.coordinator.request_last_read()
+        harness.service.list_gate.set()
+        await harness.settle()
+
+        assert harness.scheduler.timers[0].stopped is True
+        assert harness.service.snapshot_reads == 2
+
+    async def test_the_last_read_follows_an_end_seen_on_the_second_read(self, harness: _Harness) -> None:
+        """The end noticed on a drain's second read still gets its last read, beyond the limit of two."""
+        harness.service.list_gate = asyncio.Event()
+        harness.coordinator.start()
+        await harness.service.list_entered.wait()
+        harness.coordinator.request_refresh()
+        harness.service.list_entered.clear()
+        harness.service.list_gate.set()
+        harness.service.list_gate = asyncio.Event()
+        await harness.service.list_entered.wait()
+
+        harness.coordinator.set_following(following=False)
+        harness.coordinator.request_last_read()
+        harness.service.list_gate.set()
+        await harness.settle()
+
+        assert harness.scheduler.timers[0].stopped is True
+        assert harness.service.snapshot_reads == 3
+        assert harness.coordinator._pending is False
+
+    async def test_a_failing_last_read_is_made_once(self, harness: _Harness) -> None:
+        """A last read that fails is reported and not repeated."""
+        harness.coordinator.start(following=False)
+        await harness.settle()
+        harness.service.list_error = RuntimeError("unreadable")
+
+        harness.coordinator.request_last_read()
+        await harness.settle()
+
+        assert harness.service.snapshot_reads == 2
+        assert harness.sink.events == ["sessions", "failed"]
+        assert harness.coordinator._task is not None and harness.coordinator._task.done()
+
     async def test_following_and_preview_do_nothing_before_start_or_after_close(
         self, harness: _Harness
     ) -> None:

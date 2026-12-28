@@ -674,6 +674,10 @@ class _LateAnswerStore(CountingHistoryStore):
         super().__init__(root=files.root)
         self._files: WorkflowHistoryFiles = files
         self.reads_before_answer: Optional[int] = None
+        # Bounded read (1-based count) held open until the gate is set; None holds none.
+        self.held_read: Optional[int] = None
+        self.held_read_entered: asyncio.Event = asyncio.Event()
+        self.held_read_gate: asyncio.Event = asyncio.Event()
 
     async def load_observation_window(
         self,
@@ -683,6 +687,9 @@ class _LateAnswerStore(CountingHistoryStore):
         max_events: int = HISTORY_OBSERVATION_MAX_EVENTS,
     ) -> HistoryObservationWindowDAO:
         """Read for real, then write the late answer once enough reads were made without it."""
+        if self.bounded_reads + 1 == self.held_read:
+            self.held_read_entered.set()
+            await self.held_read_gate.wait()
         window: HistoryObservationWindowDAO = await super().load_observation_window(
             session_id=session_id, max_bytes=max_bytes, max_events=max_events
         )
@@ -709,6 +716,35 @@ async def test_finished_workflow_is_read_once_more(history_files: WorkflowHistor
         store.reads_before_answer = store.bounded_reads + 2
 
         await pilot.press("r")
+
+        await _wait_for_summary(pilot=pilot, app=app, text="finished · 2 done")
+        await _wait_for_pane(pilot=pilot, app=app, text="The late answer")
+
+
+@pytest.mark.asyncio
+async def test_finished_workflow_is_read_once_more_after_a_second_read(
+    history_files: WorkflowHistoryFiles,
+) -> None:
+    """A9: the end noticed on the second read of one drain still gets the one last read."""
+    _start_detached_workflow(files=history_files)
+    store: _LateAnswerStore = _LateAnswerStore(files=history_files)
+    app: WorkflowVisualizerApp = _visualizer(files=history_files, store=store, follow=False)
+
+    async with app.run_test(size=_SIZE) as pilot:
+        await _wait_for_pane(pilot=pilot, app=app, text="Started one")
+        await _assert_no_more_reads(pilot=pilot, store=store)
+        # Hold the first read at its transcript read, so a second r is only queued behind it.
+        store.held_read = store.bounded_reads + 2
+        await pilot.press("r")
+        await pump_until(pilot=pilot, predicate=store.held_read_entered.is_set)
+        assert store.held_read_entered.is_set()
+        await pilot.press("r")
+        history_files.fleet(entries=[build_fleet_entry(child="child-1", status="completed")])
+        history_files.orchestrator_status(state="completed", exit_code=0)
+        # The second read's group read reports the end; its transcript read still misses the answer.
+        store.reads_before_answer = store.bounded_reads + 3
+
+        store.held_read_gate.set()
 
         await _wait_for_summary(pilot=pilot, app=app, text="finished · 2 done")
         await _wait_for_pane(pilot=pilot, app=app, text="The late answer")

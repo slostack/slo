@@ -298,7 +298,7 @@ class WorkflowVisualizerApp(App[None]):
         is_finished: bool = self._source.is_workflow_finished
         self._coordinator.set_following(following=self._wants_follow and not is_finished)
         if is_finished and not self._was_finished:
-            self._coordinator.request_refresh()
+            self._coordinator.request_last_read()
         self._was_finished = is_finished
 
     def _show_header(self) -> None:

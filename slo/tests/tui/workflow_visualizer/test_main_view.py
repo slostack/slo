@@ -28,7 +28,7 @@ from src.tui.widgets.sub_agent_fleet_row import PinnedOrchestratorLine, SubAgent
 from src.tui.workflow_visualizer import app as app_module
 from src.tui.workflow_visualizer.app import WorkflowVisualizerApp
 from src.tui.workflow_visualizer_loader import (
-    HeadlessWorkflowVisualizerConfigDAO,
+    WorkflowVisualizerConfigDAO,
     WorkflowVisualizerLoader,
 )
 from src.tui.workflows.progress_transcript import ProgressTranscript
@@ -63,7 +63,7 @@ def _visualizer(
     store: Optional[FilesystemSessionHistoryStore] = None,
 ) -> WorkflowVisualizerApp:
     """Build the app over the real loader and store; following is off unless the journey needs it."""
-    config: HeadlessWorkflowVisualizerConfigDAO = HeadlessWorkflowVisualizerConfigDAO(
+    config: WorkflowVisualizerConfigDAO = WorkflowVisualizerConfigDAO(
         session_reference=session_reference, follow=follow, refresh_seconds=refresh_seconds
     )
     return WorkflowVisualizerApp(
@@ -420,13 +420,11 @@ class _RecordingVisualizer(WorkflowVisualizerApp):
 
     CSS_PATH = Path(app_module.__file__).with_name("app.tcss")
 
-    def __init__(
-        self, *, config: HeadlessWorkflowVisualizerConfigDAO, loader: WorkflowVisualizerLoader
-    ) -> None:
+    def __init__(self, *, config: WorkflowVisualizerConfigDAO, loader: WorkflowVisualizerLoader) -> None:
         """Start with nothing recorded.
 
         Args:
-            config (HeadlessWorkflowVisualizerConfigDAO): Visualizer config.
+            config (WorkflowVisualizerConfigDAO): Visualizer config.
             loader (WorkflowVisualizerLoader): Real loader of the workflow.
         """
         self.styled_nodes: list[DOMNode] = []
@@ -451,7 +449,7 @@ async def test_unchanged_refresh_paints_nothing(history_files: WorkflowHistoryFi
         session_id=PARENT_SESSION_ID, events=_ended_history(session_id=PARENT_SESSION_ID, answer="All done")
     )
     store: CountingHistoryStore = CountingHistoryStore(root=history_files.root)
-    config: HeadlessWorkflowVisualizerConfigDAO = HeadlessWorkflowVisualizerConfigDAO(
+    config: WorkflowVisualizerConfigDAO = WorkflowVisualizerConfigDAO(
         session_reference=PARENT_SESSION_ID, follow=False
     )
     app: _RecordingVisualizer = _RecordingVisualizer(

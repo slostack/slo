@@ -35,7 +35,7 @@ from src.tui.jsonl_tail import JsonlTail
 from src.tui.workflows.dao import SessionProgressSnapshotDAO, WorkflowSessionKeyDAO, WorkflowSessionRowDAO
 from src.tui.workflow_visualizer_loader import (
     ChildSessionSummaryDAO,
-    HeadlessWorkflowVisualizerConfigDAO,
+    WorkflowVisualizerConfigDAO,
     OrchestratorNodeDAO,
     WorkflowDataDAO,
     WorkflowSessionNotFoundError,
@@ -59,7 +59,7 @@ def _loader(*, root: Path) -> WorkflowVisualizerLoader:
     store: MagicMock = MagicMock()
     store.root = root
     return WorkflowVisualizerLoader(
-        config=HeadlessWorkflowVisualizerConfigDAO(session_reference="parent", follow=False),
+        config=WorkflowVisualizerConfigDAO(session_reference="parent", follow=False),
         store=store,
     )
 
@@ -194,7 +194,7 @@ _MIB: int = 1024 * 1024
 def _observer(*, root: Path) -> WorkflowVisualizerLoader:
     """Build a loader over a real store with an exact parent id."""
     return WorkflowVisualizerLoader(
-        config=HeadlessWorkflowVisualizerConfigDAO(session_reference=_PARENT, follow=False),
+        config=WorkflowVisualizerConfigDAO(session_reference=_PARENT, follow=False),
         store=FilesystemSessionHistoryStore(root=root),
     )
 
@@ -1318,7 +1318,7 @@ async def test_tagged_summary_wins_over_complete_context(tmp_path: Path) -> None
         ]
     )
     loader = WorkflowVisualizerLoader(
-        config=HeadlessWorkflowVisualizerConfigDAO(session_reference=_PARENT, follow=False),
+        config=WorkflowVisualizerConfigDAO(session_reference=_PARENT, follow=False),
         store=FilesystemSessionHistoryStore(root=tmp_path),
     )
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
@@ -1338,7 +1338,7 @@ async def test_tagged_summary_wins_over_complete_context(tmp_path: Path) -> None
 def _loader_for(*, root: Path, session_reference: str) -> WorkflowVisualizerLoader:
     """Build a loader over a real store for a session id or name."""
     return WorkflowVisualizerLoader(
-        config=HeadlessWorkflowVisualizerConfigDAO(session_reference=session_reference, follow=False),
+        config=WorkflowVisualizerConfigDAO(session_reference=session_reference, follow=False),
         store=FilesystemSessionHistoryStore(root=root),
     )
 
@@ -1586,7 +1586,7 @@ def _config(
     session_reference: str = "session-abc",
     follow: bool = False,
     refresh_seconds: float = 1.0,
-) -> HeadlessWorkflowVisualizerConfigDAO:
+) -> WorkflowVisualizerConfigDAO:
     """Build a visualizer config for tests.
 
     Args:
@@ -1595,9 +1595,9 @@ def _config(
         refresh_seconds (float): Polling cadence.
 
     Returns:
-        HeadlessWorkflowVisualizerConfigDAO: Config DAO.
+        WorkflowVisualizerConfigDAO: Config DAO.
     """
-    return HeadlessWorkflowVisualizerConfigDAO(
+    return WorkflowVisualizerConfigDAO(
         session_reference=session_reference,
         follow=follow,
         refresh_seconds=refresh_seconds,
@@ -1709,14 +1709,14 @@ class TestWorkflowVisualizerConfigDAO:
 
     def test_defaults_are_set_correctly(self) -> None:
         """follow defaults True, refresh_seconds 2.0."""
-        cfg = HeadlessWorkflowVisualizerConfigDAO(session_reference="abc")
+        cfg = WorkflowVisualizerConfigDAO(session_reference="abc")
 
         assert cfg.follow is True
         assert cfg.refresh_seconds == 2.0
 
     def test_all_fields_set_explicitly(self) -> None:
         """All fields accepted and stored."""
-        cfg = HeadlessWorkflowVisualizerConfigDAO(
+        cfg = WorkflowVisualizerConfigDAO(
             session_reference="my-ref",
             follow=False,
             refresh_seconds=2.5,

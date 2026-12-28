@@ -358,7 +358,7 @@ class TyperDispatch:
         from src.tui.tree_export_format import TreeExportFormat  # noqa: PLC0415
         from src.tui.workflow_visualizer.app import WorkflowVisualizerApp  # noqa: PLC0415
         from src.tui.workflow_visualizer_loader import (  # noqa: PLC0415
-            HeadlessWorkflowVisualizerConfigDAO,
+            WorkflowVisualizerConfigDAO,
         )
 
         if theme_name not in SLO_THEME_NAMES:
@@ -381,7 +381,7 @@ class TyperDispatch:
             typer.echo(message="--detail-format no longer has an effect.", err=True)
 
         slo_home: Path = _CFG_SLO_HOME
-        config: HeadlessWorkflowVisualizerConfigDAO = HeadlessWorkflowVisualizerConfigDAO(
+        config: WorkflowVisualizerConfigDAO = WorkflowVisualizerConfigDAO(
             session_reference=session_reference,
             follow=follow,
             refresh_seconds=refresh_seconds,

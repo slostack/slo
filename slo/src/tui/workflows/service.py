@@ -2119,12 +2119,12 @@ class DetachedWorkflowAppService:
     ) -> WorkflowObservationLoader:
         """Construct the real read adapter lazily, avoiding the CLI/TUI import cycle."""
         from src.tui.workflow_visualizer_loader import (
-            HeadlessWorkflowVisualizerConfigDAO,
+            WorkflowVisualizerConfigDAO,
             WorkflowVisualizerLoader,
         )
 
         return WorkflowVisualizerLoader(
-            config=HeadlessWorkflowVisualizerConfigDAO(session_reference=parent_session_id),
+            config=WorkflowVisualizerConfigDAO(session_reference=parent_session_id),
             store=history_store,
         )
 

@@ -77,7 +77,7 @@ from src.tui.workflows.dao import (
 )
 
 __all__ = [
-    "HeadlessWorkflowVisualizerConfigDAO",
+    "WorkflowVisualizerConfigDAO",
     "ChildSessionSummaryDAO",
     "OrchestratorNodeDAO",
     "WorkflowDataDAO",
@@ -132,7 +132,7 @@ class WorkflowSessionNotFoundError(ValueError):
     """The session reference names no session, or more than one."""
 
 
-class HeadlessWorkflowVisualizerConfigDAO(BaseModel):
+class WorkflowVisualizerConfigDAO(BaseModel):
     """What to read and how often: the options of one ``WorkflowVisualizerLoader``.
 
     Attributes:
@@ -471,18 +471,18 @@ class WorkflowVisualizerLoader:
     def __init__(
         self,
         *,
-        config: HeadlessWorkflowVisualizerConfigDAO,
+        config: WorkflowVisualizerConfigDAO,
         store: Optional[SessionHistoryStoreProtocol] = None,
     ) -> None:
         """Bind the loader to its config and an optional history-store adapter.
 
         Args:
-            config (HeadlessWorkflowVisualizerConfigDAO): Visualizer config.
+            config (WorkflowVisualizerConfigDAO): Visualizer config.
             store (Optional[SessionHistoryStoreProtocol]): History adapter; the TUI
                 always supplies its session adapter. ``None`` keeps the legacy CLI
                 default store rooted at ``~/.slo``.
         """
-        self._config: HeadlessWorkflowVisualizerConfigDAO = config
+        self._config: WorkflowVisualizerConfigDAO = config
         self._store: SessionHistoryStoreProtocol = store or FilesystemSessionHistoryStore()
         self._reader: _ObservationReader = _ObservationReader(root=self._store.root)
         self._capture_views: OrderedDict[tuple[Path, str], _CaptureView] = OrderedDict()

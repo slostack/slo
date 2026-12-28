@@ -40,7 +40,7 @@ from src.tui.workflows.progress_coordinator import (
     WorkflowProgressSink,
     WorkflowProgressSource,
 )
-from src.tui.workflow_visualizer_loader import HeadlessWorkflowVisualizerConfigDAO
+from src.tui.workflow_visualizer_loader import WorkflowVisualizerConfigDAO
 from src.tui.workflows.service import (
     AttachedChildAbort,
     DetachedWorkflowAppService,
@@ -182,9 +182,7 @@ async def test_feedback_readiness_waits_for_both_committed_groups(tmp_path: Path
     files.fleet(parent="shared-parent", entries=[_entry(session_id="child-b", execution_id="")], run_id=None)
     original_files = tree_state(root)
     history = FilesystemSessionHistoryStore(root=root)
-    loader = GatedLoader(
-        config=HeadlessWorkflowVisualizerConfigDAO(session_reference="shared-parent"), store=history
-    )
+    loader = GatedLoader(config=WorkflowVisualizerConfigDAO(session_reference="shared-parent"), store=history)
     loader.block = True
     ordinary_loaders = RecordingLoaderFactory()
     services = RunningBatchFactory(detached_root=root)

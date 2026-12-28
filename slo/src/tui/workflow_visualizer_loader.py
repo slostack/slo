@@ -82,6 +82,7 @@ __all__ = [
     "ChildSessionSummaryDAO",
     "OrchestratorNodeDAO",
     "WorkflowDataDAO",
+    "WorkflowSessionNotFoundError",
     "WorkflowVisualizerLoader",
 ]
 
@@ -94,6 +95,13 @@ _HEARTBEAT_SECONDS: float = positive_float_env(
 _TERMINAL_EVENT_KINDS: frozenset[str] = frozenset({"run_completed", "run_aborted", "run_failed"})
 _RUN_BOUNDARY_EVENT_KINDS: frozenset[str] = _TERMINAL_EVENT_KINDS | {"run_started"}
 """Canonical kinds that open or close a run; the newest one decides completion."""
+
+_STATUS_BY_TERMINAL_EVENT_KIND: dict[str, str] = {
+    "run_completed": "completed",
+    "run_failed": "failed",
+    "run_aborted": "aborted",
+}
+"""Display status of an orchestrator whose newest run event ended the run."""
 
 OBSERVATION_MAX_JSON_BYTES: int = 2_097_152
 """Byte budget for each fleet/index/status/context/spawn JSON read before decode."""
@@ -119,6 +127,10 @@ _CAPTURE_VIEW_CACHE_LIMIT: int = 64
 """Most live capture views one loader retains (least recently observed evicted)."""
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+
+class WorkflowSessionNotFoundError(ValueError):
+    """The session reference names no session, or more than one."""
 
 
 class HeadlessWorkflowVisualizerConfigDAO(BaseModel):
@@ -211,6 +223,40 @@ class ChildSessionSummaryDAO(BaseModel):
             return self.status
         return result.status if result is not None else entry.status
 
+    def build_session_row(
+        self, *, orchestrator_session_id: str, workflow_id: Optional[str] = None
+    ) -> WorkflowSessionRowDAO:
+        """Return this child's display row, without exposing paths or process ids.
+
+        WHO: ``DetachedWorkflowAppService`` for the main app's session list, and the
+            workflow visualizer for its own.
+
+        Args:
+            orchestrator_session_id (str): Orchestrator that owns this child.
+            workflow_id (Optional[str], optional): Detached workflow id; None when the
+                list shows one workflow only. Defaults to None.
+
+        Returns:
+            WorkflowSessionRowDAO: Session-list row.
+
+        Raises:
+            ValueError: When an identity is empty or not a canonical UUID.
+        """
+        return WorkflowSessionRowDAO(
+            key=WorkflowSessionKeyDAO(
+                orchestrator_session_id=orchestrator_session_id, session_id=self.session_id
+            ),
+            workflow_id=workflow_id,
+            task_id=self.task_id,
+            role="child",
+            execution_id=self.execution_id,
+            dispatch_id=self.dispatch_id,
+            status=self.status,
+            task_text=self.task_text,
+            task_summary=self.task_summary,
+            task_text_complete=self.task_text_complete,
+        )
+
 
 class OrchestratorNodeDAO(BaseModel):
     """First-class visualizer entry for the headless orchestrator.
@@ -272,6 +318,18 @@ class WorkflowDataDAO(BaseModel):
     availability: Literal["available", "unavailable"] = "available"
     notice: Optional[str] = None
     run_id: str = ""
+
+    @property
+    def orchestrator_status(self) -> str:
+        """Return the self-reported state, else the state the newest run event gives.
+
+        An attached orchestrator reports no state (``unknown``), so its events decide:
+        an ended run gives how it ended; an open run, or no run event, is ``running``.
+        """
+        if self.orchestrator is not None and self.orchestrator.state != "unknown":
+            return self.orchestrator.state
+        newest_kind: Optional[str] = _newest_run_boundary_kind(events=self.parent_events)
+        return _STATUS_BY_TERMINAL_EVENT_KIND.get(newest_kind or "", "running")
 
 
 class _ChildIncarnationDAO(BaseModel):
@@ -424,6 +482,11 @@ class WorkflowVisualizerLoader:
         self._capture_views: OrderedDict[tuple[Path, str], _CaptureView] = OrderedDict()
         self._parent_session_id: Optional[str] = None
 
+    @property
+    def is_session_resolved(self) -> bool:
+        """Return whether ``load()`` has already turned the reference into a session ID."""
+        return self._parent_session_id is not None
+
     async def load(self) -> WorkflowDataDAO:
         """Resolve the parent session and discover all child sessions.
 
@@ -439,7 +502,8 @@ class WorkflowVisualizerLoader:
             WorkflowDataDAO: Full workflow snapshot with parent and children.
 
         Raises:
-            ValueError: When the session reference cannot be resolved.
+            WorkflowSessionNotFoundError: When the session reference cannot be resolved.
+            ValueError: When the parent history is damaged.
         """
         parent_session_id: str = await self._resolve_parent_session_id()
         self._parent_session_id = parent_session_id
@@ -1787,11 +1851,13 @@ class WorkflowVisualizerLoader:
             str: Resolved canonical session id.
 
         Raises:
-            ValueError: When the reference cannot be resolved.
+            WorkflowSessionNotFoundError: When the reference names no session, or more than
+                one; the text is the store's own.
         """
-        return await self._store.resolve_session_reference(
-            reference=self._config.session_reference,
-        )
+        try:
+            return await self._store.resolve_session_reference(reference=self._config.session_reference)
+        except ValueError as error:
+            raise WorkflowSessionNotFoundError(str(error)) from error
 
     async def _load_parent_metadata(
         self,
@@ -2017,6 +2083,19 @@ _UNAVAILABLE: _ProgressContentDAO = _ProgressContentDAO(
 """Content of a read that found no safe source; keeps the last-good paint."""
 
 
+def _newest_run_boundary_kind(*, events: Iterable[SessionHistoryEventDAO]) -> Optional[str]:
+    """Return the kind of the newest event that opened or closed a run.
+
+    Args:
+        events (Iterable[SessionHistoryEventDAO]): Canonical events in sequence order.
+
+    Returns:
+        Optional[str]: A ``_RUN_BOUNDARY_EVENT_KINDS`` kind, or None without a run event.
+    """
+    boundaries: list[str] = [event.kind for event in events if event.kind in _RUN_BOUNDARY_EVENT_KINDS]
+    return boundaries[-1] if boundaries else None
+
+
 def _latest_run_closed(*, events: Iterable[SessionHistoryEventDAO]) -> bool:
     """Return whether the newest run boundary in ``events`` is a run terminal record.
 
@@ -2030,8 +2109,7 @@ def _latest_run_closed(*, events: Iterable[SessionHistoryEventDAO]) -> bool:
     Returns:
         bool: True when the last run boundary closes the run.
     """
-    boundaries: list[str] = [event.kind for event in events if event.kind in _RUN_BOUNDARY_EVENT_KINDS]
-    return bool(boundaries) and boundaries[-1] in _TERMINAL_EVENT_KINDS
+    return _newest_run_boundary_kind(events=events) in _TERMINAL_EVENT_KINDS
 
 
 def _bounded_entries(*, entries: list[TranscriptEntryDAO]) -> tuple[tuple[TranscriptEntryDAO, ...], bool]:

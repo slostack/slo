@@ -30,6 +30,9 @@ from src.tui.workflows.dao import SessionProgressSnapshotDAO, WorkflowSessionKey
 from src.tui.workflow_visualizer_loader import (
     ChildSessionSummaryDAO,
     HeadlessWorkflowVisualizerConfigDAO,
+    OrchestratorNodeDAO,
+    WorkflowDataDAO,
+    WorkflowSessionNotFoundError,
     WorkflowVisualizerLoader,
     _CaptureView,
     _ObservationReader,
@@ -1318,3 +1321,126 @@ async def test_tagged_summary_wins_over_complete_context(tmp_path: Path) -> None
     assert child.task_text == prompt
     assert child.task_text_complete is True
     assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+
+
+# ---------------------------------------------------------------------------
+# Feature 124: resolving, orchestrator status, rows, error output
+# ---------------------------------------------------------------------------
+
+
+def _loader_for(*, root: Path, session_reference: str) -> WorkflowVisualizerLoader:
+    """Build a loader over a real store for a session id or name."""
+    return WorkflowVisualizerLoader(
+        config=HeadlessWorkflowVisualizerConfigDAO(session_reference=session_reference, follow=False),
+        store=FilesystemSessionHistoryStore(root=root),
+    )
+
+
+class TestSessionResolution:
+    """``load`` turns the reference into one session, or says that it names none."""
+
+    @pytest.mark.parametrize("session_reference", [_PARENT, "Nightly  Build"])
+    async def test_load_resolves_a_session_id_or_name(
+        self, layout: WorkflowHistoryFiles, session_reference: str
+    ) -> None:
+        """The loader reports a resolved session only after ``load`` found it."""
+        layout.session_metadata(session_name="nightly build")
+        loader = _loader_for(root=layout.root, session_reference=session_reference)
+        resolved_before: bool = loader.is_session_resolved
+
+        data = await loader.load()
+
+        assert (resolved_before, loader.is_session_resolved) == (False, True)
+        assert data.parent_session_id == _PARENT
+
+    async def test_unknown_reference_keeps_the_stores_text(self, layout: WorkflowHistoryFiles) -> None:
+        """An unknown reference is still a ValueError, worded by the store."""
+        loader = _loader_for(root=layout.root, session_reference="nope")
+
+        with pytest.raises(WorkflowSessionNotFoundError, match="^unknown session reference: nope$") as raised:
+            await loader.load()
+
+        assert isinstance(raised.value, ValueError)
+        assert loader.is_session_resolved is False
+
+    async def test_ambiguous_name_is_not_found(self, layout: WorkflowHistoryFiles) -> None:
+        """A name two sessions share names no single session."""
+        layout.session_metadata(session_name="twin")
+        layout.session_metadata(session_id="parent-2", session_name="twin")
+
+        with pytest.raises(WorkflowSessionNotFoundError, match="^ambiguous session reference: twin"):
+            await _loader_for(root=layout.root, session_reference="twin").load()
+
+    async def test_session_stays_resolved_when_its_history_is_damaged(
+        self, layout: WorkflowHistoryFiles
+    ) -> None:
+        """A damaged event log fails the first load, but the session is known from then on."""
+        layout.session_metadata()
+        events: list[SessionHistoryEventDAO] = [
+            build_history_event(session_id=_PARENT, sequence=1, kind="run_started"),
+            build_history_event(session_id=_PARENT, sequence=2, kind="run_completed"),
+        ]
+        events_path: Path = layout.history(session_id=_PARENT, events=events)
+        events_path.write_bytes(b"{damaged\n" + events_path.read_bytes())
+        loader = _loader_for(root=layout.root, session_reference=_PARENT)
+
+        with pytest.raises(ValueError) as raised:
+            await loader.load()
+
+        assert not isinstance(raised.value, WorkflowSessionNotFoundError)
+        assert loader.is_session_resolved is True
+
+
+@pytest.mark.parametrize(
+    ("orchestrator", "boundaries", "expected"),
+    [
+        (OrchestratorNodeDAO(session_id=_PARENT, state="aborted"), ["run_completed"], "aborted"),
+        (OrchestratorNodeDAO(session_id=_PARENT, state="running"), ["run_failed"], "running"),
+        (OrchestratorNodeDAO(session_id=_PARENT), ["run_started", "run_completed"], "completed"),
+        (None, ["run_started", "run_completed"], "completed"),
+        (None, ["run_started", "run_failed"], "failed"),
+        (None, ["run_started", "run_aborted"], "aborted"),
+        (None, ["run_completed", "run_started"], "running"),
+        (None, [], "running"),
+    ],
+)
+def test_orchestrator_status(
+    orchestrator: Optional[OrchestratorNodeDAO], boundaries: list[str], expected: str
+) -> None:
+    """The self-reported state wins; without one the newest run event decides."""
+    events: list[SessionHistoryEventDAO] = _runs(session_id=_PARENT, boundaries=boundaries)
+    events.append(build_history_event(session_id=_PARENT, sequence=99, kind="user_message", content="later"))
+
+    data = WorkflowDataDAO(parent_session_id=_PARENT, parent_events=events, orchestrator=orchestrator)
+
+    assert data.orchestrator_status == expected
+
+
+@pytest.mark.parametrize("workflow_id", [None, "workflow-1"])
+def test_child_builds_its_session_row(workflow_id: Optional[str]) -> None:
+    """A child's row carries its identity, status and task, in any workflow or none."""
+    child = ChildSessionSummaryDAO(
+        session_id="child-a",
+        task_id="task-a",
+        status="failed",
+        execution_id=_EXEC_A,
+        dispatch_id=_DISPATCH,
+        task_text="Run the e2e suite",
+        task_summary="Run e2e",
+        task_text_complete=True,
+    )
+
+    row = child.build_session_row(orchestrator_session_id=_PARENT, workflow_id=workflow_id)
+
+    assert row == WorkflowSessionRowDAO(
+        key=WorkflowSessionKeyDAO(orchestrator_session_id=_PARENT, session_id="child-a"),
+        workflow_id=workflow_id,
+        task_id="task-a",
+        role="child",
+        execution_id=_EXEC_A,
+        dispatch_id=_DISPATCH,
+        status="failed",
+        task_text="Run the e2e suite",
+        task_summary="Run e2e",
+        task_text_complete=True,
+    )

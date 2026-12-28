@@ -535,3 +535,283 @@ async def test_preview_never_shows_another_agents_text(history_files: WorkflowHi
         await _wait_for_pane(pilot=pilot, app=app, text="Loading progress…")
         store.may_continue.set()
         await _wait_for_pane(pilot=pilot, app=app, text="Answer of child-1")
+
+
+# ---------------------------------------------------------------------------
+# Following (A7 to A11, A15)
+# ---------------------------------------------------------------------------
+
+
+def _summary(*, app: WorkflowVisualizerApp) -> str:
+    """Return the header's follow state and counts as painted."""
+    return _painted_text(app=app, selector="#workflow-summary")
+
+
+async def _wait_for_summary(*, pilot: Pilot[None], app: WorkflowVisualizerApp, text: str) -> None:
+    """Wait until the header shows exactly this summary."""
+    await pump_until(pilot=pilot, predicate=lambda: _summary(app=app) == text)
+    assert _summary(app=app) == text
+
+
+def _answer_event(*, sequence: int, answer: str) -> SessionHistoryEventDAO:
+    """Build one answer of the orchestrator."""
+    return build_history_event(
+        session_id=PARENT_SESSION_ID,
+        sequence=sequence,
+        kind="assistant_message",
+        role="assistant",
+        content=answer,
+    )
+
+
+def _run_event(*, sequence: int, kind: str) -> SessionHistoryEventDAO:
+    """Build one event that opens or closes a run of the orchestrator."""
+    return build_history_event(session_id=PARENT_SESSION_ID, sequence=sequence, kind=kind)
+
+
+@pytest.mark.asyncio
+async def test_follow_reads_at_the_given_interval(history_files: WorkflowHistoryFiles) -> None:
+    """A7: a sub-agent added on disk appears without a key press."""
+    history_files.fleet(entries=[build_fleet_entry(child="child-1")])
+    app: WorkflowVisualizerApp = _visualizer(files=history_files, follow=True, refresh_seconds=0.05)
+
+    async with app.run_test(size=_SIZE) as pilot:
+        await _wait_for_sessions(pilot=pilot, app=app, count=2)
+
+        history_files.fleet(entries=[build_fleet_entry(child="child-1"), build_fleet_entry(child="child-2")])
+
+        await _wait_for_sessions(pilot=pilot, app=app, count=3)
+        assert _summary(app=app) == "3 running"
+
+
+@pytest.mark.asyncio
+async def test_f_stops_and_restarts_refreshing(history_files: WorkflowHistoryFiles) -> None:
+    """A8: f stops every read and says so; f again shows what changed meanwhile."""
+    history_files.fleet(entries=[build_fleet_entry(child="child-1")])
+    store: CountingHistoryStore = CountingHistoryStore(root=history_files.root)
+    app: WorkflowVisualizerApp = _visualizer(
+        files=history_files, store=store, follow=True, refresh_seconds=0.05
+    )
+
+    async with app.run_test(size=_SIZE) as pilot:
+        await _wait_for_sessions(pilot=pilot, app=app, count=2)
+        await pilot.press("f")
+        await _wait_for_summary(pilot=pilot, app=app, text="follow off · 2 running")
+        assert app.progress_refresh_text() == "Follow off"
+        await pilot.pause(delay=0.2)  # A read that had already begun may still finish.
+        history_files.fleet(entries=[build_fleet_entry(child="child-1"), build_fleet_entry(child="child-2")])
+        await _assert_no_more_reads(pilot=pilot, store=store)
+        assert _listed_sessions(app=app) == [PARENT_SESSION_ID, "child-1"]
+
+        await pilot.press("f")
+
+        await _wait_for_sessions(pilot=pilot, app=app, count=3)
+        await _wait_for_summary(pilot=pilot, app=app, text="3 running")
+        assert app.progress_refresh_text() == "Refresh every 0.05s"
+
+
+@pytest.mark.asyncio
+async def test_f_reads_at_once_when_it_restarts_refreshing(history_files: WorkflowHistoryFiles) -> None:
+    """A8: the change appears with the second f, not only when the interval has passed."""
+    history_files.fleet(entries=[build_fleet_entry(child="child-1")])
+    app: WorkflowVisualizerApp = _visualizer(files=history_files, follow=True, refresh_seconds=3600)
+
+    async with app.run_test(size=_SIZE) as pilot:
+        await _wait_for_sessions(pilot=pilot, app=app, count=2)
+        await pilot.press("f")
+        history_files.fleet(entries=[build_fleet_entry(child="child-1"), build_fleet_entry(child="child-2")])
+        await pilot.press("f")
+
+        await _wait_for_sessions(pilot=pilot, app=app, count=3)
+
+
+def _start_detached_workflow(*, files: WorkflowHistoryFiles) -> None:
+    """Write a detached orchestrator that started one sub-agent and is still running."""
+    files.fleet(entries=[build_fleet_entry(child="child-1")])
+    files.orchestrator_status(state="running")
+    files.history(
+        session_id=PARENT_SESSION_ID,
+        events=[_run_event(sequence=1, kind="run_started"), _answer_event(sequence=2, answer="Started one")],
+    )
+
+
+def _end_detached_workflow(*, files: WorkflowHistoryFiles) -> None:
+    """End the sub-agent first, then the orchestrator with its last answer."""
+    files.fleet(entries=[build_fleet_entry(child="child-1", status="failed")])
+    files.append_history(
+        session_id=PARENT_SESSION_ID,
+        events=[
+            _answer_event(sequence=3, answer="The last answer"),
+            _run_event(sequence=4, kind="run_completed"),
+        ],
+    )
+    files.orchestrator_status(state="completed", exit_code=0)
+
+
+@pytest.mark.asyncio
+async def test_finished_detached_workflow_stops_reading(history_files: WorkflowHistoryFiles) -> None:
+    """A9: once every agent ended, the last answer is shown, all rows stay and reading stops."""
+    _start_detached_workflow(files=history_files)
+    store: CountingHistoryStore = CountingHistoryStore(root=history_files.root)
+    app: WorkflowVisualizerApp = _visualizer(
+        files=history_files, store=store, follow=True, refresh_seconds=0.05
+    )
+
+    async with app.run_test(size=_SIZE, notifications=True) as pilot:
+        await _wait_for_pane(pilot=pilot, app=app, text="Started one")
+        await _wait_for_summary(pilot=pilot, app=app, text="2 running")
+
+        _end_detached_workflow(files=history_files)
+
+        await _wait_for_summary(pilot=pilot, app=app, text="finished · 1 done · 1 failed")
+        await _wait_for_pane(pilot=pilot, app=app, text="The last answer")
+        await pilot.pause(delay=0.2)  # The last read may still be running.
+        await _assert_no_more_reads(pilot=pilot, store=store)
+        assert _listed_sessions(app=app) == [PARENT_SESSION_ID, "child-1"]
+        assert app.progress_refresh_text() == "Finished"
+
+        await pilot.press("f")
+        await _assert_no_more_reads(pilot=pilot, store=store)
+        assert [notice.message for notice in app._notifications] == [
+            "Workflow finished. Press r to read it again."
+        ]
+        assert _summary(app=app) == "finished · 1 done · 1 failed"
+
+
+class _LateAnswerStore(CountingHistoryStore):
+    """The real store of an orchestrator whose last answer reaches the disk after its end is read."""
+
+    def __init__(self, *, files: WorkflowHistoryFiles) -> None:
+        """Wait for the test to say how many reads happen before the answer is on disk.
+
+        Args:
+            files (WorkflowHistoryFiles): Files the late answer is written to.
+        """
+        super().__init__(root=files.root)
+        self._files: WorkflowHistoryFiles = files
+        self.reads_before_answer: Optional[int] = None
+
+    async def load_observation_window(
+        self,
+        *,
+        session_id: str,
+        max_bytes: int = HISTORY_OBSERVATION_MAX_BYTES,
+        max_events: int = HISTORY_OBSERVATION_MAX_EVENTS,
+    ) -> HistoryObservationWindowDAO:
+        """Read for real, then write the late answer once enough reads were made without it."""
+        window: HistoryObservationWindowDAO = await super().load_observation_window(
+            session_id=session_id, max_bytes=max_bytes, max_events=max_events
+        )
+        if self.bounded_reads == self.reads_before_answer:
+            self._files.append_history(
+                session_id=PARENT_SESSION_ID, events=[_answer_event(sequence=3, answer="The late answer")]
+            )
+        return window
+
+
+@pytest.mark.asyncio
+async def test_finished_workflow_is_read_once_more(history_files: WorkflowHistoryFiles) -> None:
+    """A9: lines written just after the end was reported are still shown, without a timer."""
+    _start_detached_workflow(files=history_files)
+    store: _LateAnswerStore = _LateAnswerStore(files=history_files)
+    app: WorkflowVisualizerApp = _visualizer(files=history_files, store=store, follow=False)
+
+    async with app.run_test(size=_SIZE) as pilot:
+        await _wait_for_pane(pilot=pilot, app=app, text="Started one")
+        await _assert_no_more_reads(pilot=pilot, store=store)
+        history_files.fleet(entries=[build_fleet_entry(child="child-1", status="completed")])
+        history_files.orchestrator_status(state="completed", exit_code=0)
+        # The group read that reports the end, and the transcript read of the same refresh.
+        store.reads_before_answer = store.bounded_reads + 2
+
+        await pilot.press("r")
+
+        await _wait_for_summary(pilot=pilot, app=app, text="finished · 2 done")
+        await _wait_for_pane(pilot=pilot, app=app, text="The late answer")
+
+
+@pytest.mark.asyncio
+async def test_r_resumes_a_finished_workflow(history_files: WorkflowHistoryFiles) -> None:
+    """A10: when an agent runs again, r notices it and following goes on by itself."""
+    _start_detached_workflow(files=history_files)
+    _end_detached_workflow(files=history_files)
+    store: CountingHistoryStore = CountingHistoryStore(root=history_files.root)
+    app: WorkflowVisualizerApp = _visualizer(
+        files=history_files, store=store, follow=True, refresh_seconds=0.05
+    )
+
+    async with app.run_test(size=_SIZE) as pilot:
+        await _wait_for_summary(pilot=pilot, app=app, text="finished · 1 done · 1 failed")
+        await pilot.pause(delay=0.2)  # The last read may still be running.
+        history_files.orchestrator_status(state="running")
+        await _assert_no_more_reads(pilot=pilot, store=store)
+
+        await pilot.press("r")
+        await _wait_for_summary(pilot=pilot, app=app, text="1 running · 1 failed")
+        history_files.fleet(
+            entries=[build_fleet_entry(child="child-1", status="failed"), build_fleet_entry(child="child-2")]
+        )
+
+        await _wait_for_sessions(pilot=pilot, app=app, count=3)
+
+
+@pytest.mark.asyncio
+async def test_attached_workflow_keeps_reading_after_a_turn(history_files: WorkflowHistoryFiles) -> None:
+    """A11: a chat's turn may end, but the window keeps reading and previews the next turn."""
+    history_files.fleet(entries=[build_fleet_entry(child="child-1", status="completed")])
+    history_files.history(
+        session_id=PARENT_SESSION_ID,
+        events=[
+            _run_event(sequence=1, kind="run_started"),
+            _answer_event(sequence=2, answer="First turn"),
+            _run_event(sequence=3, kind="run_completed"),
+        ],
+    )
+    store: CountingHistoryStore = CountingHistoryStore(root=history_files.root)
+    app: WorkflowVisualizerApp = _visualizer(
+        files=history_files, store=store, follow=True, refresh_seconds=0.05
+    )
+
+    async with app.run_test(size=_SIZE) as pilot:
+        await _wait_for_pane(pilot=pilot, app=app, text="First turn")
+        await _wait_for_summary(pilot=pilot, app=app, text="2 done")
+        reads_after_the_turn: int = store.bounded_reads
+        await pump_until(pilot=pilot, predicate=lambda: store.bounded_reads > reads_after_the_turn + 4)
+        assert store.bounded_reads > reads_after_the_turn + 4
+
+        history_files.append_history(
+            session_id=PARENT_SESSION_ID,
+            events=[
+                _run_event(sequence=4, kind="run_started"),
+                _answer_event(sequence=5, answer="Second turn"),
+            ],
+        )
+
+        await _wait_for_pane(pilot=pilot, app=app, text="Second turn")
+        await _wait_for_summary(pilot=pilot, app=app, text="1 running · 1 done")
+
+
+@pytest.mark.asyncio
+async def test_later_reads_are_bounded(history_files: WorkflowHistoryFiles) -> None:
+    """A15: a session opened by name is read in full once; every refresh is bounded."""
+    history_files.session_metadata(session_name="parser review")
+    history_files.fleet(entries=[build_fleet_entry(child="child-1")])
+    history_files.history(
+        session_id=PARENT_SESSION_ID, events=_ended_history(session_id=PARENT_SESSION_ID, answer="All done")
+    )
+    store: CountingHistoryStore = CountingHistoryStore(root=history_files.root)
+    app: WorkflowVisualizerApp = _visualizer(
+        files=history_files,
+        store=store,
+        session_reference="parser review",
+        follow=True,
+        refresh_seconds=0.05,
+    )
+
+    async with app.run_test(size=_SIZE) as pilot:
+        await _wait_for_sessions(pilot=pilot, app=app, count=2)
+        await pump_until(pilot=pilot, predicate=lambda: store.bounded_reads > 6)
+
+        assert store.bounded_reads > 6
+        assert store.full_reads == 1
+        assert _painted_text(app=app, selector="#workflow-title") == "Slo · workflow parent-1"

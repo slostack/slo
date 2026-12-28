@@ -47,6 +47,9 @@ __all__ = ["FOOTER_KEYS", "WorkflowVisualizerApp"]
 FOOTER_KEYS: tuple[tuple[str, str], ...] = (("f", "follow"), ("q", "quit"))
 """Keys the footer names, in order, each with what it does; ``r`` works without being listed."""
 
+FINISHED_NOTICE: str = "Workflow finished. Press r to read it again."
+"""Shown when the user presses ``f`` although nothing can change any more."""
+
 LOADING_SUMMARY: str = "loading…"
 """Header summary until the first read returns."""
 
@@ -65,6 +68,7 @@ class WorkflowVisualizerApp(App[None]):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding(key="q", action="quit", description="quit"),
         Binding(key="r", action="refresh", description="refresh"),
+        Binding(key="f", action="toggle_follow", description="follow"),
     ]
 
     def __init__(
@@ -98,7 +102,9 @@ class WorkflowVisualizerApp(App[None]):
         )
         self._pane: AgentPane = AgentPane()
         self._coordinator: Optional[WorkflowProgressCoordinator] = None
+        # The user's wish; a finished workflow is not refreshed even while it is True.
         self._wants_follow: bool = config.follow
+        self._was_finished: bool = False
         # Latest snapshot the list shows; None until the first read returns.
         self._painted_sessions: Optional[WorkflowSessionSnapshotDAO] = None
         self._was_list_focused: bool = False
@@ -141,6 +147,16 @@ class WorkflowVisualizerApp(App[None]):
         if self._coordinator is not None:
             self._coordinator.request_refresh()
 
+    def action_toggle_follow(self) -> None:
+        """Turn refreshing off or on; a finished workflow only explains why it does not refresh."""
+        if self._source.is_workflow_finished:
+            self.notify_progress(message=FINISHED_NOTICE)
+            return
+        self._wants_follow = not self._wants_follow
+        if self._coordinator is not None:
+            self._coordinator.set_following(following=self._wants_follow)
+        self._show_header()
+
     async def _shutdown(self) -> None:
         """Join observation before Textual removes the widgets a late read would paint into.
 
@@ -158,7 +174,7 @@ class WorkflowVisualizerApp(App[None]):
             await self._coordinator.close()
 
     def _sessions_painted(self, snapshot: WorkflowSessionSnapshotDAO) -> None:
-        """Bring the header and first focus in line with the rows the list shows now.
+        """Bring following, the header and the first focus in line with the rows the list shows now.
 
         WHO: ``VisualizerObservationSink``, right after every list paint.
 
@@ -166,10 +182,25 @@ class WorkflowVisualizerApp(App[None]):
             snapshot (WorkflowSessionSnapshotDAO): Rows and notice just painted.
         """
         self._painted_sessions = snapshot
+        self._stop_following_when_finished()
         self._show_header()
         if snapshot.rows and not self._was_list_focused:
             self._was_list_focused = True
             self._component.focus_sessions()
+
+    def _stop_following_when_finished(self) -> None:
+        """Refresh on the timer only while the user wants it and an agent can still change.
+
+        A workflow that just finished is read once more, because its end can be reported
+        shortly before the last transcript lines are on disk.
+        """
+        if self._coordinator is None:
+            return
+        is_finished: bool = self._source.is_workflow_finished
+        self._coordinator.set_following(following=self._wants_follow and not is_finished)
+        if is_finished and not self._was_finished:
+            self._coordinator.request_refresh()
+        self._was_finished = is_finished
 
     def _show_header(self) -> None:
         """Paint the header for the latest snapshot and follow state."""

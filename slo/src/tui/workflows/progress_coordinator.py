@@ -1,17 +1,18 @@
 """WorkflowProgressCoordinator — the sole TUI observation refresh owner (feature 94 a.3).
 
 One instance per owning session schedules every workflow observation read: the
-session-list snapshot and, when a session is selected, that session's bounded
-progress. It owns one five-second timer, at most one in-flight read task, the
-observation generation and the selected key. It never owns, cancels or signals
-agent execution; closing it stops observation only.
+session-list snapshot and the bounded progress of one *wanted agent*. That is the
+agent of the open dialog or, without a dialog, the previewed agent (spec 124); the
+main app previews nothing. It owns one refresh timer, at most one in-flight read
+task, the observation generation and the selected and previewed keys. It never owns,
+cancels or signals agent execution; closing it stops observation only.
 
 Presentation is behind the consumer-owned ``WorkflowProgressSink`` protocol,
 implemented by ``WorkflowProgressUpdatesAdapter`` in
 ``src/tui/components/workflow_progress/adapters/workflow_progress.py`` and a recording fake in tests.
 Reads go through ``WorkflowProgressSource`` (``DetachedWorkflowAppService`` in
 production). The adapter owns screen references and saved viewports; this
-coordinator owns scheduling and selected identity only.
+coordinator owns scheduling and the wanted agent's identity only.
 """
 
 from __future__ import annotations
@@ -39,10 +40,11 @@ from src.tui.workflows.dao import (
 __all__ = ["WorkflowProgressCoordinator", "WorkflowProgressSink", "WorkflowProgressSource"]
 
 REFRESH_INTERVAL_SECONDS: float = 5.0
-"""Fixed UI observation cadence; deliberately not configurable (a.3 refresh contract)."""
+"""Observation cadence of the main app; the visualizer passes its own interval."""
 
 _MAX_READS_PER_DRAIN: int = 2
-"""Initial refresh plus at most one coalesced refresh before waiting for the next tick."""
+"""Initial refresh plus at most one coalesced refresh before waiting for the next tick.
+A changed wanted agent is read even beyond this limit."""
 
 
 class WorkflowObservationTimer(Protocol):
@@ -89,8 +91,8 @@ class WorkflowProgressSink(Protocol):
 class WorkflowProgressCoordinator:
     """Coalesce owner-scoped observation; never cancel agent execution.
 
-    Invariants: at most one timer (registered by ``start``) and at most one drain
-    task exist; every result is applied only if the generation and selected key
+    Invariants: at most one timer (registered while following) and at most one drain
+    task exist; every result is applied only if the generation and wanted agent
     captured before its read are still current; once closed, no method starts work.
     """
 
@@ -100,6 +102,7 @@ class WorkflowProgressCoordinator:
         service: WorkflowProgressSource,
         sink: WorkflowProgressSink,
         schedule: Callable[[float, Callable[[], None]], WorkflowObservationTimer],
+        refresh_interval_seconds: float = REFRESH_INTERVAL_SECONDS,
     ) -> None:
         """Bind one owner and its mounted presentation boundary without starting work.
 
@@ -112,14 +115,23 @@ class WorkflowProgressCoordinator:
             sink (WorkflowProgressSink): App adapter for panel/modal presentation.
             schedule (Callable[[float, Callable[[], None]], WorkflowObservationTimer]): Interval
                 timer factory, invoked positionally as ``schedule(seconds, callback)``.
+            refresh_interval_seconds (float, optional): Seconds between refreshes while
+                following. Defaults to ``REFRESH_INTERVAL_SECONDS``.
         """
         self._service: WorkflowProgressSource = service
         self._sink: WorkflowProgressSink = sink
         self._schedule: Callable[[float, Callable[[], None]], WorkflowObservationTimer] = schedule
+        self._refresh_interval_seconds: float = refresh_interval_seconds
+        self._started: bool = False
         self._timer: Optional[WorkflowObservationTimer] = None
         self._task: Optional[asyncio.Task[None]] = None
+        # Agent of the open dialog; it is read instead of the previewed agent.
         self._selected: Optional[WorkflowSessionKeyDAO] = None
-        # Bumped on every select/minimize/close; a read applies only if unchanged.
+        self._previewed: Optional[WorkflowSessionKeyDAO] = None
+        # True from a change of the wanted agent until the next read begins. Comparing keys
+        # would miss A -> B -> A during one read of A, whose result is already discarded.
+        self._wanted_agent_changed: bool = False
+        # Bumped on every select/preview/minimize/close; a read applies only if unchanged.
         self._generation: int = 0
         self._presentation_revision: int = 0
         self._presentation_lock: asyncio.Lock = asyncio.Lock()
@@ -131,16 +143,80 @@ class WorkflowProgressCoordinator:
         # (key, execution_id or dispatch_id) whose terminal source was fully read.
         self._terminal_read: Optional[tuple[WorkflowSessionKeyDAO, str]] = None
 
-    def start(self) -> None:
-        """Register the sole five-second timer and request an immediate read, once.
+    @property
+    def _wanted_agent(self) -> Optional[WorkflowSessionKeyDAO]:
+        """Return the agent whose progress is read: the open dialog's, else the previewed one."""
+        return self._selected if self._selected is not None else self._previewed
 
-        WHO: SloTUI after mount, right after constructing the coordinator.
+    def start(self, *, following: bool = True) -> None:
+        """Request an immediate read, once, and refresh on a timer if following.
+
+        WHO: The owning app after mount, right after constructing the coordinator.
         WHEN: Once per coordinator; later calls and calls after close are no-ops.
+
+        Args:
+            following (bool, optional): Whether to register the refresh timer. Defaults to True.
         """
-        if self._closed or self._timer is not None:
+        if self._closed or self._started:
             return
-        self._timer = self._schedule(REFRESH_INTERVAL_SECONDS, self.request_refresh)
+        self._started = True
+        if following:
+            self._start_timer()
         self.request_refresh()
+
+    def set_following(self, *, following: bool) -> None:
+        """Start or stop refreshing on the timer; repeating the current state does nothing.
+
+        WHAT: Starting registers the timer and reads at once. Stopping only stops the
+            timer: a read in progress finishes and paints.
+        WHO: The visualizer, for its follow key and when its workflow finishes.
+        WHEN: After ``start``; calls before it or after close are no-ops.
+
+        Args:
+            following (bool): Whether to refresh on the timer from now on.
+        """
+        if self._closed or not self._started:
+            return
+        if not following:
+            self._stop_timer()
+            return
+        if self._timer is not None:
+            return
+        self._start_timer()
+        self.request_refresh()
+
+    def preview(self, *, key: WorkflowSessionKeyDAO) -> None:
+        """Read this agent's progress whenever no dialog is open.
+
+        WHAT: Without a dialog, discards any read in progress and reads ``key``. Behind
+            an open dialog the key is only remembered until the dialog closes.
+        WHO: The visualizer when the highlighted row changes; the main app never calls it.
+        WHEN: Any time before close; previewing the same key again does nothing.
+
+        Args:
+            key (WorkflowSessionKeyDAO): Agent to preview.
+        """
+        if self._closed or key == self._previewed:
+            return
+        self._previewed = key
+        if self._selected is None:
+            self._read_changed_wanted_agent()
+
+    def _read_changed_wanted_agent(self) -> None:
+        """Discard results for the earlier wanted agent and request a read of the current one."""
+        self._generation += 1
+        self._terminal_read = None
+        self._wanted_agent_changed = True
+        self.request_refresh()
+
+    def _return_to_preview(self) -> None:
+        """Drop the dialog's agent and read the previewed one again; without a preview read nothing."""
+        self._selected = None
+        if self._previewed is not None:
+            self._read_changed_wanted_agent()
+            return
+        self._generation += 1
+        self._terminal_read = None
 
     def select(self, *, key: WorkflowSessionKeyDAO) -> bool:
         """Replace observation after the app accepts a list activation.
@@ -159,14 +235,12 @@ class WorkflowProgressCoordinator:
         """
         if self._closed or not self._sink.open_progress(key=key):
             return False
-        self._generation += 1
         self._selected = key
-        self._terminal_read = None
-        self.request_refresh()
+        self._read_changed_wanted_agent()
         return True
 
     async def dismiss_progress(self) -> None:
-        """Invalidate any in-flight paint, drop the selection and let the sink dismiss.
+        """Invalidate any in-flight paint, return to the preview and let the sink dismiss.
 
         WHO: SloTUI for Escape/Minimize and for a same-key incarnation change; the
             coordinator itself when the selected member is removed.
@@ -174,23 +248,21 @@ class WorkflowProgressCoordinator:
         """
         if self._closed:
             return
-        self._generation += 1
-        self._selected = None
+        self._return_to_preview()
         await self._sink.handle(event=DismissProgressDAO())
 
     def invalidate_selection(self) -> None:
         """Invalidate an incarnation synchronously before the sink releases its view.
 
-        Called by the app during list delivery; does not reenter the sink lock.
+        Called by the app during list delivery; does not reenter the sink lock. A
+        previewed agent is read again.
         """
-        self._generation += 1
-        self._selected = None
-        self._terminal_read = None
+        self._return_to_preview()
 
     def request_refresh(self) -> None:
         """Coalesce timer, lifecycle and open requests while one bounded read runs.
 
-        WHO: The five-second timer, ``select``, ``start`` and SloTUI lifecycle
+        WHO: The refresh timer, ``select``, ``preview``, ``start`` and SloTUI lifecycle
             events (child lifecycle, dispatch start, typed dismiss/resume).
         WHEN: Any time before close; at most one drain task exists.
         """
@@ -229,6 +301,10 @@ class WorkflowProgressCoordinator:
         async with self._presentation_lock:
             pass
 
+    def _start_timer(self) -> None:
+        """Register the sole interval timer."""
+        self._timer = self._schedule(self._refresh_interval_seconds, self.request_refresh)
+
     def _stop_timer(self) -> None:
         """Stop and forget the interval timer, if one was registered."""
         if self._timer is None:
@@ -237,17 +313,22 @@ class WorkflowProgressCoordinator:
         self._timer = None
 
     async def _drain(self) -> None:
-        """Run requested refreshes serially: the initial one plus at most one coalesced one.
+        """Run requested refreshes serially: at most two, plus one per change of the wanted agent.
 
         WHAT: Requests arriving during a read set ``_pending``; after two reads any
             remaining request is dropped until the next scheduled tick, so slow
-            reads never become a busy loop. Unexpected errors are reported once per
-            refresh through the sink; cancellation propagates to ``close``.
+            reads never become a busy loop. A changed wanted agent is always read,
+            because without a timer no tick would correct the view. Each pass clears
+            the flag first, so a failing read cannot loop. Unexpected errors are
+            reported once per refresh through the sink; cancellation propagates to ``close``.
         """
-        for _ in range(_MAX_READS_PER_DRAIN):
-            if not self._pending or self._closed:
-                return
+        reads: int = 0
+        while not self._closed and (
+            self._wanted_agent_changed or (self._pending and reads < _MAX_READS_PER_DRAIN)
+        ):
             self._pending = False
+            self._wanted_agent_changed = False
+            reads += 1
             await self._refresh_reporting_failure()
         self._pending = False
 
@@ -311,10 +392,10 @@ class WorkflowProgressCoordinator:
         task.result()
 
     async def _refresh_current_view(self) -> None:
-        """Read the list, paint it, then refresh the selection captured before the read."""
+        """Read the list, paint it, then refresh the wanted agent captured before the read."""
         generation: int = self._generation
         presentation_revision: int = self._presentation_revision
-        key: Optional[WorkflowSessionKeyDAO] = self._selected
+        key: Optional[WorkflowSessionKeyDAO] = self._wanted_agent
         sessions: WorkflowSessionSnapshotDAO = await self._service.load_session_snapshot()
         if self._closed or presentation_revision != self._presentation_revision:
             return
@@ -330,16 +411,18 @@ class WorkflowProgressCoordinator:
         generation: int,
         sessions: WorkflowSessionSnapshotDAO,
     ) -> None:
-        """Close a removed selection, skip a fully read terminal one, otherwise read it.
+        """Read the wanted agent unless its row is missing or its terminal source was fully read.
+
+        Only a previewed agent can miss its row here: painting the same list already
+        closed a dialog whose row disappeared.
 
         Args:
-            key (WorkflowSessionKeyDAO): Selection captured before the list read.
+            key (WorkflowSessionKeyDAO): Wanted agent captured before the list read.
             generation (int): Generation captured before the list read.
             sessions (WorkflowSessionSnapshotDAO): Service's retained or fresh rows.
         """
         row = next((row for row in sessions.rows if row.key == key), None)
         if row is None:
-            await self._close_removed(key=key)
             return
         identity: tuple[WorkflowSessionKeyDAO, str] = (key, row.execution_id or row.dispatch_id)
         if self._terminal_read == identity and row.availability == "available":
@@ -347,20 +430,21 @@ class WorkflowProgressCoordinator:
         await self._refresh_selected(key=key, generation=generation)
 
     async def _refresh_selected(self, *, key: WorkflowSessionKeyDAO, generation: int) -> None:
-        """Apply progress only to the selection that initiated the read.
+        """Apply progress only while the agent that initiated the read is still wanted.
 
         Args:
             key (WorkflowSessionKeyDAO): Captured row identity.
-            generation (int): Captured open/minimize generation.
+            generation (int): Generation captured before the list read.
         """
         snapshot: SessionProgressSnapshotDAO = await self._service.load_session_progress(key=key)
-        if self._closed or generation != self._generation or key != self._selected:
+        if self._closed or generation != self._generation or key != self._wanted_agent:
             return
         if snapshot.membership_removed:
-            await self._close_removed(key=key)
+            if key == self._selected:  # A removed previewed agent is skipped.
+                await self._close_removed(key=key)
             return
         await self._sink.handle(event=ProgressUpdatedDAO(snapshot=snapshot))
-        if not self._closed and generation == self._generation and key == self._selected:
+        if not self._closed and generation == self._generation and key == self._wanted_agent:
             self._remember_final_read(key=key, snapshot=snapshot)
 
     async def _close_removed(self, *, key: WorkflowSessionKeyDAO) -> None:
@@ -381,7 +465,7 @@ class WorkflowProgressCoordinator:
         suppressed, because an empty identity cannot tell executions apart.
 
         Args:
-            key (WorkflowSessionKeyDAO): Selected key.
+            key (WorkflowSessionKeyDAO): Agent that was read.
             snapshot (SessionProgressSnapshotDAO): Result just painted.
         """
         identity: str = snapshot.execution_id or snapshot.dispatch_id

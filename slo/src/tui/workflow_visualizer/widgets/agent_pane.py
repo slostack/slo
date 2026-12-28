@@ -40,6 +40,8 @@ class AgentPane(Vertical):
         # Agent whose progress the transcript shows; None while a wanted agent is loading.
         self._transcript_key: Optional[WorkflowSessionKeyDAO] = None
         self._progress_notice: Optional[str] = None
+        # Updated only when the transcript scrolls, so it survives a change of its height.
+        self._is_reader_at_end: bool = True
 
     def compose(self) -> ComposeResult:
         """Yield the notice line; the transcript is mounted with an agent's first progress."""
@@ -99,10 +101,33 @@ class AgentPane(Vertical):
         if previous is not None:
             await previous.remove()
         await self.mount(transcript)
+        self._is_reader_at_end = True
+        self.watch(
+            obj=transcript, attribute_name="scroll_y", callback=self._remember_reader_at_end, init=False
+        )
         if key != self._agent_key or not transcript.display:
             return False
         self._transcript_key = key
         return True
+
+    def _remember_reader_at_end(self) -> None:
+        """Note whether the last scroll left the reader at the end of the transcript."""
+        if self._transcript is not None:
+            self._is_reader_at_end = self._transcript.capture_viewport().following
+
+    @on(ProgressTranscript.LayoutChanged)
+    def _keep_reader_at_end(self, event: ProgressTranscript.LayoutChanged) -> None:
+        """Follow the end again after the list or the notice line took lines from the transcript.
+
+        Losing a line moves the end away without scrolling, which would otherwise look as if
+        the reader had scrolled up. A reader above the end keeps the same top line anyway.
+
+        Args:
+            event (ProgressTranscript.LayoutChanged): Resize reported by a transcript.
+        """
+        event.stop()
+        if self._is_reader_at_end and self._transcript is not None and self._transcript.is_live:
+            ProgressViewportDAO().restore(log=self._transcript)
 
     @on(ProgressTranscript.ResetNoticeChanged)
     def _repaint_reset_notice(self, event: ProgressTranscript.ResetNoticeChanged) -> None:

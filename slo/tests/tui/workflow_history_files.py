@@ -110,6 +110,16 @@ class WorkflowHistoryFiles:
         status = os.stat(path)
         return StdoutCaptureIdentityDAO(device=status.st_dev, inode=status.st_ino)
 
+    def append_capture(self, *, child: str, events: list[dict[str, object]]) -> None:
+        """Add events to a child's stdout capture, as a running child does.
+
+        Args:
+            child (str): Child whose capture already exists or starts now.
+            events (list[dict[str, object]]): Stream events to append.
+        """
+        with (self.child_dir(child=child) / "stdout.jsonl").open(mode="a", encoding="utf-8") as capture:
+            capture.writelines(json.dumps(event) + "\n" for event in events)
+
     def publish(self, *, evidence: ChildExecutionEvidenceDAO) -> None:
         """Publish one child's execution.v1.json sibling."""
         FleetStore(

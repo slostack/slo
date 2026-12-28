@@ -9,28 +9,37 @@ from typing import Optional
 
 import pytest
 from textual.pilot import Pilot
+from textual.dom import DOMNode
+from textual.screen import Screen
+from textual.strip import Strip
+from textual.widget import Widget
 from textual.widgets import Static
 
 from src.agents.slo_agent.history.dao import (
     HISTORY_OBSERVATION_MAX_BYTES,
     HISTORY_OBSERVATION_MAX_EVENTS,
     HistoryObservationWindowDAO,
+    SessionHistoryEventDAO,
 )
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.orchestrator.task_preview import TASK_SUMMARY_PREFIX
-from src.tui.widgets.sub_agent_fleet_panel import FleetSessionList
+from src.tui.widgets.sub_agent_fleet_panel import FleetSessionList, SubAgentFleetPanel
 from src.tui.widgets.sub_agent_fleet_row import SubAgentFleetRow
+from src.tui.workflow_visualizer import app as app_module
 from src.tui.workflow_visualizer.app import WorkflowVisualizerApp
 from src.tui.workflow_visualizer_loader import (
     HeadlessWorkflowVisualizerConfigDAO,
     WorkflowVisualizerLoader,
 )
+from src.tui.workflows.progress_transcript import ProgressTranscript
 from tests.tui.authentication._painted_output import painted_widget_strips
 from tests.tui._scroll_settle import pump_until
+from tests.tui.test_sub_agent_fleet_panel import _LayoutRecordingScreen
 from tests.tui.workflow_history_files import (
     PARENT_SESSION_ID,
     WorkflowHistoryFiles,
     build_fleet_entry,
+    build_history_event,
 )
 
 _SIZE: tuple[int, int] = (100, 30)
@@ -65,6 +74,27 @@ def _visualizer(
     )
 
 
+def _spoken(*, text: str) -> list[dict[str, object]]:
+    """Return the captured stream events of one complete assistant answer."""
+    return [{"kind": "text_delta", "delta": text}, {"kind": "text_end"}]
+
+
+def _paragraphs(*, name: str, count: int) -> str:
+    """Return an answer of ``count`` separate one-line paragraphs."""
+    return "\n\n".join(f"{name} line {number}" for number in range(1, count + 1))
+
+
+def _ended_history(*, session_id: str, answer: str) -> list[SessionHistoryEventDAO]:
+    """Build the history of a session whose only run gave one answer and completed."""
+    return [
+        build_history_event(session_id=session_id, sequence=1, kind="run_started"),
+        build_history_event(
+            session_id=session_id, sequence=2, kind="assistant_message", role="assistant", content=answer
+        ),
+        build_history_event(session_id=session_id, sequence=3, kind="run_completed"),
+    ]
+
+
 def _rows(*, app: WorkflowVisualizerApp) -> list[SubAgentFleetRow]:
     """Return the mounted row widgets in display order."""
     return list(app.query(SubAgentFleetRow))
@@ -79,6 +109,27 @@ def _painted_text(*, app: WorkflowVisualizerApp, selector: str) -> str:
     """Return what one widget shows on screen, without trailing blanks."""
     strips = painted_widget_strips(app=app, widget=app.query_one(selector))
     return "\n".join(strip.text.rstrip() for strip in strips).strip()
+
+
+def _session_list(*, app: WorkflowVisualizerApp) -> FleetSessionList:
+    """Return the focusable list of agents."""
+    return app.query_one(FleetSessionList)
+
+
+def _transcript(*, app: WorkflowVisualizerApp) -> ProgressTranscript:
+    """Return the preview's current transcript."""
+    return app.query_one("#agent-preview", ProgressTranscript)
+
+
+def _is_shown_in_pane(*, app: WorkflowVisualizerApp, text: str) -> bool:
+    """Return whether the lower pane shows the text on screen right now."""
+    return text in _painted_text(app=app, selector="AgentPane")
+
+
+async def _wait_for_pane(*, pilot: Pilot[None], app: WorkflowVisualizerApp, text: str) -> None:
+    """Wait until the lower pane shows the text on screen."""
+    await pump_until(pilot=pilot, predicate=lambda: _is_shown_in_pane(app=app, text=text))
+    assert _is_shown_in_pane(app=app, text=text), _painted_text(app=app, selector="AgentPane")
 
 
 async def _wait_for_sessions(*, pilot: Pilot[None], app: WorkflowVisualizerApp, count: int) -> None:
@@ -235,3 +286,252 @@ async def test_quit_during_a_read(history_files: WorkflowHistoryFiles) -> None:
 
     assert app.return_code == 0
     assert app._exception is None
+
+
+# ---------------------------------------------------------------------------
+# The preview (A2 to A6)
+# ---------------------------------------------------------------------------
+
+
+class CountingHistoryStore(FilesystemSessionHistoryStore):
+    """The real store, which also counts the parent's full and bounded history reads."""
+
+    def __init__(self, *, root: Path) -> None:
+        """Start counting at zero.
+
+        Args:
+            root (Path): History root.
+        """
+        super().__init__(root=root)
+        self.full_reads: int = 0
+        self.bounded_reads: int = 0
+
+    async def load_events(self, *, session_id: str) -> list[SessionHistoryEventDAO]:
+        """Count one full read, then make it."""
+        self.full_reads += 1
+        return await super().load_events(session_id=session_id)
+
+    async def load_observation_window(
+        self,
+        *,
+        session_id: str,
+        max_bytes: int = HISTORY_OBSERVATION_MAX_BYTES,
+        max_events: int = HISTORY_OBSERVATION_MAX_EVENTS,
+    ) -> HistoryObservationWindowDAO:
+        """Count one bounded read, then make it."""
+        self.bounded_reads += 1
+        return await super().load_observation_window(
+            session_id=session_id, max_bytes=max_bytes, max_events=max_events
+        )
+
+
+async def _assert_no_more_reads(*, pilot: Pilot[None], store: CountingHistoryStore) -> None:
+    """Prove that nothing reads the history for many refresh intervals."""
+    bounded_reads: int = store.bounded_reads
+    await pilot.pause(delay=0.5)
+    assert store.bounded_reads == bounded_reads
+
+
+@pytest.mark.asyncio
+async def test_refresh_with_a_new_agent_keeps_the_readers_place(history_files: WorkflowHistoryFiles) -> None:
+    """A2: a new agent and a new entry change neither the highlight nor either scroll position."""
+    children: list[str] = [f"child-{number:02}" for number in range(1, 15)]
+    history_files.fleet(entries=[build_fleet_entry(child=child) for child in children])
+    history_files.append_capture(
+        child="child-02",
+        events=[*_spoken(text=_paragraphs(name="first", count=20)), *_spoken(text="second answer")],
+    )
+    app: WorkflowVisualizerApp = _visualizer(files=history_files)
+
+    async with app.run_test(size=_SIZE) as pilot:
+        await _wait_for_sessions(pilot=pilot, app=app, count=15)
+        await pilot.press("down", "down")
+        await _wait_for_pane(pilot=pilot, app=app, text="second answer")
+        await pilot.press("tab", "pageup")
+        await pump_until(pilot=pilot, predicate=lambda: not _is_shown_in_pane(app=app, text="second answer"))
+        _session_list(app=app).scroll_to(y=1, animate=False)
+        await pump_until(pilot=pilot, predicate=lambda: _session_list(app=app).scroll_y == 1)
+        rows_before: list[SubAgentFleetRow] = _rows(app=app)
+        lines_before: int = len(_transcript(app=app).lines)
+        preview_y: float = _transcript(app=app).scroll_y
+        assert 0 < preview_y < _transcript(app=app).max_scroll_y
+
+        history_files.fleet(entries=[build_fleet_entry(child=child) for child in [*children, "child-new"]])
+        history_files.append_capture(child="child-02", events=_spoken(text="third answer"))
+        await pilot.press("r")
+        await _wait_for_sessions(pilot=pilot, app=app, count=16)
+        await pump_until(pilot=pilot, predicate=lambda: len(_transcript(app=app).lines) > lines_before)
+        await pilot.pause()
+
+        assert _rows(app=app)[:-1] == rows_before
+        assert _listed_sessions(app=app)[-1] == "child-new"
+        assert _session_list(app=app).index == 2
+        assert _session_list(app=app).scroll_y == 1
+        assert _transcript(app=app).scroll_y == preview_y
+        assert isinstance(app.focused, ProgressTranscript)
+        await pilot.press("end")
+        await _wait_for_pane(pilot=pilot, app=app, text="third answer")
+
+
+@pytest.mark.asyncio
+async def test_preview_follows_the_end(history_files: WorkflowHistoryFiles) -> None:
+    """A3: a preview at the end shows each added entry."""
+    history_files.fleet(entries=[build_fleet_entry(child="child-1")])
+    history_files.append_capture(child="child-1", events=_spoken(text=_paragraphs(name="first", count=40)))
+    app: WorkflowVisualizerApp = _visualizer(files=history_files)
+
+    async with app.run_test(size=_SIZE) as pilot:
+        await _wait_for_sessions(pilot=pilot, app=app, count=2)
+        await pilot.press("down")
+        await _wait_for_pane(pilot=pilot, app=app, text="first line 40")
+
+        history_files.append_capture(child="child-1", events=_spoken(text="second answer"))
+        await pilot.press("r")
+
+        await _wait_for_pane(pilot=pilot, app=app, text="second answer")
+
+
+@pytest.mark.asyncio
+async def test_preview_still_follows_the_end_after_the_list_grew(history_files: WorkflowHistoryFiles) -> None:
+    """A3: a list that grows takes lines from the preview, but a reader at the end stays there."""
+    children: list[str] = ["child-1"]
+    history_files.fleet(entries=[build_fleet_entry(child=child) for child in children])
+    history_files.append_capture(child="child-1", events=_spoken(text=_paragraphs(name="first", count=40)))
+    app: WorkflowVisualizerApp = _visualizer(files=history_files)
+
+    async with app.run_test(size=_SIZE) as pilot:
+        await _wait_for_sessions(pilot=pilot, app=app, count=2)
+        await pilot.press("down")
+        await _wait_for_pane(pilot=pilot, app=app, text="first line 40")
+
+        children += ["child-2", "child-3", "child-4"]
+        history_files.fleet(entries=[build_fleet_entry(child=child) for child in children])
+        await pilot.press("r")
+        await _wait_for_sessions(pilot=pilot, app=app, count=5)
+        await _wait_for_pane(pilot=pilot, app=app, text="first line 40")
+
+        history_files.append_capture(child="child-1", events=_spoken(text="second answer"))
+        await pilot.press("r")
+        await _wait_for_pane(pilot=pilot, app=app, text="second answer")
+
+
+class _RecordingVisualizer(WorkflowVisualizerApp):
+    """The real app, which also records style updates and layout requests."""
+
+    CSS_PATH = Path(app_module.__file__).with_name("app.tcss")
+
+    def __init__(
+        self, *, config: HeadlessWorkflowVisualizerConfigDAO, loader: WorkflowVisualizerLoader
+    ) -> None:
+        """Start with nothing recorded.
+
+        Args:
+            config (HeadlessWorkflowVisualizerConfigDAO): Visualizer config.
+            loader (WorkflowVisualizerLoader): Real loader of the workflow.
+        """
+        self.styled_nodes: list[DOMNode] = []
+        super().__init__(config=config, loader=loader)
+
+    def get_default_screen(self) -> Screen[None]:
+        """Use the layout-recording screen as the default screen."""
+        return _LayoutRecordingScreen()
+
+    # Keyword-only animate narrows Textual's signature; Textual always passes it by name (dom.py).
+    def update_styles(self, node: DOMNode, *, animate: bool = True) -> None:  # type: ignore[override]
+        """Record the restyled node, then restyle it natively."""
+        self.styled_nodes.append(node)
+        super().update_styles(node=node, animate=animate)
+
+
+@pytest.mark.asyncio
+async def test_unchanged_refresh_paints_nothing(history_files: WorkflowHistoryFiles) -> None:
+    """A4: reading unchanged files again rewrites no line and restyles or lays out no row."""
+    history_files.fleet(entries=[build_fleet_entry(child="child-1")])
+    history_files.history(
+        session_id=PARENT_SESSION_ID, events=_ended_history(session_id=PARENT_SESSION_ID, answer="All done")
+    )
+    store: CountingHistoryStore = CountingHistoryStore(root=history_files.root)
+    config: HeadlessWorkflowVisualizerConfigDAO = HeadlessWorkflowVisualizerConfigDAO(
+        session_reference=PARENT_SESSION_ID, follow=False
+    )
+    app: _RecordingVisualizer = _RecordingVisualizer(
+        config=config, loader=WorkflowVisualizerLoader(config=config, store=store)
+    )
+
+    async with app.run_test(size=_SIZE) as pilot:
+        await _wait_for_pane(pilot=pilot, app=app, text="All done")
+        await _assert_no_more_reads(pilot=pilot, store=store)
+        panel: SubAgentFleetPanel = app.query_one(SubAgentFleetPanel)
+        lines_before: list[Strip] = list(_transcript(app=app).lines)
+        reads_before: int = store.bounded_reads
+        layout_widgets: list[Widget] = app.screen.layout_widgets
+        app.styled_nodes.clear()
+        layout_widgets.clear()
+
+        await pilot.press("r")
+        # One read of the group, then one of the previewed orchestrator.
+        await pump_until(pilot=pilot, predicate=lambda: store.bounded_reads == reads_before + 2)
+        await _assert_no_more_reads(pilot=pilot, store=store)
+
+        assert store.bounded_reads == reads_before + 2
+        lines_after: list[Strip] = _transcript(app=app).lines
+        assert len(lines_after) == len(lines_before)
+        assert all(after is before for after, before in zip(lines_after, lines_before))
+        assert [node for node in app.styled_nodes if panel in node.ancestors_with_self] == []
+        assert [widget for widget in layout_widgets if panel in widget.ancestors_with_self] == []
+
+
+@pytest.mark.asyncio
+async def test_holding_down_ends_on_the_last_agent(history_files: WorkflowHistoryFiles) -> None:
+    """A5: thirty quick steps down without a timer end with the last agent's own transcript."""
+    children: list[str] = [f"child-{number:02}" for number in range(1, 31)]
+    history_files.fleet(entries=[build_fleet_entry(child=child, status="completed") for child in children])
+    for child in children:
+        history_files.history(
+            session_id=child, events=_ended_history(session_id=child, answer=f"Answer of {child}")
+        )
+    store: CountingHistoryStore = CountingHistoryStore(root=history_files.root)
+    app: WorkflowVisualizerApp = _visualizer(
+        files=history_files, store=store, follow=False, refresh_seconds=0.05
+    )
+
+    async with app.run_test(size=_SIZE) as pilot:
+        await _wait_for_sessions(pilot=pilot, app=app, count=31)
+        await pump_until(pilot=pilot, predicate=lambda: app.focused is _session_list(app=app))
+        await pilot.press(*(["down"] * 30))
+
+        await _wait_for_pane(pilot=pilot, app=app, text="Answer of child-30")
+        assert _session_list(app=app).index == 30
+        assert _painted_text(app=app, selector="AgentPane").count("Answer of") == 1
+        await _assert_no_more_reads(pilot=pilot, store=store)
+
+
+@pytest.mark.asyncio
+async def test_preview_never_shows_another_agents_text(history_files: WorkflowHistoryFiles) -> None:
+    """A6: from the moment another agent is highlighted, the previous agent's text is gone."""
+    history_files.fleet(entries=[build_fleet_entry(child="child-1", status="completed")])
+    for session_id in (PARENT_SESSION_ID, "child-1"):
+        history_files.history(
+            session_id=session_id,
+            events=_ended_history(session_id=session_id, answer=f"Answer of {session_id}"),
+        )
+    store: _HeldHistoryStore = _HeldHistoryStore(root=history_files.root)
+    app: WorkflowVisualizerApp = _visualizer(files=history_files, store=store)
+
+    async with app.run_test(size=_SIZE) as pilot:
+        await _wait_for_pane(pilot=pilot, app=app, text="Answer of parent-1")
+        store.may_continue.clear()
+        await pilot.press("down")
+        await _wait_for_pane(pilot=pilot, app=app, text="Loading progress…")
+        assert _painted_text(app=app, selector="AgentPane").splitlines()[1:] == [" Loading progress…"]
+
+        store.may_continue.set()
+        await _wait_for_pane(pilot=pilot, app=app, text="Answer of child-1")
+        assert not _is_shown_in_pane(app=app, text="Answer of parent-1")
+        assert not _is_shown_in_pane(app=app, text="Loading progress…")
+
+        store.may_continue.clear()
+        await pilot.press("up", "down")
+        await _wait_for_pane(pilot=pilot, app=app, text="Loading progress…")
+        store.may_continue.set()
+        await _wait_for_pane(pilot=pilot, app=app, text="Answer of child-1")

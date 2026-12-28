@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, ClassVar, Optional
 
+from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.content import Content
@@ -63,6 +64,7 @@ class WorkflowVisualizerApp(App[None]):
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding(key="q", action="quit", description="quit"),
+        Binding(key="r", action="refresh", description="refresh"),
     ]
 
     def __init__(
@@ -122,6 +124,22 @@ class WorkflowVisualizerApp(App[None]):
             refresh_interval_seconds=self._config.refresh_seconds,
         )
         self._coordinator.start(following=self._wants_follow)
+
+    @on(SubAgentFleetPanel.SessionHighlighted)
+    def _preview_highlighted_agent(self, event: SubAgentFleetPanel.SessionHighlighted) -> None:
+        """Clear the pane for the newly highlighted agent, then have its progress read.
+
+        Args:
+            event (SubAgentFleetPanel.SessionHighlighted): Highlight change of the shared list.
+        """
+        self._pane.show_agent(key=event.key)
+        if self._coordinator is not None:
+            self._coordinator.preview(key=event.key)
+
+    def action_refresh(self) -> None:
+        """Read the workflow once now, whether or not the window follows."""
+        if self._coordinator is not None:
+            self._coordinator.request_refresh()
 
     async def _shutdown(self) -> None:
         """Join observation before Textual removes the widgets a late read would paint into.

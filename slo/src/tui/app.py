@@ -47,7 +47,7 @@ from src.connectors.permissions.confirmation import ActionConfirmationRequestDAO
 from src.tui.connectors.confirmation_screen import ConnectorActionConfirmationScreen, TuiConfirmationGate
 from src.tui.channel.adapter import TuiChannelAdapter, TuiDisplaySink
 from src.tui.components.agent_composer.component import AgentComposerComponent
-from src.agents.slo_agent.channel_delivery.poller import ChannelPoller, channel_participant_id_for_session
+from src.agents.slo_agent.channel_delivery.poller import ChannelPoller
 from src.agents.slo_agent.channel_delivery.turn_runner import TurnOutcomeDAO, format_turn_error
 from src.tui.channel.runner import TuiTurnRunner
 from src.tui.keyboard_capability import ctrl_enter_hint_line
@@ -3632,10 +3632,8 @@ class SloTUI(App):
     def progress_composer_for(self, *, key: WorkflowSessionKeyDAO) -> Optional["AgentComposerComponent"]:
         """Build the agent composer for one workflow session key (108.3 §5, 108.4).
 
-        The orchestrator's own row targets the orchestrator with normal sends
-        by default; a child row targets that child and sends forced by default,
-        because a child runs one task and takes no follow-up turns. Without
-        channel delivery there is nothing to send through.
+        Without channel delivery there is nothing to send through. A sidebar
+        discussion never gets this composer.
 
         Args:
             key (WorkflowSessionKeyDAO): Session row being opened.
@@ -3647,12 +3645,7 @@ class SloTUI(App):
         adapter: Optional[TuiChannelAdapter] = self._channel_adapter
         if adapter is None or key.is_sidebar:
             return None
-        return AgentComposerComponent(
-            target_agent_id=channel_participant_id_for_session(session_id=key.session_id),
-            target_label="orchestrator" if key.is_parent else f"child {key.session_id[:8]}",
-            adapter=adapter,
-            default_force=not key.is_parent,
-        )
+        return AgentComposerComponent.for_session(key=key, messenger=adapter.agent_messenger)
 
     def sidebar_view_for(self, *, key: WorkflowSessionKeyDAO) -> Optional[SidebarViewDAO]:
         """Return the sidebar mode and subject for a sidebar key, else ``None`` for workflow keys.

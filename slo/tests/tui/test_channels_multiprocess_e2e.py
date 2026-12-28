@@ -231,7 +231,7 @@ async def _mount_composer(*, app: SloTUI, key: WorkflowSessionKeyDAO) -> AgentCo
 async def _rows(*, composer: AgentComposerComponent, app: SloTUI) -> list[SentMessageRowDAO]:
     """Return the composer's rows straight from the queue."""
     assert app._channel_adapter is not None
-    return await app._channel_adapter.sent_to_agent(session_id=str(composer.target_agent_id))
+    return await app._channel_adapter.agent_messenger.sent_to_agent(session_id=str(composer.target_agent_id))
 
 
 async def test_o1_o3_workflow_notes_reach_a_busy_tui_and_a_forced_modal_message_reaches_w(

@@ -1145,7 +1145,7 @@ async def populated_gateway(tmp_path: Path) -> AsyncIterator[tuple[TuiChannelAda
             )
         )
     for index in range(5):
-        await adapter.send_prompt_to_agent(
+        await adapter.agent_messenger.send_prompt_to_agent(
             session_id=_COMPOSER_TARGET_SESSION_ID, text=f"{_POPULATED_PROMPT} #{index}", force=True
         )
     try:
@@ -1190,7 +1190,10 @@ class TestPopulatedComposerLayout:
         """Both buttons and the prompt's editing line are hit-testable and work at every height."""
         adapter, target = populated_gateway
         composer: AgentComposerComponent = AgentComposerComponent(
-            target_agent_id=target, target_label="review-1", adapter=adapter, default_force=True
+            target_agent_id=target,
+            target_label="review-1",
+            messenger=adapter.agent_messenger,
+            default_force=True,
         )
         app: _ScreenHost = _ScreenHost(composer=composer)
         abort_target: ChildAbortTargetDAO = ChildAbortTargetDAO(

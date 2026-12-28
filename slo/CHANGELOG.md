@@ -5,6 +5,9 @@
 You can now message the agents of a workflow that the "Ongoing workflow tasks" list
 shows as one line. The list does that when more than five sub-agents are unfinished.
 
+The workflow visualizer, `slo visualize`, is new. It uses the same list and dialog as
+the main app, so you can message agents from it too.
+
 ### Changed
 
 - **Enter or a click on a workflow's line opens its orchestrator's dialog**, with the
@@ -14,6 +17,14 @@ shows as one line. The list does that when more than five sub-agents are unfinis
   before them.
 - **`/workflows tui dismiss` hides only workflows whose orchestrator has ended.**
   Running workflows stay in the list.
+- **`slo visualize` shows the main app's list, with a row for every agent.** Below it, a
+  preview follows the highlighted agent and keeps your place when it refreshes.
+- **`d` shows an agent's error output, which is now hidden at start.** The list marks
+  failed agents that have some.
+- **The main app's dialog says when the message queue is unavailable.** You can still
+  read, and it keeps trying.
+- **`--detail-format` is accepted but has no effect.** Old scripts keep working; for
+  `markdown` and `html` the command prints a line that says so.
 
 ### Added
 
@@ -23,6 +34,17 @@ shows as one line. The list does that when more than five sub-agents are unfinis
   view above its sub-agents, one line above the list repeats it. A click on that line
   opens the orchestrator's dialog.
 - While a workflow is shown as one line, the list's heading names these keys.
+- **Enter or a click in `slo visualize` opens the main app's dialog,** where you can
+  message the agent. The visualizer sends under its own name in the message queue, so
+  the main app's dialog does not list those messages.
+- **`i` in `slo visualize` shows an agent's details:** how it was started and how it ended.
+- **`slo visualize --theme slo-dark | slo-default` chooses the colours.** A visualizer
+  that the main app opens uses the theme you chose with `/theme`.
+
+### Removed
+
+- The old visualizer module, `src/tui/headless_workflow_visualizer.py`, and its keys: `o`
+  and `v` (use `i`), `t`, and Ctrl+arrow to resize the panes.
 
 ## [0.45.0] — 2026-12-26
 

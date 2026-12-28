@@ -30,7 +30,9 @@ async def test_destination_selector(destination: str, enabled: bool, monkeypatch
     assert platform.await_count == int(enabled and destination == "platform")
     assert session.open_workflow_visualizer.await_count == int(enabled and destination == "herdr")
     if enabled and destination == "herdr":
-        session.open_workflow_visualizer.assert_awaited_once_with(parent_session_id="requested-parent")
+        session.open_workflow_visualizer.assert_awaited_once_with(
+            parent_session_id="requested-parent", theme_name=None
+        )
 
 
 async def test_async_platform_keeps_root_spawn_guard(monkeypatch: pytest.MonkeyPatch) -> None:

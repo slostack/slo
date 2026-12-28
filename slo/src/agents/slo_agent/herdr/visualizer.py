@@ -117,7 +117,7 @@ class HerdrVisualizerLauncher:
                 status="reused" if attempt.state == "pane_known" else "failed", pane_id=attempt.pane_id
             )
         self._attempt_by_parent[request.parent_session_id] = HerdrVisualizerAttemptDAO(
-            state="split_attempted"
+            state="split_attempted", theme_name=request.theme_name
         )
         return await self._split_and_submit(request=request)
 
@@ -202,7 +202,8 @@ class HerdrVisualizerLauncher:
         Args:
             parent_session_id (str): Canonical opaque workflow identity.
             operation (HerdrViewerOperation): One supported pane operation.
-            attempt (HerdrVisualizerAttemptDAO): Current reservation.
+            attempt (HerdrVisualizerAttemptDAO): Current reservation; its theme, when
+                named, is added to the run command only.
 
         Returns:
             HerdrCliCommandDAO: Exact semantic argv for the shared transport.
@@ -223,9 +224,9 @@ class HerdrVisualizerLauncher:
             return HerdrCliCommandDAO(
                 argv=("pane", "rename", attempt.pane_id, f"Slo workflow {parent_session_id[:8]}")
             )
-        return HerdrCliCommandDAO(
-            argv=("pane", "run", attempt.pane_id, f"slo visualize --session {parent_session_id} --follow")
-        )
+        theme_option: str = "" if attempt.theme_name is None else f" --theme {attempt.theme_name}"
+        command: str = f"slo visualize --session {parent_session_id} --follow{theme_option}"
+        return HerdrCliCommandDAO(argv=("pane", "run", attempt.pane_id, command))
 
     @classmethod
     def _parse_split_pane_id(cls, *, result: HerdrCommandResultDAO) -> Optional[str]:

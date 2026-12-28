@@ -188,7 +188,9 @@ class VisualizerLauncher:
                 theme_name=theme_name,
             )
         if destination == "herdr":
-            return await session.open_workflow_visualizer(parent_session_id=parent_session_id)
+            return await session.open_workflow_visualizer(
+                parent_session_id=parent_session_id, theme_name=theme_name
+            )
         return VisualizerLaunchOutcomeDAO(status="failed")
 
     @classmethod

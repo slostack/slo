@@ -7,8 +7,9 @@ stable native ``ListView`` of ``SubAgentFleetRow`` items keyed by the composite
 ``(orchestrator_session_id, session_id)``. It never reads files, owns execution
 status or runs a timer; the application supplies snapshots and receives the
 ``SessionSelected`` key on Enter or click, which opens the view where the user
-messages that agent. On a summary line (spec 123) Right and Left post
-``SubAgentsToggled`` and Ctrl+G posts ``VisualizerRequested``.
+messages that agent. ``SessionHighlighted`` announces each new highlighted agent;
+the visualizer previews it and SloTUI ignores it. On a summary line (spec 123)
+Right and Left post ``SubAgentsToggled`` and Ctrl+G posts ``VisualizerRequested``.
 
 While the topmost visible row is a sub-agent whose running orchestrator row is
 scrolled out above it, a ``PinnedOrchestratorLine`` between heading and list
@@ -33,7 +34,7 @@ from textual.containers import Vertical
 from textual.message import Message
 from textual.widgets import ListItem, ListView, Static
 
-from src.tui.widgets.sub_agent_fleet_row import PinnedOrchestratorLine, SubAgentFleetRow
+from src.tui.widgets.sub_agent_fleet_row import PinnedOrchestratorLine, SessionLabel, SubAgentFleetRow
 from src.tui.workflows.dao import (
     ENDED_ORCHESTRATOR_STATUSES,
     WorkflowSessionKeyDAO,
@@ -159,6 +160,22 @@ class SubAgentFleetPanel(Vertical):
             super().__init__()
             self.key: WorkflowSessionKeyDAO = key
 
+    class SessionHighlighted(Message):
+        """The highlighted agent changed.
+
+        Posted once per change of the key: a refresh or rebuild that keeps the same
+        agent highlighted posts nothing.
+        """
+
+        def __init__(self, *, key: WorkflowSessionKeyDAO) -> None:
+            """Capture the identity of the row highlighted now.
+
+            Args:
+                key (WorkflowSessionKeyDAO): Unclipped identity of the highlighted agent.
+            """
+            super().__init__()
+            self.key: WorkflowSessionKeyDAO = key
+
     class SubAgentsToggled(Message):
         """Request one summarized workflow's sub-agent rows to be shown or hidden."""
 
@@ -185,9 +202,15 @@ class SubAgentFleetPanel(Vertical):
             super().__init__()
             self.parent_session_id: str = parent_session_id
 
-    def __init__(self) -> None:
-        """Create presentation state when SloTUI composes its single panel."""
+    def __init__(self, *, session_label: SessionLabel = "full") -> None:
+        """Create presentation state when an app composes its single panel.
+
+        Args:
+            session_label (SessionLabel, optional): How rows name their session.
+                Defaults to ``"full"``.
+        """
         super().__init__()
+        self._session_label: SessionLabel = session_label
         self._heading: Static = Static(
             content=SESSION_LIST_HEADING,
             markup=False,
@@ -198,7 +221,9 @@ class SubAgentFleetPanel(Vertical):
             markup=False,
             classes="workflow-sessions-resize-notice",
         )
-        self._pinned_orchestrator_line: PinnedOrchestratorLine = PinnedOrchestratorLine()
+        self._pinned_orchestrator_line: PinnedOrchestratorLine = PinnedOrchestratorLine(
+            session_label=session_label
+        )
         self._list: FleetSessionList = FleetSessionList()
         self._rows: list[SubAgentFleetRow] = []
         self._has_summary_line: bool = False
@@ -208,7 +233,8 @@ class SubAgentFleetPanel(Vertical):
         self._apply_lock: asyncio.Lock = asyncio.Lock()
         self._apply_task: Optional[asyncio.Task[None]] = None
         # Latest highlighted row, kept so user navigation during a structural
-        # mount can be clamped onto the new rows.
+        # mount can be clamped onto the new rows, and so only a changed key is
+        # announced. None once the panel is empty.
         self._navigation_key: Optional[WorkflowSessionKeyDAO] = None
         self._navigation_index: int = 0
         self.display = False
@@ -229,9 +255,10 @@ class SubAgentFleetPanel(Vertical):
     async def apply_snapshot(self, *, snapshot: WorkflowSessionSnapshotDAO) -> None:
         """Apply one service result without stealing editor or modal focus.
 
-        WHAT: Updates labels in place when the key order is unchanged; otherwise
-            rebuilds the items and restores the selection by key. Hides the panel
-            when the snapshot is empty. Never focuses anything.
+        WHAT: Updates labels in place when the key order is unchanged and mounts only
+            the added rows when new ones follow it; otherwise rebuilds the items and
+            restores the selection by key. Hides the panel when the snapshot is
+            empty. Never focuses anything.
         WHO: SloTUI whenever it holds a fresh session snapshot.
         WHEN: Serialized under the panel lock; an unfinished application left by
             a cancelled caller is joined first without inheriting its outcome.
@@ -304,7 +331,7 @@ class SubAgentFleetPanel(Vertical):
         return tuple(rows_by_key.values())
 
     async def _apply_rows(self, *, rows: tuple[WorkflowSessionRowDAO, ...]) -> None:
-        """Keep widgets for an unchanged key order; called under the application lock.
+        """Keep the widgets of listed rows that stay in place; called under the application lock.
 
         Args:
             rows (tuple[WorkflowSessionRowDAO, ...]): New unique rows in order.
@@ -313,12 +340,46 @@ class SubAgentFleetPanel(Vertical):
         if has_summary_line != self._has_summary_line:
             self._has_summary_line = has_summary_line
             self._heading.update(content=SUMMARY_HEADING if has_summary_line else SESSION_LIST_HEADING)
-        if [row.key for row in rows] == [item.row.key for item in self._rows]:
-            for item, row in zip(self._rows, rows):
-                item.apply_row(row=row)
-            self._update_pinned_orchestrator()
+        if not self._starts_with_listed_rows(rows=rows):
+            await self._replace_rows(rows=rows)
             return
-        await self._replace_rows(rows=rows)
+        listed_count: int = len(self._rows)
+        for item, row in zip(self._rows, rows):
+            item.apply_row(row=row)
+        if len(rows) > listed_count:
+            await self._append_rows(rows=rows[listed_count:])
+        self._update_pinned_orchestrator()
+
+    def _starts_with_listed_rows(self, *, rows: tuple[WorkflowSessionRowDAO, ...]) -> bool:
+        """Return whether every listed row keeps its place, so nothing has to be rebuilt.
+
+        Args:
+            rows (tuple[WorkflowSessionRowDAO, ...]): New unique rows in order.
+
+        Returns:
+            bool: True for the same keys, or the same keys followed by added ones. The
+                first paint has no listed rows to keep and is a rebuild.
+        """
+        if not self._rows:
+            return not rows
+        listed_keys: list[WorkflowSessionKeyDAO] = [item.row.key for item in self._rows]
+        return [row.key for row in rows[: len(listed_keys)]] == listed_keys
+
+    async def _append_rows(self, *, rows: tuple[WorkflowSessionRowDAO, ...]) -> None:
+        """Mount added rows after the listed ones; highlight and scroll stay as they are.
+
+        Args:
+            rows (tuple[WorkflowSessionRowDAO, ...]): Added unique rows, at least one.
+        """
+        added: list[SubAgentFleetRow] = self._build_row_widgets(rows=rows)
+        # Known before they mount, so a highlight that reaches one meanwhile counts.
+        self._rows = [*self._rows, *added]
+        try:
+            await self._list.extend(added)
+        finally:
+            self._adopt_mounted_rows()
+        if self._list.index is None:  # An earlier failed rebuild left the rows without a highlight.
+            self._list.index = 0
 
     async def _replace_rows(self, *, rows: tuple[WorkflowSessionRowDAO, ...]) -> None:
         """Rebuild the items and restore selection after a structural change.
@@ -333,7 +394,7 @@ class SubAgentFleetPanel(Vertical):
         self._is_restoring_position = True
         try:
             await self._list.clear()
-            self._rows = [SubAgentFleetRow(row=row) for row in rows]
+            self._rows = self._build_row_widgets(rows=rows)
             # An empty extend still calls Textual's mount, which refuses once
             # the app is exiting (``is_attached`` is False); zero rows need no mount.
             if self._rows:
@@ -346,15 +407,29 @@ class SubAgentFleetPanel(Vertical):
         self._list.index = self._restored_index(revision=revision, key=old_key, index=old_index)
         self._list.call_after_refresh(self._queue_position_restore, revision=revision, y=old_y)
 
+    def _build_row_widgets(self, *, rows: tuple[WorkflowSessionRowDAO, ...]) -> list[SubAgentFleetRow]:
+        """Return an unmounted widget per row, in order, with this panel's session label.
+
+        Args:
+            rows (tuple[WorkflowSessionRowDAO, ...]): Rows to list.
+
+        Returns:
+            list[SubAgentFleetRow]: Widgets to mount.
+        """
+        return [SubAgentFleetRow(row=row, session_label=self._session_label) for row in rows]
+
     def _adopt_mounted_rows(self) -> None:
         """Mirror the rows actually mounted, so a failed mount cannot leave drift.
 
         A partial ``clear``/``extend`` failure leaves an unknown subset mounted;
         the next application then compares keys against what is on screen and
-        rebuilds instead of updating rows that never mounted.
+        mounts what is missing instead of updating rows that never mounted. An
+        empty panel forgets its highlight, so the next owner's first row is announced.
         """
         self._rows = [item for item in self._list.children if isinstance(item, SubAgentFleetRow)]
         self.display = bool(self._rows)
+        if not self._rows:
+            self._navigation_key = None
 
     def _restored_index(
         self,
@@ -462,14 +537,18 @@ class SubAgentFleetPanel(Vertical):
 
     @on(ListView.Highlighted)
     def _remember_selection(self, event: ListView.Highlighted) -> None:
-        """Retain the latest valid selection while structural updates await mount.
+        """Retain the latest valid selection and announce it when the agent changed.
 
         Args:
             event (ListView.Highlighted): Native or programmatic highlight update.
         """
-        if isinstance(event.item, SubAgentFleetRow) and event.item in self._rows:
-            self._navigation_key = event.item.row.key
-            self._navigation_index = self._rows.index(event.item)
+        if not isinstance(event.item, SubAgentFleetRow) or event.item not in self._rows:
+            return
+        previous_key: Optional[WorkflowSessionKeyDAO] = self._navigation_key
+        self._navigation_key = event.item.row.key
+        self._navigation_index = self._rows.index(event.item)
+        if self._navigation_key != previous_key:
+            self.post_message(self.SessionHighlighted(key=self._navigation_key))
 
     @on(ListView.Selected)
     def _selected(self, event: ListView.Selected) -> None:

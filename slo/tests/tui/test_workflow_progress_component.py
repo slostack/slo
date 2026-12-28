@@ -30,6 +30,7 @@ from src.tui.components.workflow_progress.component import WorkflowProgressCompo
 from src.tui.components.workflow_progress.list_projection import (
     FINISHED_SUB_AGENT_GRACE_SECONDS,
     FINISHED_WORKFLOW_GRACE_SECONDS,
+    AllAgentsProjector,
     WorkflowListProjector,
 )
 from src.tui.components.workflow_progress.adapters.workflow_progress import (
@@ -1027,6 +1028,26 @@ class TestListProjection:
             assert scheduler.timers[-1].is_stopped is True
             await scheduler.timers[-1].fire()
             assert component.display is False
+
+    @pytest.mark.asyncio
+    async def test_injected_list_rules_keep_finished_agents_listed(self, tmp_path: Path) -> None:
+        """With ``AllAgentsProjector`` an already finished workflow is listed and nothing expires."""
+        app: SloTUI = SloTUI(session=_build_session(workdir=tmp_path))
+        scheduler: _RecordingScheduler = _RecordingScheduler()
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _settle(app=app, pilot=pilot)
+            component: WorkflowProgressComponent = WorkflowProgressComponent(
+                host=app, projector=AllAgentsProjector(), schedule_expiry=scheduler
+            )
+            await app.mount(component)
+            snapshot: WorkflowSessionSnapshotDAO = _workflow_snapshot(
+                orchestrator_status="completed", sub_agent_status="completed"
+            )
+            await component.bind_observation().handle(event=SessionsUpdatedDAO(snapshot=snapshot))
+
+            assert [item.row for item in component.query(SubAgentFleetRow)] == list(snapshot.rows)
+            assert scheduler.timers == []
 
 
 class TestSummarizedWorkflowSubAgents:

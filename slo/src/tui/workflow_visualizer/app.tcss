@@ -1,0 +1,68 @@
+/* Workflow visualizer (spec 124.a.1 §6.8): header, full-width list, preview, footer.
+ * The shared list limits itself to five rows and a quarter of the screen below the main
+ * app's prompt. Here it is the main view, so these app rules override its defaults. */
+
+WorkflowVisualizerApp Screen {
+    layout: vertical;
+    background: $surface;
+}
+
+WorkflowHeader {
+    height: auto;
+    padding: 0 1;
+}
+
+#workflow-title-row {
+    height: 1;
+}
+
+#workflow-title {
+    width: 1fr;
+    color: $text-muted;
+}
+
+#workflow-summary {
+    width: auto;
+    color: $text-muted;
+}
+
+#workflow-notice {
+    height: auto;
+    color: $warning;
+}
+
+WorkflowProgressComponent SubAgentFleetPanel {
+    max-height: 40vh;
+    border-top: none;
+}
+
+WorkflowProgressComponent SubAgentFleetPanel > .workflow-sessions-heading {
+    display: none;
+}
+
+WorkflowProgressComponent SubAgentFleetPanel > FleetSessionList {
+    max-height: 40vh;
+}
+
+AgentPane {
+    height: 1fr;
+    border-top: solid $rule;
+    padding: 0 1;
+}
+
+#agent-pane-notice {
+    height: auto;
+    color: $text-dim;
+}
+
+#agent-preview {
+    height: 1fr;
+    background: $surface;
+    scrollbar-size: 1 1;
+}
+
+#visualizer-footer {
+    height: 1;
+    padding: 0 1;
+    color: $text-dim;
+}

@@ -336,19 +336,19 @@ class TyperDispatch:
     ) -> None:
         """Open the read-only workflow visualizer TUI for a completed or running session.
 
-        Resolves the session reference, builds the visualizer config, and
-        launches the Textual ``HeadlessWorkflowVisualizer`` app in the same
-        process — no sub-process or network call required.
+        Validates the options, builds the visualizer config, and launches the Textual
+        ``WorkflowVisualizerApp`` in the same process — no sub-process or network call
+        required. The app resolves the session reference.
 
         Args:
             session_reference (str): Session id or unique session name to inspect.
             follow (bool, optional): Poll for live updates. Defaults to ``True``.
             refresh_seconds (float, optional): Polling cadence. Defaults to ``1.0``.
-            detail_format (str, optional): Transcript rendering mode (``textual`` /
-                ``markdown`` / ``html``). Defaults to ``"textual"``.
+            detail_format (str, optional): ``textual``, ``markdown`` or ``html``; validated, but
+                without effect on the app. Defaults to ``"textual"``.
         """
-        from src.tui.headless_workflow_visualizer import HeadlessWorkflowVisualizer  # noqa: PLC0415
         from src.tui.tree_export_format import TreeExportFormat  # noqa: PLC0415
+        from src.tui.workflow_visualizer.app import WorkflowVisualizerApp  # noqa: PLC0415
         from src.tui.workflow_visualizer_loader import (  # noqa: PLC0415
             HeadlessWorkflowVisualizerConfigDAO,
         )
@@ -371,7 +371,7 @@ class TyperDispatch:
             detail_format=resolved_format,
         )
         with interactive_logging(slo_home=slo_home):
-            HeadlessWorkflowVisualizer(config=config).run(mouse=True)
+            WorkflowVisualizerApp(config=config).run(mouse=True)
 
     @classmethod
     def plugin(

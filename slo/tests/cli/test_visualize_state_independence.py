@@ -40,24 +40,41 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
 sys.addaudithook(_audit)
 atexit.register(lambda: print(json.dumps({"hits": _hits, "loaded": _loaded})))
 
-from src.tui.headless_workflow_visualizer import HeadlessWorkflowVisualizer
+from textual.pilot import Pilot
+
+from src.tui.widgets.sub_agent_fleet_row import SubAgentFleetRow
+from src.tui.workflow_visualizer.app import WorkflowVisualizerApp
+
+_CHILD_TO_ADD = os.environ.get("ADDED_CHILD", "")
 
 
-async def _mount_headless(app: HeadlessWorkflowVisualizer) -> None:
+async def _wait_for_rows(*, app: WorkflowVisualizerApp, pilot: Pilot[None], count: int) -> list[str]:
+    """Wait until the list shows count agents and return their sessions."""
+    for _ in range(200):
+        await pilot.pause(delay=0.05)
+        rows = [row.row.key.session_id for row in app.query(SubAgentFleetRow)]
+        if len(rows) == count:
+            return rows
+    raise AssertionError(f"expected {count} rows, got {rows}")
+
+
+async def _mount_headless(app: WorkflowVisualizerApp) -> None:
     """Mount the actual app selected by CLI dispatch, then let Textual tear it down."""
     async with app.run_test() as pilot:
-        await pilot.pause()
-        assert app._workflow_data is not None
-        _loaded.append(app._workflow_data.parent_session_id)
+        _loaded.extend((await _wait_for_rows(app=app, pilot=pilot, count=1))[:1])
+        if _CHILD_TO_ADD:
+            history = Path(os.environ["SLO_HOME"]) / "sessions/history/observed"
+            (history / "children" / _CHILD_TO_ADD).mkdir(parents=True)
+            _loaded.extend((await _wait_for_rows(app=app, pilot=pilot, count=2))[1:])
 
 
-def _run_headless(self: HeadlessWorkflowVisualizer, **options: object) -> None:
+def _run_headless(self: WorkflowVisualizerApp, **options: object) -> None:
     """Replace only the terminal driver, not parsing, dispatch, mount or loading."""
     asyncio.run(_mount_headless(self))
 
 
-HeadlessWorkflowVisualizer.run = _run_headless
-sys.argv = ["slo", "visualize", "--session", "observed", "--no-follow"]
+WorkflowVisualizerApp.run = _run_headless
+sys.argv = ["slo", "visualize", "--session", "observed", *json.loads(os.environ["VISUALIZE_OPTIONS"])]
 from src.cli import main
 
 main()
@@ -108,15 +125,24 @@ def _seed_hostile_slo_home(*, root: Path) -> Path:
     return slo_home
 
 
-def test_visualize_when_state_files_are_hostile_opens_no_catalog_or_credential_file(tmp_path: Path) -> None:
-    """The actual command loads observed, records zero forbidden accesses and preserves bytes."""
-    slo_home = _seed_hostile_slo_home(root=tmp_path)
+def _visualize(*, root: Path, slo_home: Path, options: list[str], added_child: str = "") -> dict[str, object]:
+    """Run the real command in its own process and return what it listed and opened.
+
+    Args:
+        root (Path): This test's owned temporary directory.
+        slo_home (Path): Observer state root beneath root.
+        options (list[str]): Command options after ``--session observed``.
+        added_child (str, optional): Sub-agent added on disk once the session is listed. Defaults to "".
+
+    Returns:
+        dict[str, object]: ``hits`` on credential or catalog files, and ``loaded`` sessions in list order.
+    """
     environment = {
         "PATH": "/usr/bin:/bin",
-        "HOME": str(tmp_path / "home"),
+        "HOME": str(root / "home"),
         "SLO_HOME": str(slo_home),
         "SLO_AUTH_FILE": str(slo_home / "global/authentication.json"),
-        "TMPDIR": str(tmp_path),
+        "TMPDIR": str(root),
         "SLO_ENV": "test",
         "SLO_LOG_FORMAT": "text",
         "SLO_AUTO_VISUALIZE": "0",
@@ -125,11 +151,13 @@ def test_visualize_when_state_files_are_hostile_opens_no_catalog_or_credential_f
         "LINES": "40",
         "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
         "PYTHONDONTWRITEBYTECODE": "1",
+        "VISUALIZE_OPTIONS": json.dumps(options),
+        "ADDED_CHILD": added_child,
     }
     completed = subprocess.run(
         args=[sys.executable, "-B", "-c", _VISUALIZE_WITH_AUDIT],
         env=environment,
-        cwd=tmp_path,
+        cwd=root,
         capture_output=True,
         text=True,
         timeout=180,
@@ -137,6 +165,26 @@ def test_visualize_when_state_files_are_hostile_opens_no_catalog_or_credential_f
     )
     assert completed.returncode == 0, completed.stderr
     report: dict[str, object] = json.loads(completed.stdout.strip().splitlines()[-1])
+    return report
+
+
+def test_visualize_when_state_files_are_hostile_opens_no_catalog_or_credential_file(tmp_path: Path) -> None:
+    """The actual command lists observed, records zero forbidden accesses and preserves bytes."""
+    slo_home = _seed_hostile_slo_home(root=tmp_path)
+
+    report = _visualize(root=tmp_path, slo_home=slo_home, options=["--no-follow"])
+
     assert report == {"hits": [], "loaded": ["observed"]}
     for name, text in _HOSTILE_GLOBAL_FILES.items():
         assert (slo_home / "global" / name).read_text(encoding="utf-8") == text
+
+
+def test_visualize_with_a_refresh_interval_shows_a_child_added_later(tmp_path: Path) -> None:
+    """The command follows by default at the given interval, so an added child appears by itself."""
+    slo_home = _seed_hostile_slo_home(root=tmp_path)
+
+    report = _visualize(
+        root=tmp_path, slo_home=slo_home, options=["--refresh-seconds", "0.2"], added_child="added-child"
+    )
+
+    assert report == {"hits": [], "loaded": ["observed", "added-child"]}

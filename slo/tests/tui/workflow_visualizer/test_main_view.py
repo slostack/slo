@@ -217,24 +217,6 @@ async def test_unknown_session_shows_a_notice(history_files: WorkflowHistoryFile
     assert app.return_code == 0
 
 
-@pytest.mark.asyncio
-async def test_enter_opens_nothing_yet(history_files: WorkflowHistoryFiles) -> None:
-    """A16: Enter on a row opens no dialog and reports nothing; the list keeps focus."""
-    history_files.fleet(entries=[build_fleet_entry(child="child-1")])
-    app: WorkflowVisualizerApp = _visualizer(files=history_files)
-
-    async with app.run_test(size=_SIZE, notifications=True) as pilot:
-        await _wait_for_sessions(pilot=pilot, app=app, count=2)
-        await pump_until(pilot=pilot, predicate=lambda: isinstance(app.focused, FleetSessionList))
-
-        await pilot.press("down", "enter")
-        await pilot.pause()
-
-        assert len(app.screen_stack) == 1
-        assert list(app._notifications) == []
-        assert isinstance(app.focused, FleetSessionList)
-
-
 class _HeldHistoryStore(FilesystemSessionHistoryStore):
     """The real store, whose bounded reads wait until the test lets them continue."""
 

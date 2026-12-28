@@ -56,9 +56,6 @@ LOADING_SUMMARY: str = "loading…"
 _SESSION_LABEL_LENGTH: int = 8
 """Characters of the orchestrator's ID the header shows."""
 
-_NO_DIALOG_YET: str = "The visualizer opens no dialog"
-"""Raised by host methods that cannot run while ``may_open_progress`` refuses every dialog."""
-
 
 class WorkflowVisualizerApp(App[None]):
     """Show one workflow; implements WorkflowProgressHost."""
@@ -141,6 +138,28 @@ class WorkflowVisualizerApp(App[None]):
         self._pane.show_agent(key=event.key)
         if self._coordinator is not None:
             self._coordinator.preview(key=event.key)
+
+    def on_sub_agent_fleet_panel_session_selected(self, message: SubAgentFleetPanel.SessionSelected) -> None:
+        """Open the dialog of the row the user activated with Enter or a click.
+
+        Args:
+            message (SubAgentFleetPanel.SessionSelected): Selected agent.
+        """
+        if self._coordinator is None:
+            return
+        self._coordinator.select(key=message.key)
+
+    async def on_session_progress_screen_minimized(self, message: SessionProgressScreen.Minimized) -> None:
+        """Close the dialog on Escape or Minimize; the agent keeps running.
+
+        A late message from a dialog that already closed, or that another one covers, is ignored.
+
+        Args:
+            message (SessionProgressScreen.Minimized): Minimize intent of one dialog.
+        """
+        if self._coordinator is None or not message.screen.is_live or self.screen is not message.screen:
+            return
+        await self._coordinator.dismiss_progress()
 
     def action_refresh(self) -> None:
         """Read the workflow once now, whether or not the window follows."""
@@ -241,12 +260,16 @@ class WorkflowVisualizerApp(App[None]):
     # ── WorkflowProgressHost ─────────────────────────────────────────────────
 
     def may_open_progress(self, *, current: Optional[SessionProgressScreen]) -> bool:
-        """Refuse every dialog, so the shared adapter never builds one.
+        """Allow a dialog unless an unrelated modal is active.
 
         Args:
-            current (Optional[SessionProgressScreen]): Dialog already open; there is none.
+            current (Optional[SessionProgressScreen]): Dialog already open; it never blocks its
+                own replacement.
+
+        Returns:
+            bool: False while another modal covers the base screen.
         """
-        return False
+        return not (len(self.screen_stack) > 1 and self.screen is not current)
 
     def is_active_progress(self, *, screen: SessionProgressScreen) -> bool:
         """Return whether ``screen`` is the active (top) screen.
@@ -259,16 +282,16 @@ class WorkflowVisualizerApp(App[None]):
     def present_progress(
         self, *, screen: SessionProgressScreen, on_closed: Callable[[None], None]
     ) -> Awaitable[None]:
-        """Refuse a dialog that ``may_open_progress`` never admits.
+        """Push the dialog with its closing callback.
 
         Args:
             screen (SessionProgressScreen): Dialog to present.
             on_closed (Callable[[None], None]): Callback after it left the stack.
 
-        Raises:
-            RuntimeError: Always.
+        Returns:
+            Awaitable[None]: Done once the dialog is mounted.
         """
-        raise RuntimeError(_NO_DIALOG_YET)
+        return self.push_screen(screen=screen, callback=on_closed)
 
     def progress_composer_for(self, *, key: WorkflowSessionKeyDAO) -> Optional["AgentComposerComponent"]:
         """Return no message box; the visualizer sends no messages.
@@ -289,16 +312,13 @@ class WorkflowVisualizerApp(App[None]):
     def present_confirmation(
         self, *, screen: AbortConfirmationScreen, on_closed: Callable[[Optional[bool]], None]
     ) -> None:
-        """Refuse an abort confirmation; nothing can be aborted from here.
+        """Push an abort confirmation; unreachable, because no agent here has an abort target.
 
         Args:
             screen (AbortConfirmationScreen): Confirmation to present.
             on_closed (Callable[[Optional[bool]], None]): Result callback.
-
-        Raises:
-            RuntimeError: Always.
         """
-        raise RuntimeError(_NO_DIALOG_YET)
+        self.push_screen(screen=screen, callback=on_closed)
 
     def notify_progress(self, *, message: str, warning: bool = False) -> None:
         """Show one fixed notice, painted literally.
@@ -326,15 +346,16 @@ class WorkflowVisualizerApp(App[None]):
         self._component.focus_sessions()
 
     def progress_incarnation_changed(self, *, key: WorkflowSessionKeyDAO) -> None:
-        """Refuse a change of an open dialog's execution; no dialog can be open.
+        """Stop reading for a dialog whose row now names another run, and tell the user.
+
+        WHO: The shared adapter, while it paints a new list and just before it closes the dialog.
 
         Args:
             key (WorkflowSessionKeyDAO): Agent whose execution changed.
-
-        Raises:
-            RuntimeError: Always.
         """
-        raise RuntimeError(_NO_DIALOG_YET)
+        if self._coordinator is not None:
+            self._coordinator.invalidate_selection()
+        self.notify_progress(message=f"Session execution changed; select {key.session_id} again.")
 
     def child_abort_confirmed(self, *, target: ChildAbortTargetDAO) -> None:
         """Do nothing; the visualizer never aborts an agent.

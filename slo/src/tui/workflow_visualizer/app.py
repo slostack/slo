@@ -1,14 +1,15 @@
 """WorkflowVisualizerApp — the second window that shows one workflow (spec 124.a.1 §6.8).
 
-The app only assembles shared parts: the main app's session list, its refresh coordinator
-and its transcript, fed by a source that reads one workflow. It owns the keys, the header
-text and whether the user wants to follow. It never starts, stops or messages an agent.
+The app only assembles shared parts: the main app's session list, its refresh coordinator,
+its transcript and its progress dialog, fed by a source that reads one workflow. It owns the
+keys, the header text and whether the user wants to follow. The dialog's message box sends as
+the visualizer's own user (spec 124.a.4). The app never starts or stops an agent.
 """
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, ClassVar, Optional
+from typing import ClassVar, Optional
 
 from textual import on
 from textual.app import App, ComposeResult
@@ -16,10 +17,14 @@ from textual.binding import Binding, BindingType
 from textual.content import Content
 from textual.widgets import Static
 
+from src.channels.gateway import ChannelGateway
+from src.tui.channel.agent_messenger import AgentMessenger
+from src.tui.components.agent_composer.component import AgentComposerComponent
 from src.tui.components.workflow_progress.component import WorkflowProgressComponent
 from src.tui.components.workflow_progress.list_projection import AllAgentsProjector
 from src.tui.theme import DEFAULT_SLO_THEME_NAME, SLO_THEMES
 from src.tui.widgets.sub_agent_fleet_panel import SubAgentFleetPanel
+from src.tui.workflow_visualizer.channel import VisualizerChannel
 from src.tui.workflow_visualizer.observation_sink import VisualizerObservationSink
 from src.tui.workflow_visualizer.source import WorkflowVisualizerSource
 from src.tui.workflow_visualizer.widgets.agent_pane import AgentPane
@@ -39,12 +44,9 @@ from src.tui.workflows.dao import (
 from src.tui.workflows.progress_coordinator import WorkflowProgressCoordinator
 from src.tui.workflows.session_progress_screen import SessionProgressScreen
 
-if TYPE_CHECKING:
-    from src.tui.components.agent_composer.component import AgentComposerComponent
-
 __all__ = ["FOOTER_KEYS", "WorkflowVisualizerApp"]
 
-FOOTER_KEYS: tuple[tuple[str, str], ...] = (("f", "follow"), ("q", "quit"))
+FOOTER_KEYS: tuple[tuple[str, str], ...] = (("Enter", "open and message"), ("f", "follow"), ("q", "quit"))
 """Keys the footer names, in order, each with what it does; ``r`` works without being listed."""
 
 FINISHED_NOTICE: str = "Workflow finished. Press r to read it again."
@@ -73,6 +75,7 @@ class WorkflowVisualizerApp(App[None]):
         *,
         config: HeadlessWorkflowVisualizerConfigDAO,
         loader: Optional[WorkflowVisualizerLoader] = None,
+        gateway: Optional[ChannelGateway] = None,
         theme_name: str = DEFAULT_SLO_THEME_NAME,
     ) -> None:
         """Assemble the widgets and the source; nothing is read before the app mounts.
@@ -81,6 +84,8 @@ class WorkflowVisualizerApp(App[None]):
             config (HeadlessWorkflowVisualizerConfigDAO): Session reference and refresh options.
             loader (Optional[WorkflowVisualizerLoader], optional): Reader of the workflow's
                 files; one over the default history store when None.
+            gateway (Optional[ChannelGateway], optional): Unopened message queue; the default
+                queue when None. It is opened with the first dialog and closed on quit.
             theme_name (str, optional): Slo theme to start in. Defaults to the main app's default.
         """
         super().__init__()
@@ -99,6 +104,10 @@ class WorkflowVisualizerApp(App[None]):
         )
         self._pane: AgentPane = AgentPane()
         self._coordinator: Optional[WorkflowProgressCoordinator] = None
+        self._gateway: ChannelGateway = gateway if gateway is not None else ChannelGateway.at_default_path()
+        # Both None until the first dialog, so a user who only watches never opens the queue.
+        self._message_channel: Optional[VisualizerChannel] = None
+        self._messenger: Optional[AgentMessenger] = None
         # The user's wish; a finished workflow is not refreshed even while it is True.
         self._wants_follow: bool = config.follow
         self._was_finished: bool = False
@@ -177,20 +186,28 @@ class WorkflowVisualizerApp(App[None]):
         self._show_header()
 
     async def _shutdown(self) -> None:
-        """Join observation before Textual removes the widgets a late read would paint into.
+        """Join observation and close the message channel before Textual removes the widgets.
 
-        Whatever else must close while the widgets still exist belongs after
-        ``_close_observation``.
+        A late read would paint into them, and a late notice would need the screen. Each step
+        runs even when the one before it fails.
         """
         try:
             await self._close_observation()
         finally:
-            await super()._shutdown()
+            try:
+                await self._close_message_channel()
+            finally:
+                await super()._shutdown()
 
     async def _close_observation(self) -> None:
         """Stop reading; may be called repeatedly. No agent is stopped."""
         if self._coordinator is not None:
             await self._coordinator.close()
+
+    async def _close_message_channel(self) -> None:
+        """Close the visualizer's user and the queue, if a dialog was ever opened."""
+        if self._message_channel is not None:
+            await self._message_channel.close()
 
     def _sessions_painted(self, snapshot: WorkflowSessionSnapshotDAO) -> None:
         """Bring following, the header and the first focus in line with the rows the list shows now.
@@ -293,13 +310,49 @@ class WorkflowVisualizerApp(App[None]):
         """
         return self.push_screen(screen=screen, callback=on_closed)
 
-    def progress_composer_for(self, *, key: WorkflowSessionKeyDAO) -> Optional["AgentComposerComponent"]:
-        """Return no message box; the visualizer sends no messages.
+    def progress_composer_for(self, *, key: WorkflowSessionKeyDAO) -> Optional[AgentComposerComponent]:
+        """Build the message box for one agent's dialog.
 
         Args:
             key (WorkflowSessionKeyDAO): Agent being opened.
+
+        Returns:
+            Optional[AgentComposerComponent]: A message box that sends as the visualizer's user;
+                never None here.
         """
-        return None
+        return AgentComposerComponent.for_session(
+            key=key,
+            messenger=self._get_or_create_messenger(orchestrator_session_id=key.orchestrator_session_id),
+        )
+
+    def _get_or_create_messenger(self, *, orchestrator_session_id: str) -> AgentMessenger:
+        """Return this window's one messenger, built with its channel for the first dialog.
+
+        Building opens no queue; the message box's first refresh does.
+
+        Args:
+            orchestrator_session_id (str): Workflow the visualizer's user belongs to. It comes from
+                a row, because the command line may hold a session name instead of an ID.
+
+        Returns:
+            AgentMessenger: The same messenger on every call.
+        """
+        if self._messenger is None:
+            self._message_channel = VisualizerChannel(
+                gateway=self._gateway,
+                orchestrator_session_id=orchestrator_session_id,
+                show_notice=self._show_channel_notice,
+            )
+            self._messenger = AgentMessenger(gateway=self._gateway, sender=self._message_channel)
+        return self._messenger
+
+    def _show_channel_notice(self, message: str) -> None:
+        """Show a notice an agent sent to the visualizer's user.
+
+        Args:
+            message (str): Notice text, painted literally.
+        """
+        self.notify_progress(message=message)
 
     def sidebar_view_for(self, *, key: WorkflowSessionKeyDAO) -> Optional[SidebarViewDAO]:
         """Return no sidebar view; a visualizer never lists a sidebar discussion.

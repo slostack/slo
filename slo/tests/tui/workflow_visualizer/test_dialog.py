@@ -12,6 +12,8 @@ from textual.pilot import Pilot
 from textual.screen import ModalScreen
 from textual.widgets import Button
 
+from src.channels.gateway import ChannelGateway
+from src.channels.repository import ChannelRepository
 from src.tui.components.workflow_progress.adapters.workflow_progress import PROGRESS_DIALOG_CONFLICT_NOTICE
 from src.tui.widgets.sub_agent_fleet_panel import FleetSessionList
 from src.tui.workflow_visualizer.app import WorkflowVisualizerApp
@@ -45,6 +47,23 @@ DIALOG_SIZE: tuple[int, int] = (100, 36)
 
 NEW_RUN_ID: str = "11112222-3333-4444-8555-666677778888"
 """Run that replaces the first one of the same orchestrator."""
+
+
+def queue_path(*, files: WorkflowHistoryFiles) -> Path:
+    """Return the queue file of the test workflow; its directory does not exist until a queue opens."""
+    return files.root.parent / "channels" / "channels.db"
+
+
+def build_app(
+    *, files: WorkflowHistoryFiles, follow: bool = False, refresh_seconds: float = 1.0
+) -> WorkflowVisualizerApp:
+    """Build the visualizer with a queue of its own that nothing has opened yet."""
+    return _visualizer(
+        files=files,
+        follow=follow,
+        refresh_seconds=refresh_seconds,
+        gateway=ChannelGateway(repository=ChannelRepository(db_path=queue_path(files=files))),
+    )
 
 
 def agent_key(*, session_id: str) -> WorkflowSessionKeyDAO:
@@ -92,7 +111,7 @@ async def wait_for_list_focus(*, pilot: Pilot[None], app: WorkflowVisualizerApp)
     assert _is_focused(), (app.screen_stack, app.focused)
 
 
-def _write_two_agents(*, files: WorkflowHistoryFiles) -> None:
+def write_two_agents(*, files: WorkflowHistoryFiles) -> None:
     """Write an orchestrator and one running sub-agent, each with its own answer."""
     files.fleet(entries=[build_fleet_entry(child="child-1")])
     files.history(
@@ -110,8 +129,8 @@ def _write_two_agents(*, files: WorkflowHistoryFiles) -> None:
 @pytest.mark.asyncio
 async def test_enter_opens_the_shared_dialog(history_files: WorkflowHistoryFiles) -> None:  # noqa: F811
     """A1: Enter opens the highlighted agent's dialog, for the orchestrator and for a sub-agent."""
-    _write_two_agents(files=history_files)
-    app: WorkflowVisualizerApp = _visualizer(files=history_files)
+    write_two_agents(files=history_files)
+    app: WorkflowVisualizerApp = build_app(files=history_files)
 
     async with app.run_test(size=DIALOG_SIZE) as pilot:
         await _wait_for_sessions(pilot=pilot, app=app, count=2)
@@ -131,8 +150,8 @@ async def test_enter_opens_the_shared_dialog(history_files: WorkflowHistoryFiles
 @pytest.mark.asyncio
 async def test_click_opens_the_shared_dialog(history_files: WorkflowHistoryFiles) -> None:  # noqa: F811
     """A2: a click opens the clicked row's dialog and highlights that row."""
-    _write_two_agents(files=history_files)
-    app: WorkflowVisualizerApp = _visualizer(files=history_files)
+    write_two_agents(files=history_files)
+    app: WorkflowVisualizerApp = build_app(files=history_files)
 
     async with app.run_test(size=DIALOG_SIZE) as pilot:
         await _wait_for_sessions(pilot=pilot, app=app, count=2)
@@ -161,7 +180,7 @@ async def test_finished_agents_can_be_opened(history_files: WorkflowHistoryFiles
             session_id=session_id,
             events=_ended_history(session_id=session_id, answer=f"Answer of {session_id}"),
         )
-    app: WorkflowVisualizerApp = _visualizer(files=history_files, follow=False)
+    app: WorkflowVisualizerApp = build_app(files=history_files, follow=False)
 
     async with app.run_test(size=DIALOG_SIZE) as pilot:
         await _wait_for_sessions(pilot=pilot, app=app, count=4)
@@ -184,8 +203,8 @@ async def test_finished_agents_can_be_opened(history_files: WorkflowHistoryFiles
 @pytest.mark.asyncio
 async def test_ctrl_f_toggles_full_screen(history_files: WorkflowHistoryFiles) -> None:  # noqa: F811
     """A4: Ctrl+F covers the whole terminal, Ctrl+F again returns the box to its old size."""
-    _write_two_agents(files=history_files)
-    app: WorkflowVisualizerApp = _visualizer(files=history_files)
+    write_two_agents(files=history_files)
+    app: WorkflowVisualizerApp = build_app(files=history_files)
 
     async with app.run_test(size=DIALOG_SIZE) as pilot:
         await _wait_for_sessions(pilot=pilot, app=app, count=2)
@@ -228,8 +247,8 @@ async def test_closing_returns_to_the_list_and_preview(
     close_dialog: Callable[[Pilot[None]], Awaitable[None]],
 ) -> None:
     """A5: closing gives the list its focus back and reads the previewed agent again without a timer."""
-    _write_two_agents(files=history_files)
-    app: WorkflowVisualizerApp = _visualizer(files=history_files, follow=False)
+    write_two_agents(files=history_files)
+    app: WorkflowVisualizerApp = build_app(files=history_files, follow=False)
 
     async with app.run_test(size=DIALOG_SIZE) as pilot:
         await _wait_for_pane(pilot=pilot, app=app, text="Answer of parent-1")
@@ -252,8 +271,8 @@ async def test_closing_returns_to_the_list_and_preview(
 @pytest.mark.asyncio
 async def test_abort_stays_disabled(history_files: WorkflowHistoryFiles) -> None:  # noqa: F811
     """A6: the shared dialog shows its abort button, but no agent can be aborted from here."""
-    _write_two_agents(files=history_files)
-    app: WorkflowVisualizerApp = _visualizer(files=history_files)
+    write_two_agents(files=history_files)
+    app: WorkflowVisualizerApp = build_app(files=history_files)
 
     async with app.run_test(size=DIALOG_SIZE) as pilot:
         await _wait_for_sessions(pilot=pilot, app=app, count=2)
@@ -297,7 +316,7 @@ async def test_status_line_names_the_real_refresh(
 ) -> None:
     """A7: the dialog names this window's interval, that it is off, or that the workflow finished."""
     _start_detached_workflow(files=history_files)
-    app: WorkflowVisualizerApp = _visualizer(
+    app: WorkflowVisualizerApp = build_app(
         files=history_files, follow=follow, refresh_seconds=refresh_seconds
     )
 
@@ -321,8 +340,8 @@ async def test_status_line_names_the_real_refresh(
 @pytest.mark.asyncio
 async def test_new_run_closes_the_dialog(history_files: WorkflowHistoryFiles) -> None:  # noqa: F811
     """A8: a row that now names another run closes its dialog, says so, and the preview goes on."""
-    _write_two_agents(files=history_files)
-    app: WorkflowVisualizerApp = _visualizer(files=history_files, follow=True, refresh_seconds=0.05)
+    write_two_agents(files=history_files)
+    app: WorkflowVisualizerApp = build_app(files=history_files, follow=True, refresh_seconds=0.05)
 
     async with app.run_test(size=DIALOG_SIZE, notifications=True) as pilot:
         await _wait_for_sessions(pilot=pilot, app=app, count=2)
@@ -348,9 +367,9 @@ async def test_new_run_closes_the_dialog(history_files: WorkflowHistoryFiles) ->
 @pytest.mark.asyncio
 async def test_dialog_survives_unreadable_files(history_files: WorkflowHistoryFiles) -> None:  # noqa: F811
     """A9: damaged files put a notice in the header behind the dialog; the dialog keeps its text."""
-    _write_two_agents(files=history_files)
+    write_two_agents(files=history_files)
     fleet_path: Path = history_files.root / PARENT_SESSION_ID / "fleet.json"
-    app: WorkflowVisualizerApp = _visualizer(files=history_files, follow=True, refresh_seconds=0.05)
+    app: WorkflowVisualizerApp = build_app(files=history_files, follow=True, refresh_seconds=0.05)
 
     async with app.run_test(size=DIALOG_SIZE) as pilot:
         await _wait_for_sessions(pilot=pilot, app=app, count=2)
@@ -374,8 +393,8 @@ async def test_dialog_survives_unreadable_files(history_files: WorkflowHistoryFi
 @pytest.mark.asyncio
 async def test_another_modal_blocks_the_dialog(history_files: WorkflowHistoryFiles) -> None:  # noqa: F811
     """A9: behind an unrelated modal nothing opens, a notice says why, and the preview goes on."""
-    _write_two_agents(files=history_files)
-    app: WorkflowVisualizerApp = _visualizer(files=history_files, follow=True, refresh_seconds=0.05)
+    write_two_agents(files=history_files)
+    app: WorkflowVisualizerApp = build_app(files=history_files, follow=True, refresh_seconds=0.05)
 
     async with app.run_test(size=DIALOG_SIZE, notifications=True) as pilot:
         await _wait_for_pane(pilot=pilot, app=app, text="Answer of parent-1")

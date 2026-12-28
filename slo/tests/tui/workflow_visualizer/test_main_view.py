@@ -890,3 +890,29 @@ async def test_damaged_history_recovers_with_the_bounded_read(history_files: Wor
         await _wait_for_notice(pilot=pilot, app=app, text="")
         await pump_until(pilot=pilot, predicate=lambda: app.focused is _session_list(app=app))
         assert app.focused is _session_list(app=app)
+
+
+# ---------------------------------------------------------------------------
+# Layout (design screen 9)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_last_agent_stays_visible_below_the_pinned_orchestrator(
+    history_files: WorkflowHistoryFiles,
+) -> None:
+    """In 80x24 the line that repeats a scrolled-out orchestrator never covers the highlighted row."""
+    children: list[str] = [f"child-{number:02}" for number in range(1, 21)]
+    history_files.fleet(entries=[build_fleet_entry(child=child) for child in children])
+    app: WorkflowVisualizerApp = _visualizer(files=history_files)
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _wait_for_sessions(pilot=pilot, app=app, count=21)
+        await pump_until(pilot=pilot, predicate=lambda: app.focused is _session_list(app=app))
+        await pilot.press(*(["down"] * 20))
+        await pump_until(pilot=pilot, predicate=lambda: app.query_one(PinnedOrchestratorLine).display)
+        await pilot.pause()
+
+        painted_panel: list[str] = _painted_text(app=app, selector="SubAgentFleetPanel").splitlines()
+        assert painted_panel[0].endswith("running    Orchestrator")
+        assert painted_panel[-1].lstrip().startswith("▌◍ running    child-20")

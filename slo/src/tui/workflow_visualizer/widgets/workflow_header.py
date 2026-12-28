@@ -47,7 +47,7 @@ class WorkflowHeader(Vertical):
         if values == self._painted_values:
             return
         self._painted_values = values
-        self._title.update(Content.assemble(("Slo", "bold"), f" · workflow {session_label}"))
+        self._title.update(Content.assemble(("Slo", "bold $accent"), f" · workflow {session_label}"))
         self._summary.update(summary)
         self._notice.update(notice or "")
         self._notice.display = notice is not None

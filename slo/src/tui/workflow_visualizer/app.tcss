@@ -31,9 +31,21 @@ WorkflowHeader {
     color: $warning;
 }
 
+/* One free column on each side, so the rows and the rule line up with the header text. */
+WorkflowProgressComponent {
+    padding: 0 1;
+}
+
 WorkflowProgressComponent SubAgentFleetPanel {
     max-height: 40vh;
     border-top: none;
+}
+
+/* The pinned line comes on top of the list, which keeps its own limit; without the extra
+ * room the last visible row, often the highlighted one, would be cut off. 45vh is exactly
+ * one line more in common terminal heights and leaves a blank line or two in tall ones. */
+WorkflowProgressComponent SubAgentFleetPanel.-orchestrator-pinned {
+    max-height: 45vh;
 }
 
 WorkflowProgressComponent SubAgentFleetPanel > .workflow-sessions-heading {
@@ -47,7 +59,7 @@ WorkflowProgressComponent SubAgentFleetPanel > FleetSessionList {
 AgentPane {
     height: 1fr;
     border-top: solid $rule;
-    padding: 0 1;
+    margin: 0 1;
 }
 
 #agent-pane-notice {
@@ -59,6 +71,10 @@ AgentPane {
     height: 1fr;
     background: $surface;
     scrollbar-size: 1 1;
+    /* The column stays reserved, so text wraps the same with and without a thumb. */
+    scrollbar-background: $surface;
+    scrollbar-background-hover: $surface;
+    scrollbar-background-active: $surface;
 }
 
 #visualizer-footer {

@@ -26,7 +26,7 @@ from src.tui.workflow_visualizer.dao import (
 )
 from src.tui.workflow_visualizer.widgets.agent_pane import AgentPane
 from src.tui.workflow_visualizer_loader import (
-    HeadlessWorkflowVisualizerConfigDAO,
+    WorkflowVisualizerConfigDAO,
     WorkflowVisualizerLoader,
 )
 from src.tui.workflows.dao import SessionProgressSnapshotDAO, WorkflowSessionKeyDAO
@@ -155,11 +155,11 @@ async def test_only_a_failed_agent_with_content_is_tagged(history_files: Workflo
 class _HeldErrorOutputLoader(WorkflowVisualizerLoader):
     """The real loader, whose error output reads wait until the test lets them continue."""
 
-    def __init__(self, *, config: HeadlessWorkflowVisualizerConfigDAO, files: WorkflowHistoryFiles) -> None:
+    def __init__(self, *, config: WorkflowVisualizerConfigDAO, files: WorkflowHistoryFiles) -> None:
         """Start with reads passing through.
 
         Args:
-            config (HeadlessWorkflowVisualizerConfigDAO): Session reference and refresh options.
+            config (WorkflowVisualizerConfigDAO): Session reference and refresh options.
             files (WorkflowHistoryFiles): Files of the workflow to read.
         """
         super().__init__(config=config, store=FilesystemSessionHistoryStore(root=files.root))
@@ -178,7 +178,7 @@ def _visualizer_with_held_reads(
     *, files: WorkflowHistoryFiles, follow: bool = False
 ) -> tuple[WorkflowVisualizerApp, _HeldErrorOutputLoader]:
     """Build the app over a loader whose error output reads the test can hold back."""
-    config: HeadlessWorkflowVisualizerConfigDAO = HeadlessWorkflowVisualizerConfigDAO(
+    config: WorkflowVisualizerConfigDAO = WorkflowVisualizerConfigDAO(
         session_reference=PARENT_SESSION_ID, follow=follow, refresh_seconds=0.05
     )
     loader: _HeldErrorOutputLoader = _HeldErrorOutputLoader(config=config, files=files)

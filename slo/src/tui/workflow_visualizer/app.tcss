@@ -2,7 +2,7 @@
  * The shared list limits itself to five rows and a quarter of the screen below the main
  * app's prompt. Here it is the main view, so these app rules override its defaults. */
 
-WorkflowVisualizerApp Screen {
+Screen {
     layout: vertical;
     background: $surface;
 }

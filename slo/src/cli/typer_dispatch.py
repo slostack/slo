@@ -335,7 +335,7 @@ class TyperDispatch:
         refresh_seconds: float = 1.0,
         detail_format: str = "textual",
     ) -> None:
-        """Open the read-only workflow visualizer TUI for a completed or running session.
+        """Open the workflow visualizer TUI for a completed or running session.
 
         Validates the options, builds the visualizer config, and launches the Textual
         ``WorkflowVisualizerApp`` in the same process — no sub-process or network call

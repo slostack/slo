@@ -328,7 +328,7 @@ def _visualize(
         help="Colour theme: slo-dark | slo-default.",
     ),
 ) -> None:
-    """Open a read-only TUI to inspect a headless workflow run."""
+    """Open the workflow visualizer: watch, inspect and message the agents of one workflow."""
     TyperDispatch.visualize(
         session_reference=session,
         follow=follow,

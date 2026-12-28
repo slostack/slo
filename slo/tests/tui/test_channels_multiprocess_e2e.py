@@ -150,13 +150,13 @@ from src.channels.gateway import ChannelGateway
 from src.channels.repository import ChannelRepository
 from src.tui.widgets.sub_agent_fleet_panel import FleetSessionList
 from src.tui.workflow_visualizer.app import WorkflowVisualizerApp
-from src.tui.workflow_visualizer_loader import HeadlessWorkflowVisualizerConfigDAO, WorkflowVisualizerLoader
+from src.tui.workflow_visualizer_loader import WorkflowVisualizerConfigDAO, WorkflowVisualizerLoader
 from tests.tui.authentication._painted_output import painted_widget_strips
 
 
 async def main() -> int:
     env: dict[str, str] = dict(os.environ)
-    config = HeadlessWorkflowVisualizerConfigDAO(
+    config = WorkflowVisualizerConfigDAO(
         session_reference=env["E2E_WORKFLOW_SESSION_ID"], follow=True, refresh_seconds=0.2
     )
     app = WorkflowVisualizerApp(

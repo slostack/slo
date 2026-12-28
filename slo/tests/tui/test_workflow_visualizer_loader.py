@@ -1255,6 +1255,9 @@ class TestModernGroupScale:
         self, layout: WorkflowHistoryFiles, monkeypatch: pytest.MonkeyPatch, no_full_history: None
     ) -> None:
         """All 2,000 modern children verify; the execution index is decoded exactly once per poll."""
+        # Writing the fixture files syncs 4,000 times, which on a busy disk exceeds the test
+        # timeout. Durability is not the subject here, so the files stay real but unsynced.
+        monkeypatch.setattr(os, "fsync", lambda _descriptor: None)
         execution_ids: dict[str, str] = {
             f"c{index:04d}": f"{index:08x}-0000-4000-8000-000000000000" for index in range(2_000)
         }

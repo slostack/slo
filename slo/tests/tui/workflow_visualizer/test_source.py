@@ -8,6 +8,7 @@ import pytest
 
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.orchestrator.dao import SubAgentStatusDAO
+from src.tui.workflow_visualizer.dao import AgentDetailsDAO, AgentErrorOutputDAO
 from src.tui.workflow_visualizer.source import WorkflowVisualizerSource
 from src.tui.workflow_visualizer_loader import (
     HeadlessWorkflowVisualizerConfigDAO,
@@ -226,3 +227,96 @@ async def test_only_failed_agents_with_error_output_are_tagged(
         "failed-without": False,
         "completed-with": False,
     }
+
+
+def _facts(*, details: AgentDetailsDAO) -> dict[str, str]:
+    """Return the details' facts by label."""
+    return {fact.label: fact.value for fact in details.facts}
+
+
+@pytest.mark.asyncio
+async def test_error_output_is_read_for_every_kind_of_agent(
+    history_files: WorkflowHistoryFiles, source: WorkflowVisualizerSource
+) -> None:
+    """Both captures are read as written; a missing or unreadable file means no lines."""
+    history_files.error_output(session_id=PARENT_SESSION_ID, text="boom\n")
+    history_files.error_output(session_id="child-1", text="first\n\n  last\n")
+    unreadable: str = "x" * 300  # Longer than a file name may be, so even looking for it fails.
+
+    outputs: list[AgentErrorOutputDAO] = [
+        await source.load_error_output(key=_key(session_id=session_id))
+        for session_id in (PARENT_SESSION_ID, "child-1", "missing", unreadable)
+    ]
+
+    assert [output.lines for output in outputs] == [("boom",), ("first", "", "  last"), (), ()]
+    assert outputs[1].key == _key(session_id="child-1")
+
+
+@pytest.mark.asyncio
+async def test_details_of_a_reused_session_never_show_the_previous_launch(
+    history_files: WorkflowHistoryFiles, source: WorkflowVisualizerSource
+) -> None:
+    """U4: a launch file of the previous run is not shown while the session runs again."""
+    previous_run: str = "11111111-1111-4111-8111-111111111111"
+    current_run: str = "22222222-2222-4222-8222-222222222222"
+    history_files.running_child(child="child-1", execution_id=previous_run, prompt="PREVIOUS PROMPT")
+    history_files.fleet(entries=[build_fleet_entry(child="child-1", execution_id=previous_run)])
+    await source.load_session_snapshot()
+    before: AgentDetailsDAO = await source.load_agent_details(key=_key(session_id="child-1"))
+
+    history_files.fleet(
+        entries=[build_fleet_entry(child="child-1", status="pending", execution_id=current_run)]
+    )
+    await source.load_session_snapshot()
+    after: AgentDetailsDAO = await source.load_agent_details(key=_key(session_id="child-1"))
+
+    assert (before.is_launch_recorded, before.prompt) == (True, "PREVIOUS PROMPT")
+    assert after == AgentDetailsDAO(key=_key(session_id="child-1"))
+
+
+@pytest.mark.asyncio
+async def test_details_of_an_agent_missing_from_the_latest_read_are_kept(
+    history_files: WorkflowHistoryFiles, source: WorkflowVisualizerSource
+) -> None:
+    """U4: a sub-agent that stays listed after a read without it keeps its launch and end facts."""
+    gone: SubAgentStatusDAO = build_fleet_entry(child="gone", status="failed").model_copy(
+        update={"exit_code": 3}
+    )
+    kept: SubAgentStatusDAO = build_fleet_entry(child="kept")
+    history_files.fleet(entries=[gone, kept])
+    history_files.context(child="gone", prompt="Review the parser")
+    await source.load_session_snapshot()
+    before: AgentDetailsDAO = await source.load_agent_details(key=_key(session_id="gone"))
+
+    history_files.fleet(entries=[kept])
+    # A sub-agent that still had a directory would be found again.
+    (history_files.child_dir(child="gone") / "spawn_context.json").unlink()
+    history_files.child_dir(child="gone").rmdir()
+    await source.load_session_snapshot()
+    after: AgentDetailsDAO = await source.load_agent_details(key=_key(session_id="gone"))
+
+    assert before.prompt == "Review the parser"
+    assert _facts(details=before)["Exit code"] == "3"
+    assert _facts(details=after)["Exit code"] == "3"
+    assert after.is_launch_recorded is False
+
+
+@pytest.mark.asyncio
+async def test_details_of_the_orchestrator_come_from_the_latest_read(
+    history_files: WorkflowHistoryFiles, source: WorkflowVisualizerSource
+) -> None:
+    """Nothing is known before the first read; afterwards launch and end are, without another file read."""
+    context_path: Path = history_files.orchestrator_context(
+        user_prompt="Ship it", system_prompt="You orchestrate.", model="gpt-5.4"
+    )
+    history_files.orchestrator_status(state="failed", exit_code=1)
+    key: WorkflowSessionKeyDAO = _key(session_id=PARENT_SESSION_ID)
+    unread: AgentDetailsDAO = await source.load_agent_details(key=key)
+    await source.load_session_snapshot()
+    context_path.unlink()
+
+    details: AgentDetailsDAO = await source.load_agent_details(key=key)
+
+    assert unread == AgentDetailsDAO(key=key)
+    assert details.prompt == "Ship it"
+    assert (_facts(details=details)["Exit code"], _facts(details=details)["Reason"]) == ("1", "failed")

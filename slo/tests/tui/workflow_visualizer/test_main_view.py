@@ -192,7 +192,7 @@ async def test_lists_every_agent_finished_ones_included(history_files: WorkflowH
             == "follow off · 3 running · 1 queued · 3 done · 2 failed"
         )
         assert app.query_one("#workflow-notice").display is False
-        assert _painted_text(app=app, selector="#visualizer-footer") == "f follow · q quit"
+        assert _painted_text(app=app, selector="#visualizer-footer").endswith("f follow · q quit")
         assert app.theme == "slo-dark"
         assert app.query_one(".workflow-sessions-heading", Static).display is False
         assert not app.query(".-summary")

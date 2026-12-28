@@ -17,6 +17,7 @@ from collections.abc import Awaitable, Callable
 from importlib.resources import files
 from typing import ClassVar, Optional, TypeAlias
 
+from textual import on
 from textual.app import ComposeResult
 from textual.containers import Vertical
 
@@ -275,12 +276,23 @@ class WorkflowProgressComponent(Vertical):
         if not visible_snapshot.rows and list_focused:
             self._host.return_prompt_focus()
 
+    @on(SubAgentFleetPanel.SubAgentsToggled)
+    async def _toggle_sub_agents(self, event: SubAgentFleetPanel.SubAgentsToggled) -> None:
+        """Show or hide one workflow's sub-agent rows at once, without a refresh.
+
+        Args:
+            event (SubAgentFleetPanel.SubAgentsToggled): Workflow and wanted state.
+        """
+        event.stop()
+        self._list_projector.set_sub_agents_shown(key=event.key, shown=event.shown)
+        await self._repaint_presented_snapshot()
+
     def _restart_expiry_timer(self) -> None:
         """Wake up when the next listed row expires, replacing any earlier wake-up."""
         self._stop_expiry_timer()
         delay_seconds: Optional[float] = self._list_projector.seconds_until_next_expiry()
         if delay_seconds is not None:
-            self._expiry_timer = self._schedule_expiry(delay_seconds, self._present_after_expiry)
+            self._expiry_timer = self._schedule_expiry(delay_seconds, self._repaint_presented_snapshot)
 
     def _stop_expiry_timer(self) -> None:
         """Stop and forget the pending wake-up, if any."""
@@ -289,8 +301,8 @@ class WorkflowProgressComponent(Vertical):
         self._expiry_timer.stop()
         self._expiry_timer = None
 
-    async def _present_after_expiry(self) -> None:
-        """Repaint the latest snapshot without its expired rows; reads no data.
+    async def _repaint_presented_snapshot(self) -> None:
+        """Repaint the latest snapshot after a row expired or the user expanded a workflow; reads no data.
 
         A wake-up that waited behind a reset, close or newer snapshot sees the
         current state under the delivery lock, so it never paints an older one.

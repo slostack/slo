@@ -6,9 +6,9 @@ presentation-only consumer of ``WorkflowSessionSnapshotDAO``: a heading and one
 stable native ``ListView`` of ``SubAgentFleetRow`` items keyed by the composite
 ``(orchestrator_session_id, session_id)``. It never reads files, owns execution
 status or runs a timer; the application supplies snapshots and receives the
-``SessionSelected`` key on Enter or click, or ``VisualizerRequested`` for a
-current batch's summary line (spec 123); a retained batch's summary line posts
-``SessionSelected`` with its full composite key.
+``SessionSelected`` key on Enter or click, which opens the view where the user
+messages that agent. On a summary line (spec 123) Right and Left post
+``SubAgentsToggled`` and Ctrl+G posts ``VisualizerRequested``.
 
 Layout (heading plus at most five rows, 25% of the screen, one row on short
 screens, a resize notice below 60x20) lives in ``src/tui/app.tcss``.
@@ -18,13 +18,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Optional
+from typing import ClassVar, Literal, Optional
 
 from textual import events, on
 from textual.app import ComposeResult
+from textual.binding import Binding, BindingType
 from textual.containers import Vertical
 from textual.message import Message
-from textual.widgets import ListView, Static
+from textual.widgets import ListItem, ListView, Static
 
 from src.tui.widgets.sub_agent_fleet_row import SubAgentFleetRow
 from src.tui.workflows.dao import (
@@ -40,6 +41,9 @@ _LOGGER = logging.getLogger(__name__)
 SESSION_LIST_HEADING: str = "Ongoing workflow tasks"
 """Fixed heading painted above the rows."""
 
+SUMMARY_HEADING: str = f"{SESSION_LIST_HEADING} · Enter message · ←→ sub-agents · Ctrl+G visualizer"
+"""Heading while a summary line is listed; it names the keys and fits 80 columns."""
+
 RESIZE_NOTICE: str = "Enlarge the terminal to 60x20 to browse workflow tasks"
 """Compact notice shown instead of the rows below the minimum interactive size."""
 
@@ -51,6 +55,25 @@ class FleetSessionList(ListView):
     advances ``navigation_revision`` synchronously before native delegation, so a
     restoration queued by a structural refresh can tell that the user moved since.
     """
+
+    # Not letters or Space: the app sends printable keys to the prompt.
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding(key="right", action="toggle_sub_agents(True)", description="show sub-agents", show=False),
+        Binding(key="left", action="toggle_sub_agents(False)", description="hide sub-agents", show=False),
+        Binding(key="ctrl+g", action="open_visualizer", description="visualizer", show=False),
+    ]
+
+    class KeyRequested(Message):
+        """Tell the panel which list key was pressed on the highlighted row."""
+
+        def __init__(self, *, action: Literal["show", "hide", "visualize"]) -> None:
+            """Capture the requested action.
+
+            Args:
+                action (Literal["show", "hide", "visualize"]): What the key asks for.
+            """
+            super().__init__()
+            self.action: Literal["show", "hide", "visualize"] = action
 
     def __init__(self) -> None:
         """Initialize the generation before the panel mounts the list."""
@@ -65,6 +88,18 @@ class FleetSessionList(ListView):
         """
         self.navigation_revision += 1
         await super()._on_key(event)
+
+    def action_toggle_sub_agents(self, shown: bool) -> None:
+        """Ask to show or hide the highlighted workflow's sub-agents.
+
+        Args:
+            shown (bool): True for Right, False for Left.
+        """
+        self.post_message(self.KeyRequested(action="show" if shown else "hide"))
+
+    def action_open_visualizer(self) -> None:
+        """Ask for the highlighted workflow's visualizer."""
+        self.post_message(self.KeyRequested(action="visualize"))
 
     async def _on_mouse_down(self, event: events.MouseDown) -> None:
         """Invalidate restoration before native click selection.
@@ -117,6 +152,20 @@ class SubAgentFleetPanel(Vertical):
             super().__init__()
             self.key: WorkflowSessionKeyDAO = key
 
+    class SubAgentsToggled(Message):
+        """Request one summarized workflow's sub-agent rows to be shown or hidden."""
+
+        def __init__(self, *, key: WorkflowSessionKeyDAO, shown: bool) -> None:
+            """Capture the workflow and the wanted state.
+
+            Args:
+                key (WorkflowSessionKeyDAO): Key of the workflow's summary line.
+                shown (bool): Whether its sub-agent rows are listed.
+            """
+            super().__init__()
+            self.key: WorkflowSessionKeyDAO = key
+            self.shown: bool = shown
+
     class VisualizerRequested(Message):
         """Request the visualizer for one current workflow shown as a summary line."""
 
@@ -144,6 +193,7 @@ class SubAgentFleetPanel(Vertical):
         )
         self._list: FleetSessionList = FleetSessionList()
         self._rows: list[SubAgentFleetRow] = []
+        self._has_summary_line: bool = False
         self._apply_lock: asyncio.Lock = asyncio.Lock()
         self._apply_task: Optional[asyncio.Task[None]] = None
         # Latest highlighted row, kept so user navigation during a structural
@@ -241,6 +291,10 @@ class SubAgentFleetPanel(Vertical):
         Args:
             rows (tuple[WorkflowSessionRowDAO, ...]): New unique rows in order.
         """
+        has_summary_line: bool = any(row.sub_agent_counts is not None for row in rows)
+        if has_summary_line != self._has_summary_line:
+            self._has_summary_line = has_summary_line
+            self._heading.update(content=SUMMARY_HEADING if has_summary_line else SESSION_LIST_HEADING)
         if [row.key for row in rows] == [item.row.key for item in self._rows]:
             for item, row in zip(self._rows, rows):
                 item.apply_row(row=row)
@@ -363,18 +417,55 @@ class SubAgentFleetPanel(Vertical):
     def _selected(self, event: ListView.Selected) -> None:
         """Forward native click/Enter activation to the application.
 
-        A row that ``opens_visualizer`` (a current batch's summary line) requests
-        its workflow's visualizer; any other row, a retained batch's summary line
-        included, requests inspection of its exact composite key.
+        Every row, a summary line included, requests its exact composite key, so
+        the agent behind it can always be messaged.
 
         Args:
             event (ListView.Selected): Activation from this panel's ListView.
         """
         event.stop()
-        if not isinstance(event.item, SubAgentFleetRow):
+        if isinstance(event.item, SubAgentFleetRow):
+            self.post_message(self.SessionSelected(key=event.item.row.key))
+
+    @on(FleetSessionList.KeyRequested)
+    def _handle_list_key(self, event: FleetSessionList.KeyRequested) -> None:
+        """Apply Right, Left or Ctrl+G to the highlighted row's summary line, if it has one.
+
+        Left also works on a sub-agent row: it hides the rows and highlights their line.
+
+        Args:
+            event (FleetSessionList.KeyRequested): Key pressed in this panel's list.
+        """
+        event.stop()
+        highlighted: Optional[ListItem] = self._list.highlighted_child
+        if not isinstance(highlighted, SubAgentFleetRow):
             return
-        row: WorkflowSessionRowDAO = event.item.row
-        if row.opens_visualizer:
-            self.post_message(self.VisualizerRequested(parent_session_id=row.key.orchestrator_session_id))
+        line: Optional[SubAgentFleetRow] = self._summary_line_of(row=highlighted.row)
+        if line is None:
             return
-        self.post_message(self.SessionSelected(key=row.key))
+        if event.action == "visualize":
+            if line.row.has_visualizer:
+                self.post_message(
+                    self.VisualizerRequested(parent_session_id=line.row.key.orchestrator_session_id)
+                )
+            return
+        if event.action == "hide":
+            self._list.index = self._rows.index(line)
+        self.post_message(self.SubAgentsToggled(key=line.row.key, shown=event.action == "show"))
+
+    def _summary_line_of(self, *, row: WorkflowSessionRowDAO) -> Optional[SubAgentFleetRow]:
+        """Return the summary line of a row's workflow, or None when it has none.
+
+        Args:
+            row (WorkflowSessionRowDAO): A summary line or one of its sub-agents.
+        """
+        group: tuple[str, str] = (row.key.orchestrator_session_id, row.key.attached_dispatch_id)
+        return next(
+            (
+                item
+                for item in self._rows
+                if item.row.sub_agent_counts is not None
+                and (item.row.key.orchestrator_session_id, item.row.key.attached_dispatch_id) == group
+            ),
+            None,
+        )

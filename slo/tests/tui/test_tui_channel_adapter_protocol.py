@@ -32,6 +32,7 @@ from src.channels.gateway import ChannelGateway
 from src.channels.protocol import ChannelAdapter
 from src.channels.repository import ChannelRepository
 from src.tui.channel.adapter import TuiChannelAdapter
+from src.tui.channel.agent_messenger import AgentMessenger
 from src.tui.channel.outbound_row_poller import OUTBOUND_POLL_SECONDS
 
 
@@ -179,15 +180,15 @@ class TestTuiAdapterProtocol:
             await gateway.register_agent(
                 session_id=channel_participant_id_for_session(session_id=session_b.session_id), name="agent B"
             )
-            request: ChannelMessageDAO = await adapter_a.send_prompt_to_agent(
+            request: ChannelMessageDAO = await adapter_a.agent_messenger.send_prompt_to_agent(
                 session_id=session_b.session_id, text="help"
             )
             assert adapter_a.is_sent_by_operator(message=request)
             assert not adapter_b.is_sent_by_operator(message=request)
             assert not await gateway.force(message_id=request.id, by=adapter_b.user_participant.id)
             assert not await gateway.cancel(message_id=request.id, by=adapter_b.user_participant.id)
-            assert len(await adapter_a.sent_to_agent(session_id=session_b.session_id)) == 1
-            assert await adapter_b.sent_to_agent(session_id=session_b.session_id) == []
+            assert len(await adapter_a.agent_messenger.sent_to_agent(session_id=session_b.session_id)) == 1
+            assert await adapter_b.agent_messenger.sent_to_agent(session_id=session_b.session_id) == []
 
             own: ChannelMessageDAO = await adapter_b.send_prompt(text="own forced", force=True)
             assert await gateway.force(message_id=request.id, by=adapter_a.user_participant.id)
@@ -209,9 +210,10 @@ class TestTuiAdapterProtocol:
                     message_type="note",
                 )
             )
-            assert [row.id for row in await adapter_b.notes_to_agent(session_id=session_b.session_id)] == [
-                note.id
-            ]
+            assert [
+                row.id
+                for row in await adapter_b.agent_messenger.notes_to_agent(session_id=session_b.session_id)
+            ] == [note.id]
             await ReplyWriter(gateway=gateway).write(
                 request=request, outcome=TurnOutcomeDAO(status="completed", final_text="answer for A")
             )
@@ -229,6 +231,39 @@ class TestTuiAdapterProtocol:
         finally:
             await adapter_a.stop()
             await adapter_b.stop()
+            await gateway.close()
+
+    async def test_messenger_needs_a_started_adapter_and_follows_a_rebind(self, tmp_path: Path) -> None:
+        """One messenger refuses before start, then sends as whichever operator is registered."""
+        gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
+        app: _AppStandIn = _AppStandIn(session=_session(tmp_path=tmp_path))
+        adapter: TuiChannelAdapter = TuiChannelAdapter(app=app, gateway=gateway)  # type: ignore[arg-type]
+        messenger: AgentMessenger = adapter.agent_messenger
+        agent_session_id: str = str(uuid4())
+        await gateway.register_agent(session_id=UUID(agent_session_id), name="worker")
+        try:
+            with pytest.raises(RuntimeError):
+                await messenger.agent_participant_status(session_id=agent_session_id)
+            await adapter.start()
+            first: ChannelMessageDAO = await messenger.send_prompt_to_agent(
+                session_id=agent_session_id, text="before /new"
+            )
+            app._session = _session(tmp_path=tmp_path)
+            await adapter.rebind_operator_to_current_session()
+            second: ChannelMessageDAO = await messenger.send_prompt_to_agent(
+                session_id=agent_session_id, text="after /new", force=True
+            )
+
+            assert second.sender_id == adapter.user_participant.id != first.sender_id
+            assert first.channel_id == second.channel_id == adapter.channel.id
+            assert (first.forced_at is None, second.forced_at is None) == (True, False)
+            assert [row.preview for row in await messenger.sent_to_agent(session_id=agent_session_id)] == [
+                "after /new"
+            ]
+            assert await messenger.agent_participant_status(session_id=agent_session_id) == "open"
+            assert await messenger.agent_participant_status(session_id=str(uuid4())) is None
+        finally:
+            await adapter.stop()
             await gateway.close()
 
     async def test_restart_reclaims_operator_and_preserves_pending_reply(self, tmp_path: Path) -> None:

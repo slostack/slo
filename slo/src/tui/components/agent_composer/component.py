@@ -9,7 +9,7 @@ the viewed agent, and the last five ``SentMessageRowDAO`` rows refreshed every
 shown, while the final delivery rows (acks, replies, cancellations) stay
 visible and keep refreshing. Queue reads and sends run in Textual workers so
 the modal never blocks on SQLite. Delivery itself belongs to the injected
-``TuiChannelAdapter``; the component decides nothing about the queue.
+``AgentMessenger``; the component decides nothing about the queue.
 
 The component owns at most one outstanding submission (R7). Submitting admits
 the stripped draft as a ``ComposerSubmissionDAO`` and leaves the input
@@ -37,7 +37,7 @@ from textual.worker import Worker
 from config.logger import log_warning
 from src.channels.dao import ChannelMessageDAO, SentMessageRowDAO
 from src.channels.errors import RecipientClosedError
-from src.tui.channel.adapter import TuiChannelAdapter
+from src.tui.channel.agent_messenger import AgentMessenger
 
 __all__ = ["AgentComposerComponent", "AGENT_FINISHED_NOTICE", "SENDING_NOTICE", "SEND_FAILED_NOTICE"]
 
@@ -82,23 +82,23 @@ class AgentComposerComponent(Vertical):
         *,
         target_agent_id: UUID,
         target_label: str,
-        adapter: TuiChannelAdapter,
+        messenger: AgentMessenger,
         default_force: bool = False,
     ) -> None:
-        """Bind the composer to its target agent and the sending adapter.
+        """Bind the composer to its target agent and the messenger it sends through.
 
         Args:
             target_agent_id (UUID): Participant id of the agent being messaged.
             target_label (str): Label rendered in the ``to:`` header.
-            adapter (TuiChannelAdapter): The TUI channel adapter that owns the
-                sends and the row queries.
+            messenger (AgentMessenger): Sends the drafts and reads their
+                delivery state, as the user it was built for.
             default_force (bool): ``True`` for a child, which runs one task
                 without follow-up turns: Enter also sends forced (108.4 §2).
         """
         super().__init__()
         self._target_agent_id: UUID = target_agent_id
         self._target_label: str = target_label
-        self._adapter: TuiChannelAdapter = adapter
+        self._messenger: AgentMessenger = messenger
         self._default_force: bool = default_force
         self._finished: bool = False
         self._outstanding: Optional[ComposerSubmissionDAO] = None
@@ -178,14 +178,14 @@ class AgentComposerComponent(Vertical):
         failures are logged and leave the last rendering in place.
         """
         try:
-            status: Optional[str] = await self._adapter.agent_participant_status(
+            status: Optional[str] = await self._messenger.agent_participant_status(
                 session_id=str(self._target_agent_id),
             )
-            notes: list[ChannelMessageDAO] = await self._adapter.notes_to_agent(
+            notes: list[ChannelMessageDAO] = await self._messenger.notes_to_agent(
                 session_id=str(self._target_agent_id),
                 limit=_MAX_NOTES,
             )
-            rows: list[SentMessageRowDAO] = await self._adapter.sent_to_agent(
+            rows: list[SentMessageRowDAO] = await self._messenger.sent_to_agent(
                 session_id=str(self._target_agent_id),
                 limit=_MAX_ROWS,
             )
@@ -322,7 +322,7 @@ class AgentComposerComponent(Vertical):
             submission (ComposerSubmissionDAO): The draft this call owns.
         """
         try:
-            await self._adapter.send_prompt_to_agent(
+            await self._messenger.send_prompt_to_agent(
                 session_id=str(self._target_agent_id),
                 text=submission.text,
                 force=submission.force,

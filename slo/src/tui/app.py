@@ -3645,7 +3645,7 @@ class SloTUI(App):
         return AgentComposerComponent(
             target_agent_id=channel_participant_id_for_session(session_id=key.session_id),
             target_label="orchestrator" if key.is_parent else f"child {key.session_id[:8]}",
-            adapter=adapter,
+            messenger=adapter.agent_messenger,
             default_force=not key.is_parent,
         )
 

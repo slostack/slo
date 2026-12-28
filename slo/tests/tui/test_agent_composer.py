@@ -94,7 +94,7 @@ async def _build_composer(
         return AgentComposerComponent(
             target_agent_id=target,
             target_label=target_label,
-            adapter=adapter,
+            messenger=adapter.agent_messenger,
         )
 
     return adapter, _factory, target
@@ -154,7 +154,7 @@ class TestAgentComposerSends:
                 composer.query_one("#agent-composer-input", Input).value = "skip phase 3 review"
                 await pilot.press("enter")
                 await _settle(pilot)
-                rows = await adapter.sent_to_agent(session_id=str(target))
+                rows = await adapter.agent_messenger.sent_to_agent(session_id=str(target))
                 assert len(rows) == 1
                 assert rows[0].state == "queued"
                 assert rows[0].forced is False
@@ -178,7 +178,7 @@ class TestAgentComposerSends:
                 composer.query_one("#agent-composer-input", Input).value = "use pytest -x"
                 await pilot.press("ctrl+enter")
                 await _settle(pilot)
-                rows = await adapter.sent_to_agent(session_id=str(target))
+                rows = await adapter.agent_messenger.sent_to_agent(session_id=str(target))
                 assert len(rows) == 1
                 assert rows[0].forced is True
                 assert rows[0].preview == "use pytest -x"
@@ -200,7 +200,7 @@ class TestAgentComposerSends:
                 composer.query_one("#agent-composer-input", Input).value = "stop here"
                 await pilot.press("alt+enter")
                 await _settle(pilot)
-                rows = await adapter.sent_to_agent(session_id=str(target))
+                rows = await adapter.agent_messenger.sent_to_agent(session_id=str(target))
                 assert len(rows) == 1 and rows[0].forced is True
         finally:
             await gateway.close()
@@ -284,7 +284,7 @@ class TestAgentComposerOutstandingSubmission:
                 gateway.release.set()
                 await _settle(pilot)
                 assert gateway.send_calls == 1
-                rows = await adapter.sent_to_agent(session_id=str(target))
+                rows = await adapter.agent_messenger.sent_to_agent(session_id=str(target))
                 assert [(row.preview, row.forced) for row in rows] == [("skip phase 3", False)]
                 assert composer.submission_outstanding is False
                 assert composer.query_one("#agent-composer-input", Input).value == ""
@@ -309,12 +309,12 @@ class TestAgentComposerOutstandingSubmission:
                 gateway.release.set()
                 await _settle(pilot)
                 assert input_widget.value == "second draft"
-                rows = await adapter.sent_to_agent(session_id=str(target))
+                rows = await adapter.agent_messenger.sent_to_agent(session_id=str(target))
                 assert [row.preview for row in rows] == ["first"]
                 # The kept draft is the next submission, sent once.
                 await pilot.press("enter")
                 await _settle(pilot)
-                rows = await adapter.sent_to_agent(session_id=str(target))
+                rows = await adapter.agent_messenger.sent_to_agent(session_id=str(target))
                 assert [row.preview for row in rows] == ["second draft", "first"]
                 assert input_widget.value == ""
         finally:
@@ -342,11 +342,11 @@ class TestAgentComposerOutstandingSubmission:
                 assert input_widget.value == "retry me"
                 assert input_widget.disabled is False
                 assert composer.is_finished is False
-                assert await adapter.sent_to_agent(session_id=str(target)) == []
+                assert await adapter.agent_messenger.sent_to_agent(session_id=str(target)) == []
                 gateway.failure = None
                 await pilot.press("enter")
                 await _settle(pilot)
-                rows = await adapter.sent_to_agent(session_id=str(target))
+                rows = await adapter.agent_messenger.sent_to_agent(session_id=str(target))
                 assert [row.preview for row in rows] == ["retry me"]
                 assert input_widget.value == ""
                 assert SEND_FAILED_NOTICE not in str(
@@ -378,7 +378,7 @@ class TestAgentComposerOutstandingSubmission:
                 assert composer.submission_outstanding is False
                 assert input_widget.value == "in flight"
                 assert gateway.send_calls == 1
-                assert len(await adapter.sent_to_agent(session_id=str(target))) <= 1
+                assert len(await adapter.agent_messenger.sent_to_agent(session_id=str(target))) <= 1
         finally:
             await gateway.close()
 
@@ -474,7 +474,7 @@ class TestAgentComposerRepliesAndFinish:
                 assert composer.is_finished is True
                 assert composer.query_one("#agent-composer-input", Input).disabled is True
                 # No row was inserted after the close.
-                assert await adapter.sent_to_agent(session_id=str(target)) == []
+                assert await adapter.agent_messenger.sent_to_agent(session_id=str(target)) == []
         finally:
             await gateway.close()
 
@@ -568,7 +568,7 @@ class TestAgentComposerFinalRows:
                 assert "✗ queued behind the run [aborted]" in rendered
                 composer.query_one("#agent-composer-input", Input).value = "ignored"
                 await composer.send_draft(force=True)
-                assert len(await adapter.sent_to_agent(session_id=str(target))) == 1
+                assert len(await adapter.agent_messenger.sent_to_agent(session_id=str(target))) == 1
         finally:
             await gateway.close()
 
@@ -582,7 +582,10 @@ class TestChildComposer:
             adapter, _factory, target = await _build_composer(gateway=gateway, target_session_id=str(uuid4()))
             app: _ComposerHost = _ComposerHost(
                 composer_factory=lambda: AgentComposerComponent(
-                    target_agent_id=target, target_label="review-1", adapter=adapter, default_force=True
+                    target_agent_id=target,
+                    target_label="review-1",
+                    messenger=adapter.agent_messenger,
+                    default_force=True,
                 )
             )
             async with app.run_test() as pilot:
@@ -591,7 +594,7 @@ class TestChildComposer:
                 composer.query_one("#agent-composer-input", Input).value = "only review src/tui"
                 await pilot.press("enter")
                 await _settle(pilot)
-                rows = await adapter.sent_to_agent(session_id=str(target))
+                rows = await adapter.agent_messenger.sent_to_agent(session_id=str(target))
                 assert [(row.preview, row.forced) for row in rows] == [("only review src/tui", True)]
                 assert "send (forced)" in str(composer.query_one(".agent-composer-header", Static).render())
         finally:

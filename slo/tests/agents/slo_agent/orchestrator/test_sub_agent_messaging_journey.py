@@ -39,7 +39,6 @@ from src.agents.slo_agent.sessions.dao import SessionConfigDAO
 from src.agents.slo_agent.sessions.service import SloAgentSession
 from src.channels.dao import ChannelMessageDAO
 from src.channels.gateway import ChannelGateway
-from src.tui.channel.adapter import TuiChannelAdapter
 from tests.agents.slo_agent.orchestrator.fake_child import FakeChildProcess, terminal_line
 from tests.agents.slo_agent.orchestrator.test_child_channel_messaging import (  # noqa: F401 — fixture
     _process_factory,
@@ -191,8 +190,6 @@ async def test_child_note_is_visible_during_the_dispatch_and_in_context_after_it
     await session.start_channel_delivery(
         gateway=channel_gateway, runner=_UnusedTurnRunner(), interval=0.02, auto_run=False
     )
-    # Only the adapter's queue reads are used, so it needs no running app.
-    viewer: TuiChannelAdapter = TuiChannelAdapter(app=None, gateway=channel_gateway)  # type: ignore[arg-type]
     try:
         run: asyncio.Task[list[AgentStreamEventDAO]] = asyncio.create_task(
             _collect(session=session, text="dispatch the review")
@@ -206,7 +203,9 @@ async def test_child_note_is_visible_during_the_dispatch_and_in_context_after_it
             }
         ]
         # Shown at once to whoever views W, while W is still inside the dispatch.
-        visible: list[ChannelMessageDAO] = await viewer.notes_to_agent(session_id=orchestrator_session_id)
+        visible: list[ChannelMessageDAO] = await channel_gateway.list_recent_notes_to(
+            recipient_id=channel_participant_id_for_session(session_id=orchestrator_session_id)
+        )
         assert [(note.sender_name, note.message_contents) for note in visible] == [
             ("review-1 (child)", _CHILD_QUESTION)
         ]

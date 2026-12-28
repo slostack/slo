@@ -1,5 +1,29 @@
 # Changelog
 
+## [Unreleased]
+
+You can now message the agents of a workflow that the "Ongoing workflow tasks" list
+shows as one line. The list does that when more than five sub-agents are unfinished.
+
+### Changed
+
+- **Enter or a click on a workflow's line opens its orchestrator's dialog**, with the
+  box to send it a message. Before, it opened the read-only visualizer.
+- **Ctrl+G opens the visualizer** of the highlighted workflow.
+- **The orchestrator stays listed until its sub-agents finish**, even if it completed
+  before them.
+- **`/workflows tui dismiss` hides only workflows whose orchestrator has ended.**
+  Running workflows stay in the list.
+
+### Added
+
+- **Right shows a workflow's sub-agents below its line, and Left hides them.** Enter or
+  a click on a sub-agent opens its dialog, where you can message it.
+- **The running orchestrator stays readable while you scroll.** When its row is scrolled out of
+  view above its sub-agents, one line above the list repeats it. A click on that line
+  opens the orchestrator's dialog.
+- While a workflow is shown as one line, the list's heading names these keys.
+
 ## [0.45.0] — 2026-12-26
 
 Slo is a coding agent for the command line. This release prepares it for the new

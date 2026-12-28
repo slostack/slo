@@ -12,7 +12,11 @@ its label is the row's ``summary_label`` (a retained batch's line starts with
 ``[retained batch]``), and the stylesheet shortens its session cell so the
 counts stay readable beside a UUID on an 80-column line.
 
-Refreshes are cheap (spec 123, B11): the row remembers what it painted and a
+``PinnedOrchestratorLine`` paints the same cells above the list while the
+orchestrator's own row is scrolled out of view. Both build on ``FleetRowLine``,
+so the two can never format one workflow differently.
+
+Refreshes are cheap (spec 123, B11): the line remembers what it painted and a
 refresh touches only cells whose text changed, without a layout where the cell
 size is fixed, and restyles only when its CSS classes change.
 """
@@ -21,15 +25,18 @@ from __future__ import annotations
 
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+from textual import events
 from textual.app import ComposeResult
 from textual.containers import Horizontal
+from textual.message import Message
+from textual.widget import Widget
 from textual.widgets import ListItem, Static
 
 from src.agents.slo_agent.orchestrator.task_preview import TASK_SUMMARY_FALLBACK
-from src.tui.workflows.dao import RETAINED_BATCH_TAG, WorkflowSessionRowDAO
+from src.tui.workflows.dao import RETAINED_BATCH_TAG, WorkflowSessionKeyDAO, WorkflowSessionRowDAO
 
-__all__ = ["SubAgentFleetRow"]
+__all__ = ["FleetRowLine", "PinnedOrchestratorLine", "SubAgentFleetRow"]
 
 ORCHESTRATOR_LABEL: str = "Orchestrator"
 """Exact label of the parent row; its task text is never shown in the list."""
@@ -48,15 +55,20 @@ _STATUS_CLASSES: dict[str, str] = {
 
 
 class _RowPaintDAO(BaseModel):
-    """Everything one row paints: the text of each cell and the row's CSS classes."""
+    """Everything one row paints: the text of each cell and the row's CSS classes.
+
+    The defaults paint an empty line, before a pinned line first shows a row.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    glyph: str
-    word: str
-    session: str
-    label: str
-    classes: frozenset[str]
+    glyph: str = Field(default="", description="Status glyph cell.")
+    word: str = Field(default="", description="Status word cell.")
+    session: str = Field(default="", description="Session id cell, with its separator.")
+    label: str = Field(default="", description="Task, parent or summary-count cell.")
+    classes: frozenset[str] = Field(
+        default=frozenset(), description="CSS classes of the row's status and summary form."
+    )
 
     @classmethod
     def for_row(cls, *, row: WorkflowSessionRowDAO) -> _RowPaintDAO:
@@ -97,21 +109,17 @@ class _RowPaintDAO(BaseModel):
         return row.task_summary or TASK_SUMMARY_FALLBACK
 
 
-class SubAgentFleetRow(ListItem):
-    """Present one immutable workflow row without interpreting its authority."""
+class FleetRowLine(Widget):
+    """Paint one workflow row's cells in one line and repaint only what changed."""
 
-    def __init__(self, *, row: WorkflowSessionRowDAO) -> None:
-        """Bind and paint a snapshot row when the panel creates a list item.
-
-        WHO: ``SubAgentFleetPanel`` when a snapshot changes the row keys.
-        WHEN: Before the row is mounted; the cells start with their final text.
+    def __init__(self, *, paint: _RowPaintDAO) -> None:
+        """Create the cells with their first text.
 
         Args:
-            row (WorkflowSessionRowDAO): Display-only identity and task data.
+            paint (_RowPaintDAO): What the line paints until the next repaint.
         """
-        self._paint: _RowPaintDAO = _RowPaintDAO.for_row(row=row)
-        super().__init__(classes=" ".join(sorted(self._paint.classes)))
-        self.row: WorkflowSessionRowDAO = row
+        self._paint: _RowPaintDAO = paint
+        super().__init__(classes=" ".join(("fleet-row-line", *sorted(paint.classes))))
         self._status_glyph: Static = Static(
             content=self._paint.glyph, markup=False, classes="fleet-row-status"
         )
@@ -136,17 +144,12 @@ class SubAgentFleetRow(ListItem):
         """Yield the row's status, identity and task cells in one line."""
         yield self._row_content
 
-    def apply_row(self, *, row: WorkflowSessionRowDAO) -> None:
-        """Repaint only what changed during a panel refresh, keeping the widget.
-
-        WHO: ``SubAgentFleetPanel`` for a same-key snapshot.
-        WHEN: On every snapshot whose key order is unchanged; a row that paints
-            the same as before costs no repaint, restyle or layout.
+    def _repaint(self, *, row: WorkflowSessionRowDAO) -> None:
+        """Paint a row; one that paints the same as before costs no repaint, restyle or layout.
 
         Args:
-            row (WorkflowSessionRowDAO): Same-key replacement snapshot row.
+            row (WorkflowSessionRowDAO): Row the line shows from now on.
         """
-        self.row = row
         current_row_paint: _RowPaintDAO = _RowPaintDAO.for_row(row=row)
         if current_row_paint == self._paint:
             return
@@ -187,3 +190,77 @@ class SubAgentFleetRow(ListItem):
         self.remove_class(*(previous_row_paint.classes - current_row_paint.classes), update=False)
         self.add_class(*(current_row_paint.classes - previous_row_paint.classes), update=False)
         self.update_node_styles()
+
+
+# ListItem comes first: Textual takes a widget's CSS type names from its first base.
+class SubAgentFleetRow(ListItem, FleetRowLine):
+    """Present one immutable workflow row without interpreting its authority."""
+
+    def __init__(self, *, row: WorkflowSessionRowDAO) -> None:
+        """Bind and paint a snapshot row when the panel creates a list item.
+
+        WHO: ``SubAgentFleetPanel`` when a snapshot changes the row keys.
+        WHEN: Before the row is mounted; the cells start with their final text.
+
+        Args:
+            row (WorkflowSessionRowDAO): Display-only identity and task data.
+        """
+        super().__init__(paint=_RowPaintDAO.for_row(row=row))
+        self.row: WorkflowSessionRowDAO = row
+
+    def apply_row(self, *, row: WorkflowSessionRowDAO) -> None:
+        """Repaint only what changed during a panel refresh, keeping the widget.
+
+        WHO: ``SubAgentFleetPanel`` for a same-key snapshot.
+        WHEN: On every snapshot whose key order is unchanged.
+
+        Args:
+            row (WorkflowSessionRowDAO): Same-key replacement snapshot row.
+        """
+        self.row = row
+        self._repaint(row=row)
+
+
+class PinnedOrchestratorLine(FleetRowLine):
+    """Repeat an orchestrator's row above the list while that row is scrolled out of view.
+
+    The panel's stylesheet displays it only while the panel pins an orchestrator.
+    """
+
+    class Clicked(Message):
+        """Report a click on the line, on behalf of the orchestrator row it repeats."""
+
+        def __init__(self, *, key: WorkflowSessionKeyDAO) -> None:
+            """Capture the repeated row's identity.
+
+            Args:
+                key (WorkflowSessionKeyDAO): Key of the orchestrator row.
+            """
+            super().__init__()
+            self.key: WorkflowSessionKeyDAO = key
+
+    def __init__(self) -> None:
+        """Create the empty line before any orchestrator is pinned."""
+        super().__init__(paint=_RowPaintDAO())
+        self._orchestrator_key: Optional[WorkflowSessionKeyDAO] = None
+
+    def show_orchestrator(self, *, row: WorkflowSessionRowDAO) -> None:
+        """Repeat an orchestrator row, repainting only the cells that changed.
+
+        WHO: ``SubAgentFleetPanel`` when the list scrolled or its rows changed.
+
+        Args:
+            row (WorkflowSessionRowDAO): Orchestrator row that is out of view.
+        """
+        self._orchestrator_key = row.key
+        self._repaint(row=row)
+
+    def on_click(self, event: events.Click) -> None:
+        """Report the click with the repeated row's key.
+
+        Args:
+            event (events.Click): Click on any cell of the line.
+        """
+        event.stop()
+        if self._orchestrator_key is not None:
+            self.post_message(self.Clicked(key=self._orchestrator_key))

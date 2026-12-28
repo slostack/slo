@@ -37,6 +37,7 @@ from src.agents.slo_agent.agent import SloAgent
 from src.agents.slo_agent.events.stream import AgentStreamEventDAO
 from src.agents.slo_agent.orchestrator.dao import AttachedDispatchSnapshotDAO, SubAgentStatusDAO
 from src.agents.slo_agent.sessions.service import SloAgentSession
+from src.channels.gateway import ChannelGateway
 from src.tui.app import SloTUI
 from src.tui.components.workflow_progress.adapters.workflow_progress import WorkflowProgressUpdatesAdapter
 from src.tui.components.prompt_input.component import PromptInputComponent
@@ -135,6 +136,7 @@ class _ListApp(SloTUI):
         history_root: Optional[Path] = None,
         visualizer_launcher: Optional[Callable[..., bool]] = None,
         workflow_list_projector: Optional[WorkflowListProjector] = None,
+        channel_gateway: Optional[ChannelGateway] = None,
     ) -> None:
         """Bind the controlled registry without replacing session methods.
 
@@ -147,6 +149,8 @@ class _ListApp(SloTUI):
             workflow_list_projector (Optional[WorkflowListProjector], optional): Display
                 rules of the list; the production rules on a clock that stands still when
                 None, so no row expires while a test runs. Defaults to None.
+            channel_gateway (Optional[ChannelGateway], optional): Real message queue below
+                ``tmp_path``; the app's own default when None. Defaults to None.
         """
         self.supplier = _AttachedSupplier()
         supplier = self.supplier
@@ -187,6 +191,7 @@ class _ListApp(SloTUI):
                 if workflow_list_projector is not None
                 else WorkflowListProjector(clock=_ManualClock())
             ),
+            channel_gateway=channel_gateway,
         )
 
 
@@ -1305,19 +1310,21 @@ class TestClearFinishedGroups:
             assert _transcript(app=app).count(expected) == 1
 
     @pytest.mark.asyncio
-    async def test_running_target_hides_without_changing_registry(self, tmp_path: Path) -> None:
-        """A running batch can be hidden without altering execution evidence."""
+    async def test_running_target_stays_listed_with_a_reason(self, tmp_path: Path) -> None:
+        """Dismissing a running batch says that it stays, and keeps its rows and its execution."""
         app: SloTUI = _ListApp(workdir=tmp_path)
 
         async with app.run_test(size=(120, 40)) as pilot:
             await _populated_app(app=app, pilot=pilot, children=2)
             owner: str = app._session.session_id
+            listed: set[str] = set(_rows(app=app))
+            assert owner in listed
 
             await app._dispatch_slash_command(line=f"/workflows tui dismiss {owner}")
             await _refresh(app=app, pilot=pilot)
 
-            assert _transcript(app=app)[-1] == _CLEARED_ONE
-            assert _rows(app=app) == {}
+            assert _transcript(app=app)[-1] == f"Workflow {owner} is still running and stays listed."
+            assert set(_rows(app=app)) == listed
             assert _supplier(app=app).snapshot.entries[1].status == "running"
 
     @pytest.mark.asyncio
@@ -1352,8 +1359,9 @@ async def test_hide_selected_row_acknowledges_once(tmp_path: Path) -> None:
     """Semantic submission while the modal covers the editor retires it and acknowledges once."""
     app = _ListApp(workdir=tmp_path)
     async with app.run_test(size=(120, 40)) as pilot:
-        await _populated_app(app=app, pilot=pilot, children=2)
-        key = _row_widget(app=app, session_id="child-01").row.key
+        await _finished_app(app=app, pilot=pilot)
+        batch: AttachedDispatchSnapshotDAO = _supplier(app=app).snapshot
+        key = _row_widget(app=app, session_id="child-failed").row.key
         app.post_message(SubAgentFleetPanel.SessionSelected(key=key))
         await _settle(app=app, pilot=pilot)
         assert len(_progress_screens(app=app)) == 1
@@ -1372,7 +1380,7 @@ async def test_hide_selected_row_acknowledges_once(tmp_path: Path) -> None:
         await _settle(app=app, pilot=pilot)
         assert app.focused is app._input
         assert _progress_screens(app=app) == []
-        assert _supplier(app=app).snapshot.entries[1].status == "running"
+        assert _supplier(app=app).snapshot == batch
 
 
 @pytest.mark.parametrize("line", ["/wf tui\tshow", "/workflows\ttui\tshow", "/wf  tui  show  "])

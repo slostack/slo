@@ -1597,7 +1597,9 @@ async def test_receipt_settles_without_visible_membership(tmp_path: Path, visibi
 
     request = await asyncio.wait_for(admitted_request(), timeout=5)
     if visibility == "hidden":
-        world.service.apply_list_visibility(request=WorkflowListVisibilityRequestDAO(action="dismiss"))
+        # The orchestrator still runs, so only the durable dismiss can hide its group.
+        world.service.dismiss_group(workflow_id="wf-a")
+        assert world.service.current_list_snapshot().rows == ()
     else:
         FleetStore(history_root=world.root, orchestrator_session_id=_ORCH_A, run_id=_RUN).persist(entries=[])
     await world.control.write_receipt(

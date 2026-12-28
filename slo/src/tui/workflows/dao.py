@@ -26,6 +26,7 @@ if TYPE_CHECKING:  # Annotation only: this module stays free of runtime Textual 
 __all__ = [
     "ChildAbortTargetDAO",
     "DetachedWorkflowUiEffect",
+    "ENDED_ORCHESTRATOR_STATUSES",
     "DetachedWorkflowUiEffectDAO",
     "HandleAdvanceOutcomeDAO",
     "LiveWorkflowLabelDAO",
@@ -428,6 +429,9 @@ class WorkflowSessionKeyDAO(BaseModel):
         return self.source == "sidebar"
 
 
+ENDED_ORCHESTRATOR_STATUSES: frozenset[str] = frozenset({"completed", "failed", "aborted", "stalled"})
+"""Orchestrator display statuses that end a workflow; every other status, unknown ones included, is live."""
+
 RETAINED_BATCH_TAG: str = "[retained batch]"
 """Label marker of a row from an older attached batch that a newer batch replaced."""
 
@@ -621,6 +625,21 @@ class WorkflowListGroupDAO(BaseModel):
     hidden: bool = Field(default=False, description="Local display suppression.")
     retained_only: bool = Field(default=False, description="Absent from current readable membership.")
 
+    @property
+    def is_dismissible(self) -> bool:
+        """Return whether the user may hide this group from the list.
+
+        WHO: ``DetachedWorkflowAppService.apply_list_visibility`` for ``/workflows tui dismiss``.
+
+        Returns:
+            bool: True for a retained batch, and once the orchestrator has ended, even
+                with a sub-agent still recorded as running. False while the
+                orchestrator is live or has not been observed yet.
+        """
+        if self.retained_only or any(row.retained_batch for row in self.rows):
+            return True
+        return bool(self.rows) and self.rows[0].status in ENDED_ORCHESTRATOR_STATUSES
+
     @model_validator(mode="after")
     def _validate_structure(self) -> "WorkflowListGroupDAO":
         """Require parent-first rows from one source-qualified group.
@@ -676,8 +695,8 @@ class WorkflowListVisibilityOutcomeDAO(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
     action: Literal["dismiss", "show"] = Field(description="Requested operation.")
-    outcome: Literal["changed", "unchanged", "unknown", "ambiguous", "unavailable"] = Field(
-        description="Closed result."
+    outcome: Literal["changed", "unchanged", "unknown", "ambiguous", "unavailable", "running"] = Field(
+        description="Closed result; running means that only live groups matched a dismiss and all stay listed."
     )
     changed_groups: int = Field(default=0, ge=0, description="Changed flags, not rows.")
     target_id: Optional[str] = Field(default=None, description="Validated alias.")
@@ -696,6 +715,8 @@ class WorkflowListVisibilityOutcomeDAO(BaseModel):
             raise ValueError("only changed outcomes have positive changed_groups")
         if self.outcome in {"unknown", "ambiguous"} and self.target_id is None:
             raise ValueError("unknown and ambiguous outcomes require a target")
+        if self.outcome == "running" and self.action != "dismiss":
+            raise ValueError("only a dismiss is refused for running groups")
         return self
 
     @property
@@ -707,6 +728,8 @@ class WorkflowListVisibilityOutcomeDAO(BaseModel):
             return f"No workflow {self.target_id} in this session list."
         if self.outcome == "ambiguous":
             return f"Workflow {self.target_id} is ambiguous; use its workflow ID."
+        if self.outcome == "running":
+            return self._running_line()
         if self.outcome == "changed":
             return self._changed_line()
         if self.action == "show":
@@ -714,6 +737,12 @@ class WorkflowListVisibilityOutcomeDAO(BaseModel):
         if self.target_id is not None:
             return f"Workflow {self.target_id} is already hidden."
         return "No visible workflow groups to hide."
+
+    def _running_line(self) -> str:
+        """Say that running workflows were kept in the list."""
+        if self.target_id is not None:
+            return f"Workflow {self.target_id} is still running and stays listed."
+        return "No ended workflow groups to hide. Running workflows stay listed."
 
     def _changed_line(self) -> str:
         """Describe changed groups without claiming execution changed."""

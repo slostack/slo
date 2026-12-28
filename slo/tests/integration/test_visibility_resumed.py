@@ -342,6 +342,21 @@ class ResumeUI:
         )
         await self.ui.acknowledged(text)
 
+    async def fail_again(self) -> None:
+        """End the resumed workflow, because the list keeps a running one, and wait for its row."""
+        await self.store.update_state(
+            owner_session_id="legacy-owner", workflow_id="wf-legacy", state="failed"
+        )
+        coordinator: Optional[WorkflowProgressCoordinator] = self.ui.app._workflow_progress_coordinator
+        assert coordinator is not None
+        coordinator.request_refresh()
+        await wait_for_condition(
+            pilot=self.ui.pilot,
+            predicate=lambda: [row.row.status for row in self.ui.app.query(SubAgentFleetRow)][:1]
+            == ["failed"],
+            description="the resumed workflow is listed as failed",
+        )
+
 
 @asynccontextmanager
 async def hidden_resume(root: Path, *, current: bool, fail: bool = False) -> AsyncIterator[ResumeUI]:
@@ -401,6 +416,7 @@ async def test_show_after_resume_restores_same_rows(tmp_path: Path, current: boo
     async with hidden_resume(tmp_path, current=current) as case:
         await case.resume()
         await case.ui.rows(2)
+        await case.fail_again()
         await case.ui.hide()
         await case.ui.command("/workflows tui show")
         await case.ui.rows(2)
@@ -413,6 +429,7 @@ async def test_show_after_resume_neither_relaunches_nor_writes(tmp_path: Path, c
     async with hidden_resume(tmp_path, current=current) as case:
         await case.resume()
         await case.ui.rows(2)
+        await case.fail_again()
         persisted = tree_state(tmp_path / "history")
         await case.ui.hide()
         await case.ui.command("/workflows tui show")

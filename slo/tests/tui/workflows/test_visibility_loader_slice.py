@@ -144,9 +144,13 @@ async def test_hidden_loader_lifetime_follows_committed_groups(tmp_path: Path, s
     """Hidden observations release progress adapters unless a visible group still needs one."""
     root = tmp_path / "history"
     files = _Files(root=root)
-    await files.handle(handle=_handle(workflow_id="wf-a", orchestrator_session_id="orch-a"))
+    await files.handle(
+        handle=_handle(workflow_id="wf-a", orchestrator_session_id="orch-a", state="completed")
+    )
     if shared_visible:
-        await files.handle(handle=_handle(workflow_id="wf-b", orchestrator_session_id="orch-a"))
+        await files.handle(
+            handle=_handle(workflow_id="wf-b", orchestrator_session_id="orch-a", state="completed")
+        )
     files.context(parent="orch-a", child="child-a", prompt="Task: Inspect original assignment")
     files.fleet(parent="orch-a", entries=[_entry(session_id="child-a", execution_id="")], run_id=None)
     capture = root / "orch-a" / "children" / "child-a" / "stdout.jsonl"
@@ -279,7 +283,7 @@ async def test_restored_membership_distinguishes_loss_from_removal(
     """Lost evidence retains exact membership; only an owned valid omission removes it."""
     root = tmp_path / "history"
     files = _Files(root=root)
-    handle = _handle(workflow_id="wf-a", orchestrator_session_id="orch-a")
+    handle = _handle(workflow_id="wf-a", orchestrator_session_id="orch-a", state="completed")
     handle_path = await files.handle(handle=handle)
     entry = _entry(session_id="child-a", execution_id=_EXEC_A if modern else "")
     files.fleet(parent="orch-a", entries=[entry], run_id=_RUN if modern else None)
@@ -395,7 +399,7 @@ async def test_exact_workflow_precedes_alias_and_owner_selects_all_batches(
     """Exact workflow wins; an owner alias spans attached batches unless detached collides."""
     root = tmp_path / "history"
     files = _Files(root=root)
-    supplier = _Supplier(snapshot=_attached(entries=(_entry(session_id="child"),)))
+    supplier = _Supplier(snapshot=_attached(entries=(_entry(session_id="child", status="completed"),)))
     service = DetachedWorkflowAppService(
         workflow_handle_store=WorkflowHandleStore(history_root=root),
         owner_session_id=_OWNER,
@@ -404,13 +408,21 @@ async def test_exact_workflow_precedes_alias_and_owner_selects_all_batches(
     )
     await service.load_session_snapshot()
     service.apply_list_visibility(request=WorkflowListVisibilityRequestDAO(action="dismiss"))
-    supplier.snapshot = _attached(entries=(_entry(session_id="child"),), dispatch_id=_DISPATCH_2, sequence=2)
+    supplier.snapshot = _attached(
+        entries=(_entry(session_id="child", status="completed"),), dispatch_id=_DISPATCH_2, sequence=2
+    )
     await service.load_session_snapshot()
     service.apply_list_visibility(request=WorkflowListVisibilityRequestDAO(action="show"))
     await files.handle(
-        handle=_handle(workflow_id="wf-alias", orchestrator_session_id=_OWNER if collision else "wf-other")
+        handle=_handle(
+            workflow_id="wf-alias",
+            orchestrator_session_id=_OWNER if collision else "wf-other",
+            state="completed",
+        )
     )
-    await files.handle(handle=_handle(workflow_id="wf-other", orchestrator_session_id="third"))
+    await files.handle(
+        handle=_handle(workflow_id="wf-other", orchestrator_session_id="third", state="completed")
+    )
     initial = await service.load_session_snapshot()
     exact = service.apply_list_visibility(
         request=WorkflowListVisibilityRequestDAO(action="dismiss", target_id="wf-other")
@@ -438,7 +450,12 @@ async def test_exact_workflow_id_equal_to_owner_precedes_attached_alias(tmp_path
     root = tmp_path / "history"
     files = _Files(root=root)
     await files.handle(
-        handle=_handle(workflow_id=owner, owner_session_id=owner, orchestrator_session_id="other-parent")
+        handle=_handle(
+            workflow_id=owner,
+            owner_session_id=owner,
+            orchestrator_session_id="other-parent",
+            state="completed",
+        )
     )
     service = DetachedWorkflowAppService(
         workflow_handle_store=WorkflowHandleStore(history_root=root),
@@ -560,7 +577,9 @@ async def test_detached_show_retains_missing_fleet_without_writing(tmp_path: Pat
     """Restore offline immediately, then retain lost membership through a real read."""
     root = tmp_path / "history"
     files = _Files(root=root)
-    await files.handle(handle=_handle(workflow_id="wf-a", orchestrator_session_id="orch-a"))
+    await files.handle(
+        handle=_handle(workflow_id="wf-a", orchestrator_session_id="orch-a", state="completed")
+    )
     files.fleet(parent="orch-a", entries=[_entry(session_id="child-a", execution_id="")], run_id=None)
     factory = RecordingLoaderFactory()
     service = DetachedWorkflowAppService(
@@ -606,7 +625,7 @@ async def test_failed_handle_admission_preserves_complete_membership(tmp_path: P
     """Untrusted ownership must not admit a changed but readable fleet."""
     root = tmp_path / "history"
     files = _Files(root=root)
-    handle = _handle(workflow_id="wf-a", orchestrator_session_id="orch-a")
+    handle = _handle(workflow_id="wf-a", orchestrator_session_id="orch-a", state="completed")
     path = await files.handle(handle=handle)
     files.fleet(parent="orch-a", entries=[_entry(session_id="child-a", execution_id="")], run_id=None)
     service = DetachedWorkflowAppService(
@@ -642,7 +661,9 @@ async def test_candidate_does_not_publish_before_commit(tmp_path: Path) -> None:
     """A pre-show read cannot publish newly discovered ownership or freshness."""
     root = tmp_path / "history"
     files = _Files(root=root)
-    await files.handle(handle=_handle(workflow_id="wf-a", orchestrator_session_id="orch-a"))
+    await files.handle(
+        handle=_handle(workflow_id="wf-a", orchestrator_session_id="orch-a", state="completed")
+    )
     files.fleet(parent="orch-a", entries=[_entry(session_id="child-a", execution_id="")], run_id=None)
     loader = GatedLoader(
         config=HeadlessWorkflowVisualizerConfigDAO(session_reference="orch-a"),
@@ -701,7 +722,12 @@ async def test_show_stops_old_observation_before_next_child_enrichment(tmp_path:
     history = FilesystemSessionHistoryStore(root=tmp_path / "history")
     loader = GatedEnrichment(store=history)
     supplier = _Supplier(
-        snapshot=_attached(entries=(_entry(session_id="child-a"), _entry(session_id="child-b")))
+        snapshot=_attached(
+            entries=(
+                _entry(session_id="child-a", status="completed"),
+                _entry(session_id="child-b", status="completed"),
+            )
+        )
     )
 
     def factory(*, parent_session_id: str, history_store: SessionHistoryStoreProtocol) -> GatedEnrichment:
@@ -734,7 +760,9 @@ async def test_progress_captured_before_visibility_change_is_refused(tmp_path: P
     """A hidden selection is removed; restored selection cannot adopt old progress."""
     root = tmp_path / "history"
     files = _Files(root=root)
-    await files.handle(handle=_handle(workflow_id="wf-a", orchestrator_session_id="orch-a"))
+    await files.handle(
+        handle=_handle(workflow_id="wf-a", orchestrator_session_id="orch-a", state="completed")
+    )
     files.fleet(parent="orch-a", entries=[_entry(session_id="child-a", execution_id="")], run_id=None)
     history = FilesystemSessionHistoryStore(root=root)
     loader = GatedProgress(
@@ -836,7 +864,9 @@ async def test_shared_parent_targeting_and_captured_progress_use_projected_workf
     root = tmp_path / "history"
     files = _Files(root=root)
     for workflow_id in ("wf-a", "wf-b"):
-        await files.handle(handle=_handle(workflow_id=workflow_id, orchestrator_session_id="orch-a"))
+        await files.handle(
+            handle=_handle(workflow_id=workflow_id, orchestrator_session_id="orch-a", state="completed")
+        )
     files.fleet(parent="orch-a", entries=[_entry(session_id="child-a", execution_id="")], run_id=None)
     history = FilesystemSessionHistoryStore(root=root)
     loader = GatedProgress(

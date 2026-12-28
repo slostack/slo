@@ -138,6 +138,31 @@ class RunningVisibility:
         editor.text = text
         await self.pilot.press("enter")
 
+    async def end_workflows(self) -> None:
+        """Stall the detached workflow and fail the attached batch, so that both can be dismissed.
+
+        Neither status expires, so all four painted rows stay until a test hides them.
+        """
+        await WorkflowHandleStore(history_root=self.root).update_state(
+            owner_session_id="visibility-owner", workflow_id="wf-detached", state="stalled"
+        )
+        self.factory.batch = self.factory.batch.model_copy(
+            update={
+                "entries": tuple(
+                    entry.model_copy(update={"status": "failed"}) for entry in self.factory.batch.entries
+                )
+            }
+        )
+        coordinator = self.app._workflow_progress_coordinator
+        assert coordinator is not None
+        coordinator.request_refresh()
+        await wait_for_condition(
+            pilot=self.pilot,
+            predicate=lambda: len(self.rows) == 4
+            and {row.status for row in self.rows if row.role == "orchestrator"} == {"failed", "stalled"},
+            description="both workflows are listed as ended",
+        )
+
     async def hide(self) -> None:
         await self.command("/workflows tui dismiss")
         await wait_for_condition(
@@ -159,9 +184,24 @@ class RunningVisibility:
 
 @asynccontextmanager
 async def running_visibility(
-    tmp_path: Path, *, theme: str = "slo-default", size: tuple[int, int] = (120, 40)
+    tmp_path: Path,
+    *,
+    theme: str = "slo-default",
+    size: tuple[int, int] = (120, 40),
+    ended: bool = True,
 ) -> AsyncIterator[RunningVisibility]:
-    """Create fresh real workflow service state for each independently collected test."""
+    """Create fresh real workflow service state for each independently collected test.
+
+    Args:
+        tmp_path (Path): Test-owned root of the history and the session.
+        theme (str, optional): Textual theme name. Defaults to "slo-default".
+        size (tuple[int, int], optional): Terminal size. Defaults to (120, 40).
+        ended (bool, optional): End both workflows after their running rows are painted,
+            because only ended workflows can be dismissed. Defaults to True.
+
+    Yields:
+        RunningVisibility: The mounted app with four listed rows.
+    """
     root = tmp_path / "detached-history"
     files = _Files(root=root)
     await files.handle(
@@ -211,7 +251,10 @@ async def running_visibility(
             predicate=lambda: len(panel.query(SubAgentFleetRow)) == 4,
             description="four running fleet rows are mounted",
         )
-        yield RunningVisibility(app, pilot, factory, root)
+        ui = RunningVisibility(app, pilot, factory, root)
+        if ended:
+            await ui.end_workflows()
+        yield ui
 
 
 @pytest.mark.parametrize("theme", ["slo-default"])
@@ -219,10 +262,27 @@ async def running_visibility(
 async def test_running_fleet_is_painted_and_editor_focused(
     tmp_path: Path, theme: str, size: tuple[int, int]
 ) -> None:
-    async with running_visibility(tmp_path, theme=theme, size=size) as ui:
+    async with running_visibility(tmp_path, theme=theme, size=size, ended=False) as ui:
         painted = await wait_until_painted(pilot=ui.pilot, widget=ui.panel, text="Ongoing workflow tasks")
         assert "Ongoingworkflowtasks" in painted
         assert ui.app.focused is ui.app.query_one(PromptInputComponent)
+
+
+async def test_dismiss_keeps_running_workflows_listed(tmp_path: Path) -> None:
+    """Only the already completed workflow hides; both running workflows keep their rows."""
+    async with running_visibility(tmp_path, ended=False) as ui:
+        listed = tuple(row.key for row in ui.rows)
+        for expected in (
+            "Hidden 1 workflow group(s). Execution continues. Use /workflows tui show to restore.",
+            "No ended workflow groups to hide. Running workflows stay listed.",
+        ):
+            await ui.command("/workflows tui dismiss")
+            await wait_for_condition(
+                pilot=ui.pilot,
+                predicate=lambda: any(line == expected for line, _ in ui.app._chat_transcript._adapter.lines),
+                description=f"command acknowledged: {expected}",
+            )
+            assert tuple(row.key for row in ui.rows) == listed
 
 
 @pytest.mark.parametrize("size", [(60, 20), (80, 24), (120, 40)])

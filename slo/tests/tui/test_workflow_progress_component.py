@@ -960,3 +960,39 @@ class TestListProjection:
             assert scheduler.timers[-1].is_stopped is True
             await scheduler.timers[-1].fire()
             assert component.display is False
+
+
+class TestSummarizedWorkflowSubAgents:
+    """Right and Left show and hide a summarized workflow's sub-agent rows at once."""
+
+    @pytest.mark.asyncio
+    async def test_right_shows_the_rows_until_left_hides_them_without_reading_data(
+        self, tmp_path: Path
+    ) -> None:
+        """The rows appear below the line, survive a refresh, and leave with the line highlighted."""
+        app: SloTUI = SloTUI(session=_build_session(workdir=tmp_path))
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            # One aborted and seven running sub-agents: past the limit, so one summary line.
+            await _populated_app(app=app, pilot=pilot, children=8)
+            orchestrator_id: str = app._session.session_id
+            assert list(_rows(app=app)) == [orchestrator_id]
+            app.query_one(WorkflowProgressComponent).focus_sessions()
+            reads_before: int = _supplier(app=app).calls
+
+            await pilot.press("right")
+            await pilot.pause()
+            shown_sessions: list[str] = [orchestrator_id, *(f"child-{index:02d}" for index in range(8))]
+            assert list(_rows(app=app)) == shown_sessions
+            assert _supplier(app=app).calls == reads_before
+
+            await _refresh(app=app, pilot=pilot)
+            assert list(_rows(app=app)) == shown_sessions
+
+            reads_before = _supplier(app=app).calls
+            await pilot.press("down", "down", "left")
+            await pilot.pause()
+            assert list(_rows(app=app)) == [orchestrator_id]
+            assert _supplier(app=app).calls == reads_before
+            assert app.query_one(WorkflowProgressComponent).is_session_list_focused() is True
+            assert _row_widget(app=app, session_id=orchestrator_id).highlighted is True

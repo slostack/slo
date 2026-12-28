@@ -266,7 +266,7 @@ _DEFAULT_COMMANDS: list[SlashCommandSpecDAO] = [
         name="workflows",
         description=(
             "list detached workflows; abort <id>; dismiss <id>; resume <id>; "
-            "tui dismiss [<id>] hides displayed groups; tui show restores them"
+            "tui dismiss [<id>] hides ended groups; tui show restores them"
         ),
         aliases=["wf"],
         argument_mode="enumerated",

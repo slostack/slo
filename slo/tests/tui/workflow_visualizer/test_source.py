@@ -11,7 +11,7 @@ from src.agents.slo_agent.orchestrator.dao import SubAgentStatusDAO
 from src.tui.workflow_visualizer.dao import AgentDetailsDAO, AgentErrorOutputDAO
 from src.tui.workflow_visualizer.source import WorkflowVisualizerSource
 from src.tui.workflow_visualizer_loader import (
-    HeadlessWorkflowVisualizerConfigDAO,
+    WorkflowVisualizerConfigDAO,
     WorkflowVisualizerLoader,
 )
 from src.tui.workflows.dao import (
@@ -41,7 +41,7 @@ def source(history_files: WorkflowHistoryFiles) -> WorkflowVisualizerSource:
     """Read that workflow with the real loader over the real store."""
     return WorkflowVisualizerSource(
         loader=WorkflowVisualizerLoader(
-            config=HeadlessWorkflowVisualizerConfigDAO(session_reference=PARENT_SESSION_ID),
+            config=WorkflowVisualizerConfigDAO(session_reference=PARENT_SESSION_ID),
             store=FilesystemSessionHistoryStore(root=history_files.root),
         )
     )

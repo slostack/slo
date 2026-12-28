@@ -32,7 +32,7 @@ from src.tui.workflow_visualizer.source import WorkflowVisualizerSource
 from src.tui.workflow_visualizer.widgets.agent_pane import AgentPane
 from src.tui.workflow_visualizer.widgets.workflow_header import WorkflowHeader
 from src.tui.workflow_visualizer_loader import (
-    HeadlessWorkflowVisualizerConfigDAO,
+    WorkflowVisualizerConfigDAO,
     WorkflowVisualizerLoader,
 )
 from src.tui.workflows.abort_confirmation_screen import AbortConfirmationScreen
@@ -83,7 +83,7 @@ class WorkflowVisualizerApp(App[None]):
     def __init__(
         self,
         *,
-        config: HeadlessWorkflowVisualizerConfigDAO,
+        config: WorkflowVisualizerConfigDAO,
         loader: Optional[WorkflowVisualizerLoader] = None,
         gateway: Optional[ChannelGateway] = None,
         theme_name: str = DEFAULT_SLO_THEME_NAME,
@@ -91,7 +91,7 @@ class WorkflowVisualizerApp(App[None]):
         """Assemble the widgets and the source; nothing is read before the app mounts.
 
         Args:
-            config (HeadlessWorkflowVisualizerConfigDAO): Session reference and refresh options.
+            config (WorkflowVisualizerConfigDAO): Session reference and refresh options.
             loader (Optional[WorkflowVisualizerLoader], optional): Reader of the workflow's
                 files; one over the default history store when None.
             gateway (Optional[ChannelGateway], optional): Unopened message queue; the default
@@ -102,7 +102,7 @@ class WorkflowVisualizerApp(App[None]):
         for theme in SLO_THEMES:
             self.register_theme(theme)
         self.theme = theme_name
-        self._config: HeadlessWorkflowVisualizerConfigDAO = config
+        self._config: WorkflowVisualizerConfigDAO = config
         self._source: WorkflowVisualizerSource = WorkflowVisualizerSource(
             loader=loader if loader is not None else WorkflowVisualizerLoader(config=config)
         )

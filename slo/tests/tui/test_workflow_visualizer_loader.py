@@ -9,11 +9,16 @@ import os
 import threading
 from pathlib import Path
 from typing import Optional
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
 
 import pytest
 
-from src.agents.slo_agent.history.dao import SessionHistoryEventDAO
+from src.agents.slo_agent.history.dao import (
+    SessionHistoryEventDAO,
+    SessionHistoryEventPayloadDAO,
+    SessionHistoryMetadataDAO,
+)
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.orchestrator.dao import (
     ChildExecutionEvidenceDAO,
@@ -30,12 +35,13 @@ from src.tui.jsonl_tail import JsonlTail
 from src.tui.workflows.dao import SessionProgressSnapshotDAO, WorkflowSessionKeyDAO, WorkflowSessionRowDAO
 from src.tui.workflow_visualizer_loader import (
     ChildSessionSummaryDAO,
-    HeadlessWorkflowVisualizerConfigDAO,
+    WorkflowVisualizerConfigDAO,
     OrchestratorNodeDAO,
     WorkflowDataDAO,
     WorkflowSessionNotFoundError,
     WorkflowVisualizerLoader,
     _CaptureView,
+    _ObservationLimitError,
     _ObservationReader,
 )
 from tests.tui.workflow_history_files import (
@@ -53,7 +59,7 @@ def _loader(*, root: Path) -> WorkflowVisualizerLoader:
     store: MagicMock = MagicMock()
     store.root = root
     return WorkflowVisualizerLoader(
-        config=HeadlessWorkflowVisualizerConfigDAO(session_reference="parent", follow=False),
+        config=WorkflowVisualizerConfigDAO(session_reference="parent", follow=False),
         store=store,
     )
 
@@ -188,7 +194,7 @@ _MIB: int = 1024 * 1024
 def _observer(*, root: Path) -> WorkflowVisualizerLoader:
     """Build a loader over a real store with an exact parent id."""
     return WorkflowVisualizerLoader(
-        config=HeadlessWorkflowVisualizerConfigDAO(session_reference=_PARENT, follow=False),
+        config=WorkflowVisualizerConfigDAO(session_reference=_PARENT, follow=False),
         store=FilesystemSessionHistoryStore(root=root),
     )
 
@@ -1312,7 +1318,7 @@ async def test_tagged_summary_wins_over_complete_context(tmp_path: Path) -> None
         ]
     )
     loader = WorkflowVisualizerLoader(
-        config=HeadlessWorkflowVisualizerConfigDAO(session_reference=_PARENT, follow=False),
+        config=WorkflowVisualizerConfigDAO(session_reference=_PARENT, follow=False),
         store=FilesystemSessionHistoryStore(root=tmp_path),
     )
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
@@ -1332,7 +1338,7 @@ async def test_tagged_summary_wins_over_complete_context(tmp_path: Path) -> None
 def _loader_for(*, root: Path, session_reference: str) -> WorkflowVisualizerLoader:
     """Build a loader over a real store for a session id or name."""
     return WorkflowVisualizerLoader(
-        config=HeadlessWorkflowVisualizerConfigDAO(session_reference=session_reference, follow=False),
+        config=WorkflowVisualizerConfigDAO(session_reference=session_reference, follow=False),
         store=FilesystemSessionHistoryStore(root=root),
     )
 
@@ -1568,3 +1574,743 @@ async def test_recorded_launch_data_is_read_for_both_kinds_of_agent(layout: Work
         "inactivity_timeout_seconds": 7200.0,
         "system_prompt": "You test.",
     }
+
+
+# ---------------------------------------------------------------------------
+# Config, resolving, child discovery and launch files (sub-specs 53.a.5, 54.a.4)
+# ---------------------------------------------------------------------------
+
+
+def _config(
+    *,
+    session_reference: str = "session-abc",
+    follow: bool = False,
+    refresh_seconds: float = 1.0,
+) -> WorkflowVisualizerConfigDAO:
+    """Build a visualizer config for tests.
+
+    Args:
+        session_reference (str): Session id or name to inspect.
+        follow (bool): Follow mode flag.
+        refresh_seconds (float): Polling cadence.
+
+    Returns:
+        WorkflowVisualizerConfigDAO: Config DAO.
+    """
+    return WorkflowVisualizerConfigDAO(
+        session_reference=session_reference,
+        follow=follow,
+        refresh_seconds=refresh_seconds,
+    )
+
+
+def _event(
+    *,
+    kind: str = "user_message",
+    metadata: Optional[dict] = None,
+    session_id: str = "parent-session",
+) -> SessionHistoryEventDAO:
+    """Build a minimal session history event.
+
+    Args:
+        kind (str): Event kind.
+        metadata (Optional[dict]): Payload metadata.
+        session_id (str): Owning session id.
+
+    Returns:
+        SessionHistoryEventDAO: Test event.
+    """
+    payload = SessionHistoryEventPayloadDAO(
+        metadata=metadata or {},
+    )
+    return SessionHistoryEventDAO(
+        session_id=session_id,
+        turn_id=str(uuid4()),
+        kind=kind,  # type: ignore[arg-type]
+        payload=payload,
+    )
+
+
+def _spawned_event(*, child_id: str, task_id: str = "task-1") -> SessionHistoryEventDAO:
+    """Build a ``sub_agent_spawned`` event.
+
+    Args:
+        child_id (str): Child session id.
+        task_id (str): Pool task id.
+
+    Returns:
+        SessionHistoryEventDAO: Spawned event.
+    """
+    return _event(
+        kind="sub_agent_spawned",
+        metadata={"sub_agent_id": child_id, "task_id": task_id},
+    )
+
+
+def _completed_event(
+    *,
+    child_id: str,
+    terminal_kind: str = "sub_agent_completed",
+) -> SessionHistoryEventDAO:
+    """Build a ``sub_agent_completed`` event.
+
+    Args:
+        child_id (str): Child session id.
+        terminal_kind (str): Terminal kind stored in metadata.
+
+    Returns:
+        SessionHistoryEventDAO: Completed event.
+    """
+    return _event(
+        kind="sub_agent_completed",
+        metadata={"sub_agent_id": child_id, "terminal_kind": terminal_kind},
+    )
+
+
+def _mock_store(
+    *,
+    resolved_id: str = "parent-session",
+    events: Optional[list[SessionHistoryEventDAO]] = None,
+    metadata: Optional[SessionHistoryMetadataDAO] = None,
+    child_exists: bool = False,
+    root: Optional[Path] = None,
+) -> MagicMock:
+    """Build a mock ``FilesystemSessionHistoryStore`` for unit tests.
+
+    Args:
+        resolved_id (str): Value returned by ``resolve_session_reference``.
+        events (Optional[list[SessionHistoryEventDAO]]): Events to return.
+        metadata (Optional[SessionHistoryMetadataDAO]): Metadata to return.
+        child_exists (bool): Return value for ``session_exists``.
+        root (Optional[Path]): Store root for capture-file probing.
+
+    Returns:
+        MagicMock: Configured mock store.
+    """
+    store = MagicMock()
+    store.resolve_session_reference = AsyncMock(return_value=resolved_id)
+    store.read_metadata = AsyncMock(return_value=metadata)
+    store.load_events = AsyncMock(return_value=events or [])
+    store.session_exists = AsyncMock(return_value=child_exists)
+    store.root = root or Path("/tmp/test-store")
+    return store
+
+
+def _observation_loader(*, root: Path, parent: str = "parent-x") -> WorkflowVisualizerLoader:
+    """Build a loader over a real store that observes ``parent`` by exact id."""
+    return WorkflowVisualizerLoader(
+        config=_config(session_reference=parent),
+        store=FilesystemSessionHistoryStore(root=root),
+    )
+
+
+class TestWorkflowVisualizerConfigDAO:
+    """Config DAO construction and defaults."""
+
+    def test_defaults_are_set_correctly(self) -> None:
+        """follow defaults True, refresh_seconds 2.0."""
+        cfg = WorkflowVisualizerConfigDAO(session_reference="abc")
+
+        assert cfg.follow is True
+        assert cfg.refresh_seconds == 2.0
+
+    def test_all_fields_set_explicitly(self) -> None:
+        """All fields accepted and stored."""
+        cfg = WorkflowVisualizerConfigDAO(
+            session_reference="my-ref",
+            follow=False,
+            refresh_seconds=2.5,
+        )
+
+        assert cfg.session_reference == "my-ref"
+        assert cfg.follow is False
+        assert cfg.refresh_seconds == 2.5
+
+
+class TestWorkflowVisualizerLoaderResolveParentSessionId:
+    """Session reference resolution."""
+
+    @pytest.mark.asyncio
+    async def test_resolves_session_reference_via_store(self) -> None:
+        """Passes ``config.session_reference`` to the store."""
+        store = _mock_store(resolved_id="canonical-uuid")
+        loader = WorkflowVisualizerLoader(
+            config=_config(session_reference="my-name"),
+            store=store,
+        )
+
+        result: str = await loader._resolve_parent_session_id()
+
+        store.resolve_session_reference.assert_called_once_with(
+            reference="my-name",
+        )
+        assert result == "canonical-uuid"
+
+    @pytest.mark.asyncio
+    async def test_passes_id_reference_directly(self) -> None:
+        """When passed a uuid reference, the store receives it unchanged."""
+        the_id: str = str(uuid4())
+        store = _mock_store(resolved_id=the_id)
+        loader = WorkflowVisualizerLoader(
+            config=_config(session_reference=the_id),
+            store=store,
+        )
+
+        result: str = await loader._resolve_parent_session_id()
+
+        assert result == the_id
+
+
+class TestDiscoverChildrenFromEvents:
+    """Child discovery from history events."""
+
+    def _loader(
+        self,
+        *,
+        store: Optional[MagicMock] = None,
+    ) -> WorkflowVisualizerLoader:
+        return WorkflowVisualizerLoader(
+            config=_config(),
+            store=store or _mock_store(),
+        )
+
+    def test_discovers_child_from_spawned_event(self) -> None:
+        """A sub_agent_spawned event yields one ChildSessionSummaryDAO."""
+        loader = self._loader()
+        child_id: str = str(uuid4())
+        events: list[SessionHistoryEventDAO] = [
+            _spawned_event(child_id=child_id, task_id="t-1"),
+        ]
+
+        result: list[ChildSessionSummaryDAO] = loader._discover_children_from_events(
+            parent_session_id="parent",
+            parent_events=events,
+        )
+
+        assert len(result) == 1
+        assert result[0].session_id == child_id
+        assert result[0].task_id == "t-1"
+        assert result[0].status == "running"
+
+    def test_completed_event_updates_status(self) -> None:
+        """A sub_agent_completed event transitions child status to completed."""
+        loader = self._loader()
+        child_id: str = str(uuid4())
+        events: list[SessionHistoryEventDAO] = [
+            _spawned_event(child_id=child_id),
+            _completed_event(child_id=child_id, terminal_kind="sub_agent_completed"),
+        ]
+
+        result: list[ChildSessionSummaryDAO] = loader._discover_children_from_events(
+            parent_session_id="parent",
+            parent_events=events,
+        )
+
+        assert result[0].status == "completed"
+
+    def test_failed_terminal_kind_maps_to_failed_status(self) -> None:
+        """terminal_kind sub_agent_failed yields status failed."""
+        loader = self._loader()
+        child_id: str = str(uuid4())
+        events: list[SessionHistoryEventDAO] = [
+            _spawned_event(child_id=child_id),
+            _completed_event(child_id=child_id, terminal_kind="sub_agent_failed"),
+        ]
+
+        result: list[ChildSessionSummaryDAO] = loader._discover_children_from_events(
+            parent_session_id="parent",
+            parent_events=events,
+        )
+
+        assert result[0].status == "failed"
+
+    def test_aborted_terminal_kind_maps_to_aborted_status(self) -> None:
+        """terminal_kind sub_agent_aborted yields status aborted."""
+        loader = self._loader()
+        child_id: str = str(uuid4())
+        events: list[SessionHistoryEventDAO] = [
+            _spawned_event(child_id=child_id),
+            _completed_event(child_id=child_id, terminal_kind="sub_agent_aborted"),
+        ]
+
+        result: list[ChildSessionSummaryDAO] = loader._discover_children_from_events(
+            parent_session_id="parent",
+            parent_events=events,
+        )
+
+        assert result[0].status == "aborted"
+
+    def test_completed_without_prior_spawned_is_ignored(self) -> None:
+        """A completed event without a matching spawned entry does not create a ghost child."""
+        loader = self._loader()
+        events: list[SessionHistoryEventDAO] = [
+            _completed_event(child_id="orphan-child"),
+        ]
+
+        result: list[ChildSessionSummaryDAO] = loader._discover_children_from_events(
+            parent_session_id="parent",
+            parent_events=events,
+        )
+
+        assert result == []
+
+    def test_duplicate_spawned_events_only_yield_one_entry(self) -> None:
+        """Duplicate sub_agent_spawned for the same child id produces one entry."""
+        loader = self._loader()
+        child_id: str = str(uuid4())
+        events: list[SessionHistoryEventDAO] = [
+            _spawned_event(child_id=child_id),
+            _spawned_event(child_id=child_id),
+        ]
+
+        result: list[ChildSessionSummaryDAO] = loader._discover_children_from_events(
+            parent_session_id="parent",
+            parent_events=events,
+        )
+
+        assert len(result) == 1
+
+
+class TestChildDirectoryDiscovery:
+    """Directory-only children come from the bounded ``children/`` scan of the group."""
+
+    async def test_returns_no_children_when_children_dir_missing(self, tmp_path: Path) -> None:
+        """No children/ directory → an available group with no children."""
+        (tmp_path / "parent-x").mkdir()
+
+        group: WorkflowDataDAO = await _observation_loader(root=tmp_path).load_observation_group()
+
+        assert (group.availability, group.children) == ("available", [])
+
+    async def test_lists_capture_directories_sorted(self, tmp_path: Path) -> None:
+        """Each child capture directory becomes one summary, sorted by name."""
+        for child_id in ("child-b", "child-a"):
+            (tmp_path / "parent-x" / "children" / child_id).mkdir(parents=True)
+
+        group: WorkflowDataDAO = await _observation_loader(root=tmp_path).load_observation_group()
+
+        assert [child.session_id for child in group.children] == ["child-a", "child-b"]
+
+    async def test_capture_presence_flags_follow_files(self, tmp_path: Path) -> None:
+        """Legacy capture flags are set only when the capture files exist."""
+        with_files: Path = tmp_path / "parent-x" / "children" / "child-a"
+        with_files.mkdir(parents=True)
+        (with_files / "stdout.jsonl").write_text("", encoding="utf-8")
+        (with_files / "stderr.jsonl").write_text("", encoding="utf-8")
+        (tmp_path / "parent-x" / "children" / "child-b").mkdir()
+
+        group: WorkflowDataDAO = await _observation_loader(root=tmp_path).load_observation_group()
+
+        flags = [(child.has_stdout_capture, child.has_stderr_capture) for child in group.children]
+        assert flags == [(True, True), (False, False)]
+
+    def test_child_names_skip_symlinks_files_and_unsafe_names(self, tmp_path: Path) -> None:
+        """Only real subdirectories with safe identifiers are child names."""
+        children: Path = tmp_path / "parent-x" / "children"
+        (children / "real").mkdir(parents=True)
+        (children / "plain-file").write_text("", encoding="utf-8")
+        (children / "bad name").mkdir()
+        (children / "linked").symlink_to(children / "real", target_is_directory=True)
+
+        names = _ObservationReader(root=tmp_path).child_names(directory=children)
+
+        assert names == ("real",)
+
+    def test_child_names_refuse_more_than_the_limit(self, tmp_path: Path) -> None:
+        """More than 2,000 entries raise instead of returning a truncated list."""
+        children: Path = tmp_path / "parent-x" / "children"
+        for index in range(2_001):
+            (children / f"c{index:04d}").mkdir(parents=True)
+
+        with pytest.raises(_ObservationLimitError):
+            _ObservationReader(root=tmp_path).child_names(directory=children)
+
+
+class TestMergeChildDiscoveries:
+    """Deduplication and merge order for child summaries."""
+
+    def test_event_entries_precede_directory_only_entries(self) -> None:
+        """Event-derived summaries appear before capture-dir-only extras."""
+        evt_child = ChildSessionSummaryDAO(session_id="from-event", status="completed")
+        dir_child = ChildSessionSummaryDAO(session_id="from-dir", status="running")
+
+        result: list[ChildSessionSummaryDAO] = WorkflowVisualizerLoader._merge_child_discoveries(
+            from_events=[evt_child],
+            from_dirs=[dir_child],
+        )
+
+        assert result[0].session_id == "from-event"
+        assert result[1].session_id == "from-dir"
+
+    def test_directory_entry_already_in_events_is_deduplicated(self) -> None:
+        """A capture-dir entry whose id already came from events is not duplicated."""
+        shared = ChildSessionSummaryDAO(session_id="shared-id", status="completed")
+        dir_duplicate = ChildSessionSummaryDAO(session_id="shared-id", status="running")
+
+        result: list[ChildSessionSummaryDAO] = WorkflowVisualizerLoader._merge_child_discoveries(
+            from_events=[shared],
+            from_dirs=[dir_duplicate],
+        )
+
+        assert len(result) == 1
+        assert result[0].status == "completed"
+
+
+class TestDetectWorkflowComplete:
+    """Terminal event detection."""
+
+    def test_run_completed_event_is_terminal(self) -> None:
+        """A run_completed event marks the workflow as complete."""
+        events: list[SessionHistoryEventDAO] = [
+            _event(kind="user_message"),
+            _event(kind="run_completed"),
+        ]
+
+        result: bool = WorkflowVisualizerLoader._detect_workflow_complete(
+            events=events,
+        )
+
+        assert result is True
+
+    def test_run_failed_event_is_terminal(self) -> None:
+        """A run_failed event marks the workflow as complete."""
+        events: list[SessionHistoryEventDAO] = [
+            _event(kind="run_failed"),
+        ]
+
+        result: bool = WorkflowVisualizerLoader._detect_workflow_complete(
+            events=events,
+        )
+
+        assert result is True
+
+    def test_no_terminal_event_returns_false(self) -> None:
+        """Only non-terminal events → workflow still growing."""
+        events: list[SessionHistoryEventDAO] = [
+            _event(kind="user_message"),
+            _event(kind="sub_agent_spawned"),
+        ]
+
+        result: bool = WorkflowVisualizerLoader._detect_workflow_complete(
+            events=events,
+        )
+
+        assert result is False
+
+    def test_empty_events_returns_false(self) -> None:
+        """Empty event list → workflow not complete."""
+        result: bool = WorkflowVisualizerLoader._detect_workflow_complete(
+            events=[],
+        )
+
+        assert result is False
+
+
+class TestWorkflowVisualizerLoaderLoad:
+    """Integration-level ``load()`` tests."""
+
+    @pytest.mark.asyncio
+    async def test_load_returns_workflow_data_dao(self) -> None:
+        """``load()`` returns a fully constructed WorkflowDataDAO."""
+        store = _mock_store(resolved_id="parent-id", events=[])
+        loader = WorkflowVisualizerLoader(config=_config(), store=store)
+
+        result: WorkflowDataDAO = await loader.load()
+
+        assert isinstance(result, WorkflowDataDAO)
+        assert result.parent_session_id == "parent-id"
+
+    @pytest.mark.asyncio
+    async def test_load_marks_complete_when_terminal_event_present(self) -> None:
+        """Workflow is complete when run_completed is in the event log."""
+        events: list[SessionHistoryEventDAO] = [
+            _event(kind="run_completed"),
+        ]
+        store = _mock_store(resolved_id="p", events=events)
+        loader = WorkflowVisualizerLoader(config=_config(), store=store)
+
+        result: WorkflowDataDAO = await loader.load()
+
+        assert result.is_complete is True
+
+    @pytest.mark.asyncio
+    async def test_load_still_growing_when_no_terminal_event(self) -> None:
+        """Workflow is not complete when no terminal event exists."""
+        events: list[SessionHistoryEventDAO] = [
+            _event(kind="user_message"),
+            _spawned_event(child_id="child-1"),
+        ]
+        store = _mock_store(resolved_id="p", events=events)
+        loader = WorkflowVisualizerLoader(config=_config(), store=store)
+
+        result: WorkflowDataDAO = await loader.load()
+
+        assert result.is_complete is False
+
+    @pytest.mark.asyncio
+    async def test_load_discovers_children_from_events(self) -> None:
+        """Children discovered from spawned events appear in the result."""
+        child_id: str = str(uuid4())
+        events: list[SessionHistoryEventDAO] = [
+            _spawned_event(child_id=child_id, task_id="t-99"),
+        ]
+        store = _mock_store(resolved_id="p", events=events)
+        loader = WorkflowVisualizerLoader(config=_config(), store=store)
+
+        result: WorkflowDataDAO = await loader.load()
+
+        assert len(result.children) == 1
+        assert result.children[0].session_id == child_id
+        assert result.children[0].task_id == "t-99"
+
+
+class TestLoadOrchestratorContext:
+    """``load_orchestrator_context`` reads and parses orchestrator_context.json."""
+
+    def test_returns_dao_when_file_exists(self, tmp_path: Path) -> None:
+        """Returns a populated DAO when the capture file is present and valid."""
+        from src.agents.slo_agent.orchestrator.context_dao import OrchestratorContextDAO
+
+        sid = "test-session"
+        session_dir = tmp_path / sid
+        session_dir.mkdir()
+        dao = OrchestratorContextDAO.build(
+            system_prompt="sys",
+            user_prompt="go",
+            model="claude-sonnet-4-6",
+        )
+        (session_dir / "orchestrator_context.json").write_bytes(dao.model_dump_json().encode())
+
+        store = _mock_store(root=tmp_path)
+        loader = WorkflowVisualizerLoader(config=_config(), store=store)
+        result = loader.load_orchestrator_context(parent_session_id=sid)
+
+        assert result is not None
+        assert result.system_prompt == "sys"
+        assert result.user_prompt == "go"
+
+    def test_returns_none_when_file_absent(self, tmp_path: Path) -> None:
+        """Returns None gracefully when orchestrator_context.json does not exist."""
+        store = _mock_store(root=tmp_path)
+        loader = WorkflowVisualizerLoader(config=_config(), store=store)
+        result = loader.load_orchestrator_context(parent_session_id="no-such-session")
+        assert result is None
+
+    def test_returns_none_on_invalid_json(self, tmp_path: Path) -> None:
+        """Returns None when the capture file contains invalid JSON."""
+        sid = "bad-session"
+        session_dir = tmp_path / sid
+        session_dir.mkdir()
+        (session_dir / "orchestrator_context.json").write_bytes(b"not-json")
+
+        store = _mock_store(root=tmp_path)
+        loader = WorkflowVisualizerLoader(config=_config(), store=store)
+        result = loader.load_orchestrator_context(parent_session_id=sid)
+        assert result is None
+
+
+class TestChildCapturePath:
+    """Child capture-path delegation."""
+
+    def test_delegates_child_directory_to_orchestration_layout(self, tmp_path: Path) -> None:
+        """Child capture paths use the shared orchestration layout vocabulary."""
+        store: MagicMock = _mock_store(root=tmp_path)
+        loader = WorkflowVisualizerLoader(config=_config(), store=store)
+        canonical_dir: Path = tmp_path / "parent" / "children" / "child"
+
+        with patch(
+            "src.tui.workflow_visualizer_loader.OrchestrationLayout.child_capture_dir",
+            return_value=canonical_dir,
+        ) as child_capture_dir:
+            path: Path = loader._child_capture_path(
+                parent_session_id="parent",
+                child_session_id="child",
+                filename="stdout.jsonl",
+            )
+
+        assert path == canonical_dir / "stdout.jsonl"
+        child_capture_dir.assert_called_once_with(
+            history_root=tmp_path,
+            parent_session_id="parent",
+            child_session_id="child",
+        )
+
+    async def test_discovery_delegates_children_directory_to_orchestration_layout(
+        self, tmp_path: Path
+    ) -> None:
+        """Group discovery uses the shared children-directory vocabulary."""
+        (tmp_path / "parent").mkdir()
+        loader = _observation_loader(root=tmp_path, parent="parent")
+        canonical_dir: Path = tmp_path / "canonical-children"
+
+        with patch(
+            "src.tui.workflow_visualizer_loader.OrchestrationLayout.children_dir",
+            return_value=canonical_dir,
+        ) as children_dir:
+            group: WorkflowDataDAO = await loader.load_observation_group()
+
+        assert group.children == []
+        children_dir.assert_called_once_with(
+            history_root=tmp_path,
+            parent_session_id="parent",
+        )
+
+
+class TestLoadSpawnContext:
+    """``load_spawn_context`` reads and parses child spawn_context.json."""
+
+    def test_returns_dao_when_file_exists(self, tmp_path: Path) -> None:
+        """Returns a populated SpawnContextDAO when the capture file is present."""
+        from src.agents.slo_agent.orchestrator.context_dao import SpawnContextDAO
+
+        parent = "p-session"
+        child = "c-session"
+        child_dir = tmp_path / parent / "children" / child
+        child_dir.mkdir(parents=True)
+        dao = SpawnContextDAO.build(
+            task_id="t1",
+            prompt="Do the thing.",
+            system_prompt="child-sys",
+            inactivity_timeout_seconds=120.0,
+            model=None,
+            reasoning_level=None,
+            cwd=None,
+        )
+        (child_dir / "spawn_context.json").write_bytes(dao.model_dump_json().encode())
+
+        store = _mock_store(root=tmp_path)
+        loader = WorkflowVisualizerLoader(config=_config(), store=store)
+        result = loader.load_spawn_context(
+            parent_session_id=parent,
+            child_session_id=child,
+        )
+
+        assert result is not None
+        assert result.task_id == "t1"
+        assert result.prompt == "Do the thing."
+
+    def test_returns_none_when_file_absent(self, tmp_path: Path) -> None:
+        """Returns None gracefully when spawn_context.json does not exist."""
+        store = _mock_store(root=tmp_path)
+        loader = WorkflowVisualizerLoader(config=_config(), store=store)
+        result = loader.load_spawn_context(
+            parent_session_id="p",
+            child_session_id="c",
+        )
+        assert result is None
+
+    def test_returns_none_on_invalid_json(self, tmp_path: Path) -> None:
+        """Returns None when spawn_context.json contains invalid JSON."""
+        parent = "p-bad"
+        child = "c-bad"
+        child_dir = tmp_path / parent / "children" / child
+        child_dir.mkdir(parents=True)
+        (child_dir / "spawn_context.json").write_bytes(b"not-valid-json")
+
+        store = _mock_store(root=tmp_path)
+        loader = WorkflowVisualizerLoader(config=_config(), store=store)
+        result = loader.load_spawn_context(
+            parent_session_id=parent,
+            child_session_id=child,
+        )
+        assert result is None
+
+
+class TestBuildChildSummaryPromptPreview:
+    """``_build_child_summary`` populates ``has_spawn_context`` and ``prompt_preview``."""
+
+    def test_preview_short_prompt_no_ellipsis(self, tmp_path: Path) -> None:
+        """Prompt shorter than 60 chars is used as-is without trailing ellipsis."""
+        from src.agents.slo_agent.orchestrator.context_dao import SpawnContextDAO
+
+        parent = "p"
+        child = "c"
+        child_dir = tmp_path / parent / "children" / child
+        child_dir.mkdir(parents=True)
+        dao = SpawnContextDAO.build(
+            task_id="t1",
+            prompt="Short prompt.",
+            system_prompt="s",
+            inactivity_timeout_seconds=60.0,
+            model=None,
+            reasoning_level=None,
+            cwd=None,
+        )
+        (child_dir / "spawn_context.json").write_bytes(dao.model_dump_json().encode())
+
+        store = _mock_store(root=tmp_path)
+        loader = WorkflowVisualizerLoader(config=_config(), store=store)
+        summary = loader._build_child_summary(
+            child_session_id=child,
+            task_id=None,
+            parent_session_id=parent,
+            status="running",
+        )
+
+        assert summary.has_spawn_context is True
+        assert summary.prompt_preview == "Short prompt."
+
+    def test_preview_long_prompt_truncated_with_ellipsis(self, tmp_path: Path) -> None:
+        """A long prompt uses the shared 150-code-point TaskPreview; the full task stays available."""
+        from src.agents.slo_agent.orchestrator.context_dao import SpawnContextDAO
+
+        parent = "p"
+        child = "c"
+        child_dir = tmp_path / parent / "children" / child
+        child_dir.mkdir(parents=True)
+        long_prompt = "x" * 200
+        dao = SpawnContextDAO.build(
+            task_id="t1",
+            prompt=long_prompt,
+            system_prompt="s",
+            inactivity_timeout_seconds=60.0,
+            model=None,
+            reasoning_level=None,
+            cwd=None,
+        )
+        (child_dir / "spawn_context.json").write_bytes(dao.model_dump_json().encode())
+
+        store = _mock_store(root=tmp_path)
+        loader = WorkflowVisualizerLoader(config=_config(), store=store)
+        summary = loader._build_child_summary(
+            child_session_id=child,
+            task_id=None,
+            parent_session_id=parent,
+            status="running",
+        )
+
+        assert summary.has_spawn_context is True
+        assert summary.prompt_preview == "x" * 149 + "…"
+        assert (summary.task_text, summary.task_text_complete) == (long_prompt, True)
+
+    def test_no_spawn_context_has_empty_preview(self, tmp_path: Path) -> None:
+        """When spawn_context.json is absent, flags and preview are default."""
+        store = _mock_store(root=tmp_path)
+        loader = WorkflowVisualizerLoader(config=_config(), store=store)
+        summary = loader._build_child_summary(
+            child_session_id="c",
+            task_id=None,
+            parent_session_id="p",
+            status="running",
+        )
+
+        assert summary.has_spawn_context is False
+        assert summary.prompt_preview == ""
+
+
+class TestWorkflowDataDAOOrchestratorContext:
+    """``WorkflowDataDAO`` carries the optional ``orchestrator_context`` field."""
+
+    def test_defaults_to_none(self) -> None:
+        """orchestrator_context is None by default."""
+        dao = WorkflowDataDAO(parent_session_id="p")
+        assert dao.orchestrator_context is None
+
+    def test_stores_context_when_provided(self) -> None:
+        """orchestrator_context is stored when supplied."""
+        from src.agents.slo_agent.orchestrator.context_dao import OrchestratorContextDAO
+
+        ctx = OrchestratorContextDAO.build(system_prompt="s", user_prompt="u", model=None)
+        dao = WorkflowDataDAO(parent_session_id="p", orchestrator_context=ctx)
+        assert dao.orchestrator_context is not None
+        assert dao.orchestrator_context.system_prompt == "s"

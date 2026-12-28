@@ -6,7 +6,7 @@ two viewers cannot drift apart. It owns presentation only: no file reads, no
 scrolling decisions and no execution state. Every RichLog write passes
 ``scroll_end=False``; the owning view decides where the reader is.
 
-Feature 94 a.3 (extracted from ``HeadlessWorkflowVisualizer``).
+Feature 94 a.3.
 """
 
 from __future__ import annotations
@@ -28,9 +28,6 @@ _REASONING_LIMIT: int = 2000
 _WRITTEN_TOOL_OUTPUT_LIMIT: int = 800
 """Characters of tool output written as a RichLog block."""
 
-_FORMATTED_TOOL_OUTPUT_LIMIT: int = 500
-"""Characters of tool output inside a single formatted Text block."""
-
 _TOOL_INPUT_LIMIT: int = 800
 """Characters of tool input written under the tool header."""
 
@@ -51,8 +48,8 @@ class WorkflowTranscriptRenderer:
         WHAT: Assistant answers and user messages render as Markdown, reasoning and
             thinking as italic, tool entries as a bold header plus clipped
             output. Unknown kinds fall back to their literal text.
-        WHO: Called by HeadlessWorkflowVisualizer's textual detail pane and by the
-            session progress modal.
+        WHO: Called by ProgressTranscript, which the visualizer's preview and the
+            session progress modal both show.
         WHEN: Once per new entry while a view paints a progress snapshot.
 
         Args:
@@ -62,85 +59,6 @@ class WorkflowTranscriptRenderer:
         writer: Callable[..., None] = cls._ENTRY_WRITERS.get(entry.kind, cls._write_fallback)
         writer(log=log, entry=entry)
         log.write(Text(_SEPARATOR, style="dim"), scroll_end=False)
-
-    @classmethod
-    def format_entry(cls, *, entry: TranscriptEntryDAO) -> Text:
-        """Format one entry as a single Rich Text block with role colours.
-
-        WHAT: Builds the textual-mode block used where one renderable per entry is
-            required (for example a plain transcript dump).
-        WHO: Called by HeadlessWorkflowVisualizer's format dispatcher.
-        WHEN: Whenever a textual-mode Text block is requested.
-
-        Args:
-            entry (TranscriptEntryDAO): Public entry to format.
-
-        Returns:
-            Text: Styled block ending with a newline.
-        """
-        block = Text()
-        if entry.kind == "user":
-            block.append("▶ User\n", style="bold")
-            cls._append_line(block=block, value=entry.content, style="")
-            return block
-        if entry.kind == "assistant":
-            return cls._format_assistant(block=block, entry=entry)
-        if entry.kind == "thinking":
-            block.append("~ Thinking\n", style="bold italic")
-            cls._append_line(
-                block=block, value=cls._clip(value=entry.content, limit=_REASONING_LIMIT), style="italic"
-            )
-            return block
-        if entry.kind == "tool":
-            block.append(f"● {entry.tool_name or 'tool'}\n", style="")
-            output: str = cls._clip(value=entry.output, limit=_FORMATTED_TOOL_OUTPUT_LIMIT)
-            cls._append_line(block=block, value=output, style="")
-            return block
-        block.append(str(entry) + "\n")
-        return block
-
-    @classmethod
-    def _format_assistant(cls, *, block: Text, entry: TranscriptEntryDAO) -> Text:
-        """Append the assistant header, optional reasoning and answer to ``block``.
-
-        Args:
-            block (Text): Empty block being built by format_entry.
-            entry (TranscriptEntryDAO): Assistant entry.
-
-        Returns:
-            Text: The completed block.
-        """
-        block.append("◀ Assistant\n", style="bold")
-        if entry.reasoning:
-            block.append("~ reasoning\n", style="bold italic")
-            block.append(entry.reasoning[:_REASONING_LIMIT] + "\n", style="italic")
-        cls._append_line(block=block, value=entry.answer or entry.content, style="")
-        return block
-
-    @staticmethod
-    def _append_line(*, block: Text, value: object, style: str) -> None:
-        """Append ``value`` plus a newline when it is non-empty.
-
-        Args:
-            block (Text): Block being built.
-            value (object): Optional body text.
-            style (str): Rich style for the body.
-        """
-        if value:
-            block.append(f"{value}\n", style=style)
-
-    @staticmethod
-    def _clip(*, value: object, limit: int) -> str:
-        """Return ``value`` as text clipped to ``limit`` characters; empty for None.
-
-        Args:
-            value (object): Optional body value.
-            limit (int): Maximum characters kept.
-
-        Returns:
-            str: Clipped text.
-        """
-        return str(value)[:limit] if value else ""
 
     @staticmethod
     def _write_user(*, log: RichLog, entry: TranscriptEntryDAO) -> None:

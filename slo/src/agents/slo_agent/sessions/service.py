@@ -3130,11 +3130,15 @@ class SloAgentSession:
             return VisualizerLaunchOutcomeDAO(status="failed")
         return await editor.invoke(argv=argv)
 
-    async def open_workflow_visualizer(self, *, parent_session_id: str) -> VisualizerLaunchOutcomeDAO:
+    async def open_workflow_visualizer(
+        self, *, parent_session_id: str, theme_name: Optional[str] = None
+    ) -> VisualizerLaunchOutcomeDAO:
         """Submit a saved workflow parent to this session's existing pane owner.
 
         Args:
             parent_session_id (str): Exact canonical workflow parent, not the TUI owner.
+            theme_name (Optional[str], optional): Theme to name in the pane command; None
+                names no theme, so the visualizer opens in the default one. Defaults to None.
 
         Returns:
             VisualizerLaunchOutcomeDAO: Fixed skipped result when eligibility is absent.
@@ -3142,6 +3146,7 @@ class SloAgentSession:
         Raises:
             asyncio.CancelledError: After the retained eligibility reads finish;
                 cancellation never reaches pane submission.
+            ValidationError: ``theme_name`` is not a plain theme name; no pane opens.
         """
         viewer = self._herdr_visualizer
         if not is_canonical_uuid_session_id(value=parent_session_id) or not self._may_open_workflow_viewer():
@@ -3163,6 +3168,7 @@ class SloAgentSession:
             request=HerdrVisualizerRequestDAO(
                 parent_session_id=parent_session_id,
                 history_root=self._history_store.root,
+                theme_name=theme_name,
             )
         )
 

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import unicodedata
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Optional, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Annotated, Literal, Optional, Protocol, runtime_checkable
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
     ValidationError,
     ModelWrapValidatorHandler,
+    StringConstraints,
     field_validator,
     model_validator,
 )
@@ -346,12 +347,18 @@ class HerdrLifecycleAcknowledgementDAO(SessionReportingStateDAO):
 
 HerdrViewerOperation = Literal["split", "rename", "run"]
 
+ViewerThemeName = Annotated[str, StringConstraints(pattern=r"^[a-z]+(-[a-z]+)*$", max_length=32)]
+"""A plain theme name: lowercase words joined by hyphens, safe to type into a shell."""
+
 
 class HerdrVisualizerRequestDAO(HerdrDAO):
     """Typed viewer request shared by attached and detached paths."""
 
     parent_session_id: str = Field(description="Requested parent session identity.")
     history_root: Path = Field(repr=False, description="Captured session history root.")
+    theme_name: Optional[ViewerThemeName] = Field(
+        default=None, description="Theme named in the viewer command; None for the default theme."
+    )
 
 
 class VisualizerLaunchOutcomeDAO(HerdrDAO):
@@ -372,6 +379,9 @@ class HerdrVisualizerAttemptDAO(HerdrDAO):
     pane_id: Optional[str] = Field(default=None, description="Pane identity only when known.")
     admitted_operations: frozenset[HerdrViewerOperation] = Field(
         default=frozenset(), description="Operations already admitted exactly once."
+    )
+    theme_name: Optional[ViewerThemeName] = Field(
+        default=None, description="Theme named in the viewer command; None for the default theme."
     )
 
     @model_validator(mode="after")

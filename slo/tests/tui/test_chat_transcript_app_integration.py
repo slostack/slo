@@ -6,6 +6,7 @@ import asyncio
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
+from typing import Optional
 from uuid import UUID, uuid4
 
 import pytest
@@ -105,7 +106,7 @@ class RecordingLauncher:
         self.launched = launched
         self.calls: list[str] = []
 
-    def __call__(self, *, parent_session_id: str) -> bool:
+    def __call__(self, *, parent_session_id: str, theme_name: Optional[str]) -> bool:
         """Record one launch without opening a terminal or starting a process."""
         self.calls.append(parent_session_id)
         return self.launched

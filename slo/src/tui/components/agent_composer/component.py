@@ -19,6 +19,9 @@ clears the input only when it still holds the admitted draft, and a failure
 shows a fixed, safe notice and keeps the draft for a retry (restoring it into an
 empty input). Unmounting cancels the worker, which never resends and never
 touches detached widgets.
+
+When the queue cannot be read, the status line says so, but only while it is
+empty: ``sending…``, a failed send and ``agent finished`` always stay (124 a.4).
 """
 
 from __future__ import annotations
@@ -41,7 +44,13 @@ from src.channels.errors import RecipientClosedError
 from src.tui.channel.agent_messenger import AgentMessenger
 from src.tui.workflows.dao import WorkflowSessionKeyDAO
 
-__all__ = ["AgentComposerComponent", "AGENT_FINISHED_NOTICE", "SENDING_NOTICE", "SEND_FAILED_NOTICE"]
+__all__ = [
+    "AgentComposerComponent",
+    "AGENT_FINISHED_NOTICE",
+    "QUEUE_UNAVAILABLE_NOTICE",
+    "SENDING_NOTICE",
+    "SEND_FAILED_NOTICE",
+]
 
 AGENT_FINISHED_NOTICE: str = "agent finished"
 """Shown, with the input disabled, once the target agent can no longer listen."""
@@ -51,6 +60,9 @@ SENDING_NOTICE: str = "sending…"
 
 SEND_FAILED_NOTICE: str = "send failed — draft kept, press ⏎ to retry"
 """Shown when a send fails for any reason other than a closed target."""
+
+QUEUE_UNAVAILABLE_NOTICE: str = "message queue unavailable · viewing still works · trying again"
+"""Shown, only on an otherwise empty status line, while the queue cannot be read."""
 
 _CLOSED_STATUS: str = "closed"
 _REFRESH_SECONDS: float = 0.5
@@ -104,6 +116,8 @@ class AgentComposerComponent(Vertical):
         self._default_force: bool = default_force
         self._finished: bool = False
         self._outstanding: Optional[ComposerSubmissionDAO] = None
+        self._status_text: str = ""  # What the status line holds now; empty means free.
+        self._is_refresh_failing: bool = False  # From the first failed refresh to the next good one.
 
     @classmethod
     def for_session(
@@ -201,8 +215,10 @@ class AgentComposerComponent(Vertical):
         """Re-read the target's status, its incoming notes and the sent rows.
 
         A closed target disables the input; the rows are rendered either way
-        so the final acks, replies and cancellations remain visible. Queue
-        failures are logged and leave the last rendering in place.
+        so the final acks, replies and cancellations remain visible. A queue
+        failure leaves the last rendering in place and shows the
+        queue-unavailable line when the status line is free; the next good
+        refresh clears that line.
         """
         try:
             status: Optional[str] = await self._messenger.agent_participant_status(
@@ -217,10 +233,13 @@ class AgentComposerComponent(Vertical):
                 limit=_MAX_ROWS,
             )
         except Exception as exc:  # noqa: BLE001 — a broken queue must not kill the modal
-            log_warning(msg=f"agent composer refresh failed: {exc}")
+            self._report_failed_refresh(error=exc)
             return
+        self._is_refresh_failing = False
         if not self.is_attached:
             return
+        if self._status_text == QUEUE_UNAVAILABLE_NOTICE:
+            self._show_status(text="")
         if status == _CLOSED_STATUS:
             self._mark_finished()
         self.query_one(".agent-composer-notes", Static).update(
@@ -229,6 +248,19 @@ class AgentComposerComponent(Vertical):
         self.query_one(".agent-composer-rows", Static).update(
             content="\n".join(self._render_row(row=row) for row in rows)
         )
+
+    def _report_failed_refresh(self, *, error: Exception) -> None:
+        """Log an outage once and show it only when the status line is empty.
+
+        Args:
+            error (Exception): Why the queue could not be read; only its class
+                name is logged.
+        """
+        if not self._is_refresh_failing:
+            log_warning(msg="agent_composer_refresh_failed", error_type=type(error).__name__)
+        self._is_refresh_failing = True
+        if self.is_attached and not self._status_text:
+            self._show_status(text=QUEUE_UNAVAILABLE_NOTICE)
 
     @staticmethod
     def _render_note(*, note: ChannelMessageDAO) -> str:
@@ -359,7 +391,7 @@ class AgentComposerComponent(Vertical):
                 self._mark_finished()
             return
         except Exception as exc:  # noqa: BLE001 — a broken queue must not kill the modal
-            log_warning(msg=f"agent composer send failed: {exc}")
+            log_warning(msg="agent_composer_send_failed", error_type=type(exc).__name__)
             if self.is_attached:
                 self._keep_failed_draft(submission=submission)
             return
@@ -403,6 +435,7 @@ class AgentComposerComponent(Vertical):
         """
         if self._finished:
             return
+        self._status_text = text
         self.query_one(".agent-composer-status", Static).update(content=text)
 
     def _mark_finished(self) -> None:
@@ -410,6 +443,7 @@ class AgentComposerComponent(Vertical):
         if self._finished:
             return
         self._finished = True
+        self._status_text = AGENT_FINISHED_NOTICE
         self.add_class("-agent-finished")
         input_widget: Input = self.query_one("#agent-composer-input", Input)
         input_widget.disabled = True

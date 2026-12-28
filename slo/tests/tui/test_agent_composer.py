@@ -9,6 +9,7 @@ transcript handles); the queue path is real end to end.
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 from collections.abc import Callable
 from functools import partial
@@ -17,24 +18,27 @@ from types import SimpleNamespace
 from typing import Optional
 from uuid import UUID, uuid4
 
+import pytest
 from textual.app import App, ComposeResult
 from textual.pilot import Pilot
 from textual.screen import Screen
 from textual.widgets import Input, Static
 
 from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_for_session
-from src.channels.dao import ChannelMessageDAO, NewMessageDAO
+from src.channels.dao import ChannelMessageDAO, NewMessageDAO, ParticipantDAO
 from src.channels.gateway import ChannelGateway
 from src.channels.repository import ChannelRepository
 from src.tui.channel.adapter import TuiChannelAdapter
 from src.tui.theme import SLO_DEFAULT_THEME
 from src.tui.components.agent_composer.component import (
     AGENT_FINISHED_NOTICE,
+    QUEUE_UNAVAILABLE_NOTICE,
     SEND_FAILED_NOTICE,
     SENDING_NOTICE,
     AgentComposerComponent,
 )
 from src.tui.workflows.dao import WorkflowSessionKeyDAO
+from tests.tui._scroll_settle import pump_until
 
 
 class _ComposerHost(App[None]):
@@ -381,6 +385,114 @@ class TestAgentComposerOutstandingSubmission:
                 assert input_widget.value == "in flight"
                 assert gateway.send_calls == 1
                 assert len(await adapter.agent_messenger.sent_to_agent(session_id=str(target))) <= 1
+        finally:
+            await gateway.close()
+
+
+class _InterruptibleGateway(_GatedSendGateway):
+    """A gated real gateway whose status read can also be made to fail, as during a queue outage."""
+
+    def __init__(self, *, repository: ChannelRepository) -> None:
+        """Wrap one real repository, readable at first.
+
+        Args:
+            repository (ChannelRepository): Real repository on a temp database.
+        """
+        super().__init__(repository=repository)
+        self.is_unavailable: bool = False
+        self.refresh_attempts: int = 0
+
+    async def find_participant(self, *, participant_id: UUID) -> Optional[ParticipantDAO]:
+        """Count the composer's status read, then fail during an outage or delegate.
+
+        Args:
+            participant_id (UUID): Participant the composer asks about.
+
+        Returns:
+            Optional[ParticipantDAO]: The participant stored in the real queue.
+
+        Raises:
+            sqlite3.OperationalError: The simulated outage is on.
+        """
+        self.refresh_attempts += 1
+        if self.is_unavailable:
+            raise sqlite3.OperationalError("unable to open /secret/path/channels.db")
+        return await super().find_participant(participant_id=participant_id)
+
+
+class TestAgentComposerQueueOutage:
+    """124 a.4 §5.4: an outage may use the status line only while it is empty."""
+
+    async def test_queue_unavailable_line_never_replaces_another_notice(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A13: the outage text comes and goes on an empty line and leaves every other text alone."""
+        repository: ChannelRepository = ChannelRepository(db_path=tmp_path / "channels.db")
+        await repository.open()
+        gateway: _InterruptibleGateway = _InterruptibleGateway(repository=repository)
+        try:
+            _adapter, composer_factory, target = await _build_composer(
+                gateway=gateway, target_session_id=str(uuid4())
+            )
+            app: _ComposerHost = _ComposerHost(composer_factory=composer_factory)
+            async with app.run_test() as pilot:
+                await _settle(pilot)
+                composer: AgentComposerComponent = app.query_one(AgentComposerComponent)
+                input_widget: Input = composer.query_one("#agent-composer-input", Input)
+
+                def _status() -> str:
+                    return str(composer.query_one(".agent-composer-status", Static).render())
+
+                async def _expect_status(expected: str) -> None:
+                    await pump_until(pilot=pilot, predicate=lambda: _status() == expected)
+                    assert _status() == expected
+
+                async def _refresh_repeatedly(*, is_unavailable: bool) -> None:
+                    """Set the outage and wait until the composer refreshed at least twice under it."""
+                    gateway.is_unavailable = is_unavailable
+                    enough: int = gateway.refresh_attempts + 3
+                    await pump_until(
+                        pilot=pilot,
+                        predicate=lambda: gateway.refresh_attempts >= enough,
+                        max_cycles=200,
+                    )
+                    assert gateway.refresh_attempts >= enough
+
+                async def _expect_outage_leaves(expected: str) -> None:
+                    await _refresh_repeatedly(is_unavailable=True)
+                    assert _status() == expected
+                    await _refresh_repeatedly(is_unavailable=False)
+                    assert _status() == expected
+
+                assert _status() == ""
+                input_widget.value = "keep me"
+                with caplog.at_level(logging.WARNING):
+                    await _refresh_repeatedly(is_unavailable=True)
+                    assert _status() == QUEUE_UNAVAILABLE_NOTICE
+                    gateway.is_unavailable = False
+                    await _expect_status("")
+                failures: list[logging.LogRecord] = [
+                    record
+                    for record in caplog.records
+                    if record.getMessage() == "agent_composer_refresh_failed"
+                ]
+                assert [record.__dict__["error_type"] for record in failures] == ["OperationalError"]
+                assert "/secret/path" not in caplog.text
+                assert input_widget.value == "keep me"
+                assert input_widget.disabled is False
+
+                await pilot.press("enter")
+                await _pump_until(pilot=pilot, event=gateway.send_started)
+                await _expect_outage_leaves(SENDING_NOTICE)
+
+                gateway.failure = sqlite3.OperationalError("database is locked")
+                gateway.release.set()
+                await _expect_status(SEND_FAILED_NOTICE)
+                await _expect_outage_leaves(SEND_FAILED_NOTICE)
+
+                await gateway.close_agent(session_id=target, reason="recipient_closed")
+                await _expect_status(AGENT_FINISHED_NOTICE)
+                await _expect_outage_leaves(AGENT_FINISHED_NOTICE)
         finally:
             await gateway.close()
 

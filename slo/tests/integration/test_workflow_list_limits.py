@@ -14,13 +14,20 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+from uuid import UUID
 
 import pytest
 from textual.pilot import Pilot
+from textual.widgets import Input
 
+from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_for_session
 from src.agents.slo_agent.history.dao import SidebarSessionDAO
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.orchestrator.dao import AttachedDispatchSnapshotDAO, SubAgentStatusDAO
+from src.channels.dao import ChannelMessageDAO
+from src.channels.gateway import ChannelGateway
+from src.channels.repository import ChannelRepository
+from src.tui.components.agent_composer.component import AgentComposerComponent
 from src.tui.components.workflow_progress.component import WorkflowProgressComponent
 from src.tui.components.workflow_progress.list_projection import (
     FINISHED_SUB_AGENT_GRACE_SECONDS,
@@ -123,10 +130,31 @@ class _LimitsUI:
         """Return every progress view on the screen stack."""
         return [screen for screen in self.app.screen_stack if isinstance(screen, SessionProgressScreen)]
 
+    async def opened_composer(self, *, key: WorkflowSessionKeyDAO) -> AgentComposerComponent:
+        """Wait until one agent's progress dialog is on top and return its message composer.
+
+        Args:
+            key (WorkflowSessionKeyDAO): Row key the dialog must show.
+
+        Returns:
+            AgentComposerComponent: The dialog's composer.
+        """
+        await wait_for_condition(
+            pilot=self.pilot,
+            predicate=lambda: [screen.key for screen in self.progress_screens()] == [key]
+            and bool(self.app.screen.query(AgentComposerComponent)),
+            description=f"the progress dialog of {key.session_id} opens with its composer",
+        )
+        return self.app.screen.query_one(AgentComposerComponent)
+
 
 @asynccontextmanager
 async def _limits_ui(
-    *, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_sidebar: bool = False
+    *,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_sidebar: bool = False,
+    channel_gateway: Optional[ChannelGateway] = None,
 ) -> AsyncIterator[_LimitsUI]:
     """Mount the real app with a test clock in the list projector.
 
@@ -135,6 +163,8 @@ async def _limits_ui(
         monkeypatch (pytest.MonkeyPatch): Disables auto-visualize.
         with_sidebar (bool, optional): Store one finished sidebar of the primary session in
             real history below ``tmp_path`` before mounting. Defaults to False.
+        channel_gateway (Optional[ChannelGateway], optional): Real message queue below
+            ``tmp_path``; the app's own default when None. Defaults to None.
 
     Yields:
         _LimitsUI: Mounted app whose first snapshot is empty.
@@ -161,6 +191,7 @@ async def _limits_ui(
         history_root=history_root,
         visualizer_launcher=launch_visualizer,
         workflow_list_projector=WorkflowListProjector(clock=clock),
+        channel_gateway=channel_gateway,
     )
     sidebar_id: str = (
         await _store_sidebar(
@@ -212,7 +243,7 @@ async def test_finished_rows_leave_the_list(tmp_path: Path, monkeypatch: pytest.
 async def test_sixth_sub_agent_switches_to_one_summary_line(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, activation: str
 ) -> None:
-    """B4-B7: five unfinished sub-agents stay listed, the sixth collapses the workflow to one line."""
+    """B4-B7: the sixth unfinished sub-agent collapses the workflow to one line that opens its dialog."""
     async with _limits_ui(tmp_path=tmp_path, monkeypatch=monkeypatch) as ui:
         five: dict[str, str] = {f"child-{index}": "running" for index in range(5)}
         ui.publish(statuses={**five, "child-done": "completed"})
@@ -225,7 +256,7 @@ async def test_sixth_sub_agent_switches_to_one_summary_line(
         [summary] = ui.rows()
         assert summary.key.session_id == ui.owner
         assert summary.sub_agent_counts == SubAgentCountsDAO(running=5, queued=1, done=1, failed=1)
-        expected_label: str = "5 sub-agents running · 1 queued · 1 done · 1 failed · Enter: open visualizer"
+        expected_label: str = "5 sub-agents running · 1 queued · 1 done · 1 failed"
         assert expected_label in _painted_text(app=ui.app, widget=ui.row_widget(session_id=ui.owner))
         assert ui.visualized == []
 
@@ -241,11 +272,63 @@ async def test_sixth_sub_agent_switches_to_one_summary_line(
             await ui.pilot.press("enter")
         await wait_for_condition(
             pilot=ui.pilot,
-            predicate=lambda: ui.visualized == [ui.owner],
-            description="the visualizer is requested for the summary line's orchestrator",
+            predicate=lambda: [screen.key for screen in ui.progress_screens()] == [summary.key],
+            description="the summary line opens its orchestrator's progress dialog",
         )
         await _settle(app=ui.app, pilot=ui.pilot)
-        assert ui.progress_screens() == []
+        assert ui.visualized == []
+
+
+async def test_message_reaches_a_sub_agent_of_a_summarized_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """From one summary line, the operator opens the orchestrator, then messages one of six sub-agents."""
+    gateway: ChannelGateway = ChannelGateway(repository=ChannelRepository(db_path=tmp_path / "channels.db"))
+    async with _limits_ui(tmp_path=tmp_path, monkeypatch=monkeypatch, channel_gateway=gateway) as ui:
+        sub_agents: list[str] = [f"child-{index}" for index in range(6)]
+        recipient_id: UUID = channel_participant_id_for_session(session_id="child-1")
+        # A running sub-agent registers itself; here only its queue identity is needed.
+        await gateway.register_agent(session_id=recipient_id, name="child-1")
+        ui.publish(statuses=dict.fromkeys(sub_agents, "running"))
+        await ui.refresh()
+        summary: WorkflowSessionRowDAO
+        [summary] = ui.rows()
+
+        ui.panel.focus_sessions()
+        await ui.pilot.press("enter")
+        orchestrator_composer: AgentComposerComponent = await ui.opened_composer(key=summary.key)
+        assert orchestrator_composer.target_agent_id == channel_participant_id_for_session(
+            session_id=ui.owner
+        )
+        await ui.pilot.press("escape")
+        await wait_for_condition(
+            pilot=ui.pilot, predicate=lambda: not ui.progress_screens(), description="the dialog closes"
+        )
+
+        await ui.pilot.press("right")
+        await wait_for_condition(
+            pilot=ui.pilot,
+            predicate=lambda: ui.session_ids() == [ui.owner, *sub_agents],
+            description="the sub-agents are listed below their summary line",
+        )
+        await ui.pilot.press("down", "down", "enter")
+        composer: AgentComposerComponent = await ui.opened_composer(
+            key=ui.row_widget(session_id="child-1").row.key
+        )
+        await ui.pilot.click(composer.query_one("#agent-composer-input", Input))
+        await ui.pilot.press(*"stop", "enter")
+
+        await wait_for_condition(
+            pilot=ui.pilot,
+            predicate=lambda: not composer.submission_outstanding
+            and composer.query_one("#agent-composer-input", Input).value == "",
+            description="the composer has sent the message",
+        )
+        stored_messages: list[ChannelMessageDAO] = await gateway.list_pending_inbound_messages(
+            recipient_id=recipient_id
+        )
+        assert [message.message_contents for message in stored_messages] == ["stop"]
+        assert ui.visualized == []
 
 
 async def test_next_workflow_starts_in_the_list_view(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -343,6 +426,8 @@ async def test_retained_batch_summary_line_opens_that_batch_progress(
     async with _limits_ui(tmp_path=tmp_path, monkeypatch=monkeypatch) as ui:
         ui.publish(statuses={f"child-{index}": "running" for index in range(6)})
         await ui.refresh()
+        ui.publish(statuses={f"child-{index}": "completed" for index in range(6)})
+        await ui.refresh()
         await ui.command(text="/workflows tui dismiss")
         ui.publish(statuses={f"next-{index}": "running" for index in range(6)}, dispatch_id=_SECOND_DISPATCH)
         await ui.refresh()
@@ -357,7 +442,7 @@ async def test_retained_batch_summary_line_opens_that_batch_progress(
         retained_line: SubAgentFleetRow
         current_line, retained_line = ui.painted_rows()
         assert "[retained batch]" not in _painted_text(app=ui.app, widget=current_line)
-        assert "[retained batch] 6 sub-agents running" in _painted_text(app=ui.app, widget=retained_line)
+        assert "[retained batch] 6 done" in _painted_text(app=ui.app, widget=retained_line)
 
         await ui.pilot.click(retained_line)
         await wait_for_condition(

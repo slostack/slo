@@ -307,6 +307,7 @@ async def test_visibility_feedback_is_exact_and_owner_scoped(
                 workflow_id=workflow_id,
                 orchestrator_session_id="shared-parent",
                 owner_session_id="feedback-owner",
+                state="completed",
             )
         )
     files.fleet(parent="shared-parent", entries=[_entry(session_id="child-b", execution_id="")], run_id=None)

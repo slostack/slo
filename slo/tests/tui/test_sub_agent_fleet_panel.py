@@ -28,7 +28,7 @@ from textual.widgets import Static, TextArea
 
 from src.tui.theme import SLO_DARK_THEME, SLO_DEFAULT_THEME
 from src.tui.widgets.sub_agent_fleet_panel import FleetSessionList, SubAgentFleetPanel
-from src.tui.widgets.sub_agent_fleet_row import SubAgentFleetRow
+from src.tui.widgets.sub_agent_fleet_row import PinnedOrchestratorLine, SubAgentFleetRow
 from src.tui.workflows.dao import (
     SubAgentCountsDAO,
     WorkflowSessionKeyDAO,
@@ -416,7 +416,7 @@ class WorkflowProgressComponent(Vertical):
 
 
 class _PanelHost(_ThemedHost):
-    """Editor above one panel, recording every ``SessionSelected`` key."""
+    """Editor above one panel, recording every message the panel posts to the app."""
 
     def __init__(self) -> None:
         """Create the editor and panel under test."""
@@ -425,6 +425,7 @@ class _PanelHost(_ThemedHost):
         self.panel: SubAgentFleetPanel = SubAgentFleetPanel()
         self.selected: list[WorkflowSessionKeyDAO] = []
         self.visualizer_requests: list[str] = []
+        self.sub_agent_toggles: list[tuple[WorkflowSessionKeyDAO, bool]] = []
 
     def compose(self) -> ComposeResult:
         """Yield the editor first so Tab moves from it into the list.
@@ -455,6 +456,15 @@ class _PanelHost(_ThemedHost):
             event (SubAgentFleetPanel.VisualizerRequested): Summary-line activation.
         """
         self.visualizer_requests.append(event.parent_session_id)
+
+    @on(SubAgentFleetPanel.SubAgentsToggled)
+    def _record_sub_agent_toggle(self, event: SubAgentFleetPanel.SubAgentsToggled) -> None:
+        """Record which workflow's sub-agent rows were asked to be shown or hidden.
+
+        Args:
+            event (SubAgentFleetPanel.SubAgentsToggled): Workflow and wanted state.
+        """
+        self.sub_agent_toggles.append((event.key, event.shown))
 
 
 def _list(*, host: _PanelHost) -> FleetSessionList:
@@ -1343,12 +1353,12 @@ def _summary_row(
     )
 
 
-async def _applied(*, pilot: Pilot, host: _RenderCostHost, rows: tuple[WorkflowSessionRowDAO, ...]) -> None:
+async def _applied(*, pilot: Pilot, host: _PanelHost, rows: tuple[WorkflowSessionRowDAO, ...]) -> None:
     """Apply rows and let the resulting refresh settle.
 
     Args:
         pilot (Pilot): Active pilot.
-        host (_RenderCostHost): Running host.
+        host (_PanelHost): Running host.
         rows (tuple[WorkflowSessionRowDAO, ...]): Rows to apply.
     """
     await host.panel.apply_snapshot(snapshot=WorkflowSessionSnapshotDAO(rows=rows))
@@ -1430,18 +1440,18 @@ class TestRenderingCost:
 
             assert _row_widgets(host=host) == [row]
             assert _painted(app=host, widget=row) == (
-                "▌◍ running    orch-1:  5 sub-agents running · 2 queued · 4 done · 1 failed · Enter: open visualizer"
+                "▌◍ running    orch-1:  5 sub-agents running · 2 queued · 4 done · 1 failed"
             )
             assert host.panel_style_updates() == []
             assert host.panel_layouts() == []
 
 
 class TestSummaryLine:
-    """A summary line names one workflow and opens its visualizer (B5, B7)."""
+    """A summary line names one workflow, whose agents it opens, lists or visualizes (B5, B7)."""
 
     @pytest.mark.asyncio
-    async def test_enter_and_click_on_a_summary_line_request_the_visualizer(self) -> None:
-        """Enter and click on summary lines post VisualizerRequested for that orchestrator only."""
+    async def test_enter_and_click_on_a_summary_line_select_its_orchestrator(self) -> None:
+        """Enter and click post SessionSelected with the line's key; Ctrl+G requests its visualizer."""
         host: _RenderCostHost = _RenderCostHost()
         rows: tuple[WorkflowSessionRowDAO, ...] = (
             _summary_row(orchestrator_session_id="orch-41", counts=SUMMARY_COUNTS),
@@ -1456,8 +1466,15 @@ class TestSummaryLine:
             await pilot.click(_row_widgets(host=host)[1])
             await pilot.pause()
 
-            assert host.visualizer_requests == ["orch-41", "orch-57"]
-            assert host.selected == []
+            assert host.selected == [rows[0].key, rows[1].key]
+            assert host.visualizer_requests == []
+
+            await pilot.press("ctrl+g")
+            await pilot.press("up", "ctrl+g")
+            await pilot.pause()
+
+            assert host.visualizer_requests == ["orch-57", "orch-41"]
+            assert host.selected == [rows[0].key, rows[1].key]
 
     @pytest.mark.asyncio
     async def test_ordinary_row_next_to_a_summary_line_still_selects_its_session(self) -> None:
@@ -1566,14 +1583,14 @@ class TestRetainedBatchSummaryLine:
             assert painted_current.startswith(f"{identity}6 sub-agents running")
             assert painted_retained.startswith(f"{identity}[retained batch] 6 sub-agents running")
             if columns == 120:
-                assert painted_current == f"{identity}{counts} · Enter: open visualizer"
-                assert painted_retained == f"{identity}[retained batch] {counts} · Enter: open progress"
+                assert painted_current == f"{identity}{counts}"
+                assert painted_retained == f"{identity}[retained batch] {counts}"
 
     @pytest.mark.asyncio
-    async def test_retained_line_selects_its_exact_batch_and_current_line_requests_the_visualizer(
+    async def test_both_lines_select_their_exact_batch_and_only_the_current_one_has_a_visualizer(
         self,
     ) -> None:
-        """Enter and click on the retained line post its composite key; the current line still visualizes."""
+        """Enter and click post each line's composite key; Ctrl+G works on the current line only."""
         host: _RenderCostHost = _RenderCostHost()
         current: WorkflowSessionRowDAO = _batch_summary_row(
             attached_dispatch_id=CURRENT_DISPATCH, retained_batch=False
@@ -1592,10 +1609,371 @@ class TestRetainedBatchSummaryLine:
 
             assert host.selected == [retained.key, retained.key]
             assert host.selected[0].attached_dispatch_id == RETAINED_DISPATCH
+            await pilot.press("ctrl+g")
+            await pilot.pause()
             assert host.visualizer_requests == []
 
-            await pilot.click(_row_widgets(host=host)[0])
+            await pilot.press("up", "enter", "ctrl+g")
             await pilot.pause()
 
+            assert host.selected == [retained.key, retained.key, current.key]
             assert host.visualizer_requests == [ORCHESTRATOR_ID]
-            assert host.selected == [retained.key, retained.key]
+
+
+# ---------------------------------------------------------------------------
+# Keys of a summarized workflow and the pinned orchestrator line
+# ---------------------------------------------------------------------------
+
+
+def _summarized_workflow(*, orchestrator_session_id: str, count: int) -> tuple[WorkflowSessionRowDAO, ...]:
+    """Build a summary line followed by its shown sub-agent rows.
+
+    Args:
+        orchestrator_session_id (str): Workflow's orchestrator session id.
+        count (int): Number of running sub-agents.
+
+    Returns:
+        tuple[WorkflowSessionRowDAO, ...]: The line, then ``<orchestrator>-sub-<index>`` rows.
+    """
+    return (
+        _summary_row(
+            orchestrator_session_id=orchestrator_session_id, counts=SubAgentCountsDAO(running=count)
+        ),
+        *(
+            _row(
+                session_id=f"{orchestrator_session_id}-sub-{index}",
+                orchestrator_session_id=orchestrator_session_id,
+                task_summary=f"task {index}",
+            )
+            for index in range(count)
+        ),
+    )
+
+
+def _heading_text(*, host: _PanelHost) -> str:
+    """Return the painted heading.
+
+    Args:
+        host (_PanelHost): Running host.
+
+    Returns:
+        str: Heading text without outer blanks.
+    """
+    return _painted(app=host, widget=host.panel.query_one(".workflow-sessions-heading", Static))
+
+
+class TestSummarizedWorkflowKeys:
+    """Right, Left and Ctrl+G act on the highlighted row's summarized workflow."""
+
+    @pytest.mark.asyncio
+    async def test_right_and_left_on_a_summary_line_ask_to_show_and_hide_its_sub_agents(self) -> None:
+        """Right asks for the highlighted workflow's rows and Left asks to hide them."""
+        host: _PanelHost = _PanelHost()
+        rows: tuple[WorkflowSessionRowDAO, ...] = (
+            _summary_row(orchestrator_session_id="orch-41", counts=SUMMARY_COUNTS),
+            _summary_row(orchestrator_session_id="orch-57", counts=SUMMARY_COUNTS),
+        )
+
+        async with host.run_test(size=(120, 30)) as pilot:
+            await _applied(pilot=pilot, host=host, rows=rows)
+            host.panel.focus_sessions()
+            await pilot.press("down", "right", "left")
+            await pilot.pause()
+
+            assert host.sub_agent_toggles == [(rows[1].key, True), (rows[1].key, False)]
+            assert _selected_session(host=host) == "orch-57"
+            assert host.selected == []
+
+    @pytest.mark.asyncio
+    async def test_shown_sub_agent_opens_itself_and_left_returns_to_its_summary_line(self) -> None:
+        """On a shown sub-agent, Enter selects it, Ctrl+G visualizes its workflow and Left hides the rows."""
+        host: _PanelHost = _PanelHost()
+        rows: tuple[WorkflowSessionRowDAO, ...] = (
+            _summary_row(orchestrator_session_id="orch-41", counts=SUMMARY_COUNTS),
+            *_summarized_workflow(orchestrator_session_id="orch-57", count=2),
+        )
+
+        async with host.run_test(size=(120, 30)) as pilot:
+            await _applied(pilot=pilot, host=host, rows=rows)
+            host.panel.focus_sessions()
+            await pilot.press("down", "down", "down", "enter", "ctrl+g")
+            await pilot.pause()
+            assert host.selected == [rows[3].key]
+            assert host.visualizer_requests == ["orch-57"]
+
+            await pilot.press("left")
+            await pilot.pause()
+            assert host.sub_agent_toggles == [(rows[1].key, False)]
+            assert _selected_session(host=host) == "orch-57"
+
+    @pytest.mark.asyncio
+    async def test_keys_do_nothing_in_a_workflow_without_a_summary_line(self) -> None:
+        """Right, Left and Ctrl+G on ordinary orchestrator and sub-agent rows post nothing."""
+        host: _PanelHost = _PanelHost()
+
+        async with host.run_test(size=(120, 30)) as pilot:
+            await host.panel.apply_snapshot(snapshot=_snapshot(session_ids=[ORCHESTRATOR_ID, "child-a"]))
+            host.panel.focus_sessions()
+            await pilot.press("right", "left", "ctrl+g", "down", "right", "left", "ctrl+g")
+            await pilot.pause()
+
+            assert _selected_session(host=host) == "child-a"
+            assert (host.sub_agent_toggles, host.visualizer_requests, host.selected) == ([], [], [])
+
+    @pytest.mark.asyncio
+    async def test_heading_names_the_keys_only_while_a_summary_line_is_listed(self) -> None:
+        """At 80 columns the heading shows every key with a summary line, and only the title without."""
+        host: _PanelHost = _PanelHost()
+        ordinary: tuple[WorkflowSessionRowDAO, ...] = (_row(session_id="child-a"),)
+
+        async with host.run_test(size=(80, 30)) as pilot:
+            await _applied(pilot=pilot, host=host, rows=ordinary)
+            assert _heading_text(host=host) == "Ongoing workflow tasks"
+
+            await _applied(
+                pilot=pilot, host=host, rows=_summarized_workflow(orchestrator_session_id="orch-41", count=1)
+            )
+            assert _heading_text(host=host) == (
+                "Ongoing workflow tasks · Enter message · ←→ sub-agents · Ctrl+G visualizer"
+            )
+
+            await _applied(pilot=pilot, host=host, rows=ordinary)
+            assert _heading_text(host=host) == "Ongoing workflow tasks"
+
+
+def _pinned_line(*, host: _PanelHost) -> PinnedOrchestratorLine:
+    """Return the panel's pinned line, displayed or not.
+
+    Args:
+        host (_PanelHost): Running host.
+
+    Returns:
+        PinnedOrchestratorLine: The line between the heading and the list.
+    """
+    return host.panel.query_one(PinnedOrchestratorLine)
+
+
+async def _scrolled(*, pilot: Pilot, host: _PanelHost, y: int) -> None:
+    """Scroll the list so that row ``y`` is the topmost visible one.
+
+    Args:
+        pilot (Pilot): Active pilot.
+        host (_PanelHost): Running host.
+        y (int): Index of the wanted topmost row.
+    """
+    _list(host=host).scroll_to(y=y, animate=False, immediate=True)
+    await pilot.pause()
+    await pilot.pause()
+    assert _list(host=host).scroll_y == y
+
+
+class TestPinnedOrchestratorLine:
+    """An orchestrator scrolled out above its sub-agents stays readable in one pinned line."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("height", [20, 24, 28, 40])
+    async def test_scrolling_past_the_orchestrator_pins_its_row_text_above_the_list(
+        self, height: int
+    ) -> None:
+        """The pinned line paints the row's text between heading and list, and covers no visible row."""
+        host: _PanelHost = _PanelHost()
+        rows: tuple[WorkflowSessionRowDAO, ...] = _summarized_workflow(
+            orchestrator_session_id="orch-41", count=12
+        )
+
+        async with host.run_test(size=(80, height)) as pilot:
+            await _applied(pilot=pilot, host=host, rows=rows)
+            pinned: PinnedOrchestratorLine = _pinned_line(host=host)
+            session_list: FleetSessionList = _list(host=host)
+            assert pinned.display is False
+            row_text: str = _painted(app=host, widget=_row_widgets(host=host)[0]).lstrip("▌")
+            painted_rows_before: int = session_list.region.intersection(host.panel.region).height
+
+            await _scrolled(pilot=pilot, host=host, y=1)
+
+            assert pinned.display is True
+            assert _painted(app=host, widget=pinned) == row_text
+            assert "orch-41:" in row_text and "12 sub-agents running" in row_text
+            heading: Static = host.panel.query_one(".workflow-sessions-heading", Static)
+            assert (heading.region.bottom, pinned.region.bottom) == (pinned.region.y, session_list.region.y)
+            assert pinned.region.height == 1
+            assert session_list.region.intersection(host.panel.region).height == painted_rows_before
+            assert _same_color(
+                actual=pinned.query_one(".fleet-row-status").styles.color.hex,
+                expected=SLO_DEFAULT_THEME.warning,
+            )
+
+            await _scrolled(pilot=pilot, host=host, y=0)
+            assert pinned.display is False
+
+    @pytest.mark.asyncio
+    async def test_pinned_line_follows_the_workflow_of_the_topmost_row(self) -> None:
+        """Each workflow's sub-agents pin their own orchestrator; an orchestrator on top pins nothing."""
+        host: _PanelHost = _PanelHost()
+        rows: tuple[WorkflowSessionRowDAO, ...] = (
+            *_summarized_workflow(orchestrator_session_id="orch-41", count=2),
+            *_summarized_workflow(orchestrator_session_id="orch-57", count=7),
+        )
+
+        async with host.run_test(size=(120, 40)) as pilot:
+            await _applied(pilot=pilot, host=host, rows=rows)
+            pinned: PinnedOrchestratorLine = _pinned_line(host=host)
+
+            await _scrolled(pilot=pilot, host=host, y=2)
+            assert pinned.display is True
+            assert "orch-41:" in _painted(app=host, widget=pinned)
+
+            await _scrolled(pilot=pilot, host=host, y=3)
+            assert pinned.display is False
+
+            await _scrolled(pilot=pilot, host=host, y=4)
+            assert pinned.display is True
+            assert "orch-57:" in _painted(app=host, widget=pinned)
+
+    @pytest.mark.asyncio
+    async def test_sub_agents_without_an_orchestrator_row_pin_nothing(self) -> None:
+        """A list of only sub-agents scrolls without a pinned line."""
+        host: _PanelHost = _PanelHost()
+
+        async with host.run_test(size=(120, 40)) as pilot:
+            await _mounted_panel(pilot=pilot, host=host, count=12)
+            await _scrolled(pilot=pilot, host=host, y=4)
+
+            assert _pinned_line(host=host).display is False
+
+    @pytest.mark.asyncio
+    async def test_an_ended_orchestrator_scrolled_out_of_view_pins_nothing(self) -> None:
+        """Only a running orchestrator is pinned; a completed one scrolls away like any row."""
+        host: _PanelHost = _PanelHost()
+        rows: tuple[WorkflowSessionRowDAO, ...] = _summarized_workflow(
+            orchestrator_session_id="orch-41", count=12
+        )
+        completed_line: WorkflowSessionRowDAO = _summary_row(
+            orchestrator_session_id="orch-41", counts=SubAgentCountsDAO(running=12), status="completed"
+        )
+
+        async with host.run_test(size=(120, 40)) as pilot:
+            await _applied(pilot=pilot, host=host, rows=(completed_line, *rows[1:]))
+            await _scrolled(pilot=pilot, host=host, y=3)
+
+            assert _pinned_line(host=host).display is False
+
+    @pytest.mark.asyncio
+    async def test_click_on_the_pinned_line_selects_the_orchestrator_row(self) -> None:
+        """A click posts the orchestrator row's exact key once and leaves the list focused in place."""
+        host: _PanelHost = _PanelHost()
+        rows: tuple[WorkflowSessionRowDAO, ...] = _summarized_workflow(
+            orchestrator_session_id="orch-41", count=12
+        )
+
+        async with host.run_test(size=(120, 40)) as pilot:
+            await _applied(pilot=pilot, host=host, rows=rows)
+            await _scrolled(pilot=pilot, host=host, y=5)
+            await pilot.click(_pinned_line(host=host))
+            await pilot.pause()
+
+            assert host.selected == [rows[0].key]
+            assert host.focused is _list(host=host)
+            assert _list(host=host).scroll_y == 5
+
+    @pytest.mark.asyncio
+    async def test_keyboard_reaches_the_last_row_and_returns_to_the_orchestrator(self) -> None:
+        """Down pins the orchestrator while the highlight stays visible; Up to the top unpins it."""
+        host: _PanelHost = _PanelHost()
+        rows: tuple[WorkflowSessionRowDAO, ...] = _summarized_workflow(
+            orchestrator_session_id="orch-41", count=8
+        )
+
+        async with host.run_test(size=(120, 28)) as pilot:
+            await _applied(pilot=pilot, host=host, rows=rows)
+            host.panel.focus_sessions()
+            await pilot.press(*["down"] * 8)
+            await pilot.pause()
+
+            last_row: SubAgentFleetRow = _row_widgets(host=host)[-1]
+            assert _list(host=host).highlighted_child is last_row
+            assert host.panel.region.contains_region(last_row.region)
+            assert _pinned_line(host=host).display is True
+
+            await pilot.press(*["up"] * 8)
+            await pilot.pause()
+            assert _pinned_line(host=host).display is False
+
+    @pytest.mark.asyncio
+    async def test_refresh_repaints_a_changed_pinned_line_without_layout(self) -> None:
+        """New counts reach the pinned line in place; an equal refresh costs no style update or layout."""
+        host: _RenderCostHost = _RenderCostHost()
+        rows: tuple[WorkflowSessionRowDAO, ...] = _summarized_workflow(
+            orchestrator_session_id="orch-41", count=12
+        )
+        changed_line: WorkflowSessionRowDAO = _summary_row(
+            orchestrator_session_id="orch-41", counts=SubAgentCountsDAO(running=11, failed=1)
+        )
+
+        async with host.run_test(size=(120, 40)) as pilot:
+            await _applied(pilot=pilot, host=host, rows=rows)
+            await _scrolled(pilot=pilot, host=host, y=3)
+            host.forget_recorded_work()
+
+            await _applied(pilot=pilot, host=host, rows=tuple(row.model_copy() for row in rows))
+            assert (host.panel_style_updates(), host.panel_layouts()) == ([], [])
+
+            await _applied(pilot=pilot, host=host, rows=(changed_line, *rows[1:]))
+            assert "11 sub-agents running · 1 failed" in _painted(app=host, widget=_pinned_line(host=host))
+            assert (host.panel_style_updates(), host.panel_layouts()) == ([], [])
+
+    @pytest.mark.asyncio
+    async def test_scrolling_within_one_workflow_leaves_the_pinned_line_alone(self) -> None:
+        """Moving between sub-agents of the pinned workflow restyles nothing and asks for no layout."""
+        host: _RenderCostHost = _RenderCostHost()
+
+        async with host.run_test(size=(120, 40)) as pilot:
+            await _applied(
+                pilot=pilot, host=host, rows=_summarized_workflow(orchestrator_session_id="orch-41", count=12)
+            )
+            await _scrolled(pilot=pilot, host=host, y=2)
+            host.forget_recorded_work()
+
+            await _scrolled(pilot=pilot, host=host, y=4)
+
+            pinned: PinnedOrchestratorLine = _pinned_line(host=host)
+            assert [node for node in host.panel_style_updates() if pinned in node.ancestors_with_self] == []
+            assert host.panel not in host.panel_style_updates()
+            assert host.panel_layouts() == []
+
+    @pytest.mark.asyncio
+    async def test_pinned_line_survives_an_added_row_and_leaves_with_the_sub_agents(self) -> None:
+        """A structural refresh keeps the offset and never unpins; hiding the sub-agents unpins."""
+        host: _RenderCostHost = _RenderCostHost()
+        rows: tuple[WorkflowSessionRowDAO, ...] = _summarized_workflow(
+            orchestrator_session_id="orch-41", count=12
+        )
+
+        async with host.run_test(size=(120, 40)) as pilot:
+            await _applied(pilot=pilot, host=host, rows=rows[:-1])
+            await _scrolled(pilot=pilot, host=host, y=3)
+            host.forget_recorded_work()
+
+            await _applied(pilot=pilot, host=host, rows=rows)
+            assert _list(host=host).scroll_y == 3
+            assert _pinned_line(host=host).display is True
+            assert host.panel not in host.panel_style_updates()
+
+            await _applied(pilot=pilot, host=host, rows=rows[:1])
+            assert _pinned_line(host=host).display is False
+
+    @pytest.mark.asyncio
+    async def test_below_the_minimum_size_only_the_resize_notice_shows(self) -> None:
+        """Shrinking the terminal hides the pinned line together with the list."""
+        host: _PanelHost = _PanelHost()
+
+        async with host.run_test(size=(120, 40)) as pilot:
+            await _applied(
+                pilot=pilot, host=host, rows=_summarized_workflow(orchestrator_session_id="orch-41", count=12)
+            )
+            await _scrolled(pilot=pilot, host=host, y=3)
+            host.screen.add_class("-workflow-below-minimum-height")
+            await pilot.pause()
+
+            assert _list(host=host).display is False
+            assert _pinned_line(host=host).display is False

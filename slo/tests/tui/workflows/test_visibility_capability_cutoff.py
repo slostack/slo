@@ -89,7 +89,9 @@ async def test_detached_capability_delivery_stops_before_authority_consumption(
             projected = await service.load_session_snapshot()
             assert {row.workflow_id for row in projected.rows} == {"wf-earlier"}
         else:
-            service.apply_list_visibility(request=WorkflowListVisibilityRequestDAO(action="dismiss"))
+            # A capability needs a live orchestrator, which only the durable dismiss can hide.
+            service.dismiss_group(workflow_id="wf-a")
+            assert service.current_list_snapshot().rows == ()
         if transition in {"hide-show", "reproject"}:
             service.apply_list_visibility(request=WorkflowListVisibilityRequestDAO(action="show"))
         if transition == "reproject":

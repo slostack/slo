@@ -1090,9 +1090,9 @@ class TestClearFinishedGroupsInRealApp:
             await _tick(app=app, pilot=pilot)
 
             visible = [item.row.key for item in app.query_one(SubAgentFleetPanel).query(SubAgentFleetRow)]
-            assert visible == []
+            assert [key.orchestrator_session_id for key in visible] == ["orch-live", "orch-live"]
             assert (
-                "Hidden 3 workflow group(s). Execution continues. Use /workflows tui show to restore.",
+                "Hidden 2 workflow group(s). Execution continues. Use /workflows tui show to restore.",
                 "tool-result",
             ) in app.query_one(ChatTranscriptComponent)._adapter.lines
             assert _tree_state(root=world.root) == before

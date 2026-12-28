@@ -26,6 +26,7 @@ if TYPE_CHECKING:  # Annotation only: this module stays free of runtime Textual 
 __all__ = [
     "ChildAbortTargetDAO",
     "DetachedWorkflowUiEffect",
+    "ENDED_ORCHESTRATOR_STATUSES",
     "DetachedWorkflowUiEffectDAO",
     "HandleAdvanceOutcomeDAO",
     "LiveWorkflowLabelDAO",
@@ -39,8 +40,6 @@ __all__ = [
     "SidebarPhase",
     "SidebarViewDAO",
     "SessionProgressSnapshotDAO",
-    "OPEN_PROGRESS_HINT",
-    "OPEN_VISUALIZER_HINT",
     "RETAINED_BATCH_TAG",
     "SubAgentCountsDAO",
     "WorkflowLifecycleTarget",
@@ -430,14 +429,11 @@ class WorkflowSessionKeyDAO(BaseModel):
         return self.source == "sidebar"
 
 
+ENDED_ORCHESTRATOR_STATUSES: frozenset[str] = frozenset({"completed", "failed", "aborted", "stalled"})
+"""Orchestrator display statuses that end a workflow; every other status, unknown ones included, is live."""
+
 RETAINED_BATCH_TAG: str = "[retained batch]"
 """Label marker of a row from an older attached batch that a newer batch replaced."""
-
-OPEN_VISUALIZER_HINT: str = "Enter: open visualizer"
-"""Activation hint of a current workflow's summary line."""
-
-OPEN_PROGRESS_HINT: str = "Enter: open progress"
-"""Activation hint of a retained batch's summary line, which opens that batch's progress view."""
 
 
 class SubAgentCountsDAO(BaseModel):
@@ -456,17 +452,14 @@ class SubAgentCountsDAO(BaseModel):
     done: int = Field(default=0, ge=0, description="Sub-agents with status completed.")
     failed: int = Field(default=0, ge=0, description="Sub-agents with status failed or aborted.")
 
-    def as_text(self, *, activation_hint: str = OPEN_VISUALIZER_HINT) -> str:
-        """Return the counts, omitting zero counts, followed by the activation hint.
+    def as_text(self) -> str:
+        """Return the counts, omitting zero counts.
 
         WHO: ``WorkflowSessionRowDAO.summary_label`` when a row paints its summary line.
 
-        Args:
-            activation_hint (str, optional): What Enter does on the line. Defaults to
-                ``OPEN_VISUALIZER_HINT``.
-
         Returns:
-            str: For example ``6 sub-agents running · 2 queued · Enter: open visualizer``.
+            str: For example ``6 sub-agents running · 2 queued``; ``no sub-agents`` when
+                every count is zero.
         """
         running_noun: str = "sub-agent" if self.running == 1 else "sub-agents"
         labels_with_counts: tuple[tuple[int, str], ...] = (
@@ -475,8 +468,9 @@ class SubAgentCountsDAO(BaseModel):
             (self.done, "done"),
             (self.failed, "failed"),
         )
-        parts: list[str] = [f"{count} {label}" for count, label in labels_with_counts if count]
-        return " · ".join([*parts, activation_hint])
+        return (
+            " · ".join(f"{count} {label}" for count, label in labels_with_counts if count) or "no sub-agents"
+        )
 
 
 class WorkflowSessionRowDAO(BaseModel):
@@ -528,16 +522,14 @@ class WorkflowSessionRowDAO(BaseModel):
     )
 
     @property
-    def opens_visualizer(self) -> bool:
-        """Return whether activating this row opens its workflow's visualizer.
+    def has_visualizer(self) -> bool:
+        """Return whether the visualizer key works on this row.
 
-        Only a summary line of a current batch does. A retained batch's summary
-        line, like every other row, opens the progress view of its exact key, so
-        an older batch never opens the parent's current visualizer.
+        Only on a summary line of a current batch: a retained batch must never open
+        the parent's current visualizer.
 
         Returns:
-            bool: True only for a current batch's summary line; False for every other
-                row, which opens its progress view.
+            bool: True only for a current batch's summary line.
         """
         return self.sub_agent_counts is not None and not self.retained_batch
 
@@ -548,15 +540,13 @@ class WorkflowSessionRowDAO(BaseModel):
         WHO: ``SubAgentFleetRow`` when it paints a summary-view orchestrator row.
 
         Returns:
-            Optional[str]: The counts and ``Enter: open visualizer`` for a current batch;
-                ``[retained batch]`` first, then the counts and ``Enter: open progress``
-                for a retained batch; None without ``sub_agent_counts``.
+            Optional[str]: The counts, after ``[retained batch]`` for a retained batch;
+                None without ``sub_agent_counts``.
         """
         if self.sub_agent_counts is None:
             return None
-        if self.opens_visualizer:
-            return self.sub_agent_counts.as_text()
-        return f"{RETAINED_BATCH_TAG} {self.sub_agent_counts.as_text(activation_hint=OPEN_PROGRESS_HINT)}"
+        tag: str = f"{RETAINED_BATCH_TAG} " if self.retained_batch else ""
+        return tag + self.sub_agent_counts.as_text()
 
     @field_validator("execution_id", "dispatch_id")
     @classmethod
@@ -635,6 +625,21 @@ class WorkflowListGroupDAO(BaseModel):
     hidden: bool = Field(default=False, description="Local display suppression.")
     retained_only: bool = Field(default=False, description="Absent from current readable membership.")
 
+    @property
+    def is_dismissible(self) -> bool:
+        """Return whether the user may hide this group from the list.
+
+        WHO: ``DetachedWorkflowAppService.apply_list_visibility`` for ``/workflows tui dismiss``.
+
+        Returns:
+            bool: True for a retained batch, and once the orchestrator has ended, even
+                with a sub-agent still recorded as running. False while the
+                orchestrator is live or has not been observed yet.
+        """
+        if self.retained_only or any(row.retained_batch for row in self.rows):
+            return True
+        return bool(self.rows) and self.rows[0].status in ENDED_ORCHESTRATOR_STATUSES
+
     @model_validator(mode="after")
     def _validate_structure(self) -> "WorkflowListGroupDAO":
         """Require parent-first rows from one source-qualified group.
@@ -690,8 +695,8 @@ class WorkflowListVisibilityOutcomeDAO(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
     action: Literal["dismiss", "show"] = Field(description="Requested operation.")
-    outcome: Literal["changed", "unchanged", "unknown", "ambiguous", "unavailable"] = Field(
-        description="Closed result."
+    outcome: Literal["changed", "unchanged", "unknown", "ambiguous", "unavailable", "running"] = Field(
+        description="Closed result; running means that only live groups matched a dismiss and all stay listed."
     )
     changed_groups: int = Field(default=0, ge=0, description="Changed flags, not rows.")
     target_id: Optional[str] = Field(default=None, description="Validated alias.")
@@ -710,6 +715,8 @@ class WorkflowListVisibilityOutcomeDAO(BaseModel):
             raise ValueError("only changed outcomes have positive changed_groups")
         if self.outcome in {"unknown", "ambiguous"} and self.target_id is None:
             raise ValueError("unknown and ambiguous outcomes require a target")
+        if self.outcome == "running" and self.action != "dismiss":
+            raise ValueError("only a dismiss is refused for running groups")
         return self
 
     @property
@@ -721,6 +728,8 @@ class WorkflowListVisibilityOutcomeDAO(BaseModel):
             return f"No workflow {self.target_id} in this session list."
         if self.outcome == "ambiguous":
             return f"Workflow {self.target_id} is ambiguous; use its workflow ID."
+        if self.outcome == "running":
+            return self._running_line()
         if self.outcome == "changed":
             return self._changed_line()
         if self.action == "show":
@@ -728,6 +737,12 @@ class WorkflowListVisibilityOutcomeDAO(BaseModel):
         if self.target_id is not None:
             return f"Workflow {self.target_id} is already hidden."
         return "No visible workflow groups to hide."
+
+    def _running_line(self) -> str:
+        """Say that running workflows were kept in the list."""
+        if self.target_id is not None:
+            return f"Workflow {self.target_id} is still running and stays listed."
+        return "No ended workflow groups to hide. Running workflows stay listed."
 
     def _changed_line(self) -> str:
         """Describe changed groups without claiming execution changed."""

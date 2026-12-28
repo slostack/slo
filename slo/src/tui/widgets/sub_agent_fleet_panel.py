@@ -6,28 +6,36 @@ presentation-only consumer of ``WorkflowSessionSnapshotDAO``: a heading and one
 stable native ``ListView`` of ``SubAgentFleetRow`` items keyed by the composite
 ``(orchestrator_session_id, session_id)``. It never reads files, owns execution
 status or runs a timer; the application supplies snapshots and receives the
-``SessionSelected`` key on Enter or click, or ``VisualizerRequested`` for a
-current batch's summary line (spec 123); a retained batch's summary line posts
-``SessionSelected`` with its full composite key.
+``SessionSelected`` key on Enter or click, which opens the view where the user
+messages that agent. On a summary line (spec 123) Right and Left post
+``SubAgentsToggled`` and Ctrl+G posts ``VisualizerRequested``.
+
+While the topmost visible row is a sub-agent whose running orchestrator row is
+scrolled out above it, a ``PinnedOrchestratorLine`` between heading and list
+repeats that orchestrator row; a click on it selects the orchestrator like its
+row does. An ended orchestrator is never pinned.
 
 Layout (heading plus at most five rows, 25% of the screen, one row on short
-screens, a resize notice below 60x20) lives in ``src/tui/app.tcss``.
+screens, a cap that grows to 30% of the screen while a line is pinned, a resize
+notice below 60x20) lives in ``src/tui/components/workflow_progress/css.tcss``.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Optional
+from typing import ClassVar, Literal, Optional
 
 from textual import events, on
 from textual.app import ComposeResult
+from textual.binding import Binding, BindingType
 from textual.containers import Vertical
 from textual.message import Message
-from textual.widgets import ListView, Static
+from textual.widgets import ListItem, ListView, Static
 
-from src.tui.widgets.sub_agent_fleet_row import SubAgentFleetRow
+from src.tui.widgets.sub_agent_fleet_row import PinnedOrchestratorLine, SubAgentFleetRow
 from src.tui.workflows.dao import (
+    ENDED_ORCHESTRATOR_STATUSES,
     WorkflowSessionKeyDAO,
     WorkflowSessionRowDAO,
     WorkflowSessionSnapshotDAO,
@@ -40,6 +48,9 @@ _LOGGER = logging.getLogger(__name__)
 SESSION_LIST_HEADING: str = "Ongoing workflow tasks"
 """Fixed heading painted above the rows."""
 
+SUMMARY_HEADING: str = f"{SESSION_LIST_HEADING} · Enter message · ←→ sub-agents · Ctrl+G visualizer"
+"""Heading while a summary line is listed; it names the keys and fits 80 columns."""
+
 RESIZE_NOTICE: str = "Enlarge the terminal to 60x20 to browse workflow tasks"
 """Compact notice shown instead of the rows below the minimum interactive size."""
 
@@ -51,6 +62,25 @@ class FleetSessionList(ListView):
     advances ``navigation_revision`` synchronously before native delegation, so a
     restoration queued by a structural refresh can tell that the user moved since.
     """
+
+    # Not letters or Space: the app sends printable keys to the prompt.
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding(key="right", action="toggle_sub_agents(True)", description="show sub-agents", show=False),
+        Binding(key="left", action="toggle_sub_agents(False)", description="hide sub-agents", show=False),
+        Binding(key="ctrl+g", action="open_visualizer", description="visualizer", show=False),
+    ]
+
+    class KeyRequested(Message):
+        """Tell the panel which list key was pressed on the highlighted row."""
+
+        def __init__(self, *, action: Literal["show", "hide", "visualize"]) -> None:
+            """Capture the requested action.
+
+            Args:
+                action (Literal["show", "hide", "visualize"]): What the key asks for.
+            """
+            super().__init__()
+            self.action: Literal["show", "hide", "visualize"] = action
 
     def __init__(self) -> None:
         """Initialize the generation before the panel mounts the list."""
@@ -65,6 +95,18 @@ class FleetSessionList(ListView):
         """
         self.navigation_revision += 1
         await super()._on_key(event)
+
+    def action_toggle_sub_agents(self, shown: bool) -> None:
+        """Ask to show or hide the highlighted workflow's sub-agents.
+
+        Args:
+            shown (bool): True for Right, False for Left.
+        """
+        self.post_message(self.KeyRequested(action="show" if shown else "hide"))
+
+    def action_open_visualizer(self) -> None:
+        """Ask for the highlighted workflow's visualizer."""
+        self.post_message(self.KeyRequested(action="visualize"))
 
     async def _on_mouse_down(self, event: events.MouseDown) -> None:
         """Invalidate restoration before native click selection.
@@ -117,6 +159,20 @@ class SubAgentFleetPanel(Vertical):
             super().__init__()
             self.key: WorkflowSessionKeyDAO = key
 
+    class SubAgentsToggled(Message):
+        """Request one summarized workflow's sub-agent rows to be shown or hidden."""
+
+        def __init__(self, *, key: WorkflowSessionKeyDAO, shown: bool) -> None:
+            """Capture the workflow and the wanted state.
+
+            Args:
+                key (WorkflowSessionKeyDAO): Key of the workflow's summary line.
+                shown (bool): Whether its sub-agent rows are listed.
+            """
+            super().__init__()
+            self.key: WorkflowSessionKeyDAO = key
+            self.shown: bool = shown
+
     class VisualizerRequested(Message):
         """Request the visualizer for one current workflow shown as a summary line."""
 
@@ -142,8 +198,13 @@ class SubAgentFleetPanel(Vertical):
             markup=False,
             classes="workflow-sessions-resize-notice",
         )
+        self._pinned_orchestrator_line: PinnedOrchestratorLine = PinnedOrchestratorLine()
         self._list: FleetSessionList = FleetSessionList()
         self._rows: list[SubAgentFleetRow] = []
+        self._has_summary_line: bool = False
+        # True from a rebuild of the rows until their scroll offset is back: the
+        # offsets in between are not where the user scrolled to.
+        self._is_restoring_position: bool = False
         self._apply_lock: asyncio.Lock = asyncio.Lock()
         self._apply_task: Optional[asyncio.Task[None]] = None
         # Latest highlighted row, kept so user navigation during a structural
@@ -153,10 +214,17 @@ class SubAgentFleetPanel(Vertical):
         self.display = False
 
     def compose(self) -> ComposeResult:
-        """Yield the heading, the resize notice and the native focusable list."""
+        """Yield the heading, the resize notice, the pinned line and the native focusable list."""
         yield self._heading
         yield self._resize_notice
+        yield self._pinned_orchestrator_line
         yield self._list
+
+    def on_mount(self) -> None:
+        """Follow the list's scroll position to know which row is topmost."""
+        self.watch(
+            obj=self._list, attribute_name="scroll_y", callback=self._update_pinned_orchestrator, init=False
+        )
 
     async def apply_snapshot(self, *, snapshot: WorkflowSessionSnapshotDAO) -> None:
         """Apply one service result without stealing editor or modal focus.
@@ -241,9 +309,14 @@ class SubAgentFleetPanel(Vertical):
         Args:
             rows (tuple[WorkflowSessionRowDAO, ...]): New unique rows in order.
         """
+        has_summary_line: bool = any(row.sub_agent_counts is not None for row in rows)
+        if has_summary_line != self._has_summary_line:
+            self._has_summary_line = has_summary_line
+            self._heading.update(content=SUMMARY_HEADING if has_summary_line else SESSION_LIST_HEADING)
         if [row.key for row in rows] == [item.row.key for item in self._rows]:
             for item, row in zip(self._rows, rows):
                 item.apply_row(row=row)
+            self._update_pinned_orchestrator()
             return
         await self._replace_rows(rows=rows)
 
@@ -257,6 +330,7 @@ class SubAgentFleetPanel(Vertical):
         old_key: Optional[WorkflowSessionKeyDAO] = self._rows[old_index].row.key if self._rows else None
         old_y: float = self._list.scroll_y
         revision: int = self._list.navigation_revision
+        self._is_restoring_position = True
         try:
             await self._list.clear()
             self._rows = [SubAgentFleetRow(row=row) for row in rows]
@@ -264,6 +338,9 @@ class SubAgentFleetPanel(Vertical):
             # the app is exiting (``is_attached`` is False); zero rows need no mount.
             if self._rows:
                 await self._list.extend(self._rows)
+        except BaseException:
+            self._is_restoring_position = False  # No restoration follows a failed rebuild.
+            raise
         finally:
             self._adopt_mounted_rows()
         self._list.index = self._restored_index(revision=revision, key=old_key, index=old_index)
@@ -339,14 +416,49 @@ class SubAgentFleetPanel(Vertical):
 
         The previous offset is clamped to the new range; the highlighted row
         is not scrolled into view, so a wheel-scrolled list stays where it was.
+        The pinned orchestrator follows the final offset either way.
 
         Args:
             revision (int): Navigation revision captured before mounting rows.
             y (float): Previous list scroll offset.
         """
-        if not self.is_mounted or revision != self._list.navigation_revision:
+        self._is_restoring_position = False
+        if not self.is_mounted:
             return
-        self._list.scroll_to(y=min(y, self._list.max_scroll_y), animate=False, immediate=True)
+        if revision == self._list.navigation_revision:
+            self._list.scroll_to(y=min(y, self._list.max_scroll_y), animate=False, immediate=True)
+        self._update_pinned_orchestrator()
+
+    def _update_pinned_orchestrator(self) -> None:
+        """Pin the running orchestrator of the topmost visible sub-agent, or unpin when it needs none.
+
+        Runs after every scroll step and row application; it costs a repaint only
+        when the pinned text changed and a layout only when the line comes or goes.
+        Skipped while a rebuild moves the offset; ``_restore_position`` catches up.
+        """
+        if self._is_restoring_position:
+            return
+        orchestrator: Optional[SubAgentFleetRow] = self._orchestrator_scrolled_out_of_view()
+        if orchestrator is not None:
+            self._pinned_orchestrator_line.show_orchestrator(row=orchestrator.row)
+        self.set_class(orchestrator is not None, "-orchestrator-pinned")
+
+    def _orchestrator_scrolled_out_of_view(self) -> Optional[SubAgentFleetRow]:
+        """Return the running orchestrator row above the viewport that owns the topmost visible sub-agent.
+
+        Returns:
+            Optional[SubAgentFleetRow]: None when the topmost row is no sub-agent, its
+                orchestrator has no row above it, or that orchestrator has ended.
+        """
+        topmost_index: int = self._list.scroll_offset.y  # Every row is one line high.
+        if topmost_index >= len(self._rows) or self._rows[topmost_index].row.role != "child":
+            return None
+        orchestrator: Optional[SubAgentFleetRow] = self._orchestrator_row_of(
+            row=self._rows[topmost_index].row, listed_rows=self._rows[:topmost_index]
+        )
+        if orchestrator is None or orchestrator.row.status in ENDED_ORCHESTRATOR_STATUSES:
+            return None
+        return orchestrator
 
     @on(ListView.Highlighted)
     def _remember_selection(self, event: ListView.Highlighted) -> None:
@@ -363,18 +475,81 @@ class SubAgentFleetPanel(Vertical):
     def _selected(self, event: ListView.Selected) -> None:
         """Forward native click/Enter activation to the application.
 
-        A row that ``opens_visualizer`` (a current batch's summary line) requests
-        its workflow's visualizer; any other row, a retained batch's summary line
-        included, requests inspection of its exact composite key.
+        Every row, a summary line included, requests its exact composite key, so
+        the agent behind it can always be messaged.
 
         Args:
             event (ListView.Selected): Activation from this panel's ListView.
         """
         event.stop()
-        if not isinstance(event.item, SubAgentFleetRow):
+        if isinstance(event.item, SubAgentFleetRow):
+            self.post_message(self.SessionSelected(key=event.item.row.key))
+
+    @on(PinnedOrchestratorLine.Clicked)
+    def _select_pinned_orchestrator(self, event: PinnedOrchestratorLine.Clicked) -> None:
+        """Select the pinned orchestrator and focus the list, as a click on its row does.
+
+        Args:
+            event (PinnedOrchestratorLine.Clicked): Click on this panel's pinned line.
+        """
+        event.stop()
+        self.focus_sessions()
+        self.post_message(self.SessionSelected(key=event.key))
+
+    @on(FleetSessionList.KeyRequested)
+    def _handle_list_key(self, event: FleetSessionList.KeyRequested) -> None:
+        """Apply Right, Left or Ctrl+G to the highlighted row's summary line, if it has one.
+
+        Left also works on a sub-agent row: it hides the rows and highlights their line.
+
+        Args:
+            event (FleetSessionList.KeyRequested): Key pressed in this panel's list.
+        """
+        event.stop()
+        highlighted: Optional[ListItem] = self._list.highlighted_child
+        if not isinstance(highlighted, SubAgentFleetRow):
             return
-        row: WorkflowSessionRowDAO = event.item.row
-        if row.opens_visualizer:
-            self.post_message(self.VisualizerRequested(parent_session_id=row.key.orchestrator_session_id))
+        line: Optional[SubAgentFleetRow] = self._summary_line_of(row=highlighted.row)
+        if line is None:
             return
-        self.post_message(self.SessionSelected(key=row.key))
+        if event.action == "visualize":
+            if line.row.has_visualizer:
+                self.post_message(
+                    self.VisualizerRequested(parent_session_id=line.row.key.orchestrator_session_id)
+                )
+            return
+        if event.action == "hide":
+            self._list.index = self._rows.index(line)
+        self.post_message(self.SubAgentsToggled(key=line.row.key, shown=event.action == "show"))
+
+    def _summary_line_of(self, *, row: WorkflowSessionRowDAO) -> Optional[SubAgentFleetRow]:
+        """Return the summary line of a row's workflow, or None when it has none.
+
+        Args:
+            row (WorkflowSessionRowDAO): A summary line or one of its sub-agents.
+        """
+        orchestrator: Optional[SubAgentFleetRow] = self._orchestrator_row_of(row=row, listed_rows=self._rows)
+        if orchestrator is None or orchestrator.row.sub_agent_counts is None:
+            return None
+        return orchestrator
+
+    @staticmethod
+    def _orchestrator_row_of(
+        *, row: WorkflowSessionRowDAO, listed_rows: list[SubAgentFleetRow]
+    ) -> Optional[SubAgentFleetRow]:
+        """Return the orchestrator row of a row's workflow, or None when it is not listed.
+
+        Args:
+            row (WorkflowSessionRowDAO): An orchestrator row or one of its sub-agents.
+            listed_rows (list[SubAgentFleetRow]): Rows to search.
+        """
+        group: tuple[str, str] = (row.key.orchestrator_session_id, row.key.attached_dispatch_id)
+        return next(
+            (
+                item
+                for item in listed_rows
+                if item.row.role == "orchestrator"
+                and (item.row.key.orchestrator_session_id, item.row.key.attached_dispatch_id) == group
+            ),
+            None,
+        )

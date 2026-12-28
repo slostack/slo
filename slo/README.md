@@ -775,7 +775,7 @@ command. The router is in `src/tui/slash_router.py:32`:
 | `/diff <repository-relative-path>` | Open the focused HEAD-versus-worktree diff screen for one file |
 | `/context-window` | Report the routed model's capacity and the projector-faithful durable replay estimate |
 | `/compact` | Request one lock-safe, transactional manual compaction (rejected while a prompt owns the session lock) |
-| `/workflows` `/wf` | List detached workflows; `abort <id>` SIGTERMs the workflow's process group (SIGKILL after 5 s); `dismiss <id>` acknowledges a stalled one; `tui dismiss [<id>]` hides matching running or finished groups locally; `tui show` restores hidden groups without affecting execution |
+| `/workflows` `/wf` | List detached workflows; `abort <id>` SIGTERMs the workflow's process group (SIGKILL after 5 s); `dismiss <id>` acknowledges a stalled one; `tui dismiss [<id>]` hides matching groups whose orchestrator has ended, locally (running ones stay listed); `tui show` restores hidden groups without affecting execution |
 
 The router is **Textual-free**: every handler returns a
 `SlashCommandResultDAO` (`src/tui/slash_router.py:17`) carrying flags
@@ -3341,7 +3341,12 @@ click opens `SessionProgressScreen`, a live, position-preserving progress modal
 refreshed every 5 s by the single `WorkflowProgressCoordinator`. From there
 "Abort child…" asks for confirmation and requests a child-only abort; the UI
 shows "Abort requested" until terminal evidence arrives. Escape/Minimize never
-cancels execution. `/workflows tui dismiss [<id>]` hides finished groups.
+cancels execution. More than five unfinished sub-agents collapse to one summary
+line per workflow: Right and Left show and hide its sub-agent rows, and Ctrl+G
+opens the visualizer. While a running orchestrator's row is scrolled out of view above
+its sub-agents, one pinned line above the list repeats it; a click on that line
+opens the orchestrator's dialog. `/workflows tui dismiss [<id>]` hides only
+groups whose orchestrator has ended; running ones stay listed.
 
 **`TranscriptProjector` sub-agent routing** — the projector's
 `is_sub_agent_event` gate routes events with a `sub_agent_id` to the
@@ -3495,8 +3500,8 @@ SloTUI ── one WorkflowProgressCoordinator (single flight) ──> DetachedWo
   not-confirmed notice after a timeout. It never resubmits, never signals a
   PID from the TUI, and never touches siblings, the orchestrator or
   `abort_request.json` (an older runner would abort the whole workflow).
-- `/workflows tui dismiss [<id>]` hides running or finished owned groups in
-  memory only; `/workflows tui show` restores retained rows immediately, even
+- `/workflows tui dismiss [<id>]` hides owned groups whose orchestrator has ended,
+  in memory only; running ones stay listed. `/workflows tui show` restores retained rows immediately, even
   offline. Observation refreshes membership without changing execution. `/clear`
   preserves visibility, while `/new` and teardown reset it.
 
@@ -4016,7 +4021,7 @@ into replay.
 | **`OrchestratorResultDAO`** | Aggregated result returned to the orchestrator LLM after a batch completes; JSON-serialised as the tool return value. |
 | **`AgentPaneManager`** | Owns per-agent scroll regions and `TranscriptProjector` instances. Pane 0 = orchestrator; pane 1..N = sub-agents. |
 | **`AgentTabStrip`** | Horizontal strip of tab buttons for switching panes; shows status icon per sub-agent. |
-| **`SubAgentFleetPanel`** | "Ongoing workflow tasks" session list below `PromptInput`; one row per owned orchestrator/child session; Enter/click opens the progress modal. |
+| **`SubAgentFleetPanel`** | "Ongoing workflow tasks" session list below `PromptInput`; one row per owned orchestrator/child session; Enter/click opens the progress modal for every row, summary lines included. On a summary line Right/Left show/hide its sub-agents and Ctrl+G opens the visualizer. A pinned line repeats a running orchestrator while its row is scrolled out of view above its sub-agents. |
 | **`SkillsLoader`** | Scans skill directories for `SKILL.md` files; `load_merged()` merges vendored + user + workflow skills with user-wins-on-collision. |
 | **`USER_SKILLS_DIR`** | Default `~/.slo/user_skills`; user-defined skills placed here automatically override same-named vendored skills. |
 | **`USER_WORKFLOWS_DIR`** | Default `~/.slo/user_workflows`; multi-step pipeline workflows scanned alongside user skills. |

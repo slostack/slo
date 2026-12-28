@@ -3436,7 +3436,7 @@ class SloTUI(App):
     def on_sub_agent_fleet_panel_visualizer_requested(
         self, message: SubAgentFleetPanel.VisualizerRequested
     ) -> None:
-        """Open the visualizer for the summary line the user activated (Enter or click).
+        """Open the visualizer for the summary line the user pressed Ctrl+G on.
 
         Args:
             message (SubAgentFleetPanel.VisualizerRequested): Activated workflow's orchestrator.

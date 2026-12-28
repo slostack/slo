@@ -1852,7 +1852,7 @@ async def _mixed_list(
 
 
 class TestAllStatusVisibility:
-    """Status and freshness never gate local hide/show."""
+    """Only the orchestrator's own status gates a dismiss; freshness and sub-agents never do."""
 
     @pytest.mark.parametrize(
         ("statuses", "availability"),
@@ -1860,11 +1860,9 @@ class TestAllStatusVisibility:
             (("completed", "completed", "failed"), "available"),
             (("aborted", "aborted"), "available"),
             (("completed", "running"), "available"),
-            (("running", "completed"), "available"),
             (("completed", "pending"), "available"),
             (("completed", "unknown"), "available"),
             (("stalled",), "available"),
-            (("launching",), "available"),
             (("completed", "completed"), "stale"),
             (("completed", "unknown"), "unavailable"),
         ],
@@ -1872,18 +1870,16 @@ class TestAllStatusVisibility:
             "all-terminal",
             "aborted",
             "child-running",
-            "parent-running",
             "child-pending",
             "unknown-status",
             "stalled-parent",
-            "launching-parent",
             "stale-terminal",
             "unavailable-unknown",
         ],
     )
     async def test_classification(self, files: _Files, statuses: tuple[str, ...], availability: str) -> None:
-        """All statuses are hideable; restoration preserves observed status and order."""
-        await files.handle(handle=_HANDLE_A)
+        """Every ended status is hideable; restoration preserves observed status and order."""
+        await files.handle(handle=_HANDLE_A.model_copy(update={"state": "completed"}))
         group = _group(
             orchestrator_state=statuses[0],
             children=tuple(
@@ -1917,33 +1913,64 @@ class TestAllStatusVisibility:
         )
         assert loader.group_reads == reads
 
+    @pytest.mark.parametrize("parent_status", ["running", "launching"])
+    @pytest.mark.parametrize("target_id", [None, "wf-a"], ids=["all", "target"])
+    async def test_live_orchestrator_is_not_hideable(
+        self, files: _Files, parent_status: str, target_id: Optional[str]
+    ) -> None:
+        """A live orchestrator stays listed even when every sub-agent has finished."""
+        await files.handle(handle=_HANDLE_A)
+        loader = _FakeLoader(
+            groups=[
+                _group(
+                    orchestrator_state=parent_status,
+                    children=(_child(session_id="child-0", status="completed"),),
+                )
+            ]
+        )
+        service = _service(root=files.root, loader_factory=lambda **kwargs: loader)
+        observed = await service.load_session_snapshot()
+
+        outcome = service.apply_list_visibility(
+            request=WorkflowListVisibilityRequestDAO(action="dismiss", target_id=target_id)
+        )
+
+        assert (outcome.outcome, outcome.changed_groups) == ("running", 0)
+        assert outcome.snapshot == observed
+
 
 class TestListVisibility:
-    """Public all-status reversible visibility, with no lifecycle side effects."""
+    """Reversible visibility of ended groups, with no lifecycle side effects."""
 
-    async def test_clear_all_hides_all_statuses(self, files: _Files) -> None:
-        """All three groups hide without changing their execution status."""
+    async def test_clear_all_hides_ended_groups_and_keeps_running_ones(self, files: _Files) -> None:
+        """Both ended groups hide; the running one stays; a second dismiss says why nothing changes."""
         fixture = await _mixed_list(files=files)
         outcome = fixture.dismiss()
-        assert (outcome.changed_groups, outcome.snapshot.rows) == (3, ())
+        assert outcome.changed_groups == 2
+        assert {row.key.orchestrator_session_id for row in outcome.snapshot.rows} == {_ORCH_A}
         assert (
             outcome.rendered
-            == "Hidden 3 workflow group(s). Execution continues. Use /workflows tui show to restore."
+            == "Hidden 2 workflow group(s). Execution continues. Use /workflows tui show to restore."
         )
-        assert await fixture.visible_groups() == []
-        assert fixture.show().changed_groups == 3
+        assert await fixture.visible_groups() == [_ORCH_A]
+
+        repeated = fixture.dismiss()
+        assert repeated.outcome == "running"
+        assert repeated.rendered == "No ended workflow groups to hide. Running workflows stay listed."
+
+        assert fixture.show().changed_groups == 2
         assert await fixture.visible_groups() == [_OWNER, _ORCH_A, _ORCH_B]
 
-    async def test_running_groups_are_hideable(self, files: _Files) -> None:
-        """Running children do not gate visibility."""
+    async def test_ended_group_with_a_running_sub_agent_is_hideable(self, files: _Files) -> None:
+        """A sub-agent still recorded as running does not keep an ended workflow listed."""
         fixture = await _mixed_list(files=files, attached_statuses=("running",))
         fixture.loaders[_ORCH_B].groups = [
             _group(parent=_ORCH_B, children=(_child(session_id="child-b", status="running"),))
         ]
         await fixture.visible_groups()
-        assert fixture.dismiss().changed_groups == 3
-        assert await fixture.visible_groups() == []
-        assert fixture.show().changed_groups == 3
+        assert fixture.dismiss().changed_groups == 1
+        assert await fixture.visible_groups() == [_OWNER, _ORCH_A]
+        assert fixture.show().changed_groups == 1
 
     async def test_empty_list_has_nothing_to_clear(self) -> None:
         """A service with no committed rows (including no-history) clears nothing."""
@@ -2055,22 +2082,39 @@ class TestListVisibility:
         assert await fixture.visible_groups() == [_OWNER, _ORCH_A]
 
     @pytest.mark.parametrize("target_id", ["wf-a", _ORCH_A], ids=["workflow-id", "parent-session-id"])
-    async def test_running_target_is_hidden(self, files: _Files, target_id: str) -> None:
-        """Target aliases hide a running group without touching siblings."""
+    async def test_running_target_stays_listed(self, files: _Files, target_id: str) -> None:
+        """Both aliases of a running group are refused with a reason until the group has ended."""
         fixture = await _mixed_list(files=files)
-        assert fixture.dismiss(target_id=target_id).changed_groups == 1
-        assert await fixture.visible_groups() == [_OWNER, _ORCH_B]
-        assert fixture.show().changed_groups == 1
+        outcome = fixture.dismiss(target_id=target_id)
+        assert (outcome.outcome, outcome.changed_groups) == ("running", 0)
+        assert outcome.rendered == f"Workflow {target_id} is still running and stays listed."
         assert await fixture.visible_groups() == [_OWNER, _ORCH_A, _ORCH_B]
 
-    async def test_abort_pending_child_does_not_prevent_hide(self, files: _Files) -> None:
-        """A running child (including pending abort) does not prevent hiding its group."""
+        fixture.loaders[_ORCH_A].groups = [
+            _group(parent=_ORCH_A, orchestrator_state="completed", children=(_child(session_id="child-a"),))
+        ]
+        await fixture.visible_groups()
+        assert fixture.dismiss(target_id=target_id).changed_groups == 1
+        assert await fixture.visible_groups() == [_OWNER, _ORCH_B]
+
+    async def test_running_group_hidden_by_the_durable_dismiss_reports_already_hidden(
+        self, files: _Files
+    ) -> None:
+        """``dismiss_group`` still hides any group, and the list never claims that it is shown."""
+        fixture = await _mixed_list(files=files)
+        fixture.service.dismiss_group(workflow_id="wf-a")
+        assert await fixture.visible_groups() == [_OWNER, _ORCH_B]
+
+        assert fixture.dismiss(target_id="wf-a").rendered == "Workflow wf-a is already hidden."
+
+    async def test_attached_batch_with_a_running_child_stays_listed(self, files: _Files) -> None:
+        """An attached batch runs while any child does (pending abort included), so it stays."""
         fixture: _ListFixture = await _mixed_list(files=files, attached_statuses=("completed", "running"))
 
         outcome = fixture.dismiss(target_id=_OWNER)
 
-        assert outcome.changed_groups == 1
-        assert await fixture.visible_groups() == [_ORCH_A, _ORCH_B]
+        assert outcome.outcome == "running"
+        assert await fixture.visible_groups() == [_OWNER, _ORCH_A, _ORCH_B]
 
     @pytest.mark.parametrize(
         "target_id", ["wf-zz", "child-a", "orch-x"], ids=["unknown", "child-id", "other"]
@@ -2104,7 +2148,7 @@ class TestListVisibility:
             key=_key(orchestrator_session_id=_ORCH_B, session_id="child-b")
         )
 
-        assert await fixture.visible_groups() == []
+        assert await fixture.visible_groups() == [_ORCH_A]
         restored = fixture.show()
         assert {row.key.orchestrator_session_id for row in restored.snapshot.rows} == {
             _OWNER,
@@ -2126,7 +2170,7 @@ class TestListVisibility:
         await files.handle(
             handle=_handle(workflow_id="wf-b", orchestrator_session_id=_ORCH_B, state="completed", hour=11)
         )
-        await files.handle(handle=_HANDLE_A)
+        await files.handle(handle=_HANDLE_A.model_copy(update={"state": "completed"}))
         supplier = _Supplier(snapshot=_attached(entries=(_entry(session_id="child-1", status="completed"),)))
         fixture = _ListFixture(files=files, supplier=supplier)
         assert await fixture.visible_groups() == [_OWNER, _ORCH_B, _ORCH_A]
@@ -2158,7 +2202,7 @@ class TestListVisibility:
         self, files: _Files, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Acceptance 5: handle bytes and mtimes, store writes and abort seams are untouched."""
-        await files.handle(handle=_HANDLE_A)
+        await files.handle(handle=_HANDLE_A.model_copy(update={"state": "completed"}))
         await files.handle(handle=_HANDLE_DONE)
         store_writes: list[str] = []
         for method in ("write", "update_state", "reconcile", "delete"):

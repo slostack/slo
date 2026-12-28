@@ -868,6 +868,8 @@ class DetachedWorkflowAppService:
     ) -> WorkflowListVisibilityOutcomeDAO:
         """Commit local flags without I/O; the app paints before acknowledging.
 
+        A dismiss hides only groups that allow it, so running workflows stay listed.
+
         Args:
             request: Validated display command.
         Returns:
@@ -881,7 +883,10 @@ class DetachedWorkflowAppService:
         if self._ambiguous_targets(request=request, groups=groups):
             return self._visibility_outcome(request=request, outcome="ambiguous")
         hidden: bool = request.action == "dismiss"
-        changed = tuple(group for group in groups if group.hidden != hidden)
+        candidates = tuple(group for group in groups if group.hidden != hidden)
+        changed = tuple(group for group in candidates if not hidden or group.is_dismissible)
+        if candidates and not changed:
+            return self._visibility_outcome(request=request, outcome="running")
         for group in changed:
             self._list_groups[group.key] = group.model_copy(
                 update={
@@ -925,7 +930,7 @@ class DetachedWorkflowAppService:
         self,
         *,
         request: WorkflowListVisibilityRequestDAO,
-        outcome: Literal["changed", "unchanged", "unknown", "ambiguous", "unavailable"],
+        outcome: Literal["changed", "unchanged", "unknown", "ambiguous", "unavailable", "running"],
         count: int = 0,
     ) -> WorkflowListVisibilityOutcomeDAO:
         """Project the committed flags into the command result."""

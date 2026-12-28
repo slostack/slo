@@ -3,7 +3,9 @@
 ``WorkflowListProjector`` turns the service's full session snapshot into the
 smaller snapshot the panel paints: finished rows leave, and more than
 ``MAX_LISTED_SUB_AGENTS`` unfinished sub-agents collapse to one line per
-workflow. Failed or aborted sub-agents stay until dismissed: in the list view as
+workflow, whose sub-agent rows the user can show again. A workflow seen running
+stays listed until its last sub-agent has finished, even if its orchestrator
+completed first. Failed or aborted sub-agents stay until dismissed: in the list view as
 their own rows, in the summary view counted on their workflow's line. Hiding is
 display only: membership, abort and open progress views keep using the full snapshot.
 """
@@ -18,6 +20,7 @@ from typing import Literal, Optional, TypeAlias
 from pydantic import BaseModel, ConfigDict
 
 from src.tui.workflows.dao import (
+    ENDED_ORCHESTRATOR_STATUSES,
     SubAgentCountsDAO,
     WorkflowSessionKeyDAO,
     WorkflowSessionRowDAO,
@@ -36,7 +39,7 @@ FINISHED_SUB_AGENT_GRACE_SECONDS: float = 5.0
 """How long a completed sub-agent row stays in the list view after completion was first observed."""
 
 FINISHED_WORKFLOW_GRACE_SECONDS: float = 30.0
-"""How long a completed orchestrator row stays after completion was first observed.
+"""How long a completed orchestrator row stays after it was first observed without unfinished sub-agents.
 In the summary view its line stays longer while it counts a failed or aborted sub-agent."""
 
 FINISHED_SIDEBAR_GRACE_SECONDS: float = 30.0
@@ -44,9 +47,6 @@ FINISHED_SIDEBAR_GRACE_SECONDS: float = 30.0
 
 MAX_LISTED_SUB_AGENTS: int = 5
 """Most unfinished sub-agents, over all live workflows, shown as individual rows."""
-
-_TERMINAL_ORCHESTRATOR_STATUSES: frozenset[str] = frozenset({"completed", "failed", "aborted", "stalled"})
-"""Orchestrator statuses that end a workflow; every other status is live."""
 
 _UNFINISHED_SUB_AGENT_STATUSES: frozenset[str] = frozenset({"pending", "running"})
 """Sub-agent statuses counted towards ``MAX_LISTED_SUB_AGENTS``."""
@@ -137,12 +137,25 @@ class _WorkflowGroupDAO(BaseModel):
     @property
     def is_terminal(self) -> bool:
         """Return whether the orchestrator reached a terminal status."""
-        return self.orchestrator is not None and self.orchestrator.status in _TERMINAL_ORCHESTRATOR_STATUSES
+        return self.orchestrator is not None and self.orchestrator.status in ENDED_ORCHESTRATOR_STATUSES
 
     @property
     def is_completed(self) -> bool:
-        """Return whether the orchestrator completed, which starts the grace period."""
+        """Return whether the orchestrator completed; its sub-agents may still be unfinished."""
         return self.orchestrator is not None and self.orchestrator.status == "completed"
+
+    @property
+    def is_finished(self) -> bool:
+        """Return whether the orchestrator completed and no sub-agent is unfinished.
+
+        This starts the workflow's grace period.
+        """
+        return self.is_completed and self.count_unfinished_sub_agents() == 0
+
+    @property
+    def is_live(self) -> bool:
+        """Return whether work goes on in the orchestrator or, once it completed, in a sub-agent."""
+        return not self.is_terminal or (self.is_completed and not self.is_finished)
 
     @property
     def has_failed_sub_agents(self) -> bool:
@@ -245,12 +258,14 @@ class WorkflowListProjector:
         self._sidebar_end_observed_at: dict[str, float] = {}
         # Workflows that had ended before this list started; hidden until they are live again.
         self._history: frozenset[_WorkflowGroupKey] = frozenset()
-        # Clock reading when each non-history workflow was first observed completed.
+        # Clock reading when each non-history workflow was first observed finished, sub-agents included.
         self._completion_observed_at: dict[_WorkflowGroupKey, float] = {}
         # Same for each completed sub-agent; -inf when it had completed before this list started.
         self._sub_agent_completion_observed_at: dict[WorkflowSessionKeyDAO, float] = {}
         # Set once the limit is exceeded; cleared only when no workflow is live.
         self._is_summary_view: bool = False
+        # Workflows whose sub-agent rows the user asked for in the summary view.
+        self._expanded: frozenset[_WorkflowGroupKey] = frozenset()
 
     def observe_and_build_visible_snapshot(
         self, *, snapshot: WorkflowSessionSnapshotDAO
@@ -289,6 +304,21 @@ class WorkflowListProjector:
         self._completion_observed_at = {}
         self._sub_agent_completion_observed_at = {}
         self._is_summary_view = False
+        self._expanded = frozenset()
+
+    def set_sub_agents_shown(self, *, key: WorkflowSessionKeyDAO, shown: bool) -> None:
+        """Show or hide one workflow's sub-agent rows in the summary view.
+
+        WHO: ``WorkflowProgressComponent`` when the user presses Right or Left in the list.
+        WHEN: Takes effect in the next built snapshot, and is forgotten when the
+            workflow is gone or the summary view ends.
+
+        Args:
+            key (WorkflowSessionKeyDAO): Any row of the workflow.
+            shown (bool): Whether its sub-agent rows are listed below its line.
+        """
+        group_key: _WorkflowGroupKey = (key.orchestrator_session_id, key.attached_dispatch_id)
+        self._expanded = self._expanded | {group_key} if shown else self._expanded - {group_key}
 
     def seconds_until_next_expiry(self) -> Optional[float]:
         """Return how long until the next listed row's grace period ends.
@@ -358,11 +388,11 @@ class WorkflowListProjector:
             WorkflowSessionSnapshotDAO: Visible rows in service order with the same notice.
         """
         expired: frozenset[_WorkflowGroupKey] = self._find_expired_workflows(now=now)
-        projected_rows: tuple[Optional[WorkflowSessionRowDAO], ...] = tuple(
-            self._project_row(row=row, groups=groups, expired=expired, now=now) for row in snapshot.rows
-        )
         visible_rows: tuple[WorkflowSessionRowDAO, ...] = tuple(
-            row for row in projected_rows if row is not None
+            visible_row
+            for row in snapshot.rows
+            for visible_row in self._project_row(row=row, groups=groups, expired=expired, now=now)
+            if visible_row is not None
         )
         return WorkflowSessionSnapshotDAO(rows=visible_rows, notice=snapshot.notice)
 
@@ -412,7 +442,7 @@ class WorkflowListProjector:
         self._completion_observed_at = {
             group_key: self._completion_observed_at.get(group_key, now)
             for group_key, group in groups.items()
-            if group.is_completed and group_key not in self._history
+            if group.is_finished and group_key not in self._history
         }
 
     def _predates_list(self, *, group_key: _WorkflowGroupKey, group: _WorkflowGroupDAO) -> bool:
@@ -440,24 +470,29 @@ class WorkflowListProjector:
     def _update_summary_view(self, *, groups: dict[_WorkflowGroupKey, _WorkflowGroupDAO]) -> None:
         """Latch the summary view past the limit and end it when no workflow is live.
 
+        Hidden history is never live, even with a sub-agent a crash left recorded as running.
+
         Args:
             groups (dict[_WorkflowGroupKey, _WorkflowGroupDAO]): Workflows of this snapshot.
         """
-        live_groups: list[_WorkflowGroupDAO] = [group for group in groups.values() if not group.is_terminal]
+        live_groups: list[_WorkflowGroupDAO] = [
+            group for group_key, group in groups.items() if group.is_live and group_key not in self._history
+        ]
         unfinished_count: int = sum(group.count_unfinished_sub_agents() for group in live_groups)
         if not live_groups:
             self._is_summary_view = False
         elif unfinished_count > MAX_LISTED_SUB_AGENTS:
             self._is_summary_view = True
+        self._expanded = self._expanded & frozenset(groups) if self._is_summary_view else frozenset()
 
     def _find_expired_workflows(self, *, now: float) -> frozenset[_WorkflowGroupKey]:
-        """Return completed workflows whose grace period has ended.
+        """Return finished workflows whose grace period has ended.
 
         Args:
             now (float): Clock reading of this refresh.
 
         Returns:
-            frozenset[_WorkflowGroupKey]: Completed workflows past the grace period. Their
+            frozenset[_WorkflowGroupKey]: Finished workflows past the grace period. Their
                 orchestrator row leaves, except a summary line that still counts a
                 failed or aborted sub-agent.
         """
@@ -474,30 +509,37 @@ class WorkflowListProjector:
         groups: dict[_WorkflowGroupKey, _WorkflowGroupDAO],
         expired: frozenset[_WorkflowGroupKey],
         now: float,
-    ) -> Optional[WorkflowSessionRowDAO]:
-        """Return one row as painted, or None when it is hidden.
+    ) -> tuple[Optional[WorkflowSessionRowDAO], ...]:
+        """Return what is painted in one row's place; None entries are hidden.
 
         Args:
             row (WorkflowSessionRowDAO): One full-snapshot row.
             groups (dict[_WorkflowGroupKey, _WorkflowGroupDAO]): Workflows of this snapshot.
-            expired (frozenset[_WorkflowGroupKey]): Completed workflows past the grace period.
+            expired (frozenset[_WorkflowGroupKey]): Finished workflows past the grace period.
             now (float): Clock reading of this refresh.
 
         Returns:
-            Optional[WorkflowSessionRowDAO]: The visible row, or None.
+            tuple[Optional[WorkflowSessionRowDAO], ...]: The row itself, preceded by its
+                workflow's summary line where that line has no row of its own.
         """
         if row.key.is_sidebar:
-            return self._project_sidebar(row=row, now=now)
+            return (self._project_sidebar(row=row, now=now),)
         group_key: _WorkflowGroupKey = _WorkflowGroupDAO.key_of(row=row)
         if group_key in self._history:
-            return None
+            return ()
         group: _WorkflowGroupDAO = groups[group_key]
         is_expired: bool = group_key in expired
         if row.role == "orchestrator":
-            return self._project_orchestrator(row=row, group=group, is_expired=is_expired)
-        if self._is_summary_view:
-            return self._project_sub_agent_in_summary_view(row=row, group=group)
-        return self._project_sub_agent(row=row, is_expired=is_expired, now=now)
+            return (self._project_orchestrator(row=row, group=group, is_expired=is_expired),)
+        sub_agent: Optional[WorkflowSessionRowDAO] = self._project_sub_agent(
+            row=row, is_expired=is_expired, now=now
+        )
+        if not self._is_summary_view:
+            return (sub_agent,)
+        summary_line: Optional[WorkflowSessionRowDAO] = self._project_missing_summary_line(
+            row=row, group=group
+        )
+        return (summary_line, sub_agent if group_key in self._expanded else None)
 
     def _project_sidebar(self, *, row: WorkflowSessionRowDAO, now: float) -> Optional[WorkflowSessionRowDAO]:
         """Return a live sidebar's row, or an ended one's during its grace period.
@@ -556,17 +598,17 @@ class WorkflowListProjector:
         return row.model_copy(update={"sub_agent_counts": group.build_sub_agent_counts()})
 
     @staticmethod
-    def _project_sub_agent_in_summary_view(
+    def _project_missing_summary_line(
         *, row: WorkflowSessionRowDAO, group: _WorkflowGroupDAO
     ) -> Optional[WorkflowSessionRowDAO]:
-        """Hide a sub-agent row; the first one of a workflow without an orchestrator row becomes its line.
+        """Return the line of a workflow without an orchestrator row, at its first sub-agent.
 
         Args:
             row (WorkflowSessionRowDAO): One sub-agent row.
             group (_WorkflowGroupDAO): The sub-agent's workflow.
 
         Returns:
-            Optional[WorkflowSessionRowDAO]: The workflow's summary line in place of its
+            Optional[WorkflowSessionRowDAO]: The workflow's summary line before its
                 first sub-agent when no orchestrator row is listed, else None.
         """
         if group.orchestrator is not None or not group.is_first_sub_agent(row=row):
@@ -576,12 +618,13 @@ class WorkflowListProjector:
     def _project_sub_agent(
         self, *, row: WorkflowSessionRowDAO, is_expired: bool, now: float
     ) -> Optional[WorkflowSessionRowDAO]:
-        """Return the sub-agent row as the list view shows it.
+        """Return the sub-agent row as the list view or an expanded workflow shows it.
 
         Completed rows leave after their own grace period and failed or aborted rows stay until
-        dismissed, even after their orchestrator left; any other row leaves with
-        its expired orchestrator. The summary view hides every sub-agent row and
-        counts failures on the workflow's line instead.
+        dismissed, even after their orchestrator left. A pending or running row always
+        stays, because its workflow cannot expire before it finished; a row with any
+        other status leaves with its expired orchestrator. The summary view lists these rows only for a
+        workflow the user expanded and counts failures on the workflow's line.
 
         Args:
             row (WorkflowSessionRowDAO): One sub-agent row.

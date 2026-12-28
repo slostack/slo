@@ -1021,8 +1021,9 @@ class TestReconcile:
                 result_queue.get_nowait()
             fcntl.flock(lock_file, fcntl.LOCK_UN)
 
-        assert result_queue.get(timeout=2) == "running"
-        process.join(timeout=2)
+        # The lock is free now; the child only needs CPU time, which a busy runner may delay.
+        assert result_queue.get(timeout=30) == "running"
+        process.join(timeout=30)
         assert process.exitcode == 0
 
 

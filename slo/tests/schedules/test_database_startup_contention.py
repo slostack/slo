@@ -90,8 +90,10 @@ async def test_create_waits_for_wal_conversion_without_blocking_another_home(tmp
     try:
         async with _reserved_writer(db_path=db_path):
             creator = asyncio.create_task(_create(service=service, name="Contended"))
+            # The writer is held until this returns, so finishing at all proves independence. The
+            # limit only has to stay below the five-second busy budget of the waiting creator.
             other: ScheduleDAO = await asyncio.wait_for(
-                _create(service=other_service, name="Independent"), timeout=2
+                _create(service=other_service, name="Independent"), timeout=4.5
             )
             assert other.name == "Independent"
             # This is a bounded negative assertion while the child holds the

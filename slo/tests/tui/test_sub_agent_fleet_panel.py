@@ -28,7 +28,7 @@ from textual.widgets import Static, TextArea
 
 from src.tui.theme import SLO_DARK_THEME, SLO_DEFAULT_THEME
 from src.tui.widgets.sub_agent_fleet_panel import FleetSessionList, SubAgentFleetPanel
-from src.tui.widgets.sub_agent_fleet_row import PinnedOrchestratorLine, SubAgentFleetRow
+from src.tui.widgets.sub_agent_fleet_row import PinnedOrchestratorLine, SessionLabel, SubAgentFleetRow
 from src.tui.workflows.dao import (
     SubAgentCountsDAO,
     WorkflowSessionKeyDAO,
@@ -1008,7 +1008,9 @@ class TestNavigationRaces:
                 return True
 
             with patch.object(session_list, "call_after_refresh", new=_defer_panel_callbacks):
-                await host.panel.apply_snapshot(snapshot=_snapshot(session_ids=_children(count=21)))
+                await host.panel.apply_snapshot(
+                    snapshot=_snapshot(session_ids=["child-new", *_children(count=20)])
+                )
                 await pilot.pause()
                 session_list.scroll_to(y=0, animate=False, immediate=True)
                 await pilot.pause()
@@ -1977,3 +1979,191 @@ class TestPinnedOrchestratorLine:
 
             assert _list(host=host).display is False
             assert _pinned_line(host=host).display is False
+
+
+# ---------------------------------------------------------------------------
+# The workflow visualizer's list: appended rows, highlight messages, short labels (spec 124)
+# ---------------------------------------------------------------------------
+
+
+class _HighlightHost(_RenderCostHost):
+    """Render-cost host that also records which agents the panel announced as highlighted."""
+
+    def __init__(self, *, session_label: SessionLabel = "full") -> None:
+        """Create the panel with the wanted session label.
+
+        Args:
+            session_label (SessionLabel, optional): How rows name their session. Defaults to ``"full"``.
+        """
+        super().__init__()
+        self.panel = SubAgentFleetPanel(session_label=session_label)
+        self.highlighted: list[str] = []
+
+    @on(SubAgentFleetPanel.SessionHighlighted)
+    def _record_highlight(self, event: SubAgentFleetPanel.SessionHighlighted) -> None:
+        """Record the announced session.
+
+        Args:
+            event (SubAgentFleetPanel.SessionHighlighted): Highlight change.
+        """
+        self.highlighted.append(event.key.session_id)
+
+
+class TestAppendedRows:
+    """Rows added at the end are mounted without touching the rows already listed."""
+
+    @pytest.mark.asyncio
+    async def test_added_rows_keep_widgets_highlight_and_scroll(self) -> None:
+        """Listed rows are updated in place, and the reader's highlight and offset do not move."""
+        host: _HighlightHost = _HighlightHost()
+
+        async with host.run_test(size=(120, 30)) as pilot:
+            session_list: FleetSessionList = await _mounted_panel(pilot=pilot, host=host, count=20)
+            await pilot.press("down", "down")
+            for _ in range(4):
+                await _post_wheel(pilot=pilot, target=session_list, direction="down")
+            mounted: list[SubAgentFleetRow] = _row_widgets(host=host)
+            offset: float = session_list.scroll_y
+            assert offset > 2
+            host.forget_recorded_work()
+
+            await _applied(
+                pilot=pilot,
+                host=host,
+                rows=(
+                    _row(session_id="child-00", task_summary="task child-00", status="completed"),
+                    *_snapshot(session_ids=_children(count=22)).rows[1:],
+                ),
+            )
+
+            rows: list[SubAgentFleetRow] = _row_widgets(host=host)
+            assert [id(row) for row in rows[:20]] == [id(row) for row in mounted]
+            assert [row.row.key.session_id for row in rows] == _children(count=22)
+            assert rows[0].row.status == "completed"
+            assert (_selected_session(host=host), session_list.scroll_y) == ("child-02", offset)
+            restyled: list[DOMNode] = host.panel_style_updates()
+            assert [row for row in mounted if row in restyled] == [mounted[0]]
+
+    @pytest.mark.asyncio
+    async def test_added_rows_can_be_highlighted(self) -> None:
+        """Down reaches an added row, and the panel announces it."""
+        host: _HighlightHost = _HighlightHost()
+
+        async with host.run_test(size=(120, 30)) as pilot:
+            await _mounted_panel(pilot=pilot, host=host, count=1)
+            await _applied(pilot=pilot, host=host, rows=_snapshot(session_ids=_children(count=2)).rows)
+            await pilot.press("down")
+            await pilot.pause()
+
+            assert host.highlighted == ["child-00", "child-01"]
+
+    @pytest.mark.asyncio
+    async def test_added_rows_highlight_the_first_row_when_none_is_highlighted(self) -> None:
+        """Rows left without a highlight, as after a failed mount, get one with the next rows."""
+        host: _HighlightHost = _HighlightHost()
+
+        async with host.run_test(size=(120, 30)) as pilot:
+            session_list: FleetSessionList = await _mounted_panel(pilot=pilot, host=host, count=2)
+            session_list.index = None
+            await pilot.pause()
+
+            await _applied(pilot=pilot, host=host, rows=_snapshot(session_ids=_children(count=3)).rows)
+
+            assert _selected_session(host=host) == "child-00"
+
+
+class TestSessionHighlighted:
+    """The panel announces the highlighted agent once per change."""
+
+    @pytest.mark.asyncio
+    async def test_highlight_is_announced_once_per_change(self) -> None:
+        """The first row and each move are announced; a refresh and a clamped key are not."""
+        host: _HighlightHost = _HighlightHost()
+
+        async with host.run_test(size=(120, 30)) as pilot:
+            await _mounted_panel(pilot=pilot, host=host, count=2)
+            await pilot.press("down", "down")
+            await _applied(pilot=pilot, host=host, rows=_snapshot(session_ids=_children(count=2)).rows)
+            await pilot.press("up")
+            await pilot.pause()
+
+            assert host.highlighted == ["child-00", "child-01", "child-00"]
+
+    @pytest.mark.asyncio
+    async def test_rebuild_is_announced_only_when_it_moves_the_highlight(self) -> None:
+        """A rebuild that restores the row is silent; one that lost the row announces its neighbour."""
+        host: _HighlightHost = _HighlightHost()
+
+        async with host.run_test(size=(120, 30)) as pilot:
+            await _mounted_panel(pilot=pilot, host=host, count=3)
+            await pilot.press("down")
+            await _applied(
+                pilot=pilot,
+                host=host,
+                rows=_snapshot(session_ids=["child-new", *_children(count=3)]).rows,
+            )
+            assert _selected_session(host=host) == "child-01"
+            assert host.highlighted == ["child-00", "child-01"]
+
+            await _applied(
+                pilot=pilot, host=host, rows=_snapshot(session_ids=["child-new", "child-00", "child-02"]).rows
+            )
+            assert host.highlighted == ["child-00", "child-01", "child-02"]
+
+    @pytest.mark.asyncio
+    async def test_the_first_row_is_announced_again_after_the_panel_was_empty(self) -> None:
+        """An emptied panel forgets its highlight, so the next owner's first row is announced."""
+        host: _HighlightHost = _HighlightHost()
+
+        async with host.run_test(size=(120, 30)) as pilot:
+            await _mounted_panel(pilot=pilot, host=host, count=2)
+            await host.panel.reset()
+            await _applied(pilot=pilot, host=host, rows=_snapshot(session_ids=_children(count=2)).rows)
+
+            assert host.highlighted == ["child-00", "child-00"]
+
+
+class TestShortSessionLabel:
+    """A list of one workflow names its sub-agents by the first eight characters of their ID."""
+
+    @pytest.mark.asyncio
+    async def test_short_labels_survive_refreshes_and_keep_the_full_id(self) -> None:
+        """Sub-agents paint eight characters and the orchestrator none, before and after a refresh."""
+        host: _HighlightHost = _HighlightHost(session_label="short")
+        orchestrator_id: str = "3f2a9c4e-8b1d-4c6a-9e2f-7a5b3c1d0e9f"
+        child_id: str = "0b71d0c5-2f4e-4a39-8c60-1e9d7f3a2b45"
+        rows: tuple[WorkflowSessionRowDAO, ...] = (
+            _row(session_id=orchestrator_id, orchestrator_session_id=orchestrator_id),
+            _row(session_id=child_id, orchestrator_session_id=orchestrator_id, task_summary="Audit"),
+        )
+
+        async with host.run_test(size=(120, 30)) as pilot:
+            await _applied(pilot=pilot, host=host, rows=rows)
+            painted: list[str] = [_painted(app=host, widget=row) for row in _row_widgets(host=host)]
+            assert painted == ["▌◍ running    Orchestrator", "◍ running    0b71d0c5: Audit"]
+
+            await _applied(
+                pilot=pilot,
+                host=host,
+                rows=tuple(row.model_copy(update={"status": "failed"}) for row in rows),
+            )
+            repainted: list[str] = [_painted(app=host, widget=row) for row in _row_widgets(host=host)]
+            assert repainted == ["▌✕ failed     Orchestrator", "✕ failed     0b71d0c5: Audit"]
+            assert [row.row.key for row in _row_widgets(host=host)] == [row.key for row in rows]
+
+    @pytest.mark.asyncio
+    async def test_pinned_line_uses_the_same_label_as_its_row(self) -> None:
+        """The orchestrator pinned above the list paints its row's text, without an ID."""
+        host: _HighlightHost = _HighlightHost(session_label="short")
+
+        async with host.run_test(size=(120, 40)) as pilot:
+            await _applied(
+                pilot=pilot,
+                host=host,
+                rows=_snapshot(session_ids=[ORCHESTRATOR_ID, *_children(count=12)]).rows,
+            )
+            row_text: str = _painted(app=host, widget=_row_widgets(host=host)[0]).lstrip("▌")
+            await _scrolled(pilot=pilot, host=host, y=3)
+
+            assert row_text == "◍ running    Orchestrator"
+            assert _painted(app=host, widget=_pinned_line(host=host)) == row_text

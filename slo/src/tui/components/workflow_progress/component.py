@@ -27,7 +27,7 @@ from src.tui.components.workflow_progress.adapters.workflow_progress import (
 from src.tui.components.workflow_progress.commands import WorkflowProgressCommand, PresentSessionsDAO
 from src.tui.components.workflow_progress.events import ConfirmAbortDAO
 from src.tui.components.workflow_progress.host import WorkflowProgressHost
-from src.tui.components.workflow_progress.list_projection import WorkflowListProjector
+from src.tui.components.workflow_progress.list_projection import WorkflowListProjector, WorkflowListRules
 from src.tui.widgets.sub_agent_fleet_panel import SubAgentFleetPanel
 from src.tui.workflows.dao import WorkflowSessionSnapshotDAO
 from src.tui.workflows.progress_coordinator import WorkflowObservationTimer, WorkflowProgressSink
@@ -60,7 +60,7 @@ class WorkflowProgressComponent(Vertical):
         *,
         host: WorkflowProgressHost,
         panel: Optional[SubAgentFleetPanel] = None,
-        projector: Optional[WorkflowListProjector] = None,
+        projector: Optional[WorkflowListRules] = None,
         schedule_expiry: Optional[ScheduleExpiry] = None,
     ) -> None:
         """Create the session panel without starting any progress listeners.
@@ -68,15 +68,15 @@ class WorkflowProgressComponent(Vertical):
         Args:
             host (WorkflowProgressHost): Borrowed app capabilities for focus and notices.
             panel (Optional[SubAgentFleetPanel], optional): Panel to compose; a new one when None.
-            projector (Optional[WorkflowListProjector], optional): Owner of the list's
-                display rules; a new one on the real clock when None.
+            projector (Optional[WorkflowListRules], optional): Owner of the list's display
+                rules; a new ``WorkflowListProjector`` on the real clock when None.
             schedule_expiry (Optional[ScheduleExpiry], optional): Runs a callback once after
                 a delay; this widget's ``set_timer`` when None.
         """
         super().__init__()
         self._host: WorkflowProgressHost = host
         self._fleet_panel: SubAgentFleetPanel = panel if panel is not None else SubAgentFleetPanel()
-        self._list_projector: WorkflowListProjector = (
+        self._list_projector: WorkflowListRules = (
             projector if projector is not None else WorkflowListProjector()
         )
         self._schedule_expiry: ScheduleExpiry = (

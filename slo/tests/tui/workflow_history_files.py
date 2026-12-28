@@ -110,6 +110,16 @@ class WorkflowHistoryFiles:
         status = os.stat(path)
         return StdoutCaptureIdentityDAO(device=status.st_dev, inode=status.st_ino)
 
+    def append_capture(self, *, child: str, events: list[dict[str, object]]) -> None:
+        """Add events to a child's stdout capture, as a running child does.
+
+        Args:
+            child (str): Child whose capture already exists or starts now.
+            events (list[dict[str, object]]): Stream events to append.
+        """
+        with (self.child_dir(child=child) / "stdout.jsonl").open(mode="a", encoding="utf-8") as capture:
+            capture.writelines(json.dumps(event) + "\n" for event in events)
+
     def publish(self, *, evidence: ChildExecutionEvidenceDAO) -> None:
         """Publish one child's execution.v1.json sibling."""
         FleetStore(
@@ -133,6 +143,16 @@ class WorkflowHistoryFiles:
         path: Path = session_dir / "events.jsonl"
         path.write_bytes(b"".join(event.model_dump_json().encode() + b"\n" for event in events))
         return path
+
+    def append_history(self, *, session_id: str, events: list[SessionHistoryEventDAO]) -> None:
+        """Add events to a session's existing events.jsonl, as a running session does.
+
+        Args:
+            session_id (str): Session whose history grows.
+            events (list[SessionHistoryEventDAO]): Events that follow the recorded ones.
+        """
+        with (self.root / session_id / "events.jsonl").open(mode="ab") as history:
+            history.write(b"".join(event.model_dump_json().encode() + b"\n" for event in events))
 
     def error_output(self, *, session_id: str, text: str) -> Path:
         """Write one agent's captured stderr exactly as given and return its path.

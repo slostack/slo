@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.46.0] — 2026-12-28
+
+Changes since v0.45.0. Run `slo update` to get them.
 
 You can now message the agents of a workflow that the "Ongoing workflow tasks" list
 shows as one line. The list does that when more than five sub-agents are unfinished.
@@ -45,6 +47,16 @@ the main app, so you can message agents from it too.
 
 - The old visualizer module, `src/tui/headless_workflow_visualizer.py`, and its keys: `o`
   and `v` (use `i`), `t`, and Ctrl+arrow to resize the panes.
+
+### Known limits
+
+- "Abort child…" is disabled in the visualizer. Abort a sub-agent from the main app.
+- Error output includes ordinary progress lines, so most failed agents are marked as
+  having some.
+
+### Internal
+
+- Five tests that failed on busy CI runners no longer depend on the machine's speed.
 
 ## [0.45.0] — 2026-12-26
 

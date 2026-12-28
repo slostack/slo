@@ -178,8 +178,12 @@ async def main() -> int:
             while not predicate():
                 await pilot.pause(0.05)
 
+    def is_list_ready() -> bool:
+        focused = app.focused
+        return isinstance(focused, FleetSessionList) and focused.highlighted_child is not None
+
     async with app.run_test(size=(100, 36)) as pilot:
-        await wait_until(pilot=pilot, predicate=lambda: isinstance(app.focused, FleetSessionList))
+        await wait_until(pilot=pilot, predicate=is_list_ready)
         await pilot.press("enter")
         await wait_until(pilot=pilot, predicate=lambda: bool(app.screen.query("#agent-composer-input")))
         message_box = app.screen.query_one("#agent-composer-input", Input)

@@ -72,6 +72,11 @@ class WorkflowVisualizerApp(App[None]):
 
     CSS_PATH = "app.tcss"
 
+    # Nothing is focused before the first rows: ``_sessions_painted`` focuses the list on the
+    # first result with rows, by which time its first row is highlighted. Textual's default
+    # would focus the still empty list at mount, where Enter selects nothing.
+    AUTO_FOCUS: ClassVar[Optional[str]] = None
+
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding(key="q", action="quit", description="quit"),
         Binding(key="r", action="refresh", description="refresh"),

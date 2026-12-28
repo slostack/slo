@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Optional
@@ -12,6 +13,7 @@ from textual.pilot import Pilot
 from textual.screen import ModalScreen
 from textual.widgets import Button
 
+from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.channels.gateway import ChannelGateway
 from src.channels.repository import ChannelRepository
 from src.tui.components.workflow_progress.adapters.workflow_progress import PROGRESS_DIALOG_CONFLICT_NOTICE
@@ -55,15 +57,41 @@ def queue_path(*, files: WorkflowHistoryFiles) -> Path:
 
 
 def build_app(
-    *, files: WorkflowHistoryFiles, follow: bool = False, refresh_seconds: float = 1.0
+    *,
+    files: WorkflowHistoryFiles,
+    follow: bool = False,
+    refresh_seconds: float = 1.0,
+    store: Optional[FilesystemSessionHistoryStore] = None,
 ) -> WorkflowVisualizerApp:
     """Build the visualizer with a queue of its own that nothing has opened yet."""
     return _visualizer(
         files=files,
         follow=follow,
         refresh_seconds=refresh_seconds,
+        store=store,
         gateway=ChannelGateway(repository=ChannelRepository(db_path=queue_path(files=files))),
     )
+
+
+class _HeldFirstReadStore(FilesystemSessionHistoryStore):
+    """The real store, whose first group read waits until the test lets it go."""
+
+    def __init__(self, *, root: Path) -> None:
+        """Start with the first read neither entered nor released.
+
+        Args:
+            root (Path): History root.
+        """
+        super().__init__(root=root)
+        self.first_read_entered: asyncio.Event = asyncio.Event()
+        self.first_read_released: asyncio.Event = asyncio.Event()
+
+    async def resolve_session_reference(self, *, reference: str) -> str:
+        """Hold the first resolution, which every group read starts with, then resolve for real."""
+        if not self.first_read_entered.is_set():
+            self.first_read_entered.set()
+            await self.first_read_released.wait()
+        return await super().resolve_session_reference(reference=reference)
 
 
 def agent_key(*, session_id: str) -> WorkflowSessionKeyDAO:
@@ -145,6 +173,36 @@ async def test_enter_opens_the_shared_dialog(history_files: WorkflowHistoryFiles
 
         await pilot.press("down", "enter")
         await wait_for_dialog(pilot=pilot, app=app, session_id="child-1", transcript="Answer of child-1")
+
+
+@pytest.mark.asyncio
+async def test_enter_right_after_the_first_focus_opens_the_orchestrator(
+    history_files: WorkflowHistoryFiles,  # noqa: F811
+) -> None:
+    """A1: nothing has the focus before the first rows; the list gets it with a highlighted row.
+
+    So an Enter pressed the instant the list is focused never does nothing.
+    """
+    write_two_agents(files=history_files)
+    store: _HeldFirstReadStore = _HeldFirstReadStore(root=history_files.root)
+    app: WorkflowVisualizerApp = build_app(files=history_files, store=store)
+
+    async with app.run_test(size=DIALOG_SIZE) as pilot:
+        await pump_until(pilot=pilot, predicate=store.first_read_entered.is_set)
+        assert store.first_read_entered.is_set()
+        assert app.focused is None, app.focused
+        await pilot.press("enter")  # Nothing is listed yet, so nothing opens.
+        assert len(app.screen_stack) == 1
+
+        store.first_read_released.set()
+        await pump_until(pilot=pilot, predicate=lambda: isinstance(app.focused, FleetSessionList))
+        assert isinstance(app.focused, FleetSessionList)
+        assert _session_list(app=app).highlighted_child is not None
+
+        await pilot.press("enter")
+        await wait_for_dialog(
+            pilot=pilot, app=app, session_id=PARENT_SESSION_ID, transcript="Answer of parent-1"
+        )
 
 
 @pytest.mark.asyncio

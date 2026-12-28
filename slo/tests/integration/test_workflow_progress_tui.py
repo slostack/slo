@@ -66,7 +66,8 @@ from src.tui.workflows.dao import (
     WorkflowSessionSnapshotDAO,
 )
 from src.tui.workflows.progress_coordinator import WorkflowProgressCoordinator
-from src.tui.workflows.session_progress_screen import ProgressLog, SessionProgressScreen
+from src.tui.workflows.progress_transcript import ProgressLog
+from src.tui.workflows.session_progress_screen import SessionProgressScreen
 
 _RUN_ID: str = "7a0e6a54-2f43-4d5c-9b1e-0c6f4a3d2e10"
 _DISPATCH_ID: str = "0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d"

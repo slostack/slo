@@ -36,7 +36,7 @@ from src.agents.slo_agent.orchestrator.workflow_registry import (
 )
 from src.agents.slo_agent.history.store_protocol import SessionHistoryStoreProtocol
 from src.tui.workflow_visualizer_loader import (
-    HeadlessWorkflowVisualizerConfigDAO,
+    WorkflowVisualizerConfigDAO,
     ChildSessionSummaryDAO,
     OrchestratorNodeDAO,
     WorkflowDataDAO,
@@ -970,7 +970,7 @@ class _RecordingFactory:
         """Construct a production adapter without reading during construction."""
         self.parents.append(parent_session_id)
         return WorkflowVisualizerLoader(
-            config=HeadlessWorkflowVisualizerConfigDAO(session_reference=parent_session_id),
+            config=WorkflowVisualizerConfigDAO(session_reference=parent_session_id),
             store=history_store,
         )
 

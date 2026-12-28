@@ -43,9 +43,9 @@ from src.tui.workflows.dao import (
     SessionProgressSnapshotDAO,
     WorkflowSessionKeyDAO,
 )
+from src.tui.workflows.progress_transcript import ProgressLog, ProgressTranscript
 from src.tui.workflows.session_progress_screen import (
     PROGRESS_RESET_VIEW_NOTICE,
-    ProgressLog,
     SessionProgressScreen,
 )
 
@@ -284,16 +284,16 @@ class _ScreenHost(App[None]):
         self.messages.append(message)
 
 
-def _log(*, app: _ScreenHost) -> ProgressLog:
-    """Return the screen's progress log.
+def _log(*, app: _ScreenHost) -> ProgressTranscript:
+    """Return the screen's transcript log.
 
     Args:
         app (_ScreenHost): Host.
 
     Returns:
-        ProgressLog: Log.
+        ProgressTranscript: Log.
     """
-    return app.screen_under_test.query_one(ProgressLog)
+    return app.screen_under_test.query_one(ProgressTranscript)
 
 
 def _state_text(*, app: _ScreenHost) -> str:
@@ -322,16 +322,16 @@ async def _paint(*, app: _ScreenHost, pilot: Pilot[None], snapshot: SessionProgr
 
 
 class _DeferredRestores:
-    """Capture the screen's post-layout callbacks so a test decides when they run."""
+    """Capture the transcript's post-layout callbacks so a test decides when they run."""
 
-    def __init__(self, *, screen: SessionProgressScreen) -> None:
-        """Intercept ``call_after_refresh`` on one screen.
+    def __init__(self, *, log: ProgressTranscript) -> None:
+        """Intercept ``call_after_refresh`` on one transcript.
 
         Args:
-            screen (SessionProgressScreen): Screen under test.
+            log (ProgressTranscript): Transcript of the screen under test.
         """
         self.callbacks: list[tuple[Callable[..., Any], dict[str, Any]]] = []
-        screen.call_after_refresh = self._capture  # type: ignore[method-assign]
+        log.call_after_refresh = self._capture  # type: ignore[method-assign]
 
     def _capture(self, callback: Callable[..., Any], *args: Any, **kwargs: Any) -> bool:
         """Store a callback instead of scheduling it.
@@ -423,7 +423,7 @@ class TestFirstPaint:
             await pilot.pause()
             await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=_entries(count=40)))
 
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             assert log.max_scroll_y > 0
             assert log.scroll_y == log.max_scroll_y
 
@@ -435,7 +435,7 @@ class TestFirstPaint:
             await _paint(app=app, pilot=pilot, snapshot=_snapshot(availability="empty", revision="r0"))
             await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=_entries(count=40)))
 
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             assert log.max_scroll_y > 0
             assert log.scroll_y == log.max_scroll_y
 
@@ -447,7 +447,7 @@ class TestFirstPaint:
             await _paint(app=app, pilot=pilot, snapshot=_snapshot(availability="empty", revision="r0"))
             await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=_entries(count=40)))
 
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             assert (log.scroll_x, log.scroll_y) == (4.0, 12.0)
 
 
@@ -461,7 +461,7 @@ class TestContentUpdates:
             await pilot.pause()
             snapshot: SessionProgressSnapshotDAO = _snapshot(entries=_entries(count=5))
             await _paint(app=app, pilot=pilot, snapshot=snapshot)
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             lines: int = len(log.lines)
             with patch.object(log, "write", wraps=log.write) as write, patch.object(log, "clear") as clear:
                 await _paint(app=app, pilot=pilot, snapshot=snapshot)
@@ -478,7 +478,7 @@ class TestContentUpdates:
             await pilot.pause()
             first: tuple[TranscriptEntryDAO, ...] = _entries(count=40)
             await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=first))
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             target_y: float = 0.0 if position == "top" else 30.0
             log.scroll_to(x=6, y=target_y, animate=False, immediate=True)
             await pilot.pause()
@@ -500,7 +500,7 @@ class TestContentUpdates:
             await pilot.pause()
             first: tuple[TranscriptEntryDAO, ...] = _entries(count=40)
             await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=first))
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             old_max: float = log.max_scroll_y
 
             await _paint(
@@ -523,7 +523,7 @@ class TestContentUpdates:
             await pilot.pause()
             first: tuple[TranscriptEntryDAO, ...] = _entries(count=40)
             await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=first))
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             log.scroll_to(x=0, y=20, animate=False, immediate=True)
             await pilot.pause()
             updates: dict[str, SessionProgressSnapshotDAO] = {
@@ -551,7 +551,7 @@ class TestContentUpdates:
             await pilot.pause()
             first: tuple[TranscriptEntryDAO, ...] = _entries(count=40)
             await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=first))
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             log.scroll_to(x=3, y=25, animate=False, immediate=True)
             await pilot.pause()
             grown: TranscriptEntryDAO = first[-1].model_copy(update={"output": "grown " + "y" * 400})
@@ -593,7 +593,7 @@ class TestContentUpdates:
         async with app.run_test(size=(100, 30)) as pilot:
             await pilot.pause()
             await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=_entries(count=40)))
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             log.scroll_to(x=0, y=10, animate=False, immediate=True)
             await pilot.pause()
             lines: int = len(log.lines)
@@ -617,6 +617,45 @@ class TestContentUpdates:
             assert "12:30:05" in state
 
 
+class TestRefreshText:
+    """The dialog says how often it is refreshed only in the words it was given."""
+
+    async def test_refresh_text_repaints_only_the_status_line(self) -> None:
+        """New text repaints the status line once; the same text and the transcript stay untouched."""
+        app: _ScreenHost = _ScreenHost()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=_entries(count=5)))
+            screen: SessionProgressScreen = app.screen_under_test
+            state: Static = screen.query_one("#session-state", Static)
+            lines: list[int] = [id(line) for line in _log(app=app).lines]
+            assert _state_text(app=app) == "◍ running · Updated 12:30:05"
+
+            screen.show_refresh_text(text="Refresh every 0.5s")
+            await pilot.pause()
+            painted: object = state.content
+            assert _state_text(app=app) == "◍ running · Refresh every 0.5s · Updated 12:30:05"
+
+            screen.show_refresh_text(text="Refresh every 0.5s")
+            await pilot.pause()
+
+            # Every repaint stores a new content object, so the same object means no repaint.
+            assert state.content is painted
+            assert [id(line) for line in _log(app=app).lines] == lines
+
+    async def test_refresh_text_given_before_mounting_is_painted(self) -> None:
+        """Text replaced before the dialog is on screen appears with its first content."""
+        screen: SessionProgressScreen = SessionProgressScreen(
+            key=_KEY, viewport=ProgressViewportDAO(), refresh_text="Refresh every 1s"
+        )
+        screen.show_refresh_text(text="Follow off")
+        app: _ScreenHost = _ScreenHost()
+        app.screen_under_test = screen
+        async with app.run_test(size=(100, 30)) as pilot:
+            await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=_entries(count=1)))
+
+            assert _state_text(app=app) == "◍ running · Follow off · Updated 12:30:05"
+
+
 class TestNavigationWins:
     """User navigation between delivery and layout cancels the scheduled restoration."""
 
@@ -627,10 +666,10 @@ class TestNavigationWins:
             await pilot.pause()
             first: tuple[TranscriptEntryDAO, ...] = _entries(count=40)
             await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=first))
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             log.scroll_to(x=0, y=15, animate=False, immediate=True)
             await pilot.pause()
-            deferred: _DeferredRestores = _DeferredRestores(screen=app.screen_under_test)
+            deferred: _DeferredRestores = _DeferredRestores(log=_log(app=app))
 
             app.screen_under_test.apply_snapshot(
                 snapshot=_snapshot(entries=first + _entries(count=3), revision="r2")
@@ -648,10 +687,10 @@ class TestNavigationWins:
             await pilot.pause()
             first: tuple[TranscriptEntryDAO, ...] = _entries(count=40)
             await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=first))
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             log.scroll_to(x=0, y=15, animate=False, immediate=True)
             await pilot.pause()
-            deferred: _DeferredRestores = _DeferredRestores(screen=app.screen_under_test)
+            deferred: _DeferredRestores = _DeferredRestores(log=_log(app=app))
             app.screen_under_test.apply_snapshot(
                 snapshot=_snapshot(entries=first + _entries(count=3), revision="r2")
             )
@@ -688,9 +727,9 @@ class TestNavigationWins:
         app: _ScreenHost = _ScreenHost()
         async with app.run_test(size=(100, 30)) as pilot:
             await pilot.pause()
-            deferred: _DeferredRestores = _DeferredRestores(screen=app.screen_under_test)
+            deferred: _DeferredRestores = _DeferredRestores(log=_log(app=app))
             app.screen_under_test.apply_snapshot(snapshot=_snapshot(entries=_entries(count=40)))
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             app.screen_under_test.dismiss()
             await pilot.pause()
             assert not app.screen_under_test.is_attached
@@ -712,7 +751,7 @@ class TestNavigationWins:
             await pilot.press("end")
             await pilot.wait_for_scheduled_animations()
             await pilot.pause()
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             panned_x: float = log.scroll_x
             assert panned_x > 0
 
@@ -989,7 +1028,7 @@ class TestControls:
             assert str(screen.query_one("#progress-parent-session-id", Static).render()) == (
                 "Parent Session ID · —"
             )
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             log.scroll_to(y=7, animate=False, immediate=True)
             await pilot.pause()
             lines_before = list(log.lines)
@@ -1106,7 +1145,7 @@ async def populated_gateway(tmp_path: Path) -> AsyncIterator[tuple[TuiChannelAda
             )
         )
     for index in range(5):
-        await adapter.send_prompt_to_agent(
+        await adapter.agent_messenger.send_prompt_to_agent(
             session_id=_COMPOSER_TARGET_SESSION_ID, text=f"{_POPULATED_PROMPT} #{index}", force=True
         )
     try:
@@ -1151,7 +1190,10 @@ class TestPopulatedComposerLayout:
         """Both buttons and the prompt's editing line are hit-testable and work at every height."""
         adapter, target = populated_gateway
         composer: AgentComposerComponent = AgentComposerComponent(
-            target_agent_id=target, target_label="review-1", adapter=adapter, default_force=True
+            target_agent_id=target,
+            target_label="review-1",
+            messenger=adapter.agent_messenger,
+            default_force=True,
         )
         app: _ScreenHost = _ScreenHost(composer=composer)
         abort_target: ChildAbortTargetDAO = ChildAbortTargetDAO(
@@ -1238,7 +1280,7 @@ class TestFullScreen:
         # Without a real terminal Rich wraps at 80 columns, so both widths stay below that.
         async with app.run_test(size=(80, 30)) as pilot:
             await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=(*_entries(count=60), prose)))
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             if not following:
                 log.scroll_to(y=5, animate=False, force=True)
                 await pilot.pause()
@@ -1279,10 +1321,10 @@ class TestRestoreConvergence:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             screen: SessionProgressScreen = app.screen_under_test
-            deferred: _DeferredRestores = _DeferredRestores(screen=screen)
+            deferred: _DeferredRestores = _DeferredRestores(log=_log(app=app))
             screen.apply_snapshot(snapshot=_snapshot(entries=_entries(count=40)))
             await pilot.pause()
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             assert log.max_scroll_x >= saved.x
 
             log.show_horizontal_scrollbar = False
@@ -1298,7 +1340,7 @@ class TestRestoreConvergence:
         app: _ScreenHost = _ScreenHost(viewport=ProgressViewportDAO(x=4.0, y=5.0, following=False))
         async with app.run_test(size=(100, 30)) as pilot:
             await pilot.pause()
-            deferred: _DeferredRestores = _DeferredRestores(screen=app.screen_under_test)
+            deferred: _DeferredRestores = _DeferredRestores(log=_log(app=app))
             app.screen_under_test.apply_snapshot(snapshot=_snapshot(entries=_entries(count=40)))
 
             with patch.object(ProgressViewportDAO, "restore", side_effect=[False, True, True]) as restore:
@@ -1316,7 +1358,7 @@ class TestRestoreConvergence:
         app: _ScreenHost = _ScreenHost(viewport=saved)
         async with app.run_test(size=(100, 30)) as pilot:
             await pilot.pause()
-            deferred: _DeferredRestores = _DeferredRestores(screen=app.screen_under_test)
+            deferred: _DeferredRestores = _DeferredRestores(log=_log(app=app))
             first: tuple[TranscriptEntryDAO, ...] = _entries(count=40)
             app.screen_under_test.apply_snapshot(snapshot=_snapshot(entries=first))
 
@@ -1334,7 +1376,7 @@ class TestRestoreConvergence:
         app: _ScreenHost = _ScreenHost(viewport=ProgressViewportDAO(x=4.0, y=5.0, following=False))
         async with app.run_test(size=(100, 30)) as pilot:
             await pilot.pause()
-            deferred: _DeferredRestores = _DeferredRestores(screen=app.screen_under_test)
+            deferred: _DeferredRestores = _DeferredRestores(log=_log(app=app))
             app.screen_under_test.apply_snapshot(snapshot=_snapshot(entries=_entries(count=40)))
 
             with patch.object(ProgressViewportDAO, "restore", return_value=False) as restore:
@@ -1360,18 +1402,18 @@ class TestRestoreConvergence:
         async with app.run_test(size=(100, 30)) as pilot:
             await pilot.pause()
             screen: SessionProgressScreen = app.screen_under_test
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             # Simulate the congested reopen: the log's first resize is still
             # queued, so writes accumulate as deferred renders and the paint's
             # scheduled restore runs against the provisional zero range.
             log._size_known = False
-            deferred: _DeferredRestores = _DeferredRestores(screen=screen)
+            deferred: _DeferredRestores = _DeferredRestores(log=_log(app=app))
             screen.apply_snapshot(snapshot=_snapshot(entries=_entries(count=40)))
             assert not log.lines and len(log._deferred_renders) == 120
 
             deferred.run_all()
             assert (log.scroll_x, log.scroll_y) == (0.0, 0.0)
-            assert screen._pending_restore == saved
+            assert log._pending_restore == saved
 
             # The queued resize lands: it marks the size known and drains the
             # deferred renders at that width. Each append grows the scrollable
@@ -1382,7 +1424,7 @@ class TestRestoreConvergence:
             )
             assert not log._deferred_renders and log.max_scroll_x >= saved.x
             assert (log.scroll_x, log.scroll_y) == (0.0, 0.0)
-            assert screen._pending_restore == saved
+            assert log._pending_restore == saved
 
             # The resize's LayoutChanged hook retries with layout settled; the
             # saved pan lands exactly.
@@ -1392,7 +1434,7 @@ class TestRestoreConvergence:
 
             assert log.max_scroll_x >= saved.x
             assert (log.scroll_x, log.scroll_y) == (4.0, 5.0)
-            assert screen._pending_restore is None
+            assert log._pending_restore is None
 
     async def test_settled_narrow_content_clamps_x_and_restores_y(self) -> None:
         """A legitimately absent horizontal range clamps x and still restores y.
@@ -1407,15 +1449,14 @@ class TestRestoreConvergence:
         app: _ScreenHost = _ScreenHost(viewport=ProgressViewportDAO(x=4.0, y=5.0, following=False))
         async with app.run_test(size=(120, 40)) as pilot:
             await pilot.pause()
-            screen: SessionProgressScreen = app.screen_under_test
             await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=_entries(count=40, width=1)))
 
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             assert log.max_scroll_x == 0
             assert log.allow_horizontal_scroll is False
             assert log.max_scroll_y > 5.0
             assert (log.scroll_x, log.scroll_y) == (0.0, 5.0)
-            assert screen._pending_restore == ProgressViewportDAO(x=4.0, y=5.0, following=False)
+            assert log._pending_restore == ProgressViewportDAO(x=4.0, y=5.0, following=False)
 
     async def test_pending_pan_lands_when_the_scrollbar_appears(self) -> None:
         """Only scrollbar availability retries a measurable pending pan.
@@ -1431,12 +1472,11 @@ class TestRestoreConvergence:
         app: _ScreenHost = _ScreenHost(viewport=saved)
         async with app.run_test(size=(100, 30)) as pilot:
             await pilot.pause()
-            screen: SessionProgressScreen = app.screen_under_test
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=_entries(count=40)))
             assert log.max_scroll_x >= saved.x
             assert (log.scroll_x, log.scroll_y) == (4.0, 5.0)
-            assert screen._pending_restore is None
+            assert log._pending_restore is None
 
             log.scroll_to(x=0, y=0, animate=False, immediate=True)
             await pilot.pause()
@@ -1444,24 +1484,24 @@ class TestRestoreConvergence:
             assert log.allow_horizontal_scroll is False
             assert log.max_scroll_x >= saved.x
 
-            screen._schedule_restore(viewport=saved)
+            log._schedule_restore(viewport=saved)
             await pilot.pause()
             await pilot.pause()
             assert (log.scroll_x, log.scroll_y) == (0.0, 0.0)
-            assert screen._pending_restore == saved
+            assert log._pending_restore == saved
 
             # A non-scrollbar layout signal alone must not land the pending pan.
             log.post_message(ProgressLog.LayoutChanged())
             await pilot.pause()
             assert (log.scroll_x, log.scroll_y) == (0.0, 0.0)
-            assert screen._pending_restore == saved
+            assert log._pending_restore == saved
 
             log.show_horizontal_scrollbar = True
             await pilot.pause()
             await pilot.pause()
 
             assert (log.scroll_x, log.scroll_y) == (4.0, 5.0)
-            assert screen._pending_restore is None
+            assert log._pending_restore is None
 
     async def test_navigation_cancels_a_scrollbar_blocked_pending_restore(self) -> None:
         """Reader input while the scrollbar is blocked wins; the late bar cannot snap back."""
@@ -1469,19 +1509,18 @@ class TestRestoreConvergence:
         app: _ScreenHost = _ScreenHost(viewport=saved)
         async with app.run_test(size=(100, 30)) as pilot:
             await pilot.pause()
-            screen: SessionProgressScreen = app.screen_under_test
-            log: ProgressLog = _log(app=app)
+            log: ProgressTranscript = _log(app=app)
             await _paint(app=app, pilot=pilot, snapshot=_snapshot(entries=_entries(count=40)))
-            assert screen._pending_restore is None
+            assert log._pending_restore is None
 
             log.scroll_to(x=0, y=0, animate=False, immediate=True)
             await pilot.pause()
             log.set_reactive(Widget.show_horizontal_scrollbar, False)
 
-            screen._schedule_restore(viewport=saved)
+            log._schedule_restore(viewport=saved)
             await pilot.pause()
             await pilot.pause()
-            assert screen._pending_restore == saved
+            assert log._pending_restore == saved
 
             await pilot.press("up")
             await pilot.pause()
@@ -1493,4 +1532,4 @@ class TestRestoreConvergence:
             await pilot.pause()
 
             assert (log.scroll_x, log.scroll_y) == user_offsets
-            assert screen._pending_restore is None
+            assert log._pending_restore is None

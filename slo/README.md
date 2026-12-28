@@ -3402,7 +3402,8 @@ reap, with one cached terminal result.
 **Workflow visualizer auto-launch (platform path; Herdr extension below).** When a TUI session is promoted to
 orchestrator mode and the first sub-agent spawns,
 `SloTUI._maybe_launch_visualizer` opens a separate terminal window running
-`slo visualize --session <parent_session_id> --follow` via
+`slo visualize --session <parent_session_id> --follow` (with
+`--theme slo-default` when that theme is active) via
 `VisualizerLauncher` (`src/tui/visualizer_launcher.py`). It fires once per run
 (guarded by `_visualizer_launched_for_run`, reset in
 `_cleanup_sub_agent_state`). The launch is best effort: macOS drives
@@ -3412,12 +3413,12 @@ emulators, and any other platform (or a failed spawn) writes the manual
 allowlist is forwarded into the new window. Disable with
 `SLO_AUTO_VISUALIZE=0`; choose the emulator with
 `SLO_VISUALIZER_TERMINAL_APP`. The visualizer TUI
-(`src/tui/headless_workflow_visualizer.py`, fed by the bounded
-`WorkflowVisualizerLoader` and the one capture reader `JsonlTail`) has a
-workflow-summary bar, a status-coloured sub-agent list, Markdown transcript
-rendering through the shared `WorkflowTranscriptRenderer`, and
-keyboard-resizable panes (`ctrl+←/→` list width, `ctrl+↑/↓` diagnostics
-height).
+(`src/tui/workflow_visualizer/app.py`, fed by the bounded
+`WorkflowVisualizerLoader` and the one capture reader `JsonlTail`) has the
+main app's session list with a row for every agent, and below it a preview of
+the highlighted agent, rendered as Markdown through the shared
+`WorkflowTranscriptRenderer`. `d` shows the agent's error output there instead,
+and `i` its details.
 
 **Detached workflow supervision.** Workflow handles live at
 `<owner_session>/workflows/wf-*.json` (TUI-owned). Each orchestrator session
@@ -4510,7 +4511,7 @@ slo/
 │   │   ├── slash_command_registry.py  # SlashCommandRegistry + SlashCommandSpecDAO
 │   │   ├── slash_suggestion_engine.py # SlashSuggestionEngine — prefix-match autocomplete
 │   │   ├── thinking_spinner.py        # ThinkingSpinner widget
-│   │   ├── headless_workflow_visualizer.py # `slo visualize` TUI — resizable panes, summary bar, markdown transcript
+│   │   ├── workflow_visualizer/       # `slo visualize` TUI — shared session list, preview, error output, details
 │   │   ├── workflow_visualizer_loader.py   # WorkflowVisualizerLoader — bounded parent/child capture + progress reads
 │   │   ├── jsonl_tail.py              # JsonlTail — the one bounded capture JSONL reader
 │   │   ├── visualizer_launcher.py     # VisualizerLauncher — opens `slo visualize` in a new OS terminal window

@@ -8,6 +8,9 @@ stays listed until its last sub-agent has finished, even if its orchestrator
 completed first. Failed or aborted sub-agents stay until dismissed: in the list view as
 their own rows, in the summary view counted on their workflow's line. Hiding is
 display only: membership, abort and open progress views keep using the full snapshot.
+
+``WorkflowListRules`` is what the list component needs from such rules. The visualizer
+(spec 124) shows one workflow and uses ``AllAgentsProjector``, which hides nothing.
 """
 
 from __future__ import annotations
@@ -15,7 +18,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable, Iterable
-from typing import Literal, Optional, TypeAlias
+from typing import Literal, Optional, Protocol, TypeAlias
 
 from pydantic import BaseModel, ConfigDict
 
@@ -32,7 +35,9 @@ __all__ = [
     "FINISHED_SUB_AGENT_GRACE_SECONDS",
     "FINISHED_WORKFLOW_GRACE_SECONDS",
     "MAX_LISTED_SUB_AGENTS",
+    "AllAgentsProjector",
     "WorkflowListProjector",
+    "WorkflowListRules",
 ]
 
 FINISHED_SUB_AGENT_GRACE_SECONDS: float = 5.0
@@ -188,13 +193,7 @@ class _WorkflowGroupDAO(BaseModel):
         Returns:
             SubAgentCountsDAO: Totals over every sub-agent, hidden rows included.
         """
-        statuses: list[str] = [row.status for row in self.sub_agents]
-        return SubAgentCountsDAO(
-            running=statuses.count("running"),
-            queued=statuses.count("pending"),
-            done=statuses.count("completed"),
-            failed=sum(1 for status in statuses if status in _FAILED_SUB_AGENT_STATUSES),
-        )
+        return SubAgentCountsDAO.from_statuses(statuses=(row.status for row in self.sub_agents))
 
     def build_summary_line(self) -> Optional[WorkflowSessionRowDAO]:
         """Return the summary line of a workflow whose orchestrator row is absent.
@@ -227,6 +226,67 @@ class _WorkflowGroupDAO(BaseModel):
             retained_batch=first_sub_agent.retained_batch,
             sub_agent_counts=self.build_sub_agent_counts(),
         )
+
+
+class WorkflowListRules(Protocol):
+    """Decide which rows of a full snapshot the list paints."""
+
+    def observe_and_build_visible_snapshot(
+        self, *, snapshot: WorkflowSessionSnapshotDAO
+    ) -> WorkflowSessionSnapshotDAO:
+        """Record what one full snapshot shows, then return the rows to paint."""
+        ...
+
+    def set_sub_agents_shown(self, *, key: WorkflowSessionKeyDAO, shown: bool) -> None:
+        """Show or hide one summarized workflow's sub-agent rows from the next snapshot on."""
+        ...
+
+    def seconds_until_next_expiry(self) -> Optional[float]:
+        """Return how long until a listed row must leave, or None when none will."""
+        ...
+
+    def reset(self) -> None:
+        """Forget all observations so the next snapshot is treated as the first."""
+        ...
+
+
+class AllAgentsProjector:
+    """Show every row, finished ones included; never collapse and never expire.
+
+    Implements ``WorkflowListRules`` for the visualizer. It keeps no state.
+    """
+
+    def observe_and_build_visible_snapshot(
+        self, *, snapshot: WorkflowSessionSnapshotDAO
+    ) -> WorkflowSessionSnapshotDAO:
+        """Return the full snapshot unchanged.
+
+        Args:
+            snapshot (WorkflowSessionSnapshotDAO): Full snapshot of this refresh.
+
+        Returns:
+            WorkflowSessionSnapshotDAO: The same object.
+        """
+        return snapshot
+
+    def set_sub_agents_shown(self, *, key: WorkflowSessionKeyDAO, shown: bool) -> None:
+        """Do nothing: every sub-agent row is always listed.
+
+        Args:
+            key (WorkflowSessionKeyDAO): Any row of the workflow.
+            shown (bool): Ignored.
+        """
+
+    def seconds_until_next_expiry(self) -> Optional[float]:
+        """Return None, because no row ever expires.
+
+        Returns:
+            Optional[float]: Always None.
+        """
+        return None
+
+    def reset(self) -> None:
+        """Do nothing: there are no observations to forget."""
 
 
 class WorkflowListProjector:

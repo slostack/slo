@@ -803,39 +803,49 @@ merge-request steps.
 ### 5.5 Watching it run — `slo visualize`
 
 When phases fan out across processes you want to see them. `slo visualize` is a
-**read-only** TUI that attaches to the orchestrator's session:
+TUI that attaches to the orchestrator's session:
 
 ```bash
 slo visualize --session ctr-20260718 --follow --refresh-seconds 2
 ```
 
 ```
-┌─ sub-agents ─────────┐┌─ transcript: phase-2-tests ──────────────┐
-│ ✓ phase-1-code       ││ prompt: Write tests for the payments…    │
-│ ⏳ phase-2-tests     ││ ⏺ read  src/payments/service.py          │
-│ ◌ phase-3-review     ││ ⏺ write tests/payments/test_service.py   │
-│ ◌ phase-4-ship       ││ ⏺ bash  pytest tests/payments -q         │
-│                      ││    24 passed in 3.1s                     │
-└──────────────────────┘└──────────────────────────────────────────┘
- parent: ctr-20260718 · running · 4 children · follow: on · 12:04:31
+Slo · workflow 3f2a9c4e                         2 running · 1 done · 1 failed
+▌ ◍ running    Orchestrator
+  ◍ running    0b71d0c5: Review the parser
+  ● completed  2b71d0c5: Audit CSS
+  ✕ failed     3b71d0c5: [error output] Run e2e
+──────────────────────────────────────────────────────────────────────────────
+▶ User
+Review the parser changes and run the end-to-end tests.
+────────────────────────
+◀ Assistant
+I split the work into three parts and started one sub-agent for each.
+────────────────────────
+● spawn_sub_agents
+{"tasks": ["Review the parser", "Audit CSS", "Run e2e"]}
+
+Enter open and message · i details · d error output · f follow · q quit
 ```
 
-Status icons: ⏳ running · ✓ completed · ✗ failed · ⊘ aborted · ◌ pending.
+Status icons: ◍ running · ● completed · ✕ failed or aborted · `·` pending.
 
 | Key | Action |
 |---|---|
-| `↑` / `↓` | Move through the sub-agent list |
-| `Enter` | Load the selected child's transcript |
-| `r` | Force a refresh |
+| `↑` / `↓` | Move through the list; the preview follows |
+| `Enter` or click | Open the agent's dialog, which also messages the agent; `Ctrl+F` there switches full screen on and off |
+| `i` | Show or hide the agent's details |
+| `d` | Show or hide the agent's error output |
+| `r` | Refresh now |
 | `f` | Toggle follow (live polling) |
 | `q` | Quit |
-| `ctrl+←/→`, `ctrl+↑/↓` | Resize the panes |
 
-It reads from the history store, so it never interferes with the running
+It reads from the history store, so watching never interferes with the running
 workflow — and it works just as well after the workflow has finished
-(`--no-follow`). From the TUI it opens automatically in a new terminal window
-when the first sub-agent spawns; set `SLO_AUTO_VISUALIZE=0` if you would rather
-launch it yourself.
+(`--no-follow`). From the TUI it opens automatically in a new terminal window,
+in the theme you chose with `/theme`, when the first sub-agent spawns; set
+`SLO_AUTO_VISUALIZE=0` if you would rather launch it yourself, and pass
+`--theme slo-default` for that theme.
 
 ### 5.6 Scheduled supervision
 

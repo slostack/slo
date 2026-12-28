@@ -12,7 +12,7 @@ from src.agents.slo_agent.history.store_protocol import SessionHistoryStoreProto
 from src.agents.slo_agent.orchestrator.dao import AttachedDispatchSnapshotDAO, ChildControlCapabilityDAO
 from src.agents.slo_agent.orchestrator.workflow_registry import WorkflowHandleStore, WorkflowHandleDAO
 from src.tui.workflow_visualizer_loader import (
-    HeadlessWorkflowVisualizerConfigDAO,
+    WorkflowVisualizerConfigDAO,
     WorkflowVisualizerLoader,
     WorkflowDataDAO,
 )
@@ -73,7 +73,7 @@ async def test_lost_modern_identity_never_admits_legacy_progress(
     service = _service(root=root)
     history = FilesystemSessionHistoryStore(root=root)
     loader = WorkflowVisualizerLoader(
-        config=HeadlessWorkflowVisualizerConfigDAO(session_reference="orch-a"), store=history
+        config=WorkflowVisualizerConfigDAO(session_reference="orch-a"), store=history
     )
     if previously_observed:
         observed_files = tree_state(root)
@@ -160,7 +160,7 @@ async def test_hidden_loader_lifetime_follows_committed_groups(tmp_path: Path, s
     def factory(*, parent_session_id: str, history_store: SessionHistoryStoreProtocol) -> CountingLoader:
         """Record only weak references so ownership is tested rather than prolonged."""
         loader = CountingLoader(
-            config=HeadlessWorkflowVisualizerConfigDAO(session_reference=parent_session_id),
+            config=WorkflowVisualizerConfigDAO(session_reference=parent_session_id),
             store=history_store,
         )
         references.append(weakref.ref(loader))
@@ -299,9 +299,7 @@ async def test_restored_membership_distinguishes_loss_from_removal(
         files.context(parent="orch-a", child="child-a", prompt="Original task detail")
     store = CountingHandleStore(history_root=root)
     history = FilesystemSessionHistoryStore(root=root)
-    loader = CountingLoader(
-        config=HeadlessWorkflowVisualizerConfigDAO(session_reference="orch-a"), store=history
-    )
+    loader = CountingLoader(config=WorkflowVisualizerConfigDAO(session_reference="orch-a"), store=history)
 
     def factory(*, parent_session_id: str, history_store: SessionHistoryStoreProtocol) -> CountingLoader:
         """Return the counting real adapter for the only admitted parent."""
@@ -517,9 +515,7 @@ async def test_pending_durable_identity_uses_one_visibility_record(tmp_path: Pat
 class GatedLoader(WorkflowVisualizerLoader):
     """Pause a real observation after capturing its file evidence."""
 
-    def __init__(
-        self, *, config: HeadlessWorkflowVisualizerConfigDAO, store: FilesystemSessionHistoryStore
-    ) -> None:
+    def __init__(self, *, config: WorkflowVisualizerConfigDAO, store: FilesystemSessionHistoryStore) -> None:
         """Bind the real adapter and a disabled observation barrier."""
         super().__init__(config=config, store=store)
         self.entered = asyncio.Event()
@@ -559,7 +555,7 @@ class RecordingLoaderFactory:
         """Build the production adapter over the injected temporary history store."""
         self.parents.append(parent_session_id)
         return WorkflowVisualizerLoader(
-            config=HeadlessWorkflowVisualizerConfigDAO(session_reference=parent_session_id),
+            config=WorkflowVisualizerConfigDAO(session_reference=parent_session_id),
             store=history_store,
         )
 
@@ -666,7 +662,7 @@ async def test_candidate_does_not_publish_before_commit(tmp_path: Path) -> None:
     )
     files.fleet(parent="orch-a", entries=[_entry(session_id="child-a", execution_id="")], run_id=None)
     loader = GatedLoader(
-        config=HeadlessWorkflowVisualizerConfigDAO(session_reference="orch-a"),
+        config=WorkflowVisualizerConfigDAO(session_reference="orch-a"),
         store=FilesystemSessionHistoryStore(root=root),
     )
 
@@ -701,7 +697,7 @@ class GatedEnrichment(WorkflowVisualizerLoader):
 
     def __init__(self, *, store: FilesystemSessionHistoryStore) -> None:
         """Bind one temp-owned history adapter."""
-        super().__init__(config=HeadlessWorkflowVisualizerConfigDAO(session_reference=_OWNER), store=store)
+        super().__init__(config=WorkflowVisualizerConfigDAO(session_reference=_OWNER), store=store)
         self.calls: list[str] = []
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
@@ -765,9 +761,7 @@ async def test_progress_captured_before_visibility_change_is_refused(tmp_path: P
     )
     files.fleet(parent="orch-a", entries=[_entry(session_id="child-a", execution_id="")], run_id=None)
     history = FilesystemSessionHistoryStore(root=root)
-    loader = GatedProgress(
-        config=HeadlessWorkflowVisualizerConfigDAO(session_reference="orch-a"), store=history
-    )
+    loader = GatedProgress(config=WorkflowVisualizerConfigDAO(session_reference="orch-a"), store=history)
 
     def factory(*, parent_session_id: str, history_store: SessionHistoryStoreProtocol) -> GatedProgress:
         """Return the gated real progress adapter."""
@@ -802,9 +796,7 @@ async def test_attached_replacement_during_captured_progress_is_stale(tmp_path: 
 
     world = _Attached(root=tmp_path / "history")
     history = FilesystemSessionHistoryStore(root=tmp_path / "history")
-    loader = GatedProgress(
-        config=HeadlessWorkflowVisualizerConfigDAO(session_reference=_OWNER), store=history
-    )
+    loader = GatedProgress(config=WorkflowVisualizerConfigDAO(session_reference=_OWNER), store=history)
 
     def factory(*, parent_session_id: str, history_store: SessionHistoryStoreProtocol) -> GatedProgress:
         """Use the gated real-file progress reader."""
@@ -869,9 +861,7 @@ async def test_shared_parent_targeting_and_captured_progress_use_projected_workf
         )
     files.fleet(parent="orch-a", entries=[_entry(session_id="child-a", execution_id="")], run_id=None)
     history = FilesystemSessionHistoryStore(root=root)
-    loader = GatedProgress(
-        config=HeadlessWorkflowVisualizerConfigDAO(session_reference="orch-a"), store=history
-    )
+    loader = GatedProgress(config=WorkflowVisualizerConfigDAO(session_reference="orch-a"), store=history)
 
     def factory(*, parent_session_id: str, history_store: SessionHistoryStoreProtocol) -> GatedProgress:
         """Return the captured real reader for the shared parent."""

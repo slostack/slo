@@ -13,6 +13,7 @@ from __future__ import annotations
 from src.tui.components.workflow_progress.events import ConfirmAbortDAO, SessionsUpdatedDAO
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from src.tui.components.chat_transcript.commands import TranscriptNoticeDAO
@@ -21,12 +22,15 @@ from unittest.mock import patch
 
 import pytest
 from textual.pilot import Pilot
+from textual.widgets import Static
 
+from src.agents.slo_agent.orchestrator.layout import OrchestrationLayout
 from src.tui.app import SloTUI
 from src.tui.components.workflow_progress.component import WorkflowProgressComponent
 from src.tui.components.workflow_progress.list_projection import (
     FINISHED_SUB_AGENT_GRACE_SECONDS,
     FINISHED_WORKFLOW_GRACE_SECONDS,
+    AllAgentsProjector,
     WorkflowListProjector,
 )
 from src.tui.components.workflow_progress.adapters.workflow_progress import (
@@ -44,10 +48,12 @@ from src.tui.workflows.dao import (
 from src.tui.workflows.progress_coordinator import WorkflowProgressCoordinator, WorkflowProgressSink
 from src.tui.workflows.service import DetachedWorkflowAppService
 from src.tui.workflows.session_progress_screen import SessionProgressScreen
+from tests.tui._scroll_settle import pump_until
 from tests.tui.test_workflow_list_projection import _ManualClock
 from tests.tui.test_workflow_session_list import (
     _DISPATCH_ID,
     _AttachedSupplier,
+    _ListApp,
     _build_session,
     _coordinator,
     _populated_app,
@@ -300,6 +306,68 @@ class TestComponentPresentationThroughTheApp:
             # Zero-height layout proof: an empty wrapper consumes no vertical space.
             assert wrapper.region.height == 0
             assert app.focused is app._input
+
+
+class _ChangingRefreshTextApp(_ListApp):
+    """Main app whose refresh answer the test can change while a dialog is open."""
+
+    refresh_text: str = "Refresh every 5s"
+
+    def progress_refresh_text(self) -> str:
+        """Return the text the test chose."""
+        return self.refresh_text
+
+
+class TestDialogRefreshText:
+    """The dialog's refresh text comes from the app that holds the list."""
+
+    async def _status_line_of_open_dialog(
+        self, *, app: _ListApp, pilot: Pilot[None], history_root: Path
+    ) -> Static:
+        """Open a running child whose capture file is readable and return its status line."""
+        capture_dir: Path = OrchestrationLayout.child_capture_dir(
+            history_root=history_root, parent_session_id=app._session.session_id, child_session_id="child-01"
+        )
+        capture_dir.mkdir(parents=True)
+        event: dict[str, str] = {"kind": "tool_result", "tool_name": "grep", "result": "found"}
+        (capture_dir / "stdout.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
+        await _populated_app(app=app, pilot=pilot, children=2)
+        assert _coordinator(app=app).select(key=_row_widget(app=app, session_id="child-01").row.key)
+        await _settle(app=app, pilot=pilot)
+        [screen] = _progress_screens(app=app)
+        state: Static = screen.query_one("#session-state", Static)
+        await pump_until(pilot=pilot, predicate=lambda: "Updated" in str(state.render()))
+        return state
+
+    @pytest.mark.asyncio
+    async def test_dialog_names_the_main_apps_refresh_interval(self, tmp_path: Path) -> None:
+        """A dialog opened in the main app says how often the main app refreshes it."""
+        app: _ListApp = _ListApp(workdir=tmp_path, history_root=tmp_path / "history")
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            state: Static = await self._status_line_of_open_dialog(
+                app=app, pilot=pilot, history_root=tmp_path / "history"
+            )
+
+            assert " · Refresh every 5s · Updated " in str(state.render())
+
+    @pytest.mark.asyncio
+    async def test_open_dialog_takes_a_changed_refresh_text_with_the_next_list(self, tmp_path: Path) -> None:
+        """An open dialog follows its app's answer whenever a new list is painted."""
+        app: _ChangingRefreshTextApp = _ChangingRefreshTextApp(
+            workdir=tmp_path, history_root=tmp_path / "history"
+        )
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            state: Static = await self._status_line_of_open_dialog(
+                app=app, pilot=pilot, history_root=tmp_path / "history"
+            )
+            assert " · Refresh every 5s · Updated " in str(state.render())
+
+            app.refresh_text = "Finished"
+            await _refresh(app=app, pilot=pilot)
+
+            assert " · Finished · Updated " in str(state.render())
 
 
 class TestCancellationReconciliation:
@@ -960,6 +1028,26 @@ class TestListProjection:
             assert scheduler.timers[-1].is_stopped is True
             await scheduler.timers[-1].fire()
             assert component.display is False
+
+    @pytest.mark.asyncio
+    async def test_injected_list_rules_keep_finished_agents_listed(self, tmp_path: Path) -> None:
+        """With ``AllAgentsProjector`` an already finished workflow is listed and nothing expires."""
+        app: SloTUI = SloTUI(session=_build_session(workdir=tmp_path))
+        scheduler: _RecordingScheduler = _RecordingScheduler()
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _settle(app=app, pilot=pilot)
+            component: WorkflowProgressComponent = WorkflowProgressComponent(
+                host=app, projector=AllAgentsProjector(), schedule_expiry=scheduler
+            )
+            await app.mount(component)
+            snapshot: WorkflowSessionSnapshotDAO = _workflow_snapshot(
+                orchestrator_status="completed", sub_agent_status="completed"
+            )
+            await component.bind_observation().handle(event=SessionsUpdatedDAO(snapshot=snapshot))
+
+            assert [item.row for item in component.query(SubAgentFleetRow)] == list(snapshot.rows)
+            assert scheduler.timers == []
 
 
 class TestSummarizedWorkflowSubAgents:

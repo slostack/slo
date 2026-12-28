@@ -33,7 +33,7 @@ from src.tui.workflows.dao import (
     WorkflowSessionRowDAO,
 )
 from src.tui.workflow_visualizer_loader import (
-    HeadlessWorkflowVisualizerConfigDAO,
+    WorkflowVisualizerConfigDAO,
     WorkflowDataDAO,
     WorkflowVisualizerLoader,
 )
@@ -274,7 +274,7 @@ async def test_reconcile_does_not_wait_for_a_slow_group_read(tmp_path: Path) -> 
     ) -> WorkflowVisualizerLoader:
         """Build the slow loader for one workflow."""
         return _SlowLoader(
-            config=HeadlessWorkflowVisualizerConfigDAO(session_reference=parent_session_id),
+            config=WorkflowVisualizerConfigDAO(session_reference=parent_session_id),
             store=history_store,
         )
 

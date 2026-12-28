@@ -3,6 +3,7 @@
 import asyncio
 import threading
 from pathlib import Path
+from typing import Optional
 from unittest.mock import patch
 
 import pytest
@@ -29,7 +30,7 @@ async def test_platform_launch_join(boundary: str, monkeypatch: pytest.MonkeyPat
     guarded_spawn = VisualizerLauncher._default_spawn
     assert getattr(guarded_spawn, "__test_stub__", False)
 
-    def discover(*, parent_session_id: str, platform: str) -> list[str]:
+    def discover(*, parent_session_id: str, platform: str, theme_name: Optional[str]) -> list[str]:
         """Hold discovery after synchronous launch has admitted its policy."""
         assert parent_session_id == "captured-parent"
         if boundary == "discovery_blocked":

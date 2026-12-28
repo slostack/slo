@@ -1824,6 +1824,12 @@ class TestSloTUICopy:
             assert app._input is not None
             app._input.load_text("hello")
             await pilot.press("enter")
+            # Idle also holds before the poller takes the prompt, so wait for the answer itself.
+            assert await _wait_for_predicate(
+                predicate=lambda: app._chat_transcript is not None
+                and app._chat_transcript.logical_copy_text().endswith("> hello\nhi"),
+                timeout_seconds=15.0,
+            )
             await _await_idle(app=app, pilot=pilot)
 
             with patch.object(app, "copy_to_clipboard") as mock_copy:

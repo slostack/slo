@@ -614,12 +614,12 @@ class SidebarDiscussion:
         if self._loader is None:
             # Lazy: the loader module sits behind the CLI/TUI import cycle.
             from src.tui.workflow_visualizer_loader import (
-                HeadlessWorkflowVisualizerConfigDAO,
+                WorkflowVisualizerConfigDAO,
                 WorkflowVisualizerLoader,
             )
 
             self._loader = WorkflowVisualizerLoader(
-                config=HeadlessWorkflowVisualizerConfigDAO(session_reference=self._session.session_id),
+                config=WorkflowVisualizerConfigDAO(session_reference=self._session.session_id),
                 store=store,
             )
         return self._loader

@@ -62,6 +62,22 @@ AgentPane {
     margin: 0 1;
 }
 
+#agent-pane-title {
+    height: 1;
+    color: $text-muted;
+    text-style: bold;
+}
+
+AgentPane ContentSwitcher {
+    height: 1fr;
+}
+
+#agent-pane-preview, #agent-error-output, #agent-details {
+    height: 1fr;
+    background: $surface;
+    scrollbar-size: 1 1;
+}
+
 #agent-pane-notice {
     height: auto;
     color: $text-dim;

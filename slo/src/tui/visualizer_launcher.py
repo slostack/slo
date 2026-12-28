@@ -4,9 +4,10 @@ When the interactive TUI promotes a session to orchestrator mode and the first
 sub-agent is spawned, the operator should not have to remember to run
 ``slo visualize`` by hand. This module opens a fresh terminal window running
 
-    slo visualize --session <parent_session_id> --follow
+    slo visualize --session <parent_session_id> --follow [--theme <theme_name>]
 
 so the sub-agent workflow is visualised live alongside the orchestrator TUI.
+``--theme`` is added only when the caller names a theme.
 
 Design notes:
   - **Best-effort.** ``launch`` never raises; a failed spawn returns ``False``
@@ -111,6 +112,7 @@ class VisualizerLauncher:
         spawn: Optional[SpawnCallable] = None,
         platform: Optional[str] = None,
         requested_by_operator: bool = False,
+        theme_name: Optional[str] = None,
     ) -> bool:
         """Open ``slo visualize`` for ``parent_session_id`` in a new window.
 
@@ -129,6 +131,8 @@ class VisualizerLauncher:
             requested_by_operator (bool, optional): ``True`` when the operator explicitly
                 asked for the viewer, which bypasses only the auto-visualise setting.
                 Defaults to False.
+            theme_name (Optional[str], optional): Theme to name in the command; None names
+                no theme, so the visualizer opens in the default one. Defaults to None.
 
         Returns:
             bool: ``True`` when a terminal window was spawned, ``False`` when the
@@ -142,6 +146,7 @@ class VisualizerLauncher:
         argv: Optional[list[str]] = cls._build_argv(
             parent_session_id=parent_session_id,
             platform=active_platform,
+            theme_name=theme_name,
         )
         if argv is None:
             return False
@@ -149,7 +154,12 @@ class VisualizerLauncher:
 
     @classmethod
     async def launch_async(
-        cls, *, parent_session_id: str, session: SloAgentSession, requested_by_operator: bool = False
+        cls,
+        *,
+        parent_session_id: str,
+        session: SloAgentSession,
+        requested_by_operator: bool = False,
+        theme_name: Optional[str] = None,
     ) -> VisualizerLaunchOutcomeDAO:
         """Select one destination for the caller's captured session and parent.
 
@@ -158,6 +168,8 @@ class VisualizerLauncher:
             session (SloAgentSession): Owner retained by the app launch worker.
             requested_by_operator (bool, optional): ``True`` for an explicit operator
                 request, which bypasses only the auto-visualise setting. Defaults to False.
+            theme_name (Optional[str], optional): Theme to name in the command; None names
+                no theme, so the visualizer opens in the default one. Defaults to None.
 
         Returns:
             VisualizerLaunchOutcomeDAO: Submission evidence without a liveness claim.
@@ -171,7 +183,9 @@ class VisualizerLauncher:
         destination = session.workflow_visualizer_destination
         if destination == "platform":
             return await cls._launch_platform_joined(
-                parent_session_id=parent_session_id, requested_by_operator=requested_by_operator
+                parent_session_id=parent_session_id,
+                requested_by_operator=requested_by_operator,
+                theme_name=theme_name,
             )
         if destination == "herdr":
             return await session.open_workflow_visualizer(parent_session_id=parent_session_id)
@@ -179,7 +193,11 @@ class VisualizerLauncher:
 
     @classmethod
     async def _launch_platform_joined(
-        cls, *, parent_session_id: str, requested_by_operator: bool = False
+        cls,
+        *,
+        parent_session_id: str,
+        requested_by_operator: bool = False,
+        theme_name: Optional[str] = None,
     ) -> VisualizerLaunchOutcomeDAO:
         """Retain committed platform work until terminal, even during cancellation.
 
@@ -190,6 +208,8 @@ class VisualizerLauncher:
             parent_session_id (str): Captured workflow parent identity.
             requested_by_operator (bool, optional): ``True`` for an explicit operator
                 request, which bypasses only the auto-visualise setting. Defaults to False.
+            theme_name (Optional[str], optional): Theme to name in the command; None names
+                no theme, so the visualizer opens in the default one. Defaults to None.
 
         Returns:
             VisualizerLaunchOutcomeDAO: Spawn result, not viewer readiness.
@@ -199,7 +219,10 @@ class VisualizerLauncher:
         """
         task = asyncio.create_task(
             coro=asyncio.to_thread(
-                cls.launch, parent_session_id=parent_session_id, requested_by_operator=requested_by_operator
+                cls.launch,
+                parent_session_id=parent_session_id,
+                requested_by_operator=requested_by_operator,
+                theme_name=theme_name,
             )
         )
         cancelled = await HerdrTaskJoin.wait(task=task)
@@ -219,18 +242,21 @@ class VisualizerLauncher:
         *,
         parent_session_id: str,
         platform: str,
+        theme_name: Optional[str] = None,
     ) -> Optional[list[str]]:
         """Build the terminal-launch argv for the active platform.
 
         Args:
             parent_session_id (str): Orchestrator session id to visualise.
             platform (str): The platform string (``sys.platform`` form).
+            theme_name (Optional[str], optional): Theme to name in the command; None names
+                no theme, so the visualizer opens in the default one. Defaults to None.
 
         Returns:
             Optional[list[str]]: The argv to spawn, or ``None`` when the
                 platform is unsupported or no terminal emulator is available.
         """
-        command: str = cls._shell_command(parent_session_id=parent_session_id)
+        command: str = cls._shell_command(parent_session_id=parent_session_id, theme_name=theme_name)
         if platform == "darwin":
             return cls._macos_argv(command=command)
         if platform.startswith("linux"):
@@ -238,7 +264,7 @@ class VisualizerLauncher:
         return None
 
     @classmethod
-    def _shell_command(cls, *, parent_session_id: str) -> str:
+    def _shell_command(cls, *, parent_session_id: str, theme_name: Optional[str] = None) -> str:
         """Build the shell one-liner run inside the new terminal window.
 
         Re-exports the non-secret ``SLO_*`` allowlist, changes into the
@@ -247,17 +273,21 @@ class VisualizerLauncher:
 
         Args:
             parent_session_id (str): Orchestrator session id to visualise.
+            theme_name (Optional[str], optional): Theme to name in the command; None names
+                no theme, so the visualizer opens in the default one. Defaults to None.
 
         Returns:
             str: A ``bash``-compatible command string.
         """
         exports: list[str] = cls._env_export_prefix()
-        visualize: str = shlex.join(cls._visualize_argv(parent_session_id=parent_session_id))
+        visualize: str = shlex.join(
+            cls._visualize_argv(parent_session_id=parent_session_id, theme_name=theme_name)
+        )
         cd_clause: str = f"cd {shlex.quote(os.getcwd())}"
         return " && ".join([*exports, cd_clause, visualize])
 
     @classmethod
-    def _visualize_argv(cls, *, parent_session_id: str) -> list[str]:
+    def _visualize_argv(cls, *, parent_session_id: str, theme_name: Optional[str] = None) -> list[str]:
         """Build the bare ``slo visualize`` argv (executable + flags).
 
         Prefers the installed ``slo`` wrapper; falls back to trusted source
@@ -266,18 +296,15 @@ class VisualizerLauncher:
 
         Args:
             parent_session_id (str): Orchestrator session id to visualise.
+            theme_name (Optional[str], optional): Theme to name in the command; None names
+                no theme, so the visualizer opens in the default one. Defaults to None.
 
         Returns:
             list[str]: The visualise command argv.
         """
         base: list[str] = cls._slo_entrypoint()
-        return [
-            *base,
-            "visualize",
-            "--session",
-            parent_session_id,
-            "--follow",
-        ]
+        theme_option: tuple[str, ...] = () if theme_name is None else ("--theme", theme_name)
+        return [*base, "visualize", "--session", parent_session_id, "--follow", *theme_option]
 
     @staticmethod
     def _slo_entrypoint() -> list[str]:

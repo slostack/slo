@@ -4,6 +4,7 @@ import asyncio
 from src.tui.components.chat_transcript.component import ChatTranscriptComponent
 
 from pathlib import Path
+from typing import Optional
 from unittest.mock import patch
 
 import pytest
@@ -138,7 +139,7 @@ async def test_replacement_joins_actual_platform_thread(tmp_path: Path, shutdown
     )
     app = SloTUI(session=old)
 
-    def launch(*, parent_session_id: str, requested_by_operator: bool) -> bool:
+    def launch(*, parent_session_id: str, requested_by_operator: bool, theme_name: Optional[str]) -> bool:
         """Stand in for window creation inside the actual retained thread."""
         entered.set()
         assert release.wait(timeout=10)

@@ -19,6 +19,7 @@ from src.agents.slo_agent.orchestrator.dao import (
     ChildExecutionEvidenceDAO,
     ExecutionIndexDAO,
     FleetSnapshotDAO,
+    OrchestratorRunState,
     StdoutCaptureIdentityDAO,
     SubAgentResultDAO,
     SubAgentStatusDAO,
@@ -1444,3 +1445,126 @@ def test_child_builds_its_session_row(workflow_id: Optional[str]) -> None:
         task_summary="Run e2e",
         task_text_complete=True,
     )
+
+
+_STDERR_TEXT: str = '{"event": "headless_session_started"}\nTraceback: [bold]boom[/bold]\n'
+_STDERR_LINES: list[str] = ['{"event": "headless_session_started"}', "Traceback: [bold]boom[/bold]"]
+
+
+@pytest.mark.parametrize("session_id", [_PARENT, "child-a"], ids=["orchestrator", "sub-agent"])
+class TestErrorOutput:
+    """Both kinds of agent report whether they wrote error output."""
+
+    @pytest.mark.parametrize(
+        ("text", "has_capture", "has_error_output"),
+        [(_STDERR_TEXT, True, True), ("", True, False), (None, False, False)],
+        ids=["content", "empty", "missing"],
+    )
+    async def test_has_error_output_needs_content(
+        self,
+        layout: WorkflowHistoryFiles,
+        session_id: str,
+        text: Optional[str],
+        has_capture: bool,
+        has_error_output: bool,
+    ) -> None:
+        """An empty stderr file is a capture without error output; a missing file is neither."""
+        layout.child_dir(child="child-a")
+        layout.child_dir(child="child-b")
+        if text is not None:
+            layout.error_output(session_id=session_id, text=text)
+
+        data = await _observer(root=layout.root).load_observation_group()
+
+        assert data.orchestrator is not None
+        agents: dict[str, ChildSessionSummaryDAO | OrchestratorNodeDAO] = {
+            agent.session_id: agent for agent in (data.orchestrator, *data.children)
+        }
+        assert agents[session_id].has_stderr_capture is has_capture
+        assert agents[session_id].has_error_output is has_error_output
+        assert not any(agent.has_error_output for other_id, agent in agents.items() if other_id != session_id)
+
+
+class TestLoadNodeStderrLines:
+    """``load_node_stderr_lines`` reads the agent's own capture, literally and in order."""
+
+    @pytest.mark.parametrize("session_id", [_PARENT, "child-a"], ids=["orchestrator", "sub-agent"])
+    def test_returns_the_agents_own_lines(self, layout: WorkflowHistoryFiles, session_id: str) -> None:
+        """Each kind of agent has its own file; the other agent's lines never appear."""
+        other_id: str = "child-a" if session_id == _PARENT else _PARENT
+        layout.error_output(session_id=session_id, text=_STDERR_TEXT)
+        layout.error_output(session_id=other_id, text="another agent\n")
+
+        lines = _observer(root=layout.root).load_node_stderr_lines(
+            parent_session_id=_PARENT, session_id=session_id
+        )
+
+        assert lines == _STDERR_LINES
+
+    @pytest.mark.parametrize("session_id", [_PARENT, "child-a"], ids=["orchestrator", "sub-agent"])
+    def test_missing_file_has_no_lines(self, layout: WorkflowHistoryFiles, session_id: str) -> None:
+        """An agent without a capture has no error output, and reading it raises nothing."""
+        lines = _observer(root=layout.root).load_node_stderr_lines(
+            parent_session_id=_PARENT, session_id=session_id
+        )
+
+        assert lines == []
+
+
+class TestOrchestratorNode:
+    """The orchestrator node copies the self-report of a detached run."""
+
+    @pytest.mark.parametrize(("state", "exit_code"), [("failed", 7), ("completed", 0), ("running", None)])
+    async def test_exit_code_comes_from_the_self_report(
+        self, layout: WorkflowHistoryFiles, state: OrchestratorRunState, exit_code: Optional[int]
+    ) -> None:
+        """An ended orchestrator reports its exit code; a running one has none."""
+        layout.orchestrator_status(state=state, exit_code=exit_code, phase="streaming")
+
+        data = await _observer(root=layout.root).load_observation_group()
+
+        assert data.orchestrator is not None
+        assert (data.orchestrator.state, data.orchestrator.exit_code) == (state, exit_code)
+        assert data.orchestrator.phase == "streaming"
+
+    async def test_attached_orchestrator_has_no_exit_code(self, layout: WorkflowHistoryFiles) -> None:
+        """Without orchestrator.json the state is unknown and there is no exit code."""
+        data = await _observer(root=layout.root).load_observation_group()
+
+        assert data.orchestrator is not None
+        assert (data.orchestrator.state, data.orchestrator.exit_code) == ("unknown", None)
+
+
+async def test_recorded_launch_data_is_read_for_both_kinds_of_agent(layout: WorkflowHistoryFiles) -> None:
+    """The loader reads back every launch value recorded for an orchestrator and a sub-agent."""
+    layout.orchestrator_context(user_prompt="Ship it", system_prompt="You lead.", model="model-a")
+    layout.context(
+        child="child-a",
+        prompt="Run e2e",
+        task_id="task-7",
+        system_prompt="You test.",
+        inactivity_timeout_seconds=7200.0,
+        model="model-b",
+        reasoning_level="high",
+        cwd="/work",
+    )
+    loader = _observer(root=layout.root)
+
+    data = await loader.load_observation_group()
+    spawn_context = loader.load_spawn_context(parent_session_id=_PARENT, child_session_id="child-a")
+
+    assert data.orchestrator_context is not None and spawn_context is not None
+    assert data.orchestrator_context.model_dump(exclude={"recorded_at"}) == {
+        "user_prompt": "Ship it",
+        "system_prompt": "You lead.",
+        "model": "model-a",
+    }
+    assert spawn_context.model_dump(exclude={"recorded_at"}) == {
+        "task_id": "task-7",
+        "prompt": "Run e2e",
+        "model": "model-b",
+        "reasoning_level": "high",
+        "cwd": "/work",
+        "inactivity_timeout_seconds": 7200.0,
+        "system_prompt": "You test.",
+    }

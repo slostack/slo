@@ -185,6 +185,9 @@ class ChildSessionSummaryDAO(BaseModel):
     status: str = "running"
     has_stdout_capture: bool = False
     has_stderr_capture: bool = False
+    has_error_output: bool = Field(
+        default=False, description="Whether the stderr file exists and is not empty."
+    )
     has_spawn_context: bool = False
     prompt_preview: str = ""
     task_summary: str = Field(
@@ -278,6 +281,12 @@ class OrchestratorNodeDAO(BaseModel):
     updated_at: Optional[str] = None
     has_stdout_capture: bool = False
     has_stderr_capture: bool = False
+    has_error_output: bool = Field(
+        default=False, description="Whether the stderr file exists and is not empty."
+    )
+    exit_code: Optional[int] = Field(
+        default=None, description="Self-reported exit code; None until it ended."
+    )
 
 
 class WorkflowDataDAO(BaseModel):
@@ -834,6 +843,22 @@ class WorkflowVisualizerLoader:
             child_session_id=session_id,
             filename="stderr.jsonl",
         )
+
+    def _has_error_output(self, *, parent_session_id: str, session_id: str) -> bool:
+        """Return whether the agent's stderr file exists and is not empty.
+
+        Args:
+            parent_session_id (str): Orchestrator session that owns the child captures.
+            session_id (str): Sub-agent or orchestrator session id.
+
+        Returns:
+            bool: False for an empty, missing or unreadable file.
+        """
+        path: Path = self._stderr_capture_path(parent_session_id=parent_session_id, session_id=session_id)
+        try:
+            return path.stat().st_size > 0
+        except OSError:
+            return False
 
     # ── membership and incarnation ───────────────────────────────────────────
 
@@ -1779,6 +1804,9 @@ class WorkflowVisualizerLoader:
             "session_id": parent_session_id,
             "has_stdout_capture": (session_dir / "stdout.jsonl").exists(),
             "has_stderr_capture": (session_dir / "stderr.log").exists(),
+            "has_error_output": self._has_error_output(
+                parent_session_id=parent_session_id, session_id=parent_session_id
+            ),
         }
         status: Optional[OrchestratorStatusDAO] = self._read_optional_model(
             path=OrchestrationLayout.orchestrator_status_path(
@@ -1796,6 +1824,7 @@ class WorkflowVisualizerLoader:
                 "phase": status.phase,
                 "pid": status.pid,
                 "updated_at": status.updated_at,
+                "exit_code": status.exit_code,
             }
         )
 
@@ -2001,6 +2030,9 @@ class WorkflowVisualizerLoader:
                 child_session_id=child_session_id,
                 filename="stderr.jsonl",
             ).exists(),
+            has_error_output=self._has_error_output(
+                parent_session_id=parent_session_id, session_id=child_session_id
+            ),
             has_spawn_context=spawn is not None,
             prompt_preview=TaskPreview.build(task_text=task_text) if task_text else "",
             task_text=task_text,

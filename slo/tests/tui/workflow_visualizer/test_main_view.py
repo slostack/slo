@@ -24,7 +24,7 @@ from src.agents.slo_agent.history.dao import (
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.orchestrator.task_preview import TASK_SUMMARY_PREFIX
 from src.tui.widgets.sub_agent_fleet_panel import FleetSessionList, SubAgentFleetPanel
-from src.tui.widgets.sub_agent_fleet_row import SubAgentFleetRow
+from src.tui.widgets.sub_agent_fleet_row import PinnedOrchestratorLine, SubAgentFleetRow
 from src.tui.workflow_visualizer import app as app_module
 from src.tui.workflow_visualizer.app import WorkflowVisualizerApp
 from src.tui.workflow_visualizer_loader import (
@@ -523,7 +523,7 @@ async def test_preview_never_shows_another_agents_text(history_files: WorkflowHi
         store.may_continue.clear()
         await pilot.press("down")
         await _wait_for_pane(pilot=pilot, app=app, text="Loading progress…")
-        assert _painted_text(app=app, selector="AgentPane").splitlines()[1:] == [" Loading progress…"]
+        assert _painted_text(app=app, selector="AgentPane").splitlines()[1:] == ["Loading progress…"]
 
         store.may_continue.set()
         await _wait_for_pane(pilot=pilot, app=app, text="Answer of child-1")
@@ -815,3 +815,78 @@ async def test_later_reads_are_bounded(history_files: WorkflowHistoryFiles) -> N
         assert store.bounded_reads > 6
         assert store.full_reads == 1
         assert _painted_text(app=app, selector="#workflow-title") == "Slo · workflow parent-1"
+
+
+# ---------------------------------------------------------------------------
+# Unreadable workflows (A13, A14)
+# ---------------------------------------------------------------------------
+
+_UNREADABLE_NOTICE: str = "Workflow group unavailable; retrying on the next refresh."
+"""The loader's notice for files that cannot be read now."""
+
+
+async def _wait_for_notice(*, pilot: Pilot[None], app: WorkflowVisualizerApp, text: str) -> None:
+    """Wait until the header's second row shows this notice; an empty text means it is hidden."""
+
+    def _shown_notice() -> str:
+        """Return the painted notice, or nothing while its row is hidden."""
+        is_visible: bool = app.query_one("#workflow-notice").display
+        return _painted_text(app=app, selector="#workflow-notice") if is_visible else ""
+
+    await pump_until(pilot=pilot, predicate=lambda: _shown_notice() == text)
+    assert _shown_notice() == text
+
+
+@pytest.mark.asyncio
+async def test_unreadable_workflow_keeps_good_rows(history_files: WorkflowHistoryFiles) -> None:
+    """A13: a damaged fleet file keeps rows, highlight and preview under a notice until it is repaired."""
+    history_files.fleet(
+        entries=[build_fleet_entry(child="child-1"), build_fleet_entry(child="child-2", status="completed")]
+    )
+    history_files.append_capture(child="child-1", events=_spoken(text="Still working"))
+    fleet_path: Path = history_files.root / PARENT_SESSION_ID / "fleet.json"
+    readable: bytes = fleet_path.read_bytes()
+    app: WorkflowVisualizerApp = _visualizer(files=history_files)
+
+    async with app.run_test(size=_SIZE) as pilot:
+        await _wait_for_sessions(pilot=pilot, app=app, count=3)
+        await pilot.press("down")
+        await _wait_for_pane(pilot=pilot, app=app, text="Still working")
+        rows_before: list[SubAgentFleetRow] = _rows(app=app)
+
+        fleet_path.write_bytes(b"{damaged")
+        await pilot.press("r")
+        await _wait_for_notice(pilot=pilot, app=app, text=_UNREADABLE_NOTICE)
+        assert _rows(app=app) == rows_before
+        assert _session_list(app=app).index == 1
+        assert _is_shown_in_pane(app=app, text="Still working")
+        assert _summary(app=app) == "follow off · 2 running · 1 done"
+
+        fleet_path.write_bytes(readable)
+        await pilot.press("r")
+        await _wait_for_notice(pilot=pilot, app=app, text="")
+        assert _rows(app=app) == rows_before
+        assert _session_list(app=app).index == 1
+
+
+@pytest.mark.asyncio
+async def test_damaged_history_recovers_with_the_bounded_read(history_files: WorkflowHistoryFiles) -> None:
+    """A14: one damaged history line empties the first view; the next, bounded read lists the agents."""
+    history_files.fleet(entries=[build_fleet_entry(child="child-1")])
+    history_path: Path = history_files.history(
+        session_id=PARENT_SESSION_ID, events=_ended_history(session_id=PARENT_SESSION_ID, answer="All done")
+    )
+    history_path.write_bytes(b"{damaged\n" + history_path.read_bytes())
+    app: WorkflowVisualizerApp = _visualizer(files=history_files)
+
+    async with app.run_test(size=_SIZE) as pilot:
+        await _wait_for_notice(pilot=pilot, app=app, text=_UNREADABLE_NOTICE)
+        assert _rows(app=app) == []
+        assert _painted_text(app=app, selector="#workflow-title") == "Slo · workflow parent-1"
+
+        await pilot.press("r")
+
+        await _wait_for_sessions(pilot=pilot, app=app, count=2)
+        await _wait_for_notice(pilot=pilot, app=app, text="")
+        await pump_until(pilot=pilot, predicate=lambda: app.focused is _session_list(app=app))
+        assert app.focused is _session_list(app=app)

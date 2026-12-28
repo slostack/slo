@@ -9,7 +9,6 @@ transcript notices.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import getpass
@@ -18,7 +17,7 @@ from pathlib import Path
 from typing import Optional, Protocol, TYPE_CHECKING
 from uuid import UUID, uuid4
 
-from config.logger import log_error, log_warning
+from config.logger import log_error
 
 from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_for_session
 from src.channels.dao import (
@@ -29,6 +28,7 @@ from src.channels.dao import (
     SentMessageRowDAO,
 )
 from src.channels.gateway import ChannelGateway
+from src.tui.channel.outbound_row_poller import OutboundRowPoller
 from src.tui.components.chat_transcript.commands import TranscriptNoticeDAO
 from src.tui.sidebar.errors import SidebarDeliveryError
 
@@ -126,8 +126,6 @@ class TuiDisplaySink:
 
 __all__ = ["ChannelRowObserver", "TuiChannelAdapter", "TuiDisplaySink"]
 
-_POLL_SECONDS: float = 0.5
-
 
 class TuiChannelAdapter:
     """Channel adapter connecting the mounted TUI to the shared queue.
@@ -149,8 +147,7 @@ class TuiChannelAdapter:
         self._gateway: ChannelGateway = gateway
         self._channel: Optional[ChannelDAO] = None
         self._user: Optional[ParticipantDAO] = None
-        self._outbound_task: Optional[asyncio.Task[None]] = None
-        self._stopping: bool = False
+        self._outbound_poller: Optional[OutboundRowPoller] = None
 
     @property
     def kind(self) -> str:
@@ -225,8 +222,7 @@ class TuiChannelAdapter:
         """
         await self.register_channel()
         await self._register_session_operator()
-        self._stopping = False
-        self._outbound_task = asyncio.create_task(self._outbound_loop())
+        self._start_outbound_poller()
 
     async def register_channel(self) -> ChannelDAO:
         """Register this install's TUI channel without starting delivery or an operator.
@@ -254,8 +250,7 @@ class TuiChannelAdapter:
         await self.stop()
         self._user = None
         await self._register_session_operator()
-        self._stopping = False
-        self._outbound_task = asyncio.create_task(self._outbound_loop())
+        self._start_outbound_poller()
 
     async def _register_session_operator(self) -> None:
         """Register or reopen the current session's durable user slot."""
@@ -265,18 +260,25 @@ class TuiChannelAdapter:
             external_ref=f"operator:{self._app._session.session_id}",
         )
 
+    def _start_outbound_poller(self) -> None:
+        """Start delivering rows addressed to the registered operator."""
+        self._outbound_poller = OutboundRowPoller(
+            gateway=self._gateway,
+            participant_id=self.user_participant.id,
+            deliver=self.deliver,
+        )
+        self._outbound_poller.start()
+
     async def stop(self) -> None:
         """Stop delivery and close this session's user without discarding replies.
 
         Safe before start and on repeated teardown. The next start reopens
         the same user slot so pending replies remain deliverable.
         """
-        self._stopping = True
-        task: Optional[asyncio.Task[None]] = self._outbound_task
-        self._outbound_task = None
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        poller: Optional[OutboundRowPoller] = self._outbound_poller
+        self._outbound_poller = None
+        if poller is not None:
+            await poller.stop()
         if self._user is not None and self._user.status != "closed":
             try:
                 await self._gateway.close_user(participant_id=self._user.id)
@@ -516,21 +518,6 @@ class TuiChannelAdapter:
             participant_id=channel_participant_id_for_session(session_id=session_id),
         )
         return participant.status if participant is not None else None
-
-    async def _outbound_loop(self) -> None:
-        """Poll for outbound rows addressed to the TUI user and deliver them."""
-        while not self._stopping:
-            try:
-                rows: list[ChannelMessageDAO] = await self._gateway.list_pending_outbound_messages(
-                    recipient_ids=[self.user_participant.id],
-                )
-                for row in rows:
-                    await self.deliver(message=row)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 — delivery must survive a bad row
-                log_warning(msg=f"tui channel outbound delivery failed: {exc}")
-            await asyncio.sleep(_POLL_SECONDS)
 
     def _load_or_create_channel_id(self) -> UUID:
         """Load the per-install TUI channel id, creating it when missing.

@@ -9,6 +9,7 @@ covered by ``tests/tui/test_channel_adapter.py``.
 from __future__ import annotations
 
 import asyncio
+import logging
 from src.agents.slo_agent.channel_delivery.reply_writer import ReplyWriter
 from src.agents.slo_agent.channel_delivery.turn_runner import TurnOutcomeDAO
 from src.tui.components.chat_transcript.commands import TranscriptNoticeDAO
@@ -20,6 +21,8 @@ from pathlib import Path
 from typing import Optional
 from uuid import UUID, uuid4
 
+import pytest
+
 from src.agents.providers.faux import FauxChatModel
 from src.agents.slo_agent.agent import SloAgent
 from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_for_session
@@ -29,6 +32,7 @@ from src.channels.gateway import ChannelGateway
 from src.channels.protocol import ChannelAdapter
 from src.channels.repository import ChannelRepository
 from src.tui.channel.adapter import TuiChannelAdapter
+from src.tui.channel.outbound_row_poller import OUTBOUND_POLL_SECONDS
 
 
 class CloseUserLockedOnceGateway(ChannelGateway):
@@ -278,18 +282,80 @@ class TestTuiAdapterProtocol:
 
         try:
             await adapter.start()
-            task: Optional[asyncio.Task[None]] = adapter._outbound_task
-            assert task is not None
             await adapter.stop()
-            assert task.done()
-            assert adapter._outbound_task is None
-            assert adapter._stopping
             assert adapter.user_participant.status == "open"
+            agent: ParticipantDAO = await gateway.register_agent(session_id=uuid4(), name="worker")
+            notice: ChannelMessageDAO = await gateway.send(
+                new=NewMessageDAO(
+                    sender_id=agent.id,
+                    recipient_id=adapter.user_participant.id,
+                    message_contents="sent after stop",
+                    message_type="notice",
+                )
+            )
+            await asyncio.sleep(OUTBOUND_POLL_SECONDS + 0.1)  # A surviving loop would accept it by now.
+            pending: list[ChannelMessageDAO] = await gateway.list_pending_outbound_messages(
+                recipient_ids=[adapter.user_participant.id]
+            )
+            assert [row.id for row in pending] == [notice.id]
             await adapter.stop()
             stored: Optional[ParticipantDAO] = await gateway.find_participant(
                 participant_id=adapter.user_participant.id
             )
             assert stored is not None and stored.status == "closed"
+        finally:
+            await adapter.stop()
+            await gateway.close()
+
+    async def test_failed_delivery_is_logged_without_its_text_and_retried(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A row whose display fails once stays pending, then is shown and accepted on the next pass."""
+
+        class TranscriptFailingOnce:
+            """Refuse the first line, then record every later one."""
+
+            def __init__(self) -> None:
+                self.lines: list[str] = []
+                self.failures: int = 0
+
+            async def handle(self, *, command: TranscriptNoticeDAO) -> None:
+                """Fail once with the row's text in the error, as a real renderer might."""
+                if self.failures == 0:
+                    self.failures += 1
+                    raise ValueError(f"cannot paint {command.content}")
+                self.lines.append(command.content)
+
+        gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
+        app: _AppStandIn = _AppStandIn(session=_session(tmp_path=tmp_path))
+        transcript: TranscriptFailingOnce = TranscriptFailingOnce()
+        app._chat_transcript = transcript
+        adapter: TuiChannelAdapter = TuiChannelAdapter(app=app, gateway=gateway)  # type: ignore[arg-type]
+        try:
+            with caplog.at_level(logging.WARNING):
+                await adapter.start()
+                agent: ParticipantDAO = await gateway.register_agent(session_id=uuid4(), name="worker")
+                notice: ChannelMessageDAO = await gateway.send(
+                    new=NewMessageDAO(
+                        sender_id=agent.id,
+                        recipient_id=adapter.user_participant.id,
+                        message_contents="confidential words",
+                        message_type="notice",
+                    )
+                )
+                async with asyncio.timeout(5):
+                    while (stored := await gateway.find_message(message_id=notice.id)) is None or (
+                        stored.accepted_at is None
+                    ):
+                        await asyncio.sleep(0.01)
+            assert transcript.lines == ["confidential words"]
+            failures: list[logging.LogRecord] = [
+                record
+                for record in caplog.records
+                if record.getMessage() == "channel_outbound_delivery_failed"
+            ]
+            assert [record.__dict__["error_type"] for record in failures] == ["ValueError"]
+            assert "confidential" not in caplog.text
         finally:
             await adapter.stop()
             await gateway.close()

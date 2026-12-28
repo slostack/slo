@@ -108,6 +108,10 @@ class WorkflowProgressHost(Protocol):
         """Focus the prompt editor, but only on the base screen (never behind a modal)."""
         ...
 
+    def progress_refresh_text(self) -> str:
+        """Return how often an open dialog is refreshed, such as 'Refresh every 5s'."""
+        ...
+
     def progress_closed(self) -> None:
         """Return focus after an owned progress view left the stack.
 

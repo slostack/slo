@@ -319,15 +319,22 @@ def _visualize(
     detail_format: str = typer.Option(
         "textual",
         "--detail-format",
-        help="Transcript rendering mode: textual | markdown | html.",
+        hidden=True,
+        help="Accepted for old scripts; has no effect.",
+    ),
+    theme_name: str = typer.Option(
+        "slo-dark",  # DEFAULT_SLO_THEME_NAME in src/tui/theme.py
+        "--theme",
+        help="Colour theme: slo-dark | slo-default.",
     ),
 ) -> None:
-    """Open a read-only TUI to inspect a headless workflow run."""
+    """Open the workflow visualizer: watch, inspect and message the agents of one workflow."""
     TyperDispatch.visualize(
         session_reference=session,
         follow=follow,
         refresh_seconds=refresh_seconds,
         detail_format=detail_format,
+        theme_name=theme_name,
     )
 
 

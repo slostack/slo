@@ -9,7 +9,7 @@ Every file lives below ``tmp_path``.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,6 +41,7 @@ from src.tui.workflows.session_progress_screen import SessionProgressScreen
 from tests.integration.test_workflow_visibility_slice import workflow_credentials  # noqa: F401
 from tests.tui.authentication._painted_output import wait_for_condition
 from tests.tui.test_prompt_input_rules import _submit_prompt
+from tests.tui.test_visualizer_theme import RecordingTerminal
 from tests.tui.test_workflow_list_projection import _ManualClock
 from tests.tui.test_workflow_session_list import _ListApp, _painted_text, _refresh, _settle
 
@@ -155,6 +156,7 @@ async def _limits_ui(
     monkeypatch: pytest.MonkeyPatch,
     with_sidebar: bool = False,
     channel_gateway: Optional[ChannelGateway] = None,
+    visualizer_launcher: Optional[Callable[..., bool]] = None,
 ) -> AsyncIterator[_LimitsUI]:
     """Mount the real app with a test clock in the list projector.
 
@@ -165,6 +167,8 @@ async def _limits_ui(
             real history below ``tmp_path`` before mounting. Defaults to False.
         channel_gateway (Optional[ChannelGateway], optional): Real message queue below
             ``tmp_path``; the app's own default when None. Defaults to None.
+        visualizer_launcher (Optional[Callable[..., bool]], optional): Visualizer launcher that
+            replaces the built-in one, which records into ``visualized``. Defaults to None.
 
     Yields:
         _LimitsUI: Mounted app whose first snapshot is empty.
@@ -172,11 +176,12 @@ async def _limits_ui(
     clock: _ManualClock = _ManualClock()
     visualized: list[str] = []
 
-    def launch_visualizer(*, parent_session_id: str) -> bool:
+    def launch_visualizer(*, parent_session_id: str, theme_name: Optional[str]) -> bool:
         """Record the request at the process boundary instead of opening a window.
 
         Args:
             parent_session_id (str): Orchestrator whose visualizer was requested.
+            theme_name (Optional[str]): Theme the command would name; not recorded.
 
         Returns:
             bool: Always True, as a successful launch.
@@ -189,7 +194,7 @@ async def _limits_ui(
     app: _ListApp = _ListApp(
         workdir=tmp_path,
         history_root=history_root,
-        visualizer_launcher=launch_visualizer,
+        visualizer_launcher=visualizer_launcher or launch_visualizer,
         workflow_list_projector=WorkflowListProjector(clock=clock),
         channel_gateway=channel_gateway,
     )
@@ -277,6 +282,30 @@ async def test_sixth_sub_agent_switches_to_one_summary_line(
         )
         await _settle(app=ui.app, pilot=ui.pilot)
         assert ui.visualized == []
+
+
+async def test_ctrl_g_opens_the_visualizer_in_the_chosen_theme(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """124 A2: after /theme, Ctrl+G on the summary line names that theme for that workflow."""
+    terminal: RecordingTerminal = RecordingTerminal()
+    async with _limits_ui(tmp_path=tmp_path, monkeypatch=monkeypatch, visualizer_launcher=terminal) as ui:
+        ui.publish(statuses={f"child-{index}": "running" for index in range(6)})
+        await ui.refresh()
+        assert ui.session_ids() == [ui.owner]
+
+        await ui.command(text="/theme")
+        ui.panel.focus_sessions()
+        await ui.pilot.press("ctrl+g")
+        await wait_for_condition(
+            pilot=ui.pilot,
+            predicate=lambda: bool(terminal.commands),
+            description="Ctrl+G starts the visualizer command",
+        )
+        await _settle(app=ui.app, pilot=ui.pilot)
+
+        [command] = terminal.commands
+        assert f'visualize --session {ui.owner} --follow --theme slo-default"' in command
 
 
 async def test_message_reaches_a_sub_agent_of_a_summarized_workflow(

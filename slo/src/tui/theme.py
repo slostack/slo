@@ -16,9 +16,18 @@ background, left marker, readable text); ``shortcut-key`` colours footer keys.
 
 from __future__ import annotations
 
+from typing import Optional
+
 from textual.theme import Theme
 
-__all__ = ["SLO_DARK_THEME", "SLO_DEFAULT_THEME"]
+__all__ = [
+    "SLO_DARK_THEME",
+    "SLO_DEFAULT_THEME",
+    "SLO_THEMES",
+    "DEFAULT_SLO_THEME_NAME",
+    "SLO_THEME_NAMES",
+    "non_default_theme_name",
+]
 
 SLO_DEFAULT_THEME: Theme = Theme(
     name="slo-default",
@@ -164,3 +173,28 @@ SLO_DARK_THEME: Theme = Theme(
         "auth-selection-foreground": "#d8d8d8",
     },
 )
+
+
+SLO_THEMES: tuple[Theme, ...] = (SLO_DARK_THEME, SLO_DEFAULT_THEME)
+"""Every Slo theme, default first."""
+
+DEFAULT_SLO_THEME_NAME: str = SLO_DARK_THEME.name
+"""Name of the theme Slo starts in."""
+
+SLO_THEME_NAMES: tuple[str, ...] = tuple(theme.name for theme in SLO_THEMES)
+"""Theme names ``slo visualize --theme`` accepts, default first."""
+
+
+def non_default_theme_name(*, theme_name: str) -> Optional[str]:
+    """Return the theme name, or None when it is the default theme.
+
+    The main app calls this once per visualizer launch, so a command names the
+    theme only when it differs from the one the visualizer starts in anyway.
+
+    Args:
+        theme_name (str): Name of the active theme.
+
+    Returns:
+        Optional[str]: The same name, or None for the default theme.
+    """
+    return None if theme_name == DEFAULT_SLO_THEME_NAME else theme_name

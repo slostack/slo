@@ -1,5 +1,7 @@
 """Shared Herdr schema contracts; no external service or process."""
 
+from typing import Optional
+
 import pytest
 from pydantic import ValidationError
 from src.agents.slo_agent.sessions import dao as session_dao
@@ -226,6 +228,32 @@ def test_viewer_schemas() -> None:
         assert attempt.admitted_operations == frozenset({"split"})
         with pytest.raises(ValueError):
             dao.HerdrVisualizerAttemptDAO.model_validate({"state": state, "pane_id": None if pane else "p1"})
+
+
+@pytest.mark.parametrize(argnames="theme_name", argvalues=[None, "slo-default"])
+def test_viewer_request_accepts_a_plain_theme_name(theme_name: Optional[str]) -> None:
+    """The default theme is None; any other theme is a plain hyphenated name."""
+    from src.agents.slo_agent.herdr import dao
+
+    request = dao.HerdrVisualizerRequestDAO.model_validate(
+        {"parent_session_id": "s", "history_root": "/tmp", "theme_name": theme_name}
+    )
+
+    assert request.theme_name == theme_name
+
+
+@pytest.mark.parametrize(
+    argnames="theme_name",
+    argvalues=["slo-default; rm", "slo default", "--help", "SLO", "slo-default\n", ""],
+)
+def test_viewer_request_rejects_a_theme_name_unsafe_in_a_shell(theme_name: str) -> None:
+    """Herdr types the name into a shell, so only lowercase words and hyphens pass."""
+    from src.agents.slo_agent.herdr import dao
+
+    with pytest.raises(ValidationError):
+        dao.HerdrVisualizerRequestDAO.model_validate(
+            {"parent_session_id": "s", "history_root": "/tmp", "theme_name": theme_name}
+        )
 
 
 @pytest.mark.parametrize(argnames="seconds", argvalues=[1.0, 10.0, 12.0])

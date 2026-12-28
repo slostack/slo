@@ -1,4 +1,4 @@
-"""Multi-process channel journeys O1, O3 (108.3) and C1 (108.4) — end-to-end.
+"""Multi-process channel journeys O1, O3 (108.3), C1 (108.4) and A14 (124 a.4) — end-to-end.
 
 Two real processes share one SQLite queue under ``tmp_path``: this pytest
 process runs the real ``SloTUI`` (Textual Pilot), and a real Python subprocess
@@ -8,6 +8,8 @@ The only substitute is the LLM provider: inside the subprocess a
 ``FauxChatModel`` whose first call waits for a release file and which records
 every call's context to a JSON file. Nothing reaches a real provider, and
 everything is written under ``tmp_path`` (including ``SLO_HOME``).
+
+A14 adds a third process: the workflow visualizer, driven by its own Pilot.
 
 What this cannot prove: real provider streaming, and the ``slo run`` argv /
 ``SubAgentProcess`` spawn path (covered by the orchestrator integration tests).
@@ -31,7 +33,7 @@ from textual.widgets import Input
 from src.agents.slo_agent.agent import SloAgent
 from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
 from src.agents.slo_agent.sessions.service import SloAgentSession
-from src.channels.dao import ParticipantDAO, SentMessageRowDAO
+from src.channels.dao import ChannelMessageDAO, NewMessageDAO, ParticipantDAO, SentMessageRowDAO
 from src.channels.gateway import ChannelGateway
 from src.channels.repository import ChannelRepository
 from src.tui.app import SloTUI
@@ -137,13 +139,90 @@ async def main() -> int:
 sys.exit(asyncio.run(main()))
 """
 
+_VISUALIZER_SCRIPT: str = r"""
+import asyncio, os, sys
+from collections.abc import Callable
+from pathlib import Path
+from textual.pilot import Pilot
+from textual.widgets import Input
+from src.agents.slo_agent.history.filesystem_store import FilesystemSessionHistoryStore
+from src.channels.gateway import ChannelGateway
+from src.channels.repository import ChannelRepository
+from src.tui.widgets.sub_agent_fleet_panel import FleetSessionList
+from src.tui.workflow_visualizer.app import WorkflowVisualizerApp
+from src.tui.workflow_visualizer_loader import WorkflowVisualizerConfigDAO, WorkflowVisualizerLoader
+from tests.tui.authentication._painted_output import painted_widget_strips
+
+
+async def main() -> int:
+    env: dict[str, str] = dict(os.environ)
+    config = WorkflowVisualizerConfigDAO(
+        session_reference=env["E2E_WORKFLOW_SESSION_ID"], follow=True, refresh_seconds=0.2
+    )
+    app = WorkflowVisualizerApp(
+        config=config,
+        loader=WorkflowVisualizerLoader(
+            config=config, store=FilesystemSessionHistoryStore(root=Path(env["E2E_HISTORY"]))
+        ),
+        gateway=ChannelGateway(repository=ChannelRepository(db_path=Path(env["E2E_DB"]))),
+    )
+
+    def painted_messages() -> str:
+        if not app.screen.query(".agent-composer-rows"):
+            return ""
+        strips = painted_widget_strips(app=app, widget=app.screen.query_one(".agent-composer-rows"))
+        return " ".join(" ".join(strip.text for strip in strips).split())
+
+    async def wait_until(*, pilot: Pilot[None], predicate: Callable[[], bool]) -> None:
+        async with asyncio.timeout(60):
+            while not predicate():
+                await pilot.pause(0.05)
+
+    def is_list_ready() -> bool:
+        focused = app.focused
+        return isinstance(focused, FleetSessionList) and focused.highlighted_child is not None
+
+    async with app.run_test(size=(100, 36)) as pilot:
+        await wait_until(pilot=pilot, predicate=is_list_ready)
+        await pilot.press("enter")
+        await wait_until(pilot=pilot, predicate=lambda: bool(app.screen.query("#agent-composer-input")))
+        message_box = app.screen.query_one("#agent-composer-input", Input)
+        message_box.focus()
+        await wait_until(pilot=pilot, predicate=lambda: app.focused is message_box)
+        text: str = env["E2E_MESSAGE"]
+        await pilot.press(*("space" if character == " " else character for character in text), "enter")
+        await wait_until(pilot=pilot, predicate=lambda: f"… {text}" in painted_messages())
+        Path(env["E2E_QUEUED_MARKER"]).write_text("queued", encoding="utf-8")
+        await wait_until(pilot=pilot, predicate=lambda: "↩" in painted_messages())
+        Path(env["E2E_RESULT"]).write_text(painted_messages(), encoding="utf-8")
+        await pilot.press("escape")
+        await wait_until(pilot=pilot, predicate=lambda: len(app.screen_stack) == 1)
+        await pilot.press("q")
+        await wait_until(pilot=pilot, predicate=lambda: not app.is_running)
+    return app.return_code if app.return_code is not None else 1
+
+
+sys.exit(asyncio.run(main()))
+"""
+
 
 class HeadlessAgentProcess:
-    """A real headless agent subprocess owned by one test (always reaped)."""
+    """A real headless agent subprocess owned by one test (always reaped).
 
-    def __init__(self, *, tmp_path: Path, session_id: str, extra_env: dict[str, str]) -> None:
+    Another ``script`` runs in the same private environment, such as the visualizer's.
+    """
+
+    def __init__(
+        self,
+        *,
+        tmp_path: Path,
+        session_id: str,
+        extra_env: dict[str, str],
+        script: str = _HEADLESS_AGENT_SCRIPT,
+    ) -> None:
         """Lay out the subprocess's private files and environment."""
         self.session_id: str = session_id
+        self._script: str = script
         self.release_path: Path = tmp_path / f"{session_id}.release"
         self.record_path: Path = tmp_path / f"{session_id}.contexts.json"
         self.output_path: Path = tmp_path / f"{session_id}.stdout.jsonl"
@@ -170,7 +249,7 @@ class HeadlessAgentProcess:
         """Start the subprocess with stdout captured to a file."""
         with self.output_path.open("wb") as output:
             self._process = await asyncio.create_subprocess_exec(
-                sys.executable, "-c", _HEADLESS_AGENT_SCRIPT, env=self._env, stdout=output, stderr=output
+                sys.executable, "-c", self._script, env=self._env, stdout=output, stderr=output
             )
 
     def release_first_call(self) -> None:
@@ -231,7 +310,7 @@ async def _mount_composer(*, app: SloTUI, key: WorkflowSessionKeyDAO) -> AgentCo
 async def _rows(*, composer: AgentComposerComponent, app: SloTUI) -> list[SentMessageRowDAO]:
     """Return the composer's rows straight from the queue."""
     assert app._channel_adapter is not None
-    return await app._channel_adapter.sent_to_agent(session_id=str(composer.target_agent_id))
+    return await app._channel_adapter.agent_messenger.sent_to_agent(session_id=str(composer.target_agent_id))
 
 
 async def test_o1_o3_workflow_notes_reach_a_busy_tui_and_a_forced_modal_message_reaches_w(
@@ -391,4 +470,120 @@ async def test_c1_forced_modal_message_reaches_a_running_child_at_its_next_bound
             assert closed is not None and closed.status == "closed"
     finally:
         await child.kill_if_running()
+        await gateway.close()
+
+
+async def test_visualizer_process_messages_a_workflow_and_leaves_the_operator_alone(tmp_path: Path) -> None:
+    """A14: beside a running main app, the visualizer's own process messages W and gets its reply."""
+    is_released: asyncio.Event = asyncio.Event()
+    is_released.set()
+    # The ending workflow may also start a turn here, so every scripted answer is the same.
+    tui_model: GatedFauxChatModel = GatedFauxChatModel(
+        responses=[AIMessage(content="main app answer") for _turn in range(4)],
+        first_call_release=is_released,
+    )
+    session: SloAgentSession = _tui_session(tmp_path=tmp_path, model=tui_model)
+    gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
+    workflow_id: UUID = uuid4()
+    workflow: HeadlessAgentProcess = HeadlessAgentProcess(
+        tmp_path=tmp_path,
+        session_id=str(workflow_id),
+        extra_env={
+            "E2E_NOTIFY_SESSION": session.session_id,
+            "SLO_WORKFLOW_ID": "wf-e2e14",
+            "E2E_FIRST_ANSWER": "phase answer",
+            "E2E_SECOND_ANSWER": "one part is done",
+        },
+    )
+    queued_marker: Path = tmp_path / "visualizer.queued"
+    result_path: Path = tmp_path / "visualizer.result"
+    visualizer: HeadlessAgentProcess = HeadlessAgentProcess(
+        tmp_path=tmp_path,
+        session_id="visualizer",
+        extra_env={
+            "E2E_WORKFLOW_SESSION_ID": str(workflow_id),
+            "E2E_HISTORY": str(tmp_path / f"{workflow_id}-history"),
+            "E2E_MESSAGE": "how far along",
+            "E2E_QUEUED_MARKER": str(queued_marker),
+            "E2E_RESULT": str(result_path),
+        },
+        script=_VISUALIZER_SCRIPT,
+    )
+    app: SloTUI = SloTUI(session=session, channel_gateway=gateway)
+
+    async def _is_workflow_open() -> bool:
+        """Return whether W joined the queue and its first model call is held."""
+        participant: Optional[ParticipantDAO] = await gateway.find_participant(participant_id=workflow_id)
+        return participant is not None and participant.status == "open" and bool(workflow.recorded_contexts())
+
+    async def _is_message_queued() -> bool:
+        """Return whether the visualizer painted its message as queued."""
+        return queued_marker.exists()
+
+    try:
+        async with app.run_test() as pilot:
+            await pump_until(pilot=pilot, predicate=lambda: app.channel_adapter is not None)
+            assert app.channel_adapter is not None
+            operator_id: UUID = app.channel_adapter.user_participant.id
+            operator: Optional[ParticipantDAO] = await gateway.find_participant(participant_id=operator_id)
+            assert operator is not None and operator.external_ref == f"operator:{session.session_id}"
+
+            await workflow.start()
+            await _wait_for_db(predicate=_is_workflow_open)
+            await visualizer.start()
+            await _wait_for_db(predicate=_is_message_queued, timeout_seconds=90.0)
+            workflow.release_first_call()
+            assert await visualizer.wait(timeout_seconds=90.0) == 0, visualizer.output_path.read_text()
+            assert await workflow.wait(timeout_seconds=60.0) == 0, workflow.output_path.read_text()
+
+            assert result_path.read_text(encoding="utf-8") == "✓ how far along ↩ one part is done"
+            conversation: list[ChannelMessageDAO] = await gateway.list_conversation_messages(
+                agent_session_id=workflow_id
+            )
+            message: ChannelMessageDAO = next(
+                row for row in conversation if row.message_contents == "how far along"
+            )
+            visitor: Optional[ParticipantDAO] = await gateway.find_participant(
+                participant_id=message.sender_id
+            )
+            assert visitor is not None
+            assert (visitor.external_ref, visitor.status) == (f"visualizer:{workflow_id}", "closed")
+            assert await gateway.find_participant(participant_id=operator_id) == operator
+
+            app.query_one(PromptInputComponent).text = "still there"
+            await pilot.press("enter")
+
+            async def _is_prompt_answered() -> bool:
+                """Return whether the main app's own agent answered the operator's prompt."""
+                rows: list[ChannelMessageDAO] = await gateway.list_conversation_messages(
+                    agent_session_id=UUID(session.session_id)
+                )
+                prompt_ids: list[UUID] = [row.id for row in rows if row.message_contents == "still there"]
+                return any(
+                    row.message_contents == "main app answer" and row.in_reply_to_id in prompt_ids
+                    for row in rows
+                )
+
+            await _wait_for_db(predicate=_is_prompt_answered)
+            await gateway.send(
+                new=NewMessageDAO(
+                    sender_id=workflow_id,
+                    recipient_id=operator_id,
+                    message_contents="a notice for the operator",
+                    message_type="notice",
+                )
+            )
+            await pump_until(
+                pilot=pilot,
+                predicate=lambda: any(
+                    "a notice for the operator" in content for content, _classes in _transcript_lines(app=app)
+                ),
+                max_cycles=200,
+            )
+            assert any(
+                "a notice for the operator" in content for content, _classes in _transcript_lines(app=app)
+            )
+    finally:
+        await visualizer.kill_if_running()
+        await workflow.kill_if_running()
         await gateway.close()

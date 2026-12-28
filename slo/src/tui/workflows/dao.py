@@ -9,7 +9,8 @@ consumes the effect objects.
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime
 from typing import TYPE_CHECKING, List, Literal, Optional, TypeAlias, cast, get_args
 
@@ -27,6 +28,7 @@ __all__ = [
     "ChildAbortTargetDAO",
     "DetachedWorkflowUiEffect",
     "ENDED_ORCHESTRATOR_STATUSES",
+    "ERROR_OUTPUT_TAG",
     "DetachedWorkflowUiEffectDAO",
     "HandleAdvanceOutcomeDAO",
     "LiveWorkflowLabelDAO",
@@ -435,9 +437,12 @@ ENDED_ORCHESTRATOR_STATUSES: frozenset[str] = frozenset({"completed", "failed", 
 RETAINED_BATCH_TAG: str = "[retained batch]"
 """Label marker of a row from an older attached batch that a newer batch replaced."""
 
+ERROR_OUTPUT_TAG: str = "[error output]"
+"""Label marker of a failed row whose agent wrote error output."""
+
 
 class SubAgentCountsDAO(BaseModel):
-    """Sub-agent totals painted on one workflow's summary line (spec 123).
+    """Agent totals painted on a workflow's summary line (spec 123) and in the visualizer's header.
 
     Display only; never persisted and never membership or abort authority. A
     failed or aborted sub-agent stays visible until dismissed: in the list view
@@ -452,25 +457,50 @@ class SubAgentCountsDAO(BaseModel):
     done: int = Field(default=0, ge=0, description="Sub-agents with status completed.")
     failed: int = Field(default=0, ge=0, description="Sub-agents with status failed or aborted.")
 
-    def as_text(self) -> str:
-        """Return the counts, omitting zero counts.
+    @classmethod
+    def from_statuses(cls, *, statuses: Iterable[str]) -> SubAgentCountsDAO:
+        """Count display statuses.
 
-        WHO: ``WorkflowSessionRowDAO.summary_label`` when a row paints its summary line.
+        WHO: ``WorkflowListProjector`` for a summary line and the visualizer for its header.
+
+        Args:
+            statuses (Iterable[str]): Display status of each agent to count.
 
         Returns:
-            str: For example ``6 sub-agents running · 2 queued``; ``no sub-agents`` when
-                every count is zero.
+            SubAgentCountsDAO: Totals, with failed and aborted counted together. A status
+                without a total, such as ``stalled``, is not counted.
+        """
+        status_counts: Counter[str] = Counter(statuses)
+        return cls(
+            running=status_counts["running"],
+            queued=status_counts["pending"],
+            done=status_counts["completed"],
+            failed=status_counts["failed"] + status_counts["aborted"],
+        )
+
+    def as_text(self, *, running_label: Optional[str] = None, empty_text: str = "no sub-agents") -> str:
+        """Return the counts, omitting zero counts.
+
+        WHO: ``WorkflowSessionRowDAO.summary_label`` when a row paints its summary line, and
+            the visualizer's header, which counts the orchestrator too and so names no noun.
+
+        Args:
+            running_label (Optional[str], optional): Words after the running count.
+                Defaults to None, which means ``sub-agent running`` or ``sub-agents running``.
+            empty_text (str, optional): Text when every count is zero. Defaults to
+                ``"no sub-agents"``.
+
+        Returns:
+            str: For example ``6 sub-agents running · 2 queued``, or ``empty_text``.
         """
         running_noun: str = "sub-agent" if self.running == 1 else "sub-agents"
         labels_with_counts: tuple[tuple[int, str], ...] = (
-            (self.running, f"{running_noun} running"),
+            (self.running, f"{running_noun} running" if running_label is None else running_label),
             (self.queued, "queued"),
             (self.done, "done"),
             (self.failed, "failed"),
         )
-        return (
-            " · ".join(f"{count} {label}" for count, label in labels_with_counts if count) or "no sub-agents"
-        )
+        return " · ".join(f"{count} {label}" for count, label in labels_with_counts if count) or empty_text
 
 
 class WorkflowSessionRowDAO(BaseModel):
@@ -519,6 +549,9 @@ class WorkflowSessionRowDAO(BaseModel):
     )
     sub_agent_counts: Optional[SubAgentCountsDAO] = Field(
         default=None, description="Display-only totals; present only on summary-view orchestrator rows."
+    )
+    has_error_output: bool = Field(
+        default=False, description="Display only; a failed agent whose error output has content."
     )
 
     @property
@@ -996,6 +1029,11 @@ class SessionProgressSnapshotDAO(BaseModel):
         if (self.sidebar_send_action != "none") != (self.sidebar_send_turn_id is not None):
             raise ValueError("a send action and its turn ID go together")
         return self
+
+    @property
+    def is_readable(self) -> bool:
+        """Return whether the entries are current content: availability 'available' or 'empty'."""
+        return self.availability in {"available", "empty"}
 
 
 SidebarMode: TypeAlias = Literal["live", "history"]

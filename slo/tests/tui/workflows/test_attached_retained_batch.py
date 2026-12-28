@@ -17,7 +17,7 @@ from tests.tui.workflows.test_session_snapshot import (
     _entry,
 )
 from tests.tui.workflows.test_visibility_loader_slice import RecordingLoaderFactory, CountingLoader
-from src.tui.workflow_visualizer_loader import HeadlessWorkflowVisualizerConfigDAO
+from src.tui.workflow_visualizer_loader import WorkflowVisualizerConfigDAO
 from src.agents.slo_agent.history.store_protocol import SessionHistoryStoreProtocol
 
 
@@ -106,9 +106,7 @@ async def test_retained_batch_keeps_original_detail_without_loader_or_pool(tmp_p
     """Restored old and current batches coexist without borrowing new progress authority."""
     supplier = _Supplier(snapshot=_attached(entries=(_entry(session_id="child", status="completed"),)))
     history = FilesystemSessionHistoryStore(root=tmp_path / "history")
-    loader = CountingLoader(
-        config=HeadlessWorkflowVisualizerConfigDAO(session_reference=_OWNER), store=history
-    )
+    loader = CountingLoader(config=WorkflowVisualizerConfigDAO(session_reference=_OWNER), store=history)
     constructions: list[str] = []
 
     def factory(*, parent_session_id: str, history_store: SessionHistoryStoreProtocol) -> CountingLoader:

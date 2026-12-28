@@ -76,6 +76,30 @@ class TestVisualizeArgv:
         assert argv[1:3] == ["-m", "src.cli"]
         assert argv[3] == "visualize"
 
+    @pytest.mark.parametrize(
+        argnames=("theme_name", "theme_option"),
+        argvalues=[(None, []), ("slo-default", ["--theme", "slo-default"])],
+        ids=["default-theme", "named-theme"],
+    )
+    def test_only_a_named_theme_adds_the_theme_option(
+        self, monkeypatch: pytest.MonkeyPatch, theme_name: Optional[str], theme_option: list[str]
+    ) -> None:
+        """Without a theme the argv is exactly today's; with one, only its two values are added."""
+        monkeypatch.setattr("src.tui.visualizer_launcher.shutil.which", lambda name: "/usr/local/bin/slo")
+
+        argv: list[str] = VisualizerLauncher._visualize_argv(
+            parent_session_id="sess-42", theme_name=theme_name
+        )
+
+        assert argv == [
+            "/usr/local/bin/slo",
+            "visualize",
+            "--session",
+            "sess-42",
+            "--follow",
+            *theme_option,
+        ]
+
 
 # ---------------------------------------------------------------------------
 # _shell_command / _env_export_prefix
@@ -328,7 +352,7 @@ async def test_real_platform_launch_error_outcome(monkeypatch: pytest.MonkeyPatc
     guarded_spawn = VisualizerLauncher._default_spawn
     assert getattr(guarded_spawn, "__test_stub__", False)
 
-    def discover(*, parent_session_id: str, platform: str) -> list[str]:
+    def discover(*, parent_session_id: str, platform: str, theme_name: Optional[str]) -> list[str]:
         """Fail discovery or supply harmless argv for the injected spawn boundary."""
         if failure == "discovery":
             raise RuntimeError("test discovery error")

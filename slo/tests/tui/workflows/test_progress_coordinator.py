@@ -699,3 +699,339 @@ class TestFailures:
         await harness.settle()
         assert harness.service.snapshot_reads == 2
         assert harness.sink.events == ["failed", "sessions"]
+
+
+_THIRD_KEY: WorkflowSessionKeyDAO = WorkflowSessionKeyDAO(
+    orchestrator_session_id=_PARENT, session_id="child-c"
+)
+
+
+def _three_sessions() -> WorkflowSessionSnapshotDAO:
+    """Build the list snapshot of the preview tests.
+
+    Returns:
+        WorkflowSessionSnapshotDAO: Running rows ``child-a``, ``child-b`` and ``child-c``.
+    """
+    return _sessions(_row(), _row(key=_OTHER_KEY), _row(key=_THIRD_KEY))
+
+
+async def _preview_during_progress_read(*, harness: _Harness, key: WorkflowSessionKeyDAO) -> None:
+    """Preview another agent while a progress read is held open, then let that read finish.
+
+    Reads that start later are held by a new barrier.
+
+    Args:
+        harness (_Harness): Harness whose service holds progress reads open.
+        key (WorkflowSessionKeyDAO): Agent to preview.
+    """
+    await harness.service.progress_entered.wait()
+    harness.service.progress_entered.clear()
+    harness.coordinator.preview(key=key)
+    held_read: Optional[asyncio.Event] = harness.service.progress_gate
+    harness.service.progress_gate = asyncio.Event()
+    assert held_read is not None
+    held_read.set()
+
+
+class TestPreview:
+    """The previewed agent is read while no dialog is open, and a change always gets its own read."""
+
+    async def test_preview_reads_the_list_then_that_agent(self, harness: _Harness) -> None:
+        """A preview opens no dialog; the list is painted before the agent's progress."""
+        harness.service.default_sessions = _three_sessions()
+
+        harness.coordinator.preview(key=_CHILD_KEY)
+        await harness.settle()
+
+        assert harness.service.calls == ["snapshot", "progress:child-a"]
+        assert harness.sink.events == ["sessions", "progress:child-a:r1"]
+
+    async def test_preview_changed_during_both_reads_gets_a_third_read(self, harness: _Harness) -> None:
+        """A change during the second read is still read, and only the last agent is painted."""
+        harness.service.default_sessions = _three_sessions()
+        harness.service.progress = [
+            _progress(),
+            _progress(key=_OTHER_KEY),
+            _progress(key=_THIRD_KEY),
+        ]
+        harness.service.progress_gate = asyncio.Event()
+        harness.coordinator.preview(key=_CHILD_KEY)
+        await _preview_during_progress_read(harness=harness, key=_OTHER_KEY)
+        await _preview_during_progress_read(harness=harness, key=_THIRD_KEY)
+        await harness.service.progress_entered.wait()
+        harness.service.progress_gate.set()
+        await harness.settle()
+
+        assert harness.service.progress_reads == ["progress:child-a", "progress:child-b", "progress:child-c"]
+        assert [snapshot.key for snapshot in harness.sink.applied_progress] == [_THIRD_KEY]
+
+    async def test_returning_to_the_first_agent_during_its_read_reads_it_again(
+        self, harness: _Harness
+    ) -> None:
+        """A, B, A during one read of A discards that read and paints a fresh one."""
+        harness.service.default_sessions = _three_sessions()
+        harness.service.progress = [_progress(revision="old"), _progress(revision="new")]
+        harness.service.progress_gate = asyncio.Event()
+        harness.coordinator.preview(key=_CHILD_KEY)
+        await harness.service.progress_entered.wait()
+
+        harness.coordinator.preview(key=_OTHER_KEY)
+        harness.coordinator.preview(key=_CHILD_KEY)
+        harness.service.progress_gate.set()
+        await harness.settle()
+
+        assert harness.service.progress_reads == ["progress:child-a", "progress:child-a"]
+        assert [snapshot.revision for snapshot in harness.sink.applied_progress] == ["new"]
+
+    async def test_ordinary_requests_stop_at_two_reads_with_a_preview(self, harness: _Harness) -> None:
+        """Requests and repeated previews of the same agent never add a third read."""
+        harness.service.default_sessions = _three_sessions()
+        harness.sink.on_apply_sessions = harness.coordinator.request_refresh
+
+        harness.coordinator.preview(key=_CHILD_KEY)
+        harness.coordinator.preview(key=_CHILD_KEY)
+        await harness.settle()
+
+        assert harness.service.snapshot_reads == 2
+
+    async def test_a_failing_read_of_a_new_preview_does_not_loop(self, harness: _Harness) -> None:
+        """A read that fails is reported once and waits for the next request."""
+        harness.service.default_sessions = _three_sessions()
+        harness.service.list_error = RuntimeError("bug")
+
+        harness.coordinator.preview(key=_CHILD_KEY)
+        await harness.settle()
+        assert harness.service.calls == ["snapshot"]
+        assert harness.sink.events == ["failed"]
+
+        harness.coordinator.request_refresh()
+        await harness.settle()
+        assert harness.sink.events == ["failed", "sessions", "progress:child-a:r1"]
+
+    async def test_a_previewed_agent_without_a_row_is_skipped(self, harness: _Harness) -> None:
+        """A missing or removed previewed agent closes nothing; it is read once it is listed again."""
+        harness.service.sessions = [_sessions(_row(key=_OTHER_KEY))]
+        harness.service.default_sessions = _three_sessions()
+        harness.service.progress = [_progress(membership_removed=True)]
+
+        harness.coordinator.preview(key=_CHILD_KEY)
+        await harness.settle()
+        assert harness.sink.events == ["sessions"]
+        harness.coordinator.request_refresh()
+        await harness.settle()
+        assert harness.sink.events == ["sessions", "sessions"]
+        harness.coordinator.request_refresh()
+        await harness.settle()
+
+        assert harness.sink.events == ["sessions", "sessions", "sessions", "progress:child-a:r1"]
+
+    async def test_a_new_preview_reads_a_finished_agent_again(self, harness: _Harness) -> None:
+        """A fully read finished agent is not read on ticks, but is read when previewed again."""
+        harness.service.default_sessions = _three_sessions()
+        harness.service.default_progress = _progress(final_read_complete=True)
+        harness.coordinator.preview(key=_CHILD_KEY)
+        await harness.settle()
+        harness.coordinator.request_refresh()
+        await harness.settle()
+        assert harness.service.progress_reads == ["progress:child-a"]
+
+        harness.coordinator.preview(key=_OTHER_KEY)
+        await harness.settle()
+        harness.coordinator.preview(key=_CHILD_KEY)
+        await harness.settle()
+
+        assert harness.service.progress_reads == ["progress:child-a", "progress:child-b", "progress:child-a"]
+
+
+class TestPreviewBehindADialog:
+    """An open dialog's agent is read instead of the preview, which returns when it closes."""
+
+    async def test_a_dialog_wins_and_the_preview_is_read_again_when_it_closes(
+        self, harness: _Harness
+    ) -> None:
+        """A preview changed behind the dialog is only remembered; dismissing reads it."""
+        harness.service.default_sessions = _three_sessions()
+        harness.coordinator.preview(key=_CHILD_KEY)
+        await harness.settle()
+        harness.coordinator.select(key=_OTHER_KEY)
+        await harness.settle()
+        harness.coordinator.preview(key=_THIRD_KEY)
+        await harness.settle()
+        assert harness.service.progress_reads == ["progress:child-a", "progress:child-b"]
+
+        await harness.coordinator.dismiss_progress()
+        await harness.settle()
+
+        assert harness.service.progress_reads == ["progress:child-a", "progress:child-b", "progress:child-c"]
+
+    async def test_an_invalidated_dialog_returns_to_the_preview(self, harness: _Harness) -> None:
+        """An incarnation change during the list paint is followed by a read of the preview."""
+        harness.service.default_sessions = _three_sessions()
+        harness.coordinator.preview(key=_CHILD_KEY)
+        await harness.settle()
+        harness.coordinator.select(key=_OTHER_KEY)
+        await harness.settle()
+
+        harness.coordinator.invalidate_selection()
+        await harness.settle()
+
+        assert harness.service.progress_reads == ["progress:child-a", "progress:child-b", "progress:child-a"]
+
+    async def test_a_removed_dialog_agent_returns_to_the_preview(self, harness: _Harness) -> None:
+        """A dialog whose row disappears is closed, then the preview is read in the same drain."""
+        harness.service.default_sessions = _three_sessions()
+        harness.coordinator.preview(key=_CHILD_KEY)
+        await harness.settle()
+        harness.coordinator.select(key=_OTHER_KEY)
+        await harness.settle()
+        harness.sink.events.clear()
+        harness.service.default_sessions = _sessions(_row())
+
+        harness.coordinator.request_refresh()
+        await harness.settle()
+
+        assert harness.sink.events == [
+            "sessions",
+            "minimize",
+            "removed:child-b",
+            "sessions",
+            "progress:child-a:r1",
+        ]
+
+    async def test_closing_a_dialog_without_a_preview_reads_nothing(self, harness: _Harness) -> None:
+        """The main app previews nothing, so dismissing or invalidating starts no read."""
+        harness.service.default_sessions = _three_sessions()
+        harness.coordinator.select(key=_CHILD_KEY)
+        await harness.settle()
+        calls: list[str] = list(harness.service.calls)
+
+        await harness.coordinator.dismiss_progress()
+        harness.coordinator.invalidate_selection()
+        await harness.settle()
+
+        assert harness.service.calls == calls
+
+
+class TestFollowing:
+    """Following means refreshing on a timer; it can be left out, stopped and started."""
+
+    async def test_start_without_following_reads_once_and_registers_no_timer(self, harness: _Harness) -> None:
+        """Only the first start reads; a later one starts nothing, not even a timer."""
+        harness.coordinator.start(following=False)
+        await harness.settle()
+        harness.coordinator.start()
+        await harness.settle()
+
+        assert harness.scheduler.registrations == []
+        assert harness.service.snapshot_reads == 1
+
+    async def test_the_timer_uses_the_given_interval(self) -> None:
+        """The refresh interval of the constructor reaches the timer factory."""
+        scheduler: _Scheduler = _Scheduler()
+        coordinator: WorkflowProgressCoordinator = WorkflowProgressCoordinator(
+            service=_FakeService(),
+            sink=_RecordingSink(),
+            schedule=scheduler,  # type: ignore[arg-type]
+            refresh_interval_seconds=0.25,
+        )
+
+        coordinator.start()
+        await coordinator.close()
+
+        assert [seconds for seconds, _ in scheduler.registrations] == [0.25]
+
+    async def test_set_following_is_repeatable(self, harness: _Harness) -> None:
+        """Each change stops or starts one timer; repeating it changes nothing."""
+        harness.coordinator.start()
+        await harness.settle()
+        harness.coordinator.set_following(following=True)
+        await harness.settle()
+        assert (len(harness.scheduler.timers), harness.service.snapshot_reads) == (1, 1)
+
+        harness.coordinator.set_following(following=False)
+        harness.coordinator.set_following(following=False)
+        await harness.settle()
+        assert harness.scheduler.timers[0].stopped is True
+        assert harness.service.snapshot_reads == 1
+
+        harness.coordinator.set_following(following=True)
+        harness.coordinator.set_following(following=True)
+        await harness.settle()
+        assert [timer.stopped for timer in harness.scheduler.timers] == [True, False]
+        assert harness.service.snapshot_reads == 2
+
+    async def test_stopping_during_a_read_still_paints_it(self, harness: _Harness) -> None:
+        """A read in progress finishes and paints after following stops."""
+        harness.service.list_gate = asyncio.Event()
+        harness.coordinator.start()
+        await harness.service.list_entered.wait()
+
+        harness.coordinator.set_following(following=False)
+        harness.service.list_gate.set()
+        await harness.settle()
+
+        assert harness.sink.events == ["sessions"]
+
+    async def test_the_last_read_follows_an_end_seen_on_the_first_read(self, harness: _Harness) -> None:
+        """The end noticed on a drain's first read stops the timer and is followed by one more read."""
+        harness.service.list_gate = asyncio.Event()
+        harness.coordinator.start()
+        await harness.service.list_entered.wait()
+
+        harness.coordinator.set_following(following=False)
+        harness.coordinator.request_last_read()
+        harness.service.list_gate.set()
+        await harness.settle()
+
+        assert harness.scheduler.timers[0].stopped is True
+        assert harness.service.snapshot_reads == 2
+
+    async def test_the_last_read_follows_an_end_seen_on_the_second_read(self, harness: _Harness) -> None:
+        """The end noticed on a drain's second read still gets its last read, beyond the limit of two."""
+        harness.service.list_gate = asyncio.Event()
+        harness.coordinator.start()
+        await harness.service.list_entered.wait()
+        harness.coordinator.request_refresh()
+        harness.service.list_entered.clear()
+        harness.service.list_gate.set()
+        harness.service.list_gate = asyncio.Event()
+        await harness.service.list_entered.wait()
+
+        harness.coordinator.set_following(following=False)
+        harness.coordinator.request_last_read()
+        harness.service.list_gate.set()
+        await harness.settle()
+
+        assert harness.scheduler.timers[0].stopped is True
+        assert harness.service.snapshot_reads == 3
+        assert harness.coordinator._pending is False
+
+    async def test_a_failing_last_read_is_made_once(self, harness: _Harness) -> None:
+        """A last read that fails is reported and not repeated."""
+        harness.coordinator.start(following=False)
+        await harness.settle()
+        harness.service.list_error = RuntimeError("unreadable")
+
+        harness.coordinator.request_last_read()
+        await harness.settle()
+
+        assert harness.service.snapshot_reads == 2
+        assert harness.sink.events == ["sessions", "failed"]
+        assert harness.coordinator._task is not None and harness.coordinator._task.done()
+
+    async def test_following_and_preview_do_nothing_before_start_or_after_close(
+        self, harness: _Harness
+    ) -> None:
+        """No timer is registered before start; after close nothing registers or reads."""
+        harness.coordinator.set_following(following=True)
+        assert harness.scheduler.registrations == []
+
+        harness.coordinator.start(following=False)
+        await harness.settle()
+        await harness.coordinator.close()
+        harness.coordinator.set_following(following=True)
+        harness.coordinator.preview(key=_CHILD_KEY)
+        await harness.settle()
+
+        assert harness.scheduler.registrations == []
+        assert harness.service.calls == ["snapshot"]

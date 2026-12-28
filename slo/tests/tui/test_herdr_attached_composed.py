@@ -20,6 +20,10 @@ from tests.tui.test_herdr_activation_composed import commands, eventually, nativ
 
 @pytest.mark.parametrize("detached", [False, True])
 @pytest.mark.parametrize("mode", ["enabled", "auto_off", "unavailable"])
+@pytest.mark.parametrize(
+    argnames=("theme_name", "theme_option"),
+    argvalues=[("slo-dark", ""), ("slo-default", " --theme slo-default")],
+)
 async def test_attached_spawn_submits_real_parent_once(
     tmp_path: Path,
     fake_herdr: FakeHerdrFixture,
@@ -27,6 +31,8 @@ async def test_attached_spawn_submits_real_parent_once(
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
     detached: bool,
+    theme_name: str,
+    theme_option: str,
 ) -> None:
     """Ordinary bootstrap preserves eligibility through real mounted launch and drain."""
     fake_herdr.guard.require_registered(path=fake_herdr.executable)
@@ -59,6 +65,7 @@ async def test_attached_spawn_submits_real_parent_once(
     app = SloTUI(session=session)
     with patch.object(VisualizerLauncher, "launch", side_effect=AssertionError("OS fallback")):
         async with app.run_test():
+            app.theme = theme_name
             assert session._standard_orchestrator_attachment is not None
             reporter = session._herdr_reporter
             assert isinstance(reporter, HerdrReporter)
@@ -106,7 +113,7 @@ async def test_attached_spawn_submits_real_parent_once(
             assert rows == [
                 ["pane", "split", "--pane", "synthetic-pane", "--direction", "right", "--no-focus"],
                 ["pane", "rename", "viewer", f"Slo workflow {parent_id[:8]}"],
-                ["pane", "run", "viewer", f"slo visualize --session {parent_id} --follow"],
+                ["pane", "run", "viewer", f"slo visualize --session {parent_id} --follow{theme_option}"],
             ]
             await app._render_event(event=event)
             assert not app._visualizer_launch_tasks

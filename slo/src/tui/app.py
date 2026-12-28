@@ -47,7 +47,7 @@ from src.connectors.permissions.confirmation import ActionConfirmationRequestDAO
 from src.tui.connectors.confirmation_screen import ConnectorActionConfirmationScreen, TuiConfirmationGate
 from src.tui.channel.adapter import TuiChannelAdapter, TuiDisplaySink
 from src.tui.components.agent_composer.component import AgentComposerComponent
-from src.agents.slo_agent.channel_delivery.poller import ChannelPoller, channel_participant_id_for_session
+from src.agents.slo_agent.channel_delivery.poller import ChannelPoller
 from src.agents.slo_agent.channel_delivery.turn_runner import TurnOutcomeDAO, format_turn_error
 from src.tui.channel.runner import TuiTurnRunner
 from src.tui.keyboard_capability import ctrl_enter_hint_line
@@ -90,7 +90,13 @@ from src.tui.slash_router import SlashCommandAdmissionDAO, SlashCommandResultDAO
 from src.tui.session_event_presentation import SessionEventPresentation, SessionEventPresentationDAO
 from src.tui.model_catalog import ModelSuggestionProjection
 from src.tui.slash_suggestion_engine import SlashSuggestionEngine, SlashSuggestionStateDAO
-from src.tui.theme import SLO_DARK_THEME, SLO_DEFAULT_THEME
+from src.tui.theme import (
+    DEFAULT_SLO_THEME_NAME,
+    SLO_DARK_THEME,
+    SLO_DEFAULT_THEME,
+    SLO_THEME_NAMES,
+    non_default_theme_name,
+)
 from src.tui.thinking_spinner import ThinkingSpinner
 from src.tui.tree_export_format import TreeExportFormat
 from src.tui.editor_launcher import EditorLauncher
@@ -121,6 +127,7 @@ from src.tui.workflows.dao import (
     WorkflowSessionSnapshotDAO,
 )
 from src.tui.workflows.progress_coordinator import (
+    REFRESH_INTERVAL_SECONDS,
     WorkflowProgressCoordinator,
     WorkflowProgressSink,
     WorkflowProgressSource,
@@ -282,7 +289,7 @@ class SloTUI(App):
         ),
     ]
 
-    DEFAULT_THEME: str = SLO_DARK_THEME.name
+    DEFAULT_THEME: str = DEFAULT_SLO_THEME_NAME
     """The Textual theme applied on install and at startup (slo-dark, near-black/green)."""
 
     def __init__(
@@ -321,6 +328,9 @@ class SloTUI(App):
             browser_host (Optional[BrowserHost]): Optional injected host that
                 decides whether link clicks may open a browser. ``None`` uses
                 ``BrowserHost.current()``.
+            visualizer_launcher (Optional[Callable[..., bool]]): Optional injected launcher,
+                called with ``parent_session_id`` and ``theme_name`` (None for the default
+                theme). ``None`` uses ``VisualizerLauncher``.
             path_reader: Optional off-thread path reader; defaults to real immediate enumeration.
             editor_launcher: Optional local editor validation/submission boundary.
             workflow_resume_launcher: Optional workflow process/capture launch boundary.
@@ -755,7 +765,8 @@ class SloTUI(App):
 
         If the current theme is neither of the two, switches to slo-dark.
         """
-        next_theme: str = SLO_DEFAULT_THEME.name if self.theme == SLO_DARK_THEME.name else SLO_DARK_THEME.name
+        default_name, other_name = SLO_THEME_NAMES
+        next_theme: str = other_name if self.theme == default_name else default_name
         self.theme = next_theme
         if self._chat_transcript is not None:
             await self._chat_transcript.handle(
@@ -3624,13 +3635,15 @@ class SloTUI(App):
         """
         return self.push_screen(screen=screen, callback=on_closed)
 
+    def progress_refresh_text(self) -> str:
+        """Return how often an open progress view is refreshed, for its status line."""
+        return f"Refresh every {REFRESH_INTERVAL_SECONDS:g}s"
+
     def progress_composer_for(self, *, key: WorkflowSessionKeyDAO) -> Optional["AgentComposerComponent"]:
         """Build the agent composer for one workflow session key (108.3 §5, 108.4).
 
-        The orchestrator's own row targets the orchestrator with normal sends
-        by default; a child row targets that child and sends forced by default,
-        because a child runs one task and takes no follow-up turns. Without
-        channel delivery there is nothing to send through.
+        Without channel delivery there is nothing to send through. A sidebar
+        discussion never gets this composer.
 
         Args:
             key (WorkflowSessionKeyDAO): Session row being opened.
@@ -3642,12 +3655,7 @@ class SloTUI(App):
         adapter: Optional[TuiChannelAdapter] = self._channel_adapter
         if adapter is None or key.is_sidebar:
             return None
-        return AgentComposerComponent(
-            target_agent_id=channel_participant_id_for_session(session_id=key.session_id),
-            target_label="orchestrator" if key.is_parent else f"child {key.session_id[:8]}",
-            adapter=adapter,
-            default_force=not key.is_parent,
-        )
+        return AgentComposerComponent.for_session(key=key, messenger=adapter.agent_messenger)
 
     def sidebar_view_for(self, *, key: WorkflowSessionKeyDAO) -> Optional[SidebarViewDAO]:
         """Return the sidebar mode and subject for a sidebar key, else ``None`` for workflow keys.
@@ -3972,7 +3980,7 @@ class SloTUI(App):
     async def _run_visualizer_launch(
         self, *, parent_session_id: str, session: SloAgentSession, requested_by_operator: bool = False
     ) -> None:
-        """Delegate a still-current captured request to the existing async gateway.
+        """Delegate a still-current captured request, with the active theme, to the async gateway.
 
         Args:
             parent_session_id: Requested workflow parent.
@@ -3990,15 +3998,19 @@ class SloTUI(App):
             or self._session is not session
         ):
             return
+        theme_name: Optional[str] = non_default_theme_name(theme_name=self.theme)
         try:
             if self._visualizer_launcher is not None:
-                launched = self._visualizer_launcher(parent_session_id=parent_session_id)
+                launched = self._visualizer_launcher(
+                    parent_session_id=parent_session_id, theme_name=theme_name
+                )
                 outcome = VisualizerLaunchOutcomeDAO(status="opened" if launched else "failed")
             else:
                 outcome = await VisualizerLauncher.launch_async(
                     parent_session_id=parent_session_id,
                     session=session,
                     requested_by_operator=requested_by_operator,
+                    theme_name=theme_name,
                 )
         except Exception:
             outcome = VisualizerLaunchOutcomeDAO(status="failed")

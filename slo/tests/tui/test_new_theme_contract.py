@@ -29,4 +29,11 @@ def test_slo_dark_theme_is_restored_as_the_install_default() -> None:
     assert SLO_DARK_THEME.primary == "#00ff7f"
     assert SLO_DARK_THEME.background == "#080808"
     assert SLO_DARK_THEME.variables["auth-selection-background"] == "#3e5148"
-    assert theme_module.__all__ == ["SLO_DARK_THEME", "SLO_DEFAULT_THEME"]
+    assert theme_module.__all__ == [
+        "SLO_DARK_THEME",
+        "SLO_DEFAULT_THEME",
+        "SLO_THEMES",
+        "DEFAULT_SLO_THEME_NAME",
+        "SLO_THEME_NAMES",
+        "non_default_theme_name",
+    ]

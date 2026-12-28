@@ -783,11 +783,7 @@ async def test_viewer_lock_waiter_superseded_report_never_spawns(
         " while not barrier.read_text(): select.select([], [], [], 0.001)\n"
     )
     fake_herdr.executable.write_text(script)
-    # The "timeout" cutoff is the product's 1.0 s command deadline expiring; it keeps the default.
-    owner = reporter(
-        root=tmp_path,
-        command_timeout_seconds=None if cutoff == "timeout" else fake_herdr.command_timeout_seconds,
-    )
+    owner = reporter(root=tmp_path, command_timeout_seconds=fake_herdr.command_timeout_seconds)
     owner._transport._config = owner._config.model_copy(update={"binary_path": fake_herdr.executable})
     tmp_path.chmod(0o700)
     owner._sequence_store.acquire()
@@ -801,6 +797,12 @@ async def test_viewer_lock_waiter_superseded_report_never_spawns(
     async with asyncio.timeout(_FAIR_WAIT_SECONDS):
         while not fake_herdr.capture.read_text():
             await asyncio.sleep(0)
+    if cutoff == "timeout":
+        # Only the waiter gets the product's 1.0 s deadline. The viewer started with the longer
+        # one, so on a slow runner it still holds the lock when the waiter's deadline expires.
+        owner._transport._config = owner._transport._config.model_copy(
+            update={"command_timeout_seconds": 1.0}
+        )
     first = publication()
     owner.publish(publication=first)
     queued = asyncio.Event()

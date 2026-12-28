@@ -1208,10 +1208,14 @@ async def test_mounted_viewer_destination_privacy(
         parent_session_id: str,
         session: SloAgentSession,
         requested_by_operator: bool,
+        theme_name: Optional[str],
     ) -> VisualizerLaunchOutcomeDAO:
         """Retain the actual destination result without substituting execution."""
         result = await original_launch(
-            parent_session_id=parent_session_id, session=session, requested_by_operator=requested_by_operator
+            parent_session_id=parent_session_id,
+            session=session,
+            requested_by_operator=requested_by_operator,
+            theme_name=theme_name,
         )
         outcomes.append(result)
         return result

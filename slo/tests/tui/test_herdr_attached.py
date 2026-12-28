@@ -42,7 +42,10 @@ async def test_attached_event_schedules_captured_parent(
                 await app._route_sub_agent_event(event=event)
                 await asyncio.gather(*app._visualizer_launch_tasks.values())
                 launch.assert_awaited_once_with(
-                    parent_session_id=session.session_id, session=session, requested_by_operator=False
+                    parent_session_id=session.session_id,
+                    session=session,
+                    requested_by_operator=False,
+                    theme_name=None,
                 )
 
 

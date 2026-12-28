@@ -2119,12 +2119,12 @@ class DetachedWorkflowAppService:
     ) -> WorkflowObservationLoader:
         """Construct the real read adapter lazily, avoiding the CLI/TUI import cycle."""
         from src.tui.workflow_visualizer_loader import (
-            HeadlessWorkflowVisualizerConfigDAO,
+            WorkflowVisualizerConfigDAO,
             WorkflowVisualizerLoader,
         )
 
         return WorkflowVisualizerLoader(
-            config=HeadlessWorkflowVisualizerConfigDAO(session_reference=parent_session_id),
+            config=WorkflowVisualizerConfigDAO(session_reference=parent_session_id),
             store=history_store,
         )
 
@@ -2281,7 +2281,9 @@ class DetachedWorkflowAppService:
             else {entry.session_id for entry in group.fleet_snapshot.entries}
         )
         children: tuple[WorkflowSessionRowDAO, ...] = tuple(
-            self._detached_child_row(handle=handle, child=child)
+            child.build_session_row(
+                orchestrator_session_id=handle.orchestrator_session_id, workflow_id=handle.workflow_id
+            )
             for child in group.children
             if fleet_ids is None or child.session_id in fleet_ids
         )
@@ -2335,34 +2337,6 @@ class DetachedWorkflowAppService:
             task_text=handle.brief,
             task_text_complete=True,
             dispatch_id=group.run_id,
-        )
-
-    @staticmethod
-    def _detached_child_row(
-        *, handle: WorkflowHandleDAO, child: ChildSessionSummaryDAO
-    ) -> WorkflowSessionRowDAO:
-        """Copy public child summary fields without exposing paths or PIDs.
-
-        Args:
-            handle (WorkflowHandleDAO): Validated group owner.
-            child (ChildSessionSummaryDAO): Existing loader's bounded public summary.
-
-        Returns:
-            WorkflowSessionRowDAO: Session-list row.
-        """
-        return WorkflowSessionRowDAO(
-            key=WorkflowSessionKeyDAO(
-                orchestrator_session_id=handle.orchestrator_session_id, session_id=child.session_id
-            ),
-            workflow_id=handle.workflow_id,
-            task_id=child.task_id,
-            role="child",
-            execution_id=child.execution_id,
-            dispatch_id=child.dispatch_id,
-            status=child.status,
-            task_text=child.task_text,
-            task_summary=child.task_summary,
-            task_text_complete=child.task_text_complete,
         )
 
     # ── feature 94 observation: owned membership ────────────────────────────

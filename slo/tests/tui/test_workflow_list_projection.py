@@ -15,6 +15,7 @@ from src.tui.components.workflow_progress.list_projection import (
     FINISHED_SUB_AGENT_GRACE_SECONDS,
     FINISHED_WORKFLOW_GRACE_SECONDS,
     MAX_LISTED_SUB_AGENTS,
+    AllAgentsProjector,
     WorkflowListProjector,
 )
 from src.tui.workflows.dao import (
@@ -175,6 +176,65 @@ def _projector_past_first_snapshot(*, clock: _ManualClock) -> WorkflowListProjec
 def test_summary_label_shows_only_nonzero_counts(counts: SubAgentCountsDAO, expected_text: str) -> None:
     """The label names every nonzero total, or says that there are no sub-agents."""
     assert counts.as_text() == expected_text
+
+
+@pytest.mark.parametrize(
+    argnames=("counts", "expected_text"),
+    argvalues=[
+        (
+            SubAgentCountsDAO(running=2, queued=1, done=1, failed=1),
+            "2 running · 1 queued · 1 done · 1 failed",
+        ),
+        (SubAgentCountsDAO(running=1), "1 running"),
+        (SubAgentCountsDAO(), ""),
+    ],
+)
+def test_counts_use_the_given_running_label_and_empty_text(
+    counts: SubAgentCountsDAO, expected_text: str
+) -> None:
+    """The visualizer's header counts agents without a noun and shows nothing for no agents."""
+    assert counts.as_text(running_label="running", empty_text="") == expected_text
+
+
+def test_counts_group_display_statuses() -> None:
+    """Failed and aborted count together; a status without a total is not counted."""
+    statuses: tuple[str, ...] = (
+        "running",
+        "pending",
+        "completed",
+        "completed",
+        "failed",
+        "aborted",
+        "stalled",
+    )
+
+    assert SubAgentCountsDAO.from_statuses(statuses=statuses) == SubAgentCountsDAO(
+        running=1, queued=1, done=2, failed=2
+    )
+    assert SubAgentCountsDAO.from_statuses(statuses=()) == SubAgentCountsDAO()
+
+
+def test_all_agents_projector_returns_every_snapshot_as_given_and_never_expires() -> None:
+    """Finished rows and more sub-agents than the limit stay listed, whatever was asked before."""
+    projector: AllAgentsProjector = AllAgentsProjector()
+    snapshot: WorkflowSessionSnapshotDAO = _snapshot(
+        *_workflow(
+            orchestrator_id="orch-a",
+            orchestrator_status="completed",
+            sub_agent_statuses=("completed", "failed", "aborted")
+            + ("running",) * (MAX_LISTED_SUB_AGENTS + 1),
+        ),
+        notice="Showing last known sessions.",
+    )
+
+    assert projector.observe_and_build_visible_snapshot(snapshot=snapshot) is snapshot
+    assert projector.seconds_until_next_expiry() is None
+
+    projector.set_sub_agents_shown(key=snapshot.rows[0].key, shown=False)
+    projector.reset()
+
+    assert projector.observe_and_build_visible_snapshot(snapshot=snapshot) is snapshot
+    assert projector.seconds_until_next_expiry() is None
 
 
 class TestFinishedRows:

@@ -9,7 +9,6 @@ transcript notices.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import getpass
@@ -18,7 +17,7 @@ from pathlib import Path
 from typing import Optional, Protocol, TYPE_CHECKING
 from uuid import UUID, uuid4
 
-from config.logger import log_error, log_warning
+from config.logger import log_error
 
 from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_for_session
 from src.channels.dao import (
@@ -26,9 +25,10 @@ from src.channels.dao import (
     ChannelMessageDAO,
     NewMessageDAO,
     ParticipantDAO,
-    SentMessageRowDAO,
 )
 from src.channels.gateway import ChannelGateway
+from src.tui.channel.agent_messenger import AgentMessenger
+from src.tui.channel.outbound_row_poller import OutboundRowPoller
 from src.tui.components.chat_transcript.commands import TranscriptNoticeDAO
 from src.tui.sidebar.errors import SidebarDeliveryError
 
@@ -126,8 +126,6 @@ class TuiDisplaySink:
 
 __all__ = ["ChannelRowObserver", "TuiChannelAdapter", "TuiDisplaySink"]
 
-_POLL_SECONDS: float = 0.5
-
 
 class TuiChannelAdapter:
     """Channel adapter connecting the mounted TUI to the shared queue.
@@ -135,7 +133,8 @@ class TuiChannelAdapter:
     Conforms to the public ``ChannelAdapter`` protocol (108.5): ``kind`` is
     ``tui``, ``name`` is ``tui@<host>``. The TUI runs in-process with its own
     outbound loop, so it is never hosted by ``AdapterHost``; ``start`` accepts
-    (and ignores) a host context only to satisfy the protocol.
+    (and ignores) a host context only to satisfy the protocol. It is also the
+    ``MessageSender`` behind ``agent_messenger``, which messages other agents.
     """
 
     def __init__(self, *, app: "SloTUI", gateway: ChannelGateway) -> None:
@@ -149,8 +148,8 @@ class TuiChannelAdapter:
         self._gateway: ChannelGateway = gateway
         self._channel: Optional[ChannelDAO] = None
         self._user: Optional[ParticipantDAO] = None
-        self._outbound_task: Optional[asyncio.Task[None]] = None
-        self._stopping: bool = False
+        self._outbound_poller: Optional[OutboundRowPoller] = None
+        self._agent_messenger: AgentMessenger = AgentMessenger(gateway=gateway, sender=self)
 
     @property
     def kind(self) -> str:
@@ -198,6 +197,29 @@ class TuiChannelAdapter:
             raise RuntimeError("TuiChannelAdapter is not started.")
         return self._user
 
+    @property
+    def agent_messenger(self) -> AgentMessenger:
+        """Return the messenger that sends as this adapter's operator.
+
+        Returns:
+            AgentMessenger: The same messenger for the adapter's lifetime.
+        """
+        return self._agent_messenger
+
+    async def registered_user(self) -> ParticipantDAO:
+        """Return the operator; raise RuntimeError when the adapter is not started.
+
+        ``AgentMessenger`` asks on every call, so it follows the operator that
+        ``rebind_operator_to_current_session`` registers after ``/new``.
+
+        Returns:
+            ParticipantDAO: The operator registered for the current session.
+
+        Raises:
+            RuntimeError: The adapter has not been started.
+        """
+        return self.user_participant
+
     def is_sent_by_operator(self, *, message: ChannelMessageDAO) -> bool:
         """Return whether this TUI's own user sent one row.
 
@@ -225,8 +247,7 @@ class TuiChannelAdapter:
         """
         await self.register_channel()
         await self._register_session_operator()
-        self._stopping = False
-        self._outbound_task = asyncio.create_task(self._outbound_loop())
+        self._start_outbound_poller()
 
     async def register_channel(self) -> ChannelDAO:
         """Register this install's TUI channel without starting delivery or an operator.
@@ -254,8 +275,7 @@ class TuiChannelAdapter:
         await self.stop()
         self._user = None
         await self._register_session_operator()
-        self._stopping = False
-        self._outbound_task = asyncio.create_task(self._outbound_loop())
+        self._start_outbound_poller()
 
     async def _register_session_operator(self) -> None:
         """Register or reopen the current session's durable user slot."""
@@ -265,18 +285,25 @@ class TuiChannelAdapter:
             external_ref=f"operator:{self._app._session.session_id}",
         )
 
+    def _start_outbound_poller(self) -> None:
+        """Start delivering rows addressed to the registered operator."""
+        self._outbound_poller = OutboundRowPoller(
+            gateway=self._gateway,
+            participant_id=self.user_participant.id,
+            deliver=self.deliver,
+        )
+        self._outbound_poller.start()
+
     async def stop(self) -> None:
         """Stop delivery and close this session's user without discarding replies.
 
         Safe before start and on repeated teardown. The next start reopens
         the same user slot so pending replies remain deliverable.
         """
-        self._stopping = True
-        task: Optional[asyncio.Task[None]] = self._outbound_task
-        self._outbound_task = None
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        poller: Optional[OutboundRowPoller] = self._outbound_poller
+        self._outbound_poller = None
+        if poller is not None:
+            await poller.stop()
         if self._user is not None and self._user.status != "closed":
             try:
                 await self._gateway.close_user(participant_id=self._user.id)
@@ -433,104 +460,6 @@ class TuiChannelAdapter:
         if poller is None:
             return False
         return await poller.cancel_queued(message_id=message_id)
-
-    async def send_prompt_to_agent(
-        self,
-        *,
-        session_id: str,
-        text: str,
-        force: bool = False,
-    ) -> ChannelMessageDAO:
-        """Enqueue one operator prompt for another agent (the orchestrator, 108.3).
-
-        The row belongs to the target agent's conversation; its poller or
-        runner picks it up. Sending to a closed agent raises.
-
-        Args:
-            session_id (str): Target agent session id (canonical or legacy).
-            text (str): The prompt text.
-            force (bool): True marks the row forced (Ctrl+Enter).
-
-        Returns:
-            ChannelMessageDAO: The stored row.
-
-        Raises:
-            RecipientClosedError: The target agent is closed.
-        """
-        return await self._gateway.send(
-            new=NewMessageDAO(
-                sender_id=self.user_participant.id,
-                recipient_id=channel_participant_id_for_session(session_id=session_id),
-                message_contents=text,
-                channel_id=self.channel.id,
-                force=force,
-            )
-        )
-
-    async def sent_to_agent(self, *, session_id: str, limit: int = 5) -> list[SentMessageRowDAO]:
-        """Return the composer rows for what this user sent to one agent.
-
-        Args:
-            session_id (str): Target agent session id.
-            limit (int): Maximum rows, newest first. Defaults to 5.
-
-        Returns:
-            list[SentMessageRowDAO]: Composer rows with derived state and
-                reply previews.
-        """
-        return await self._gateway.sent_rows(
-            sender_id=self.user_participant.id,
-            recipient_id=channel_participant_id_for_session(session_id=session_id),
-            limit=limit,
-        )
-
-    async def notes_to_agent(self, *, session_id: str, limit: int = 5) -> list[ChannelMessageDAO]:
-        """Return the newest notes other participants sent to one agent (108.4 C3).
-
-        The workflow modal shows them as soon as they are queued, even while
-        the agent is blocked and has not taken them into its context.
-
-        Args:
-            session_id (str): Viewed agent session id.
-            limit (int): Maximum rows, newest first. Defaults to 5.
-
-        Returns:
-            list[ChannelMessageDAO]: Note rows newest first.
-        """
-        return await self._gateway.list_recent_notes_to(
-            recipient_id=channel_participant_id_for_session(session_id=session_id),
-            limit=limit,
-        )
-
-    async def agent_participant_status(self, *, session_id: str) -> Optional[str]:
-        """Return one agent participant's status, or ``None`` when unknown.
-
-        Args:
-            session_id (str): Agent session id to look up.
-
-        Returns:
-            Optional[str]: ``open`` or ``closed``, or ``None`` when the
-                participant has never registered.
-        """
-        participant: Optional[ParticipantDAO] = await self._gateway.find_participant(
-            participant_id=channel_participant_id_for_session(session_id=session_id),
-        )
-        return participant.status if participant is not None else None
-
-    async def _outbound_loop(self) -> None:
-        """Poll for outbound rows addressed to the TUI user and deliver them."""
-        while not self._stopping:
-            try:
-                rows: list[ChannelMessageDAO] = await self._gateway.list_pending_outbound_messages(
-                    recipient_ids=[self.user_participant.id],
-                )
-                for row in rows:
-                    await self.deliver(message=row)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 — delivery must survive a bad row
-                log_warning(msg=f"tui channel outbound delivery failed: {exc}")
-            await asyncio.sleep(_POLL_SECONDS)
 
     def _load_or_create_channel_id(self) -> UUID:
         """Load the per-install TUI channel id, creating it when missing.

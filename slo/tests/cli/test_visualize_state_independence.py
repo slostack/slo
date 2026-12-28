@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 _HOSTILE_GLOBAL_FILES: dict[str, str] = {
     "model_catalog_cache.json": '{"schema_version": "2", "provider_slices": []}',
     "model_catalog_cache.v2.json": "{not json",
@@ -24,6 +26,7 @@ _GLOBAL_DIR = Path(os.environ["SLO_HOME"]) / "global"
 _EVENTS = {"open", "os.mkdir", "os.chmod", "os.rename", "os.replace", "os.remove", "os.unlink"}
 _hits: list[list[str]] = []
 _loaded: list[str] = []
+_themes: list[str] = []
 
 
 def _audit(event: str, args: tuple[object, ...]) -> None:
@@ -38,7 +41,7 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
 
 
 sys.addaudithook(_audit)
-atexit.register(lambda: print(json.dumps({"hits": _hits, "loaded": _loaded})))
+atexit.register(lambda: print(json.dumps({"hits": _hits, "loaded": _loaded, "themes": _themes})))
 
 from textual.pilot import Pilot
 
@@ -61,6 +64,7 @@ async def _wait_for_rows(*, app: WorkflowVisualizerApp, pilot: Pilot[None], coun
 async def _mount_headless(app: WorkflowVisualizerApp) -> None:
     """Mount the actual app selected by CLI dispatch, then let Textual tear it down."""
     async with app.run_test() as pilot:
+        _themes.append(app.theme)
         _loaded.extend((await _wait_for_rows(app=app, pilot=pilot, count=1))[:1])
         if _CHILD_TO_ADD:
             history = Path(os.environ["SLO_HOME"]) / "sessions/history/observed"
@@ -74,7 +78,7 @@ def _run_headless(self: WorkflowVisualizerApp, **options: object) -> None:
 
 
 WorkflowVisualizerApp.run = _run_headless
-sys.argv = ["slo", "visualize", "--session", "observed", *json.loads(os.environ["VISUALIZE_OPTIONS"])]
+sys.argv = ["slo", "visualize", "--session", "observed", *sys.argv[1:]]
 from src.cli import main
 
 main()
@@ -125,8 +129,10 @@ def _seed_hostile_slo_home(*, root: Path) -> Path:
     return slo_home
 
 
-def _visualize(*, root: Path, slo_home: Path, options: list[str], added_child: str = "") -> dict[str, object]:
-    """Run the real command in its own process and return what it listed and opened.
+def _run_visualize(
+    *, root: Path, slo_home: Path, options: list[str], added_child: str = ""
+) -> subprocess.CompletedProcess[str]:
+    """Run the real command in its own process and return its exit code and output.
 
     Args:
         root (Path): This test's owned temporary directory.
@@ -135,7 +141,7 @@ def _visualize(*, root: Path, slo_home: Path, options: list[str], added_child: s
         added_child (str, optional): Sub-agent added on disk once the session is listed. Defaults to "".
 
     Returns:
-        dict[str, object]: ``hits`` on credential or catalog files, and ``loaded`` sessions in list order.
+        subprocess.CompletedProcess[str]: Finished process; the last stdout line is the JSON report.
     """
     environment = {
         "PATH": "/usr/bin:/bin",
@@ -151,11 +157,10 @@ def _visualize(*, root: Path, slo_home: Path, options: list[str], added_child: s
         "LINES": "40",
         "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
         "PYTHONDONTWRITEBYTECODE": "1",
-        "VISUALIZE_OPTIONS": json.dumps(options),
         "ADDED_CHILD": added_child,
     }
-    completed = subprocess.run(
-        args=[sys.executable, "-B", "-c", _VISUALIZE_WITH_AUDIT],
+    return subprocess.run(
+        args=[sys.executable, "-B", "-c", _VISUALIZE_WITH_AUDIT, *options],
         env=environment,
         cwd=root,
         capture_output=True,
@@ -163,9 +168,37 @@ def _visualize(*, root: Path, slo_home: Path, options: list[str], added_child: s
         timeout=180,
         check=False,
     )
-    assert completed.returncode == 0, completed.stderr
+
+
+def _report(*, completed: subprocess.CompletedProcess[str]) -> dict[str, object]:
+    """Read the JSON report the script prints when it exits.
+
+    Args:
+        completed (subprocess.CompletedProcess[str]): Finished command.
+
+    Returns:
+        dict[str, object]: ``hits`` on credential or catalog files, ``loaded`` sessions in list
+            order, and ``themes`` of the mounted app; the last two are empty when no app opened.
+    """
     report: dict[str, object] = json.loads(completed.stdout.strip().splitlines()[-1])
     return report
+
+
+def _visualize(*, root: Path, slo_home: Path, options: list[str], added_child: str = "") -> dict[str, object]:
+    """Run the real command, require success, and return what it listed and opened.
+
+    Args:
+        root (Path): This test's owned temporary directory.
+        slo_home (Path): Observer state root beneath root.
+        options (list[str]): Command options after ``--session observed``.
+        added_child (str, optional): Sub-agent added on disk once the session is listed. Defaults to "".
+
+    Returns:
+        dict[str, object]: The report described by ``_report``.
+    """
+    completed = _run_visualize(root=root, slo_home=slo_home, options=options, added_child=added_child)
+    assert completed.returncode == 0, completed.stderr
+    return _report(completed=completed)
 
 
 def test_visualize_when_state_files_are_hostile_opens_no_catalog_or_credential_file(tmp_path: Path) -> None:
@@ -174,7 +207,7 @@ def test_visualize_when_state_files_are_hostile_opens_no_catalog_or_credential_f
 
     report = _visualize(root=tmp_path, slo_home=slo_home, options=["--no-follow"])
 
-    assert report == {"hits": [], "loaded": ["observed"]}
+    assert report == {"hits": [], "loaded": ["observed"], "themes": ["slo-dark"]}
     for name, text in _HOSTILE_GLOBAL_FILES.items():
         assert (slo_home / "global" / name).read_text(encoding="utf-8") == text
 
@@ -187,4 +220,47 @@ def test_visualize_with_a_refresh_interval_shows_a_child_added_later(tmp_path: P
         root=tmp_path, slo_home=slo_home, options=["--refresh-seconds", "0.2"], added_child="added-child"
     )
 
-    assert report == {"hits": [], "loaded": ["observed", "added-child"]}
+    assert report == {"hits": [], "loaded": ["observed", "added-child"], "themes": ["slo-dark"]}
+
+
+_NO_EFFECT: str = "--detail-format no longer has an effect."
+_UNKNOWN_FORMAT: str = "Unknown --detail-format 'pdf'. Valid values: textual, markdown, html."
+
+
+@pytest.mark.parametrize(
+    ("options", "messages", "exit_code", "loaded"),
+    [
+        ([], [], 0, ["observed"]),
+        (["--detail-format", "textual"], [], 0, ["observed"]),
+        (["--detail-format", "markdown"], [_NO_EFFECT], 0, ["observed"]),
+        (["--detail-format", "html"], [_NO_EFFECT], 0, ["observed"]),
+        (["--detail-format", "HTML"], [_NO_EFFECT], 0, ["observed"]),
+        (["--detail-format", "pdf"], [_UNKNOWN_FORMAT], 1, []),
+    ],
+    ids=["omitted", "textual", "markdown", "html", "HTML", "unknown"],
+)
+def test_detail_format_values(
+    tmp_path: Path, options: list[str], messages: list[str], exit_code: int, loaded: list[str]
+) -> None:
+    """Old values still open the app, with one line when ignored; an unknown value opens nothing."""
+    slo_home = _seed_hostile_slo_home(root=tmp_path)
+
+    completed = _run_visualize(root=tmp_path, slo_home=slo_home, options=["--no-follow", *options])
+
+    assert completed.returncode == exit_code, completed.stderr
+    assert [line for line in completed.stderr.splitlines() if "--detail-format" in line] == messages
+    assert _report(completed=completed)["loaded"] == loaded
+
+
+@pytest.mark.parametrize(
+    ("options", "theme_name"),
+    [([], "slo-dark"), (["--theme", "slo-dark"], "slo-dark"), (["--theme", "slo-default"], "slo-default")],
+    ids=["omitted", "slo-dark", "slo-default"],
+)
+def test_theme_values(tmp_path: Path, options: list[str], theme_name: str) -> None:
+    """The mounted app uses the theme the command names, and slo-dark without one."""
+    slo_home = _seed_hostile_slo_home(root=tmp_path)
+
+    report = _visualize(root=tmp_path, slo_home=slo_home, options=["--no-follow", *options])
+
+    assert report["themes"] == [theme_name]

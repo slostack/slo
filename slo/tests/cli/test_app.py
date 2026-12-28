@@ -126,6 +126,29 @@ class TestAppSurface:
         mock_update.assert_called_once_with(development=False, ref="v0.3.2")
 
 
+class TestVisualizeCommand:
+    """The options ``slo visualize`` offers and the values it refuses."""
+
+    def test_visualize_help_hides_detail_format(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """``--help`` names the working options, not the one kept only for old scripts."""
+        monkeypatch.setenv("COLUMNS", "120")
+        result = runner.invoke(app, ["visualize", "--help"])
+
+        assert result.exit_code == 0
+        assert "--follow" in result.stdout
+        assert "--detail-format" not in result.stdout
+
+    @pytest.mark.parametrize("theme_name", ["dracula", "SLO-DARK", ""])
+    def test_visualize_rejects_an_unknown_theme(self, theme_name: str) -> None:
+        """Only an exact theme name is accepted; the error is the one line printed."""
+        result = runner.invoke(
+            app, ["visualize", "--session", "observed", "--theme", theme_name, "--detail-format", "html"]
+        )
+
+        assert result.exit_code == 1
+        assert result.stderr == f"Unknown --theme '{theme_name}'. Valid values: slo-dark, slo-default.\n"
+
+
 class TestVerifierCommands:
     """``slo install`` and ``slo verifier update`` are wired into the app."""
 

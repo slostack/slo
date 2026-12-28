@@ -330,6 +330,7 @@ class TyperDispatch:
         cls,
         *,
         session_reference: str,
+        theme_name: str,
         follow: bool = True,
         refresh_seconds: float = 1.0,
         detail_format: str = "textual",
@@ -342,19 +343,33 @@ class TyperDispatch:
 
         Args:
             session_reference (str): Session id or unique session name to inspect.
+            theme_name (str): Slo theme the app opens in; one of ``SLO_THEME_NAMES``.
             follow (bool, optional): Poll for live updates. Defaults to ``True``.
             refresh_seconds (float, optional): Polling cadence. Defaults to ``1.0``.
-            detail_format (str, optional): ``textual``, ``markdown`` or ``html``; validated, but
-                without effect on the app. Defaults to ``"textual"``.
+            detail_format (str, optional): ``textual``, ``markdown`` or ``html``, in any case. Kept
+                for old scripts: it changes nothing, and a value other than ``textual`` prints
+                a line that says so. Defaults to ``"textual"``.
+
+        Raises:
+            typer.Exit: With code 1, after one line on stderr, when ``theme_name`` or
+                ``detail_format`` is not a known value.
         """
+        from src.tui.theme import SLO_THEME_NAMES  # noqa: PLC0415
         from src.tui.tree_export_format import TreeExportFormat  # noqa: PLC0415
         from src.tui.workflow_visualizer.app import WorkflowVisualizerApp  # noqa: PLC0415
         from src.tui.workflow_visualizer_loader import (  # noqa: PLC0415
             HeadlessWorkflowVisualizerConfigDAO,
         )
 
+        if theme_name not in SLO_THEME_NAMES:
+            typer.echo(
+                message=f"Unknown --theme '{theme_name}'. Valid values: {', '.join(SLO_THEME_NAMES)}.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+
         try:
-            resolved_format: TreeExportFormat = TreeExportFormat(detail_format.lower())
+            detail_format_value: TreeExportFormat = TreeExportFormat(detail_format.lower())
         except ValueError:
             typer.echo(
                 message=f"Unknown --detail-format '{detail_format}'. "
@@ -362,16 +377,17 @@ class TyperDispatch:
                 err=True,
             )
             raise typer.Exit(code=1)
+        if detail_format_value is not TreeExportFormat.TEXTUAL:
+            typer.echo(message="--detail-format no longer has an effect.", err=True)
 
         slo_home: Path = _CFG_SLO_HOME
         config: HeadlessWorkflowVisualizerConfigDAO = HeadlessWorkflowVisualizerConfigDAO(
             session_reference=session_reference,
             follow=follow,
             refresh_seconds=refresh_seconds,
-            detail_format=resolved_format,
         )
         with interactive_logging(slo_home=slo_home):
-            WorkflowVisualizerApp(config=config).run(mouse=True)
+            WorkflowVisualizerApp(config=config, theme_name=theme_name).run(mouse=True)
 
     @classmethod
     def plugin(

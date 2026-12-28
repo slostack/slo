@@ -997,6 +997,11 @@ class SessionProgressSnapshotDAO(BaseModel):
             raise ValueError("a send action and its turn ID go together")
         return self
 
+    @property
+    def is_readable(self) -> bool:
+        """Return whether the entries are current content: availability 'available' or 'empty'."""
+        return self.availability in {"available", "empty"}
+
 
 SidebarMode: TypeAlias = Literal["live", "history"]
 """How the shared progress modal shows a sidebar: a live discussion or a read-only reread."""

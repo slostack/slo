@@ -222,6 +222,7 @@ class WorkflowProgressUpdatesAdapter:
             viewport=self._viewports.get(key, ProgressViewportDAO()),
             composer=self._host.progress_composer_for(key=key),
             sidebar_view=self._host.sidebar_view_for(key=key),
+            refresh_text=self._host.progress_refresh_text(),
         )
         # A sidebar row is published with its modal, before any list carries it; its identity is empty.
         self._selected_identity = self._identities.get(key, ("", "") if key.is_sidebar else None)
@@ -237,12 +238,15 @@ class WorkflowProgressUpdatesAdapter:
         """Update session rows without taking focus and discard outdated scroll positions.
 
         Tell the host if the open session now refers to a different execution
-        before updating the stored session identities.
+        before updating the stored session identities. Give a dialog that stays
+        open the host's current refresh text, which can change with the new rows.
         """
         if self._retired:
             return
         self._failure_notified = False
         self._close_reused_selection(snapshot=snapshot)
+        if self._screen is not None:
+            self._screen.show_refresh_text(text=self._host.progress_refresh_text())
         self._delete_obsolete_progress_viewports(snapshot=snapshot)
         from src.tui.components.workflow_progress.commands import PresentSessionsDAO
 

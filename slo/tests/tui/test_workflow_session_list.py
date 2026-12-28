@@ -56,7 +56,8 @@ from src.tui.workflows.dao import (
 from tests.integration.test_workflow_visibility_slice import RunningBatchFactory
 from src.tui.workflows.progress_coordinator import WorkflowProgressCoordinator
 from src.tui.workflows.service import DetachedWorkflowAppService
-from src.tui.workflows.session_progress_screen import ProgressLog, SessionProgressScreen
+from src.tui.workflows.progress_transcript import ProgressLog
+from src.tui.workflows.session_progress_screen import SessionProgressScreen
 from tests.tui._scroll_settle import pump_until
 from tests.tui.authentication._painted_output import painted_widget_strips
 from tests.tui.test_prompt_input_rules import _recording_invoke, _submit_prompt

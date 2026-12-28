@@ -35,9 +35,11 @@ from textual.widgets import Input, Static
 from textual.worker import Worker
 
 from config.logger import log_warning
+from src.agents.slo_agent.channel_delivery.poller import channel_participant_id_for_session
 from src.channels.dao import ChannelMessageDAO, SentMessageRowDAO
 from src.channels.errors import RecipientClosedError
 from src.tui.channel.agent_messenger import AgentMessenger
+from src.tui.workflows.dao import WorkflowSessionKeyDAO
 
 __all__ = ["AgentComposerComponent", "AGENT_FINISHED_NOTICE", "SENDING_NOTICE", "SEND_FAILED_NOTICE"]
 
@@ -102,6 +104,31 @@ class AgentComposerComponent(Vertical):
         self._default_force: bool = default_force
         self._finished: bool = False
         self._outstanding: Optional[ComposerSubmissionDAO] = None
+
+    @classmethod
+    def for_session(
+        cls, *, key: WorkflowSessionKeyDAO, messenger: AgentMessenger
+    ) -> "AgentComposerComponent":
+        """Build the composer for one workflow row.
+
+        The orchestrator's own row sends normally. A sub-agent's row always
+        sends forced, because a sub-agent runs one task and takes no
+        follow-up turns (108.4). Both apps call this when a row is opened.
+
+        Args:
+            key (WorkflowSessionKeyDAO): The opened row; never a sidebar key,
+                which has no composer.
+            messenger (AgentMessenger): Sends as the calling app's own user.
+
+        Returns:
+            AgentComposerComponent: An unmounted composer for the row's agent.
+        """
+        return cls(
+            target_agent_id=channel_participant_id_for_session(session_id=key.session_id),
+            target_label="orchestrator" if key.is_parent else f"child {key.session_id[:8]}",
+            messenger=messenger,
+            default_force=not key.is_parent,
+        )
 
     @property
     def target_agent_id(self) -> UUID:

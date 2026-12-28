@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
@@ -33,6 +34,7 @@ from src.tui.components.agent_composer.component import (
     SENDING_NOTICE,
     AgentComposerComponent,
 )
+from src.tui.workflows.dao import WorkflowSessionKeyDAO
 
 
 class _ComposerHost(App[None]):
@@ -597,6 +599,42 @@ class TestChildComposer:
                 rows = await adapter.agent_messenger.sent_to_agent(session_id=str(target))
                 assert [(row.preview, row.forced) for row in rows] == [("only review src/tui", True)]
                 assert "send (forced)" in str(composer.query_one(".agent-composer-header", Static).render())
+        finally:
+            await gateway.close()
+
+    async def test_for_session_addresses_each_kind_of_workflow_row(self, tmp_path: Path) -> None:
+        """The orchestrator's row sends normally; a sub-agent's row is named by its id and sends forced."""
+        gateway: ChannelGateway = await _open_gateway(tmp_path=tmp_path)
+        orchestrator_id: str = str(uuid4())
+        child_id: str = str(uuid4())
+        try:
+            for session_id, expected_header, is_forced in (
+                (orchestrator_id, "to: orchestrator · ⏎ send · Ctrl+⏎ force", False),
+                (child_id, f"to: child {child_id[:8]} · ⏎ send (forced)", True),
+            ):
+                adapter, _factory, target = await _build_composer(
+                    gateway=gateway, target_session_id=session_id
+                )
+                key: WorkflowSessionKeyDAO = WorkflowSessionKeyDAO(
+                    orchestrator_session_id=orchestrator_id, session_id=session_id
+                )
+                app: _ComposerHost = _ComposerHost(
+                    composer_factory=partial(
+                        AgentComposerComponent.for_session, key=key, messenger=adapter.agent_messenger
+                    )
+                )
+                async with app.run_test() as pilot:
+                    await _settle(pilot)
+                    composer: AgentComposerComponent = app.query_one(AgentComposerComponent)
+                    header: str = str(composer.query_one(".agent-composer-header", Static).render())
+                    assert header == expected_header
+                    composer.query_one("#agent-composer-input", Input).value = "status?"
+                    await pilot.press("enter")
+                    await _settle(pilot)
+                rows = await adapter.agent_messenger.sent_to_agent(session_id=session_id)
+                assert [(row.preview, row.forced) for row in rows] == [("status?", is_forced)]
+                assert composer.target_agent_id == target
+                await adapter.stop()
         finally:
             await gateway.close()
 

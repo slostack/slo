@@ -34,6 +34,8 @@ from src.agents.slo_agent.history.transcript import TranscriptEntryDAO
 from src.tui.app import SloTUI
 import src.tui.components.chat_transcript.component as app_module
 
+FALLBACK_NOTICE: str = "Model fallback."
+
 
 def _build_session(*, tmp_path: Path, session_id: str, enable_history: bool = True) -> SloAgentSession:
     """Build a session with an injected Faux agent and a real temp history store."""
@@ -44,6 +46,7 @@ def _build_session(*, tmp_path: Path, session_id: str, enable_history: bool = Tr
         agent=SloAgent(
             llm=FauxChatModel(responses=[AIMessage(content="unused")]), tools=[], cwd=str(tmp_path)
         ),
+        config=SessionConfigDAO(workdir=tmp_path, fallback_notice=FALLBACK_NOTICE),
         workdir=tmp_path,
         session_id=session_id,
         history_store=store,
@@ -139,7 +142,7 @@ async def test_notice_inner_await_cutoff_blocks_late_render_and_marker(tmp_path:
 async def test_notice_open_path_renders_once_with_marker(
     tmp_path: Path, mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An open mount renders both startup lines exactly once and persists the marker."""
+    """An open mount renders the fallback notice exactly once and persists the marker."""
     _pin_ctrl_enter_undetectable(monkeypatch=monkeypatch)
     session = _build_session(
         tmp_path=tmp_path,
@@ -162,10 +165,7 @@ async def test_notice_open_path_renders_once_with_marker(
     with patch.object(app._chat_transcript, "handle", side_effect=write):
         async with app.run_test() as pilot:
             await pilot.pause()
-    assert len(lines) == 3
-    assert lines[0].startswith("slo, Copyright (C) 2026")
-    assert lines[1].startswith("Tip: use /help to see available commands.")
-    assert lines[2].startswith("Tip: Ctrl+Enter may be indistinguishable from Enter")
+    assert lines == [FALLBACK_NOTICE]
     if mode == "history":
         assert await _marker_written(session=session)
     else:
@@ -175,9 +175,13 @@ async def test_notice_open_path_renders_once_with_marker(
 async def test_replacement_startup_uses_successor_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A committed ``/new`` renders one notice for the successor, none for the old."""
+    """A committed ``/new`` never repeats the old session's fallback notice."""
     _pin_ctrl_enter_undetectable(monkeypatch=monkeypatch)
-    old = SloAgentSession.build(config=SessionConfigDAO(workdir=tmp_path, history_root=tmp_path / "history"))
+    old = SloAgentSession.build(
+        config=SessionConfigDAO(
+            workdir=tmp_path, history_root=tmp_path / "history", fallback_notice=FALLBACK_NOTICE
+        )
+    )
     app = SloTUI(session=old)
     lines: list[tuple[str, str]] = []
     original_write = app._chat_transcript.handle
@@ -200,12 +204,8 @@ async def test_replacement_startup_uses_successor_only(
             await pilot.pause()
     old_lines = [content for owner, content in lines if owner == old.session_id]
     successor_lines = [content for owner, content in lines if owner == successor.session_id]
-    assert len(old_lines) == 3
-    assert old_lines[0].startswith("slo, Copyright (C) 2026")
-    assert len(successor_lines) == 3
-    assert successor_lines[0].startswith("slo, Copyright (C) 2026")
-    assert successor_lines[1].startswith("Tip: use /help to see available commands.")
-    assert successor_lines[2].startswith("Tip: Ctrl+Enter may be indistinguishable from Enter")
+    assert old_lines == [FALLBACK_NOTICE]
+    assert FALLBACK_NOTICE not in successor_lines
 
 
 async def _seed_complete_turn(*, session: SloAgentSession, prompt: str) -> None:
@@ -344,13 +344,13 @@ async def test_marker_write_admitted_before_cutoff_is_owned(
         try:
             async with app.run_test():
                 await driver
-                assert len(lines) == 3
+                assert lines == [FALLBACK_NOTICE]
                 assert await _marker_written(session=session)
         finally:
             release.set()
             await asyncio.gather(driver, return_exceptions=True)
     assert await _marker_written(session=session)
-    assert len(lines) == 3
+    assert lines == [FALLBACK_NOTICE]
 
 
 @pytest.mark.parametrize("cutoff", ["closing", "displaced"])

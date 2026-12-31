@@ -81,6 +81,7 @@ class TestTranscriptFollowMode:
 
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
+            app._chat_transcript.hide_startup_logo()  # It would resize the pane when the event arrives.
             await _fill_transcript(app=app, pilot=pilot)
 
             assert app.query_one(ChatTranscriptComponent)._transcript_scroll is not None

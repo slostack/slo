@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **A new session opens with the Slo logo**, centred above the version, a short tip and
+  the licence line. It stays until the first message and returns with `/new`. The long
+  startup paragraphs are gone; the title and status bars already show the session, model
+  and reasoning level.
+- **"Preparing model catalog" is replaced by its result** instead of leaving both lines.
+
 ## [0.46.0] — 2026-12-28
 
 Changes since v0.45.0. Run `slo update` to get them.

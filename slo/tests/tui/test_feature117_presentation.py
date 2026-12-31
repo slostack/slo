@@ -2,7 +2,7 @@
 
 Terra with ``/reasoning off`` sends ``none`` on an OpenAI Platform API key
 and ``low`` on ChatGPT/Codex OAuth (117.c.1). These journeys prove the
-startup notice, ``/reasoning`` note and usage status bar show that path's
+``/reasoning`` note and usage status bar show that path's
 effort, predict unbuilt sessions from the current credential, and survive a
 corrupt credential store without crashing or leaking a token.
 """
@@ -108,7 +108,7 @@ async def test_terra_off_startup_and_status_bar_show_path_effort(
     size: tuple[int, int],
     lane: str,
 ) -> None:
-    """117.d.1 A1: startup notice and status bar show the next request's effort."""
+    """117.d.1 A1: from startup, the status bar shows the next request's effort."""
     oauth = lane == "oauth"
     token = _build_jwt(claims={"https://api.openai.com/auth": {"chatgpt_account_id": "fixture-117-account"}})
     if oauth:
@@ -123,7 +123,7 @@ async def test_terra_off_startup_and_status_bar_show_path_effort(
     app = SloTUI(session=session)
     async with app.run_test(size=size) as pilot:
         effort = "low" if oauth else "none"
-        painted = await wait_until_painted(pilot=pilot, text=f"Provider detail: effort {effort}.")
+        painted = await wait_until_painted(pilot=pilot, text=f"effort {effort}")
         snapshot = session.usage_snapshot()
         assert snapshot.provider_effort == effort
         rendered = UsageStatusBar._render_snapshot(snapshot=snapshot)

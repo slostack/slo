@@ -91,7 +91,8 @@ class TestOrchestratorScrollFollow:
 
         async with app.run_test(size=(120, 40)) as pilot:
             await pilot.pause()
-            for idx in range(30):
+            app._chat_transcript.hide_startup_logo()  # It would resize the pane when the event arrives.
+            for idx in range(40):
                 await app.query_one(ChatTranscriptComponent).handle(
                     command=TranscriptNoticeDAO(content=f"line {idx}", classes="tool-result")
                 )

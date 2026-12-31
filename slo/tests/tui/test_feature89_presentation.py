@@ -85,7 +85,7 @@ async def test_reasoning_alias_uses_session_view(isolated_slo_home: Path, token:
     [
         ("gpt-6-luna", "effort none"),
         ("gpt-6.1-sol", "effort low"),
-        (ROUTE, "no provider-native reasoning extras"),
+        (ROUTE, "reasoning off"),
     ],
 )
 @pytest.mark.parametrize("global_change", ["removed", "controls"])
@@ -196,24 +196,15 @@ async def test_startup_uses_admitted_snapshot_across_global_publication(
         try:
             app = SloTUI(session=session)
             async with app.run_test(size=size) as pilot:
-                painted = await wait_until_painted(pilot=pilot, text=f"Provider detail: {effort}.")
+                painted = await wait_until_painted(pilot=pilot, text=effort)
                 await publisher
                 assert publisher.done() and not publisher.cancelled()
                 assert ModelCatalogService._snapshot is not pinned_snapshot
-                assert "".join(f"Provider detail: {effort}.".split()) in painted
-                # 108.2 added the one-line Ctrl+Enter hint after the tip, so at
-                # the small viewport the wrapped tip's middle scrolls off the
-                # painted window; the model-name fact lives on the recorded
-                # startup lines instead of the paint snapshot.
-                startup_lines: list[str] = [
-                    content for content, _classes in app.query_one(ChatTranscriptComponent)._adapter.lines
-                ]
-                assert any(f"Initialized model: {name}." in content for content in startup_lines)
+                assert "".join(effort.split()) in painted
                 await app._maybe_render_startup_notice()
-                assert painted.count("Tip:use/help") == 1
-                # One resolution paints the notice; the usage refresh after
-                # marking resolves once more against the same pinned view.
-                assert resolver.call_count == 2
+                assert painted.count("/helpforcommands") == 1
+                # Only the usage refresh resolves, against the pinned view.
+                assert resolver.call_count == 1
                 assert mark.await_count == 1
                 assert all(call.kwargs["snapshot"] is pinned_snapshot for call in resolver.call_args_list)
                 marker = isolated_slo_home / "history" / session.session_id / "session.json"

@@ -1504,7 +1504,10 @@ class TestSloTUISessionLease:
                     pilot=pilot,
                     predicate=lambda: bool(_configuration_errors()) and not app._channel_poller_busy(),
                     description="the configuration error line is mounted and the run has ended",
-                    read_last_value=lambda: (_require_adapter_lines(app=app)[-3:], app._channel_poller_busy()),
+                    read_last_value=lambda: (
+                        _require_adapter_lines(app=app)[-3:],
+                        app._channel_poller_busy(),
+                    ),
                 )
 
                 error_entries: list[tuple[str, str]] = _configuration_errors()
@@ -1837,14 +1840,7 @@ class TestSloTUICopy:
                 await pilot.pause()
 
             mock_copy.assert_called_once_with(
-                "slo, Copyright (C) 2026 Siddharth Ravichandran. "
-                "This program comes with ABSOLUTELY NO WARRANTY; see LICENSE. "
-                "This is free software, and you are welcome to redistribute it under GPLv2.\n"
-                "Tip: use /help to see available commands. "
-                f"Session: {session.session_id}. Initialized model: gpt-5.4. "
-                "Reasoning: high. Provider detail: effort high.\n"
-                "Tip: Ctrl+Enter may be indistinguishable from Enter in this terminal — "
-                "use Alt+Enter or /force <text> to send forced (108.2).\n> hello\nhi",
+                "> hello\nhi",
             )
 
     @pytest.mark.asyncio

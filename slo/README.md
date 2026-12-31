@@ -2610,7 +2610,7 @@ surface while reasoning is enabled and rejects protected identity keys.
 
 Displayed effort follows the built client. After `/auth`, an
 already-built client keeps its credential lane until the model, the
-reasoning level or the catalog changes, so the startup notice, the
+reasoning level or the catalog changes, so the
 `/reasoning` note and the status bar keep showing the lane the next
 request will actually use.
 

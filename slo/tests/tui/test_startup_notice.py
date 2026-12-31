@@ -18,6 +18,7 @@ from src.agents.providers.faux import FauxChatModel
 from src.agents.slo_agent.preferences.dao import UserPreferencesDAO
 from src.cli.session_config import InteractiveSessionConfig
 from src.tui.app import SloTUI
+from src.tui.widgets.startup_logo import StartupLogo
 from src.tui.widgets.user_message_block import UserMessageBlock
 from src.tui.widgets.assistant_stream_block import AssistantStreamBlock
 
@@ -74,7 +75,7 @@ class TestStartupNotice:
 
     @pytest.mark.asyncio
     async def test_brand_new_session_renders_startup_notice_once(self, tmp_path: Path) -> None:
-        """A new session shows the startup notice and records the metadata marker."""
+        """A new session shows the logo caption and records the metadata marker."""
         history_root: Path = tmp_path / "history"
         session_id: str = str(uuid4())
         session: SloAgentSession = _build_session_with_history(
@@ -86,11 +87,9 @@ class TestStartupNotice:
 
         async with app.run_test() as pilot:
             await pilot.pause()
-            assert app.query_one(ChatTranscriptComponent)._adapter is not None
-            assert any(
-                "/help" in content
-                for content, _classes in app.query_one(ChatTranscriptComponent)._adapter.lines
-            )
+            caption: str = str(app.query_one(StartupLogo).content)
+            assert "/help" in caption and "no warranty" in caption
+            assert app.query_one(ChatTranscriptComponent)._adapter.lines == []
 
         assert session.history_store is not None
         metadata = await session.history_store.read_metadata(session_id=session_id)
@@ -126,32 +125,6 @@ class TestStartupNotice:
             )
 
     @pytest.mark.asyncio
-    async def test_startup_notice_reports_k3_max_provider_effort(self, tmp_path: Path) -> None:
-        """A prebuilt K3 session reports its canonical default and native maximum effort."""
-        history_root: Path = tmp_path / "history"
-        session_id: str = str(uuid4())
-        session: SloAgentSession = _build_session_with_history(
-            workdir=tmp_path,
-            history_root=history_root,
-            session_id=session_id,
-        )
-        session._active_model_name = "kimi-k3"
-        session._active_reasoning_level = "xhigh"
-        app: SloTUI = SloTUI(session=session)
-
-        async with app.run_test() as pilot:
-            await pilot.pause()
-            assert app.query_one(ChatTranscriptComponent)._adapter is not None
-            assert any(
-                "Reasoning: xhigh" in content
-                for content, _classes in app.query_one(ChatTranscriptComponent)._adapter.lines
-            )
-            assert any(
-                "Provider detail: effort max" in content
-                for content, _classes in app.query_one(ChatTranscriptComponent)._adapter.lines
-            )
-
-    @pytest.mark.asyncio
     async def test_startup_notice_renders_fallback_notice(self, tmp_path: Path) -> None:
         """A session with a fallback notice surfaces it in the startup line."""
         history_root: Path = tmp_path / "history"
@@ -180,7 +153,7 @@ class TestStartupNotice:
     async def test_should_show_startup_notice_when_resumed_with_fallback_renders_existing_block(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Each fallback launch renders the full block despite a persisted startup marker."""
+        """Each fallback launch explains the fallback despite a persisted startup marker."""
         monkeypatch.setenv("TERM", "dumb")
         monkeypatch.delenv("TERM_PROGRAM", raising=False)
         history_root: Path = tmp_path / "history"
@@ -208,10 +181,7 @@ class TestStartupNotice:
                 lines: list[str] = [
                     content for content, _classes in app.query_one(ChatTranscriptComponent)._adapter.lines
                 ]
-                assert lines[0] == notice
-                assert "Copyright (C)" in lines[1]
-                assert f"Initialized model: {session.active_model_name}" in lines[2]
-                assert len(lines) == 4
+                assert lines == [notice]
 
     @pytest.mark.parametrize(argnames="fallback_notice", argvalues=[None, "Resume fallback"])
     async def test_should_show_startup_notice_when_history_disabled_honors_fallback(
@@ -263,7 +233,7 @@ class TestStartupNotice:
                 content for content, _classes in app.query_one(ChatTranscriptComponent)._adapter.lines
             ]
             assert config.fallback_notice in lines
-            assert any("Copyright (C)" in line for line in lines)
-            assert any("Initialized model: claude-sonnet-4-6." in line for line in lines)
+            assert session.active_model_name == "claude-sonnet-4-6"
+            assert not app.query_one(StartupLogo).display
             assert [block.get_copyable_text() for block in app.query(UserMessageBlock)] == ["old question"]
             assert [block.get_copyable_text() for block in app.query(AssistantStreamBlock)] == ["unused"]

@@ -57,6 +57,7 @@ from src.tui.components.chat_transcript.adapters.transcript_projector import Tra
 from src.tui.widgets.assistant_stream_block import AssistantStreamBlock, FollowSnapshotDAO
 from src.tui.widgets.assistant_stream_thinking_block import AssistantStreamThinkingBlock
 from src.tui.widgets.literal_text_static import LiteralTextStatic
+from src.tui.widgets.startup_logo import StartupLogo
 from src.tui.widgets.tool_execution_block import ToolExecutionBlock
 from src.tui.widgets.user_message_block import UserMessageBlock
 
@@ -446,10 +447,13 @@ class ChatTranscriptComponent(Vertical):
         files("src.tui.components.chat_transcript").joinpath("css.tcss").read_text(encoding="utf-8")
     )
 
-    def __init__(self, *, history_reader: HistoryReader) -> None:
+    def __init__(self, *, history_reader: HistoryReader, startup_logo: Optional[StartupLogo] = None) -> None:
         """Prepare the transcript without reading history or listening for events."""
         super().__init__(id="chat-transcript")
         self._history_reader = history_reader
+        self.startup_logo: Optional[StartupLogo] = startup_logo
+        self._is_conversation_empty: bool = startup_logo is not None
+        self.set_class(startup_logo is not None, "-startup")
         self._transcript_scroll = TranscriptScrollComponent(
             navigate=self._navigate_native,
             interrupt=self._before_programmatic_scroll,
@@ -604,6 +608,8 @@ class ChatTranscriptComponent(Vertical):
 
     def compose(self) -> ComposeResult:
         """Add the scroll area and message container once for this component."""
+        if self.startup_logo is not None:
+            yield self.startup_logo
         with self._transcript_scroll:
             yield self._transcript_content
 
@@ -613,8 +619,51 @@ class ChatTranscriptComponent(Vertical):
             self._resume_visible_layout, token=(self._get_transcript_version(), self._viewport_revision)
         )
 
+    def show_startup_logo(self) -> None:
+        """Show the logo for a new, empty conversation."""
+        if self.startup_logo is not None:
+            self._is_conversation_empty = True
+            self._arrange_startup_logo()
+
+    def hide_startup_logo(self) -> None:
+        """Give the whole pane to the conversation."""
+        if self._is_conversation_empty:
+            self._is_conversation_empty = False
+            self._arrange_startup_logo()
+
+    def _arrange_startup_logo(self) -> None:
+        """Centre the logo with any notices below it; long notices scroll in the rows left over."""
+        logo = self.startup_logo
+        if logo is None or self.size.height == 0:
+            return
+        if not self._is_conversation_empty and not self.has_class("-startup"):
+            return
+        logo_rows: int = logo.fit(width=self.size.width, height=self.size.height)
+        is_shown: bool = self._is_conversation_empty and self.size.height >= logo_rows + logo.NOTICE_ROWS
+        logo.display = is_shown
+        self.set_class(is_shown, "-startup")
+        self._transcript_scroll.styles.max_height = self.size.height - logo_rows if is_shown else None
+        if is_shown and not self._reading:
+            self._queue_follow_pin()
+
+    async def retire_notice(self, *, content: str) -> None:
+        """Remove a progress notice once its outcome is known.
+
+        Args:
+            content (str): Exact text of the notice; nothing happens when it is not shown.
+        """
+        transcript_version = self._get_transcript_version()
+        async with self._lifecycle_lock:
+            self._ensure_current_transcript_version(expected_version=transcript_version)
+            async with self._mutation_lock:
+                for child in self._get_ordinary_children():
+                    if isinstance(child, LiteralTextStatic) and child.content == content:
+                        await child.remove()
+                self._adapter.lines[:] = [line for line in self._adapter.lines if line[0] != content]
+
     def on_resize(self, event: events.Resize) -> None:
         """Keep following new messages when startup or resizing changes the available height."""
+        self.call_after_refresh(self._arrange_startup_logo)
         if self._visible and not self._reading:
             self.call_after_refresh(
                 self._resume_visible_layout, token=(self._get_transcript_version(), self._viewport_revision)
@@ -1595,9 +1644,12 @@ class ChatTranscriptComponent(Vertical):
 
     async def _mount_transcript_widget(self, *, block: Widget, before: Optional[int] = None) -> None:
         """Add a message during an allowed update, then schedule removal of excess old messages."""
+        if not isinstance(block, Static) or block.has_class("sub-agent-notice"):
+            self.hide_startup_logo()
         snapshot = self._update_reading_anchor_and_build_follow_snapshot()
         await self._transcript_content.mount(block, before=before)
         self._finish_viewport_mutation(snapshot=snapshot)
+        self.call_after_refresh(self._arrange_startup_logo)
         self._enforce_window_soon()
 
     async def mount_transcript_line(

@@ -50,7 +50,6 @@ from src.tui.components.agent_composer.component import AgentComposerComponent
 from src.agents.slo_agent.channel_delivery.poller import ChannelPoller
 from src.agents.slo_agent.channel_delivery.turn_runner import TurnOutcomeDAO, format_turn_error
 from src.tui.channel.runner import TuiTurnRunner
-from src.tui.keyboard_capability import ctrl_enter_hint_line
 from src.tui.components.chat_transcript.component import ChatTranscriptComponent
 from src.tui.components.chat_transcript.commands import (
     SetTranscriptVisibilityDAO,
@@ -100,6 +99,7 @@ from src.tui.theme import (
 from src.tui.thinking_spinner import ThinkingSpinner
 from src.tui.tree_export_format import TreeExportFormat
 from src.tui.editor_launcher import EditorLauncher
+from src.tui.widgets.startup_logo import StartupLogo
 from src.tui.widgets.assistant_stream_block import AssistantStreamBlock
 from src.tui.widgets.assistant_stream_thinking_block import AssistantStreamThinkingBlock
 from src.tui.widgets.literal_text_static import LiteralTextStatic
@@ -140,6 +140,8 @@ from src.tui.sidebar.workflow_observation import SidebarWorkflowObservation
 from src.agents.slo_agent.orchestrator.dao import AttachedDispatchSnapshotDAO, ChildControlCapabilityDAO
 from src.tui.workflows.abort_confirmation_screen import AbortConfirmationScreen
 from src.tui.workflows.session_progress_screen import SessionProgressScreen
+
+_CATALOG_PROGRESS_NOTICE: str = "Preparing model catalog; limits unknown."
 
 ConnectorServiceFactory = Callable[[], ConnectorService]
 
@@ -395,7 +397,7 @@ class SloTUI(App):
         )
         self._attach_pool_to_session(session=self._session, channel_gateway=self._channel_gateway)
         self._chat_transcript: ChatTranscriptComponent = ChatTranscriptComponent(
-            history_reader=self._session.hydrate_transcript_entries
+            history_reader=self._session.hydrate_transcript_entries, startup_logo=StartupLogo()
         )
         self._chat_shell: Optional[Vertical] = None
         self._status_region: Optional[Vertical] = None
@@ -618,15 +620,14 @@ class SloTUI(App):
         Capturing the target session prevents a worker superseded by ``/new`` from
         preparing or repainting the replacement session after its cancellation.
         """
-        await self._write_lifecycle_notice(
-            content="Preparing model catalog; limits unknown.", classes="tool-result"
-        )
+        await self._write_lifecycle_notice(content=_CATALOG_PROGRESS_NOTICE, classes="tool-result")
         try:
             await session.prepare_startup()
         except asyncio.CancelledError:
             raise
         except Exception as error:
             if self._runtime_may_start(session=session):
+                await self._chat_transcript.retire_notice(content=_CATALOG_PROGRESS_NOTICE)
                 guidance = (
                     str(error)
                     if session.active_model_name.startswith("claude-bridge:")
@@ -638,6 +639,7 @@ class SloTUI(App):
                 )
         else:
             if self._runtime_may_start(session=session):
+                await self._chat_transcript.retire_notice(content=_CATALOG_PROGRESS_NOTICE)
                 await self._write_lifecycle_notice(content="Model catalog ready.", classes="tool-result")
                 if self._input is not None:
                     await self._input.handle(
@@ -657,7 +659,9 @@ class SloTUI(App):
         await asyncio.gather(task, return_exceptions=True)
 
     async def _maybe_render_startup_notice(self) -> None:
-        """Render the one-time startup notice for new sessions only.
+        """Show a model fallback and record that the session has started once.
+
+        The version, tips and licence are the startup logo's caption.
 
         The session is captured at entry and revalidated after the real
         history predicate await and before any rendering or marker
@@ -684,64 +688,7 @@ class SloTUI(App):
                         classes="tool-result",
                     )
                 )
-        resolved_reasoning = session.resolve_effective_reasoning(
-            model_name=session.active_model_name,
-            reasoning_level=session.active_reasoning_level,
-            snapshot=session.catalog_snapshot,
-        )
-        reasoning_detail: str = self._reasoning_detail_text(
-            provider_effort=resolved_reasoning.provider_effort,
-            provider_budget_tokens=resolved_reasoning.provider_budget_tokens,
-        )
-        await self._chat_transcript.handle(
-            command=TranscriptNoticeDAO(
-                content=(
-                    "slo, Copyright (C) 2026 Siddharth Ravichandran. "
-                    "This program comes with ABSOLUTELY NO WARRANTY; see LICENSE. "
-                    "This is free software, and you are welcome to redistribute it under GPLv2."
-                ),
-                classes="tool-result",
-            )
-        )
-        await self._chat_transcript.handle(
-            command=TranscriptNoticeDAO(
-                content=(
-                    "Tip: use /help to see available commands. "
-                    f"Session: {session.session_id}. "
-                    f"Initialized model: {session.active_model_name}. "
-                    f"Reasoning: {session.active_reasoning_level}. "
-                    f"Provider detail: {reasoning_detail}."
-                ),
-                classes="tool-result",
-            )
-        )
-        hint_line: Optional[str] = ctrl_enter_hint_line()
-        if hint_line is not None:
-            await self._chat_transcript.handle(
-                command=TranscriptNoticeDAO(content=hint_line, classes="tool-result")
-            )
         await session.mark_startup_notice_shown()
-
-    @staticmethod
-    def _reasoning_detail_text(
-        *,
-        provider_effort: str | None,
-        provider_budget_tokens: int | None,
-    ) -> str:
-        """Return the provider-native reasoning detail copy.
-
-        Args:
-            provider_effort (str | None): Provider-native effort string.
-            provider_budget_tokens (int | None): Provider-native thinking budget.
-
-        Returns:
-            str: Human-readable provider reasoning detail.
-        """
-        if provider_effort is not None:
-            return f"effort {provider_effort}"
-        if provider_budget_tokens is not None:
-            return f"budget {provider_budget_tokens}"
-        return "no provider-native reasoning extras"
 
     def _has_credential_for_active_model(self) -> bool:
         """True iff the active model's provider has a resolvable credential.
@@ -3280,6 +3227,7 @@ class SloTUI(App):
         await self._chat_transcript.handle(
             command=BindHistoryDAO(history_reader=session.hydrate_transcript_entries)
         )
+        self._chat_transcript.show_startup_logo()
         if not self._runtime_may_start(session=session):
             return
         if self._input is not None:

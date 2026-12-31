@@ -200,10 +200,8 @@ class TestTUIHydration:
         async with app.run_test() as pilot:
             await pilot.pause()
             assert app.query_one(ChatTranscriptComponent)._adapter is not None
-            assert any(
-                "/help" in content
-                for content, _classes in app.query_one(ChatTranscriptComponent)._adapter.lines
-            )
+            assert app.query_one(ChatTranscriptComponent)._adapter.lines == []
+            assert app.query_one("#startup-logo").display
 
     async def test_on_mount_hydrates_transcript_from_persisted_history(self, tmp_path: Path) -> None:
         history_root: Path = tmp_path / "history"

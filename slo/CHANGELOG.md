@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.46.1] — 2027-01-01
+
+Changes since v0.46.0. Run `slo update` to get them.
+
+### Fixed
+
+- **Startup notices retain their complete text.** A startup notice could wrap to a second row
+  after its initial measurement, leaving the timestamp or final sentence unpainted. Notices now
+  use stable inner-width geometry, and follow-to-bottom lands again when that later layout
+  increases the scroll range. The TUI remains asynchronous: rendering schedules another refresh
+  rather than sleeping or blocking its event loop.
+- **The mounted OpenRouter paint check is deterministic.** It waits for the actual compositor
+  output with a bounded condition and uses the transcript's own follow command instead of
+  invalidating that command's pending scroll.
+
 ### Changed
 
 - **A new session opens with the Slo logo**, centred above the version, a short tip and

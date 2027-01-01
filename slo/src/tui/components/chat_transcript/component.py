@@ -1140,7 +1140,10 @@ class ChatTranscriptComponent(Vertical):
         """Finish this move to the bottom, or repeat it if content changed in the meantime."""
         if not self._is_follow_pin_current(token=token):
             return
-        if self._follow_pin_dirty:
+        if self._follow_pin_dirty or self._transcript_scroll.scroll_y < self._transcript_scroll.max_scroll_y:
+            # A notice can gain its second row after the first layout. The earlier
+            # landing used the then-current (often zero) scroll range; landing again
+            # is required even when no second mutation marked the pin dirty.
             self.call_after_refresh(self._land_follow_pin, token=token)
             return
         self._active_pin = None

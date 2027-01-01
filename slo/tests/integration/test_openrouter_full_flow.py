@@ -296,7 +296,11 @@ async def test_mounted_refresh_paints_session_router_count_and_check_time(
     isolated_catalog: CredentialStore, tmp_path: Path, size: tuple[int, int]
 ) -> None:
     """Paint the real GET/catalog/session/router result after a deterministic listing barrier."""
-    from tests.tui.authentication._painted_output import assert_widget_painted
+    from tests.tui.authentication._painted_output import (
+        assert_widget_painted,
+        painted_text,
+        painted_widget_strips,
+    )
 
     key = "refresh-paint-synthetic-secret"
     isolated_catalog.persist(
@@ -357,7 +361,9 @@ async def test_mounted_refresh_paints_session_router_count_and_check_time(
                     expected = f"OpenRouter catalog refreshed. 1 models; last complete check: {checked.isoformat(timespec='seconds')}."
                     notices = list(app.query(".tool-result"))
                     assert notices
-                    notices[-1].scroll_visible(animate=False, force=True)
+                    # Use the transcript's own follow command so the request cannot
+                    # invalidate the pin that is landing the newly mounted notice.
+                    app.query_one(ChatTranscriptComponent).scroll_to_bottom()
                     await pilot.pause()
                     if size == (60, 15):
                         assert_widget_painted(
@@ -373,6 +379,23 @@ async def test_mounted_refresh_paints_session_router_count_and_check_time(
                             text=f"check: {checked.isoformat(timespec='seconds')}.",
                         )
                     else:
+                        # Waiting for task completion and one pause does not guarantee that the
+                        # startup pane has measured both wrapped rows and painted its follow pin.
+                        # Poll the actual compositor until the complete notice is visible; never
+                        # relax the paint contract or use a fixed retry count as a timing oracle.
+                        def wide_notice_is_painted() -> bool:
+                            return "".join(expected.split()) in painted_text(
+                                strips=painted_widget_strips(app=app, widget=notices[-1])
+                            )
+
+                        await wait_for_condition(
+                            pilot=pilot,
+                            predicate=wide_notice_is_painted,
+                            description="wide startup notice paints both wrapped rows",
+                            read_last_value=lambda: painted_text(
+                                strips=painted_widget_strips(app=app, widget=notices[-1])
+                            ),
+                        )
                         assert_widget_painted(app=app, widget=notices[-1], text=expected)
                     viewport = "".join(strip.text for strip in app.screen._compositor.render_strips())
                     assert key not in viewport
